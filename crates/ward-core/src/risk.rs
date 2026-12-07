@@ -2,8 +2,9 @@
 //! and which are routine, so one-click Allow may send them on the first press.
 
 /// True when `command` would delete files or history that a plain undo cannot bring back:
-/// `rm -r`, any `sudo rm`, `git push --force`, `git reset --hard`, `git clean -f`, an SQL client
-/// running `DROP TABLE` or `DROP DATABASE`, `chmod -R 777`, `mkfs` and `dd of=`. The command is
+/// `rm -r`, any `sudo rm`, `find -delete`, `git push --force` or a `+` refspec, `git reset
+/// --hard`, `git clean -f`, an SQL client running `DROP TABLE` or `DROP DATABASE`, `chmod -R
+/// 777`, `mkfs` and `dd of=`. The command is
 /// split into words as a shell would, so quoted text (an `echo`, a `grep` pattern) stays an
 /// argument and is never read as a command; only `sh -c` and an SQL client read theirs.
 pub fn destructive(command: &str) -> bool {
@@ -15,12 +16,21 @@ pub fn destructive(command: &str) -> bool {
 /// print a path.
 pub fn kinds(command: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
-    for kind in commands(command).iter().filter_map(|words| judged(words)) {
-        if !out.contains(&kind) {
-            out.push(kind);
-        }
-    }
+    collect(command, &mut out);
     out
+}
+
+/// Adds the kinds in `command` to `out`, each once, reading into `sh -c` strings and SQL.
+fn collect(command: &str, out: &mut Vec<&'static str>) {
+    for words in commands(command) {
+        judge(&words, out);
+    }
+}
+
+fn add(out: &mut Vec<&'static str>, kind: &'static str) {
+    if !out.contains(&kind) {
+        out.push(kind);
+    }
 }
 
 /// A command "Allow routine commands in one click" sends on the first press: a program, the
@@ -134,7 +144,8 @@ pub fn routine(command: &str) -> bool {
 }
 
 /// The simple commands in `line`, each as its words with quotes removed. `;`, `&&`, `||`, `|`,
-/// `&` and newlines outside quotes end a command. An unclosed quote runs to the end.
+/// `&` and newlines outside quotes end a command; a backslash before a newline outside single
+/// quotes joins the lines. An unclosed quote runs to the end.
 fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut out, mut words, mut word) = (Vec::new(), Vec::new(), None::<String>);
     let mut quote = None;
@@ -142,6 +153,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
+            (None | Some('"'), '\\') if chars.next_if_eq(&'\n').is_some() => {}
             (Some('"'), '\\') => word.get_or_insert_default().extend(chars.next()),
             (Some(_), c) => word.get_or_insert_default().push(c),
             (None, '\'' | '"') => {
@@ -168,7 +180,8 @@ fn short(word: &str, flag: char) -> bool {
     word.starts_with('-') && !word.starts_with("--") && word.contains(flag)
 }
 
-fn judged(words: &[String]) -> Option<&'static str> {
+/// Adds the kinds of one simple command to `out`.
+fn judge(words: &[String], out: &mut Vec<&'static str>) {
     let mut words = words.iter().map(String::as_str).peekable();
     let mut sudo = false;
     // Wrappers and `NAME=value` before the program, with their options.
@@ -188,21 +201,36 @@ fn judged(words: &[String]) -> Option<&'static str> {
             break;
         }
     }
-    let program = words.next()?;
+    let Some(program) = words.next() else { return };
     let args: Vec<&str> = words.collect();
     let has = |w: &str| args.contains(&w);
     let kind = |yes: bool, kind| yes.then_some(kind);
-    match program.rsplit('/').next().unwrap_or(program) {
+    let one = match program.rsplit('/').next().unwrap_or(program) {
         "rm" if has("--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R')) => Some("rm -r"),
         "rm" => kind(sudo, "sudo rm"),
         "git" => git(&args),
-        "sh" | "bash" | "zsh" | "dash" => args.iter().position(|a| short(a, 'c')).and_then(|i| args.get(i + 1)).and_then(|c| kinds(c).first().copied()),
+        "find" => kind(has("-delete"), "find -delete"),
+        "sh" | "bash" | "zsh" | "dash" => {
+            if let Some(c) = args.iter().position(|a| short(a, 'c')).and_then(|i| args.get(i + 1)) {
+                collect(c, out);
+            }
+            None
+        }
         "chmod" => kind((has("--recursive") || args.iter().any(|a| short(a, 'R'))) && args.iter().any(|a| matches!(*a, "777" | "0777")), "chmod -R 777"),
         "dd" => kind(args.iter().any(|a| a.starts_with("of=")), "dd of="),
-        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" => drops(&args.join(" ")),
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" => {
+            drops(&args.join(" "), out);
+            None
+        }
         p if p == "mkfs" || p.starts_with("mkfs.") => Some("mkfs"),
-        p if p.eq_ignore_ascii_case("drop") => drops(&format!("{p} {}", args.join(" "))),
+        p if p.eq_ignore_ascii_case("drop") => {
+            drops(&format!("{p} {}", args.join(" ")), out);
+            None
+        }
         _ => None,
+    };
+    if let Some(kind) = one {
+        add(out, kind);
     }
 }
 
@@ -216,22 +244,24 @@ fn git(args: &[&str]) -> Option<&'static str> {
     let has = |w: &str| rest.contains(&w);
     let forced = has("--force") || rest.iter().any(|a| short(a, 'f'));
     match *sub {
-        "push" if forced => Some("git push --force"),
+        // A `+` refspec (`+main`, `+HEAD:main`) forces that one ref.
+        "push" if forced || rest.iter().any(|a| a.len() > 1 && a.starts_with('+')) => Some("git push --force"),
         "reset" if has("--hard") => Some("git reset --hard"),
         "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => Some("git clean -f"),
         _ => None,
     }
 }
 
-/// SQL text that drops a table or a database, in any case and spacing: `DROP TABLE` or
-/// `DROP DATABASE`.
-fn drops(sql: &str) -> Option<&'static str> {
+/// Adds each drop in `sql` to `out`, in any case and spacing: `DROP TABLE`, `DROP DATABASE`.
+fn drops(sql: &str, out: &mut Vec<&'static str>) {
     let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
-    words.windows(2).find_map(|w| match (w[0].as_str(), w[1].as_str()) {
-        ("DROP", "TABLE") => Some("DROP TABLE"),
-        ("DROP", "DATABASE") => Some("DROP DATABASE"),
-        _ => None,
-    })
+    for w in words.windows(2) {
+        match (w[0].as_str(), w[1].as_str()) {
+            ("DROP", "TABLE") => add(out, "DROP TABLE"),
+            ("DROP", "DATABASE") => add(out, "DROP DATABASE"),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +455,48 @@ mod tests {
         ] {
             assert_eq!(kinds(c), want, "{c}");
         }
+    }
+
+    #[test]
+    fn every_kind_inside_one_shell_or_sql_string_counts() {
+        // verify-v2 #11: only the first kind of a nested string was kept.
+        use super::kinds;
+        for (c, want) in [
+            ("bash -c 'rm -rf a && git reset --hard'", &["rm -r", "git reset --hard"][..]),
+            ("sh -c 'git push -f; sh -c \"git clean -fd\"'", &["git push --force", "git clean -f"]),
+            ("psql -c 'DROP TABLE t; DROP DATABASE d'", &["DROP TABLE", "DROP DATABASE"]),
+            ("psql -c 'drop table a; drop table b'", &["DROP TABLE"]),
+            ("rm -rf a && bash -c 'rm -r b; git reset --hard'", &["rm -r", "git reset --hard"]),
+        ] {
+            assert_eq!(kinds(c), want, "{c}");
+        }
+    }
+
+    #[test]
+    fn find_delete_and_forced_refspecs_are_destructive() {
+        // verify-v2 #12 (in part).
+        use super::kinds;
+        for (c, want) in [
+            ("find . -name '*.o' -delete", &["find -delete"][..]),
+            ("find /tmp/x -type f -mtime +7 -delete", &["find -delete"]),
+            ("git push origin +main", &["git push --force"]),
+            ("git push origin +HEAD:refs/heads/main", &["git push --force"]),
+            ("git push origin main +release", &["git push --force"]),
+        ] {
+            assert_eq!(kinds(c), want, "{c}");
+        }
+        for c in ["find . -name '*.o'", "find . -name -delete.txt -print", "git push origin main", "git push origin main:release", "echo +main", "grep -- -delete notes"] {
+            assert!(kinds(c).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_line_continuation_joins_its_words_as_the_shell_does() {
+        // verify-v2 #1: the exact command reaches the risk check, newlines and all.
+        for c in ["r\\\nm -rf target", "rm -\\\nrf target", "git reset \\\n  --hard", "bash -c \"rm -\\\nrf x\""] {
+            assert!(destructive(c), "{c:?}");
+        }
+        assert!(!destructive("echo 'rm -rf\n x'"), "a newline inside quotes stays text");
     }
 
     #[test]
