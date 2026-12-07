@@ -105,8 +105,11 @@ To open the rail at login: `ward login-item on`.
   removed line. A diff the rail cannot match to the request, or one too long for the row, makes
   the button **Open session**, which opens the session.
 - **Keyboard.** `⌥⇧↩` (or **Answer oldest request** in the menu) opens a card for the oldest
-  ask. `⇥` moves, `↩` presses, `⎋` closes and gives the keys back. The card follows the
-  same rules as the row. The rail itself never takes the keyboard from your editor.
+  ask. `⇥` moves, `↩` presses, `⎋` closes and gives the keys back. After each answer the card
+  moves to the next oldest ask, until none is left. The card follows the same rules as the row,
+  so each ask needs its own two presses. The rail itself never takes the keyboard from your editor.
+- **Finished runs.** When a session that worked for 2 min or more stops, a notification says
+  `<title> finished` with the agent's last words. Click it to open the session.
 - **Deny.** One click. Or click the speech bubble next to Deny, type what the agent should do
   instead, and press `↩`. The agent gets your text.
 - **Message a session.** Hover a row, click the speech bubble, type, press `↩`.
@@ -128,7 +131,8 @@ Reduce Motion the row gets a still red border instead.
 <td><img src="media/stale-light.png" width="364" alt="A stale feed: rows dimmed, last seen 30s, no buttons"></td>
 </tr></table>
 
-The closed strip shows one glyph per session. A feed that goes down dims its rows to `last
+The closed strip shows one glyph per session. Under the count, it shows how long the oldest
+ask has waited (`45s`, `7m`, `2h`). After 5 min the count, the age and that glyph turn amber. A feed that goes down dims its rows to `last
 seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
 [`media/`](media/) has a light and a dark copy.
 

@@ -143,6 +143,9 @@ fn preview() {
             // The board the view tests use, with Claude Code rows.
             ("tests", |r| *r = demo::rail(true)),
             ("idle-strip", |r| *r = demo::idle_strip()),
+            // The closed strip with its oldest ask waiting 30 s, then 7 min (past 5 min: warning).
+            ("wait-30s", |r| *r = demo::wait_strip(30)),
+            ("wait-7m", |r| *r = demo::wait_strip(7 * 60)),
             ("full-panel", |r| *r = demo::full_panel()),
             // Twelve rows; `--script proof/scripts/scroll-full-panel.json` scrolls to the last one.
             ("twelve", |r| *r = demo::rows(12)),
@@ -246,6 +249,18 @@ fn preview() {
                 *r = demo::stakes_rail();
                 r.open = false;
                 r.answer_oldest();
+            }),
+            // The card after oc1's Allow went through: it stepped to rm1, the next oldest ask.
+            ("answer-next", |r| {
+                *r = demo::stakes_rail();
+                r.open = false;
+                r.answer_oldest();
+                for clock in [0.0, 0.1] {
+                    r.press_card(ui::CardPress::Allow, clock);
+                }
+                if let Some(s) = r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")) {
+                    s.asks.clear();
+                }
             }),
             ("answer-rm", |r| {
                 *r = demo::stakes_rail();
@@ -431,6 +446,13 @@ fn live(start: Instant) {
     });
     let handle = rail.clone();
     app.handle().update(move |m, _| m.rail = Some(handle));
+    // A click on a finished-run alert opens that session, as a click on its row does.
+    let click_rail = rail.clone();
+    rune_notify::on_click(move |click| {
+        if let Some(key) = alert::clicked(|k| click.get(k)) {
+            click_rail.update(move |r, _| r.open_session(&key));
+        }
+    });
 
     // The composer: the one window that takes the keyboard, made after the rail and a level
     // above it. It shows only while a text box is open; hiding it gives the keys back.
@@ -523,6 +545,13 @@ fn live(start: Instant) {
             if !asks.is_empty() {
                 alert::ring(&asks);
             }
+            // The agent's last words come from its tool's record, read off the UI thread.
+            for s in r.take_finished() {
+                std::thread::spawn(move || {
+                    let said = context_feed::load(&s).and_then(|c| c.said).or_else(|| s.summary.clone());
+                    alert::finished(&s, said.as_deref());
+                });
+            }
             let answered = r.board.take_answered();
             if !answered.is_empty() {
                 let day = ui::local_day(now);
@@ -547,8 +576,8 @@ fn live(start: Instant) {
     }
     feeds::start(sink, &tools, rex_optional);
 
-    // Ages tick once a second while the panel is open. Feeds still set `now` on each change,
-    // which keeps done rows expiring while it is closed.
+    // Ages tick once a second while the panel is open. Closed, a tick redraws only when the
+    // strip's oldest-wait age changes (`Rail::tick`), so a strip at rest draws no frames.
     let clock = rail.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -670,7 +699,7 @@ fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
     vec![
         TrayItem::action("answer", "Answer oldest request  ⌥⇧↩"),
         TrayItem::action("next", "Open next decision  ⌥⇧Space"),
-        TrayItem::check("alert", "Alert on new ask", chosen.alert),
+        TrayItem::check("alert", "Alert on new ask or finished run", chosen.alert),
         TrayItem::check("one-click", "Allow routine commands in one click", chosen.one_click),
         TrayItem::Separator,
         TrayItem::check("edge-right", "Right edge", !left),
@@ -828,7 +857,7 @@ mod tests {
             TrayItem::Check { id, label, .. } if id == "alert" => Some(label),
             _ => None,
         }).collect();
-        assert_eq!(names, ["Alert on new ask"]);
+        assert_eq!(names, ["Alert on new ask or finished run"]);
     }
 
     #[test]

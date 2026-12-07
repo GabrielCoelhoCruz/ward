@@ -393,6 +393,13 @@ pub fn idle_strip() -> Rail {
     r
 }
 
+/// The closed strip with one live permission that has waited `wait_s`, beside the working rows.
+pub fn wait_strip(wait_s: u64) -> Rail {
+    let mut r = idle_strip();
+    r.board.upsert(ask(s(Tool::OpenCode, "wt1", "Verify the reconnect path", "~/code/ward", Base::Running, wait_s + 60), AskKind::Approval, "shell: cargo test -p ward-core", wait_s));
+    r
+}
+
 pub fn full_panel() -> Rail {
     let mut r = rail(true);
     for i in 0..8 {

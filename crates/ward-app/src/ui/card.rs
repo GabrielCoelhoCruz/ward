@@ -14,6 +14,8 @@ pub struct Answering {
     request: Option<String>,
     /// Its reason (or typed answer) box is open.
     typing: bool,
+    /// An answer to it went out from the card: once the ask leaves, the card steps to the next.
+    answered: bool,
 }
 
 /// What the card shows, built by [`Rail::card`].
@@ -87,7 +89,14 @@ impl Rail {
             return;
         }
         self.close_draft();
-        let request = self
+        let request = self.open_asks().first().cloned();
+        self.answer_on_card(request);
+    }
+
+    /// The asks the card can take, oldest first: each row's top ask that the rail can answer and
+    /// that has no answer on its way.
+    fn open_asks(&self) -> Vec<String> {
+        let mut asks: Vec<&Ask> = self
             .board
             .rows(self.now)
             .into_iter()
@@ -95,12 +104,17 @@ impl Rail {
                 let reply = self.answerable(&s.key)?;
                 (!self.sending(reply)).then(|| s.top_ask()).flatten()
             })
-            .min_by_key(|a| a.since)
-            .map(|a| a.id.clone());
+            .collect();
+        asks.sort_by_key(|a| a.since);
+        asks.into_iter().map(|a| a.id.clone()).collect()
+    }
+
+    /// Opens the card on `request`, shown whole.
+    fn answer_on_card(&mut self, request: Option<String>) {
         if let Some(request) = &request {
             self.unfolded.insert(request.clone());
         }
-        self.answering = Some(Answering { request, typing: false });
+        self.answering = Some(Answering { request, typing: false, answered: false });
     }
 
     pub fn close_card(&mut self) {
@@ -187,7 +201,11 @@ impl Rail {
         Some(Card {
             request: Some(ask.id.clone()),
             title: s.title.clone(),
-            meta: format!("{} · {} · waiting {}", source(s), ward_core::place_name(&s.dir), age(self.now, ask.since)),
+            meta: {
+                let more = self.open_asks().iter().filter(|a| **a != ask.id).count();
+                let more = if more > 0 { format!(" · {more} more") } else { String::new() };
+                format!("{} · {} · waiting {}{more}", source(s), ward_core::place_name(&s.dir), age(self.now, ask.since))
+            },
             text: if prose { ask.summary.clone() } else { request_text(&ask.summary, &s.dir) },
             prose,
             destructive: ask.destructive(),
@@ -212,11 +230,22 @@ impl Rail {
         }
         let s = self.card_row()?;
         let (key, jump, title) = (s.key.clone(), self.board.jump(s), s.title.clone());
+        let request = s.top_ask()?.id.clone();
+        let until = self.press_on_card(press, &key, (jump, title), clock);
+        if let Some(a) = &mut self.answering
+            && matches!(self.replies.get(&request), Some(ReplyStep::Sending(_)))
+        {
+            a.answered = true;
+        }
+        until
+    }
+
+    fn press_on_card(&mut self, press: CardPress, key: &Key, (jump, title): (Jump, String), clock: f64) -> Option<f64> {
         match press {
-            CardPress::Allow => return self.press_allow(&key, clock, None),
-            CardPress::Always => return self.press_always(&key, clock, None),
-            CardPress::Deny => self.press_deny(&key, clock, None),
-            CardPress::Choose(value) => self.press_choice(&key, &value, clock, None),
+            CardPress::Allow => return self.press_allow(key, clock, None),
+            CardPress::Always => return self.press_always(key, clock, None),
+            CardPress::Deny => self.press_deny(key, clock, None),
+            CardPress::Choose(value) => self.press_choice(key, &value, clock, None),
             CardPress::Type => {
                 if let Some(a) = &mut self.answering {
                     a.typing = true;
@@ -244,12 +273,20 @@ impl Rail {
         None
     }
 
-    /// Closes a card whose ask left or can no longer be answered here, and hands the card to
-    /// the composer when it changed. In a preview, with no composer, the rail draws the card and
-    /// focuses it. True when something changed.
+    /// Moves a card whose ask the card answered to the next oldest ask, and closes it when none
+    /// is left; closes a card whose ask left otherwise or can no longer be answered here. Hands
+    /// the card to the composer when it changed. In a preview, with no composer, the rail draws
+    /// the card and focuses it. True when something changed.
     pub(super) fn sync_card(&mut self, tx: &mut Tx) -> bool {
-        if self.answering.as_ref().is_some_and(|a| a.request.is_some()) && self.card_row().is_none_or(|s| self.answerable(&s.key).is_none()) {
+        if let Some(a) = &self.answering
+            && a.request.is_some()
+            && self.card_row().is_none_or(|s| self.answerable(&s.key).is_none())
+        {
+            let next = if a.answered { self.open_asks().first().cloned() } else { None };
             self.answering = None;
+            if next.is_some() {
+                self.answer_on_card(next);
+            }
         }
         let card = self.card();
         if card == self.card_shown {
@@ -575,8 +612,10 @@ mod tests {
     }
 
     #[test]
-    fn the_card_closes_when_its_ask_is_answered_and_its_glyph_dissolves_on_the_row() {
-        let mut rt = linked(demo::stakes_rail());
+    fn the_card_closes_when_its_last_ask_is_answered_and_its_glyph_dissolves_on_the_row() {
+        let mut r = demo::stakes_rail();
+        r.board.remove(&oc("rm1"));
+        let mut rt = linked(r);
         open_card(&mut rt);
         for _ in 0..2 {
             from_composer(&mut rt, CardPress::Allow);
@@ -587,6 +626,90 @@ mod tests {
         assert!(rt.state.card().is_none());
         assert_eq!(CARDS.with(|c| c.borrow().last().cloned()), Some(None), "the composer hides, which gives the keys back");
         assert!(rt.state.dissolves.iter().any(|d| d.session == "oc1"));
+    }
+
+    /// The ask `id` leaves its row, as when its tool reports the answer.
+    fn answered(rt: &mut Runtime<Rail>, id: &str) {
+        let key = oc(id);
+        rt.update(move |r, _| r.board.get_mut(&key).unwrap().asks.clear());
+        settle(rt);
+    }
+
+    #[test]
+    fn after_an_answer_the_card_steps_to_the_next_oldest_ask_until_none_is_left() {
+        // oc1 (40 s) then rm1 (20 s).
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        let card = rt.state.card().unwrap();
+        assert_eq!(card.request.as_deref(), Some("oc1-a"));
+        assert!(card.meta.ends_with("· 1 more"), "{}", card.meta);
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Enter);
+        assert_eq!(sent(), [allow("oc1")]);
+        answered(&mut rt, "oc1");
+
+        let card = rt.state.card().expect("the card stays open on the next ask");
+        assert_eq!(card.request.as_deref(), Some("rm1-a"));
+        assert!(!card.meta.contains("more"), "{}", card.meta);
+        assert_eq!(focus(&rt).as_deref(), Some(CARD_HEAD), "focus starts on the new ask, not on a button");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "the next ask is not armed");
+        key(&mut rt, K::Enter);
+        assert_eq!(sent().len(), 1, "Return on the head sends nothing");
+        enter_on(&mut rt, "card-allow");
+        assert_eq!(sent().len(), 1, "its own first press only arms");
+        key(&mut rt, K::Enter);
+        assert_eq!(sent(), [allow("oc1"), allow("rm1")]);
+        answered(&mut rt, "rm1");
+        assert!(rt.state.card().is_none(), "nothing left: the card closes");
+    }
+
+    #[test]
+    fn the_last_step_hides_the_composer_and_gives_the_keys_back() {
+        CARDS.with(|c| c.borrow_mut().clear());
+        let mut rt = linked(demo::stakes_rail());
+        open_card(&mut rt);
+        from_composer(&mut rt, CardPress::Deny);
+        answered(&mut rt, "oc1");
+        let mut shown = CARDS.with(|c| c.borrow().clone());
+        shown.dedup();
+        assert_eq!(shown, [Some(Some("oc1-a".into())), Some(Some("rm1-a".into()))], "the composer steps, still shown");
+        from_composer(&mut rt, CardPress::Deny);
+        answered(&mut rt, "rm1");
+        assert_eq!(CARDS.with(|c| c.borrow().last().cloned()), Some(None));
+        assert_eq!(sent().len(), 2);
+    }
+
+    #[test]
+    fn escape_mid_run_closes_the_card_and_sends_nothing_more() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        enter_on(&mut rt, "card-deny");
+        answered(&mut rt, "oc1");
+        assert_eq!(rt.state.card().and_then(|c| c.request).as_deref(), Some("rm1-a"));
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Escape);
+        assert!(rt.state.card().is_none());
+        assert_eq!(sent().len(), 1);
+    }
+
+    #[test]
+    fn an_ask_that_leaves_without_an_answer_from_the_card_closes_it() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        answered(&mut rt, "oc1");
+        assert!(rt.state.card().is_none(), "answered elsewhere: the run ends rather than move on unasked");
+    }
+
+    #[test]
+    fn a_click_in_another_app_closes_a_card_that_stepped_to_its_next_ask() {
+        let (mut rt, card) = composer_card();
+        rt.window_focus(true);
+        let next = Card { request: Some("rm1-a".into()), ..card };
+        rt.update(move |c, tx| c.set_card(Some(next), tx));
+        settle(&mut rt);
+        rt.window_focus(false);
+        settle(&mut rt);
+        assert_eq!(PRESSES.with(|q| q.borrow().clone()), [CardPress::Close]);
     }
 
     #[test]

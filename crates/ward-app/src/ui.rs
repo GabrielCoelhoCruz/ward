@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ward_core::context::{Change, Context, DiffLine};
-use ward_core::{Answer, Ask, AskKind, Board, Choice, Day, Health, Jump, Key, Millis, Outgoing, PromptTo, Reply, Session, Shape, State, Tool, WaitLog};
+use ward_core::{Answer, Ask, AskKind, Base, Board, Choice, Day, Health, Jump, Key, Millis, Outgoing, PromptTo, Reply, Session, Shape, State, Tool, WaitLog};
 use rune::tok::motion::pair;
 use rune::{
     Beat, Color, Curve, Cx, Easing, El, Icon, LocalTime, ScrollSpec, Sequence, Shadow, Stagger, KeyEvent, TextEdit, TextStyle, Transition, Tx, Vec2,
@@ -142,7 +142,15 @@ pub struct Rail {
     /// ([`ward_core::Ask::routine`]) that hides nothing ([`Rail::hides_text`]) sends on the first
     /// press.
     pub one_click: bool,
+    /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
+    /// run started.
+    running: BTreeMap<Key, Millis>,
 }
+
+/// A run at least this long alerts when it stops ([`Rail::take_finished`]).
+pub const LONG_RUN_MS: Millis = 2 * 60 * 1000;
+/// A wait at least this long turns the closed strip's count and age to the warning colour.
+pub const LATE_MS: Millis = 5 * 60 * 1000;
 
 /// What a click on an ask's Allow does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +362,33 @@ impl Rail {
             card_link: None,
             card_shown: None,
             one_click: false,
+            running: BTreeMap::new(),
+        }
+    }
+
+    /// The long runs that stopped since the last call, while the panel is closed and alerts are
+    /// on: each session that worked at least [`LONG_RUN_MS`] on a live feed and is now idle or
+    /// done. A failed run, a removed session, and one whose feed went down meanwhile (its end
+    /// came at a time the rail never saw) do not count.
+    pub fn take_finished(&mut self) -> Vec<Session> {
+        let mut finished = Vec::new();
+        for (key, started) in std::mem::take(&mut self.running) {
+            if let Some(s) = self.board.get(&key)
+                && !s.stale
+                && matches!(s.base, Base::Idle | Base::Done)
+                && s.since.saturating_sub(started) >= LONG_RUN_MS
+            {
+                finished.push(s.clone());
+            }
+        }
+        self.running = self.board.rows(self.now).into_iter().filter(|s| !s.stale && s.base == Base::Running).map(|s| (s.key.clone(), s.since)).collect();
+        if self.open || !self.alert { Vec::new() } else { finished }
+    }
+
+    /// Opens `key`'s session, as a click on its row does: a click on its finished-run alert.
+    pub fn open_session(&self, key: &Key) {
+        if let Some(s) = self.board.get(key) {
+            (self.opener)(&self.board.jump(s), &s.title);
         }
     }
 
@@ -815,14 +850,24 @@ impl Rail {
         draft_gone || before != (self.replies.len(), self.prompts.len()) || jump_errors != self.jump_errors.len()
     }
 
-    /// The clock's once-a-second tick. Ages show only in the open panel, so a closed rail keeps
-    /// its time and says nothing changed, and draws nothing.
+    /// The clock's once-a-second tick. The open panel redraws each second for its ages; the
+    /// closed strip only when the oldest wait's age it shows changes (each second under a
+    /// minute, then each minute, then each hour), so at rest it draws nothing.
     pub fn tick(&mut self, now: Millis) -> bool {
-        if !self.open {
-            return false;
-        }
+        let before = self.strip_wait();
         self.now = now;
-        true
+        self.open || self.strip_wait() != before
+    }
+
+    /// When the oldest live wait started: what the closed strip ages.
+    fn oldest_wait(&self) -> Option<Millis> {
+        self.board.next_decision().filter(|s| !s.stale)?.waiting_since()
+    }
+
+    /// The closed strip's age of the oldest live wait, and whether it is past [`LATE_MS`].
+    fn strip_wait(&self) -> Option<(String, bool)> {
+        let since = self.oldest_wait()?;
+        Some((age(self.now, since), self.now.saturating_sub(since) >= LATE_MS))
     }
 
     /// A click on the menu bar icon: opens the closed panel, closes the open one.
@@ -1136,6 +1181,8 @@ struct Palette {
     /// The accent for text: lighter in dark mode, so it reads at 11 pt.
     accent_ink: Color,
     danger: Color,
+    /// A wait past [`LATE_MS`] on the closed strip.
+    warning: Color,
     /// Added lines in a diff.
     success: Color,
 }
@@ -1156,6 +1203,9 @@ impl Palette {
             accent: c.bg_accent,
             accent_ink: c.text_accent,
             danger: c.danger.fg,
+            // The theme's light warning text is a pale amber (2.3:1 on the strip's ground); its
+            // icon colour, a deep amber, reads at 9 pt. Dark mode keeps the text colour.
+            warning: if contrast(c.warning.fg, c.page) >= 4.5 { c.warning.fg } else { c.warning.icon },
             success: c.success.fg,
         }
     }
@@ -1173,6 +1223,13 @@ impl Palette {
     }
 }
 
+/// The WCAG contrast ratio of two colours, whose channels the kit gives in linear light.
+fn contrast(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+    let (x, y) = (lum(a), lum(b));
+    x.max(y) / x.min(y)
+}
+
 // UI text is Inter, the OpenCode theme's sans, at the kit's sizes and tracking. Commands,
 // requests, counts, ages, ids and keycaps are OpenMono, which ships 400, 500, 600 and 700.
 const HEAD: TextStyle = TextStyle::new(14.0, 530.0).lh(20.0).tracking(-0.04);
@@ -1183,6 +1240,8 @@ const SECTION: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0);
 const MONO: TextStyle = TextStyle::new(11.0, 400.0).mono().lh(16.0);
 /// Ages and counts: tabular digits, so a rolling number keeps its width.
 const AGE: TextStyle = MONO.features("'tnum' 1");
+/// The oldest wait under the strip's count: four characters fit its 24 pt.
+const STRIP_AGE: TextStyle = TextStyle::new(9.0, 600.0).mono().lh(11.0).features("'tnum' 1");
 /// Requests and error text show exactly as typed: no `calt` ligatures for `->`, `&&` or `-rf`.
 const CODE: TextStyle = TextStyle::new(12.0, 400.0).mono().lh(17.0).features("'calt' 0");
 /// A question an agent asks is prose: sans, at the request's size.
@@ -1440,6 +1499,9 @@ fn signal_loss(p: Palette, left: bool, tool: Tool, since: Millis) -> El {
 
 fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El {
     let attention = r.board.attention();
+    let wait = r.strip_wait();
+    let late = wait.as_ref().is_some_and(|(_, late)| *late);
+    let count_ink = if late { p.warning } else { p.accent_ink };
     let mut cells = col().py(STRIP_PAD).gap(STRIP_GAP).center();
     if attention > 0 {
         let display = if attention > 99 { "99+".to_owned() } else { attention.to_string() };
@@ -1447,12 +1509,17 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
             row().key("strip-count-tile").size(STRIP_W, SLOT).center().child(
                 RollingText::new("strip-count", display)
                     .font(TextStyle::new(11.0, 700.0).mono().lh(13.0).features("'tnum' 1"))
-                    .color(p.accent_ink)
+                    .color(count_ink)
                     .duration(0.24)
                     .reduced_motion(reduced)
                     .build(k),
             ),
         );
+    }
+    // How long the oldest live ask has waited, still text: it changes only on the clock's tick.
+    if let Some((shown, _)) = &wait {
+        let ink = if late { p.warning } else { p.muted };
+        cells = cells.child(row().size(STRIP_W, 12.0).center().mt(-STRIP_GAP - 4.0).child(text(shown.clone()).key("strip-wait").font(STRIP_AGE).color(ink).a11y_hidden()));
     }
     // A feed is down, or one the user turned on cannot work: the same still glyph.
     if down_feeds(&r.board).next().is_some() || !r.board.problems().is_empty() {
@@ -1464,7 +1531,9 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     for s in rows {
         let state = s.state();
         let id = &s.key.id;
-        let glyph = flying(pixel_glyph(state_glyph(state), STRIP_PITCH, p.mark(state, s.stale)), format!("glyph-{id}"), id);
+        let late = !s.stale && s.waiting_since().is_some_and(|since| r.now.saturating_sub(since) >= LATE_MS);
+        let ink = if late { p.warning } else { p.mark(state, s.stale) };
+        let glyph = flying(pixel_glyph(state_glyph(state), STRIP_PITCH, ink), format!("glyph-{id}"), id);
         let cell = row().size(STRIP_W, SLOT).center();
         cells = cells.child(match dissolving(r, id, reduced) {
             Some(d) => cell.instant_changes().child(hidden(glyph)).child(dissolve(d, p, (STRIP_W, SLOT), STRIP_PITCH, STRIP_PITCH - 1.0)),
@@ -1474,7 +1543,10 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     shell(p.strip, p.edge, "strip", 8.0, cells)
         .w(STRIP_W)
         .hit()
-        .label(format!("{attention} need your attention. Hover to open ward."))
+        .label(match &wait {
+            Some((shown, _)) => format!("{attention} need your attention, the oldest waited {shown}. Hover to open ward."),
+            None => format!("{attention} need your attention. Hover to open ward."),
+        })
         .hover_delays(Duration::from_millis(80), Duration::ZERO)
         .on_hover_change(|r: &mut Rail, hover, tx| {
             r.open |= hover;
@@ -2414,7 +2486,8 @@ impl Composer {
         let same = matches!((before, &card), (Some(a), Some(b)) if a.request == b.request);
         let was_typing = before.is_some_and(|c| c.typing.is_some());
         let typing = card.as_ref().is_some_and(|c| c.typing.is_some());
-        if !same {
+        // A card that steps to its next ask keeps the keys it had, so a click away still closes it.
+        if before.is_none() {
             self.focused = false;
         }
         if typing && (!was_typing || !same) {
@@ -2950,13 +3023,152 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_ticks_only_while_the_panel_is_open() {
+    fn a_closed_rail_redraws_on_the_clock_only_when_the_strip_s_age_changes() {
+        // oc1 has waited 260 s: the strip says 4m until 300 s.
         let mut r = demo::rail(false);
-        assert!(!r.tick(demo::NOW + 1_000), "closed: no change, no redraw");
-        assert_eq!(r.now, demo::NOW);
-        r.open = true;
+        assert!(!r.tick(demo::NOW + 1_000), "4m still: no redraw");
+        assert!(!r.tick(demo::NOW + 39_000), "4m still: no redraw");
+        assert!(r.tick(demo::NOW + 40_000), "5m and late: one redraw");
+        assert!(!r.tick(demo::NOW + 41_000));
+        assert_eq!(r.now, demo::NOW + 41_000);
+
+        // Under a minute the seconds count, once a second.
+        let mut r = demo::wait_strip(30);
+        assert!(r.tick(demo::NOW + 1_000));
         assert!(r.tick(demo::NOW + 2_000));
+
+        // Nothing waits: the clock never redraws the closed strip.
+        let mut r = demo::idle_strip();
+        for s in 1..=400 {
+            assert!(!r.tick(demo::NOW + s * 1_000));
+        }
+
+        let mut r = demo::rail(true);
+        assert!(r.tick(demo::NOW + 2_000), "open: ages tick every second");
         assert_eq!(r.now, demo::NOW + 2_000);
+    }
+
+    fn text_color(rt: &Runtime<Rail>, key: &str) -> Option<Color> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text_color)
+    }
+
+    #[test]
+    fn the_closed_strip_shows_the_oldest_wait_and_turns_warning_past_five_minutes() {
+        let c = &rune_theme_opencode::kit(true).c;
+        let mut rt = runtime_of(demo::wait_strip(30));
+        assert_eq!(shown_text(&rt, "strip-wait").as_deref(), Some("30s"));
+        assert_eq!(text_color(&rt, "strip-wait"), Some(c.text_muted), "under 5 minutes the age is quiet");
+        assert!(label(&rt, "strip").is_some_and(|l| l.contains("the oldest waited 30s")), "{:?}", label(&rt, "strip"));
+
+        rt.update(|r, _| {
+            r.tick(demo::NOW + 7 * 60_000);
+        });
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "strip-wait").as_deref(), Some("7m"));
+        assert_eq!(text_color(&rt, "strip-wait"), Some(c.warning.fg), "past 5 minutes the age takes the warning colour");
+        // The count's digits roll, so they draw as texts inside its tile.
+        let tile = rect(&rt, "strip-count-tile");
+        let inside = |r: [f32; 4]| r[0] >= tile[0] && r[1] >= tile[1] && r[0] + r[2] <= tile[0] + tile[2] && r[1] + r[3] <= tile[1] + tile[3];
+        let digits: Vec<Color> = rt.elements().into_iter().filter(|e| e.text.is_some() && e.opacity > 0.0 && inside(e.rect)).filter_map(|e| e.text_color).collect();
+        assert!(!digits.is_empty() && digits.iter().all(|&d| d == c.warning.fg), "and so does the count: {digits:?}");
+        let glyph = rt.elements().into_iter().filter(|e| e.path.starts_with(&rt.elements().into_iter().find(|e| e.key.as_deref() == Some("glyph-wt1")).unwrap().path)).filter(|e| e.fill.a > 0.0).map(|e| e.fill).collect::<Vec<_>>();
+        assert!(!glyph.is_empty() && glyph.iter().all(|&f| f == c.warning.fg), "and so does the late ask's glyph: {glyph:?}");
+
+        // In both themes the warning reads at 9 pt on the strip: 4.5:1 or better.
+        for dark in [true, false] {
+            let k = rune_theme_opencode::kit(dark);
+            let p = Palette::new(k);
+            assert!(contrast(p.warning, p.strip) >= 4.5, "dark={dark}: {}", contrast(p.warning, p.strip));
+            assert!(contrast(p.muted, p.strip) >= 4.5, "dark={dark}: {}", contrast(p.muted, p.strip));
+        }
+
+        // Each age fits the strip whole, at its widest.
+        for (wait, shown) in [(59, "59s"), (59 * 60, "59m"), (23 * 3600, "23h")] {
+            let mut r = demo::wait_strip(0);
+            r.now += wait * 1000;
+            let rt = runtime_of(r);
+            assert_eq!(shown_text(&rt, "strip-wait").as_deref(), Some(shown));
+            let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("strip-wait")).unwrap();
+            let strip = rect(&rt, "strip");
+            assert!(!e.text_cut && e.rect[0] >= strip[0] && e.rect[0] + e.rect[2] <= strip[0] + strip[2], "{shown}: {:?} in {strip:?}", e.rect);
+        }
+    }
+
+    #[test]
+    fn the_strip_names_no_wait_when_only_stale_or_failed_rows_need_you() {
+        let rt = runtime_of(Rail { open: false, ..demo::idle_strip() });
+        assert!(rt.find("strip-wait").is_none());
+        let mut rt = runtime(false);
+        demo::stale(&mut rt.state);
+        rt.state.board.remove(&ward_core::Key::new(Tool::Claude, "cc1"));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("strip-wait").is_none(), "a stale wait may have moved on");
+    }
+
+    /// A session that works from `started_s` before now.
+    fn working(r: &mut Rail, id: &str, started_s: u64) -> ward_core::Key {
+        let key = ward_core::Key::new(Tool::OpenCode, id);
+        let s = Session::new(key.clone(), format!("Run {id}"), "~/code/ward", ward_core::Base::Running, demo::NOW - started_s * 1000, Jump::None);
+        r.board.upsert(s);
+        key
+    }
+
+    fn finish(r: &mut Rail, key: &ward_core::Key, base: ward_core::Base) {
+        r.board.get_mut(key).unwrap().set_base(base, r.now);
+    }
+
+    fn titles(finished: Vec<Session>) -> Vec<String> {
+        finished.into_iter().map(|s| s.title).collect()
+    }
+
+    #[test]
+    fn a_run_of_two_minutes_or_more_that_stops_alerts_once() {
+        let mut r = demo::idle_strip();
+        let (long, idle, short) = (working(&mut r, "long", 180), working(&mut r, "idle", 120), working(&mut r, "short", 30));
+        assert!(r.take_finished().is_empty(), "the first look finds nothing finished");
+        finish(&mut r, &long, ward_core::Base::Done);
+        finish(&mut r, &idle, ward_core::Base::Idle);
+        finish(&mut r, &short, ward_core::Base::Done);
+        assert_eq!(titles(r.take_finished()), ["Run idle", "Run long"], "a 30 s run is not worth a ping");
+        assert!(r.take_finished().is_empty(), "once each");
+    }
+
+    #[test]
+    fn a_failed_run_a_removed_one_and_one_seen_only_after_a_resync_do_not_alert() {
+        let mut r = demo::idle_strip();
+        let (failed, gone, resync) = (working(&mut r, "failed", 600), working(&mut r, "gone", 600), working(&mut r, "resync", 600));
+        r.take_finished();
+        finish(&mut r, &failed, ward_core::Base::Error);
+        r.board.remove(&gone);
+        r.board.set_health(Tool::OpenCode, Health::Down { since: demo::NOW, reason: "down".into() });
+        assert!(r.take_finished().is_empty());
+        finish(&mut r, &resync, ward_core::Base::Done);
+        r.board.set_health(Tool::OpenCode, Health::Live { since: demo::NOW });
+        assert!(r.take_finished().is_empty(), "it finished while the feed was down, at a time the rail never saw");
+    }
+
+    #[test]
+    fn no_finished_alert_with_alerts_off_or_the_panel_open() {
+        for (open, alert) in [(true, true), (false, false)] {
+            let mut r = demo::idle_strip();
+            r.open = open;
+            r.alert = alert;
+            let key = working(&mut r, "long", 600);
+            r.take_finished();
+            finish(&mut r, &key, ward_core::Base::Done);
+            assert!(r.take_finished().is_empty(), "open={open} alert={alert}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_finished_alert_opens_its_session() {
+        let mut rt = runtime(false);
+        let key = ward_core::Key::new(Tool::Claude, "cc3");
+        rt.update(move |r, _| r.open_session(&key));
+        assert_eq!(opened(), [Jump::ClaudeAttach { id: "cc3".into(), config: None }]);
+        rt.update(|r, _| r.open_session(&ward_core::Key::new(Tool::Claude, "missing")));
+        assert_eq!(opened().len(), 1, "a session that is gone opens nothing");
     }
 
     #[test]
