@@ -1034,6 +1034,11 @@ impl Rail {
         !held_by_hook(ask) && matches!(self.contexts.get(&ask.id), None | Some(Loaded::Loading))
     }
 
+    /// Where `s` works, told apart from every other row's folder of the same name.
+    fn place(&self, s: &Session) -> String {
+        ward_core::place_name_among(&s.dir, self.board.rows(self.now).into_iter().map(|o| o.dir.as_str()))
+    }
+
     /// `s`'s ask shows its whole text now.
     fn shows_all(&self, s: &Session) -> bool {
         s.top_ask().is_some_and(|a| self.unfolded.contains(&a.id))
@@ -2103,7 +2108,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     title_line = title_line.child(age_slot);
 
     // Meta line: tool and folder, "last seen" for a down feed, and the state's word at the end.
-    let folder = ward_core::place_name(&s.dir);
+    let folder = r.place(s);
     let mut meta = if one_tool { folder.to_owned() } else { format!("{} · {folder}", source(s)) };
     let last_seen = match r.board.health(s.key.tool) {
         Health::Down { since, .. } if s.stale => Some(age(r.now, since)),
@@ -4911,10 +4916,15 @@ mod tests {
 
     /// A Codex ask from its hook on a new row `id`, as the hook server puts it on the board.
     fn codex_ask(r: &mut Rail, id: &str, tool: &str, input: serde_json::Value) {
+        codex_ask_in(r, id, "/Users/me/code/api", tool, input);
+    }
+
+    /// [`codex_ask`] from the folder `cwd`.
+    fn codex_ask_in(r: &mut Rail, id: &str, cwd: &str, tool: &str, input: serde_json::Value) {
         let req = ward_core::claude_hook::HookRequest {
             agent: ward_core::claude_hook::Agent::Codex,
             session_id: id.into(),
-            cwd: "/Users/me/code/api".into(),
+            cwd: cwd.into(),
             tool_name: tool.into(),
             tool_input: input,
             pid: Some(9),
@@ -4999,6 +5009,25 @@ mod tests {
         click(&mut rt, "allow-cx8");
         assert_eq!(shown_text(&rt, "diff-line-cx8-0").as_deref(), Some("@@ fn alpha"));
         assert_eq!(shown_text(&rt, "diff-line-cx8-1").as_deref(), Some("    x();"));
+    }
+
+    #[test]
+    fn two_projects_with_the_same_folder_name_read_apart() {
+        // recheck-r1 #3: a patch to src/lib.rs in ~/a/api and one in ~/b/api both read
+        // "api" and "apply_patch: src/lib.rs", so the rail could not say which project each edits.
+        let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch";
+        let mut rt = only(|r| {
+            codex_ask_in(r, "cx-a", "/Users/me/a/api", "apply_patch", serde_json::json!({ "command": patch }));
+            codex_ask_in(r, "cx-b", "/Users/me/b/api", "apply_patch", serde_json::json!({ "command": patch }));
+            codex_ask_in(r, "cx-c", "/Users/me/code/web", "Bash", serde_json::json!({ "command": "ls" }));
+        });
+        assert_eq!(shown_text(&rt, "ask-cx-a"), shown_text(&rt, "ask-cx-b"), "the same file in each project");
+        assert_eq!(shown_text(&rt, "meta-cx-a").as_deref(), Some("a/api"));
+        assert_eq!(shown_text(&rt, "meta-cx-b").as_deref(), Some("b/api"));
+        assert_eq!(shown_text(&rt, "meta-cx-c").as_deref(), Some("web"), "a folder no other row shares keeps its name");
+        rt.update(|r, _| r.board.remove(&Key::new(Tool::Codex, "cx-b")));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "meta-cx-a").as_deref(), Some("api"), "alone again, its name is enough");
     }
 
     #[test]

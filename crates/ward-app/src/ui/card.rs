@@ -283,7 +283,7 @@ impl Rail {
             meta: {
                 let more = self.open_asks().iter().filter(|a| **a != ask.id).count();
                 let more = if more > 0 { format!(" · {more} more") } else { String::new() };
-                format!("{} · {} · waiting {}{more}", source(s), ward_core::place_name(&s.dir), age(self.now, ask.since))
+                format!("{} · {} · waiting {}{more}", source(s), self.place(s), age(self.now, ask.since))
             },
             text: if prose { ask.summary.clone() } else { request_text(&ask.summary, &s.dir) },
             prose,

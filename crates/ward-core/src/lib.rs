@@ -669,3 +669,17 @@ pub fn place_name(path: &str) -> String {
     let cut = fits.rfind(['-', '_', ' ', '.']).filter(|&i| i > 0).map_or(fits.as_str(), |i| &fits[..i]);
     format!("{cut}…")
 }
+
+/// [`place_name`] of `path`, unless another of `paths` has the same name: then the fewest last
+/// folders of `path`, two or more, that end no other one (`a/api` and `b/api` for two `api`
+/// projects), else the whole path.
+pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> String {
+    let name = place_name(path);
+    let folders = |p: &'a str| p.split('/').filter(|f| !f.is_empty()).collect::<Vec<_>>();
+    let own: Vec<&str> = path.split('/').filter(|f| !f.is_empty()).collect();
+    let same: Vec<Vec<&str>> = paths.into_iter().filter(|p| folders(p) != own && place_name(p) == name).map(folders).collect();
+    if same.is_empty() {
+        return name;
+    }
+    (2..=own.len()).map(|k| &own[own.len() - k..]).find(|tail| same.iter().all(|p| !p.ends_with(tail))).map_or_else(|| path.to_owned(), |tail| tail.join("/"))
+}
