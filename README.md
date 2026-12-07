@@ -25,7 +25,18 @@ silicon (arm64).
 see, or ask for Accessibility or Input Monitoring access. Details in
 [Safety and privacy](#safety-and-privacy).
 
-## Install (about 2 minutes)
+## Install (about 1 minute)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts/install.sh | sh
+```
+
+It checks the zip's SHA-256, puts `Ward.app` in `/Applications` and `ward` in `~/.local/bin`,
+asks before it adds the Claude Code hook or a login item, then opens the app. Run it again to
+upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
+
+<details>
+<summary>Install by hand (about 2 minutes)</summary>
 
 1. Download the zip and unpack the app into `/Applications`:
 
@@ -77,6 +88,8 @@ see, or ask for Accessibility or Input Monitoring access. Details in
    Use `--config DIR` for another config folder.
 
 To open the rail at login: `ward login-item on`.
+
+</details>
 
 ## Daily use
 
