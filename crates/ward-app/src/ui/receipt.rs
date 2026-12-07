@@ -16,7 +16,7 @@ use super::{APPROVAL, FAMILIES, FONTS, Palette, fill, pixel_glyph, whole_tokens}
 use crate::{fx, gfx};
 
 /// How long a row offers its receipt after the deny went through.
-pub const RECEIPT_S: f64 = 10.0;
+pub const RECEIPT_S: f64 = 30.0;
 /// The image's size in pixels: an X or Reddit post shows it with no crop.
 pub const RECEIPT_SIZE: (f32, f32) = (1200.0, 630.0);
 pub const REPO: &str = "github.com/GabrielCoelhoCruz/ward";

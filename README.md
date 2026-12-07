@@ -96,7 +96,7 @@ read yet; the audit says so in a note.
 
 ## Burn receipt
 
-After you deny a destructive command, its row offers **Copy receipt** for about 10 s. It puts a
+After you deny a destructive command, its row offers **Copy receipt** for about 30 s. It puts a
 1200x630 image of the command and your reason on the clipboard, with home written as `~` and the
 project by name only. Nothing is saved or sent; you paste it where you like.
 
