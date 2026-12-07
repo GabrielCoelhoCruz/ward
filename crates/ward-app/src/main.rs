@@ -354,6 +354,16 @@ fn preview() {
                 *r = demo::wrapped_patch_rail();
                 r.answer_oldest();
             }),
+            // The same patch, and a 41-line command, on their rows: unfolded, each is taller than
+            // the panel's view, so Allow says Review until all of it has shown there.
+            ("row-wrapped", |r| {
+                *r = demo::wrapped_patch_rail();
+                r.open = true;
+            }),
+            ("row-command", |r| {
+                *r = demo::long_command_rail();
+                r.open = true;
+            }),
             ("answer-question", |r| {
                 *r = demo::control_rail();
                 r.open = false;

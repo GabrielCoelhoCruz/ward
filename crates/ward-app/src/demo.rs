@@ -413,6 +413,29 @@ pub fn wrapped_patch_rail() -> Rail {
     r
 }
 
+/// A 41-line shell script whose last line removes a folder, on its own row: taller than the
+/// panel's view and the card's once unfolded.
+pub fn long_command(r: &mut Rail) {
+    let script: String = (0..40).map(|i| format!("echo step {i}\n")).collect();
+    let mut s = Session::new(Key::new(Tool::OpenCode, "sh1"), "Run the setup", "/w", Base::Running, NOW, Jump::None);
+    let reply = Some(Reply::opencode_permission("sh1", "sh1-a", vec![]));
+    s.asks.push(Ask { id: "sh1-a".into(), kind: AskKind::Approval, summary: format!("shell: {script}rm -rf ~/work"), since: NOW, live: true, reply });
+    r.board.upsert(s);
+}
+
+/// [`long_command`] alone on a live board.
+pub fn long_command_rail() -> Rail {
+    let mut r = Rail::new(|_, _| {});
+    r.now = NOW;
+    for tool in [Tool::Codex, Tool::Claude, Tool::OpenCode] {
+        r.board.set_health(tool, Health::Live { since: 0 });
+    }
+    r.board.set_health(Tool::T3, t3_off());
+    long_command(&mut r);
+    r.can_send = |_| true;
+    r
+}
+
 /// The same board with the OpenCode feed down, so its rows read as stale.
 pub fn stale(r: &mut Rail) {
     feed_loss(r, NOW - 30_000);

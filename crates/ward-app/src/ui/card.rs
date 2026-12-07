@@ -17,58 +17,6 @@ pub struct Answering {
     typing: bool,
     /// An answer to it went out from the card: once the ask leaves, the card steps to the next.
     answered: bool,
-    /// How much of the ask has shown in the card's view.
-    seen: Seen,
-}
-
-/// How much of the card's scrolling body has shown in its view: merged spans in points from the
-/// body's top, for a body `height` points tall. A new height starts over, since the old spans no
-/// longer say which lines showed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Seen {
-    height: u32,
-    spans: Vec<[u32; 2]>,
-}
-
-impl Seen {
-    /// The view showed the body from `top` to `bottom` of `height`.
-    fn show(&mut self, [top, bottom]: [u32; 2], height: u32) {
-        if height != self.height {
-            *self = Seen { height, spans: Vec::new() };
-        }
-        let bottom = bottom.min(height);
-        if bottom <= top {
-            return;
-        }
-        self.spans.push([top, bottom]);
-        self.spans.sort_unstable();
-        let mut merged: Vec<[u32; 2]> = Vec::with_capacity(self.spans.len());
-        for [a, b] in self.spans.drain(..) {
-            match merged.last_mut() {
-                Some(last) if a <= last[1] + 1 => last[1] = last[1].max(b),
-                _ => merged.push([a, b]),
-            }
-        }
-        self.spans = merged;
-    }
-
-    /// Every point of the body has shown, but for the last one's rounding.
-    pub fn whole(&self) -> bool {
-        self.height > 0 && self.spans.first().is_some_and(|&[a, b]| a == 0 && b + 1 >= self.height)
-    }
-
-    /// The first point of the body that has not shown.
-    fn unseen_from(&self) -> u32 {
-        match self.spans.first() {
-            Some(&[0, b]) => b,
-            _ => 0,
-        }
-    }
-
-    /// Showing `top` to `bottom` of `height` adds nothing.
-    fn covers(&self, [top, bottom]: [u32; 2], height: u32) -> bool {
-        height == self.height && self.spans.iter().any(|&[a, b]| a <= top && bottom.min(height) <= b)
-    }
 }
 
 /// What the card shows, built by [`Rail::card`].
@@ -87,9 +35,9 @@ pub struct Card {
     pub change: Option<Change>,
     /// A file change that may still come.
     pub loading: bool,
-    /// For a permission whose Allow arms, how much of it has shown in the card's view. Until all
-    /// of it has, and while it is taller than the view, the card shows Allow as Review, which
-    /// moves the view to what has not shown, and hides Always.
+    /// For a permission whose Allow arms and whose ask has not all shown ([`Rail::seen_whole`]),
+    /// how much of it has shown in the card's view. While it is taller than the view, the card
+    /// shows Allow as Review, which moves the view to what has not shown, and hides Always.
     pub seen: Option<Seen>,
     pub buttons: Vec<CardButton>,
     /// The box open under the buttons, and what Return sends from it.
@@ -156,8 +104,8 @@ impl Rail {
     /// The tray's "Answer oldest request" and its shortcut: opens the card on the oldest live ask
     /// the rail can answer, or closes the card that is open. A text box open under a row closes,
     /// so one box at a time takes the keys. The card's Allow says Review until every point of the
-    /// ask has shown in the card's view ([`Seen`]); a file change still arms only once its diff
-    /// shows ([`Rail::allow_gate`]).
+    /// ask has shown, in the card's view or its row ([`Rail::seen_whole`]); a file change still
+    /// arms only once its diff shows ([`Rail::allow_gate`]).
     pub fn answer_oldest(&mut self) {
         if self.answering.take().is_some() {
             return;
@@ -188,7 +136,7 @@ impl Rail {
         if let Some(request) = &request {
             self.unfolded.insert(request.clone());
         }
-        self.answering = Some(Answering { request, typing: false, answered: false, seen: Seen::default() });
+        self.answering = Some(Answering { request, typing: false, answered: false });
     }
 
     pub fn close_card(&mut self) {
@@ -233,8 +181,8 @@ impl Rail {
             Shape::Permission { .. } => {
                 let gate = self.allow_gate(s);
                 // Nothing is allowed unseen: the card's view is 380 points tall, so the card shows
-                // this Allow as Review until every point of the ask has shown in it.
-                seen = (gate == AllowGate::Arm).then(|| answering.seen.clone());
+                // this Allow as Review until every point of the ask has shown.
+                seen = (gate == AllowGate::Arm && !self.seen_whole(&ask.id)).then(|| self.seen_in(Pane::Card, &ask.id));
                 let held = self.held.get(reply.request()).filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
                 let (label, armed) = face(step, held, Answer::Allow, allow_rest(gate));
                 let mut allow = CardButton { armed, ..button("card-allow", label, CardPress::Allow) };
@@ -310,18 +258,12 @@ impl Rail {
             self.close_card();
             return None;
         }
-        let answering = self.answering.as_mut().filter(|a| a.request == request)?;
+        self.answering.as_ref().filter(|a| a.request == request)?;
         if let CardPress::Showed { top, bottom, height } = press {
-            answering.seen.show([top, bottom], height);
+            self.showed(&request?, Pane::Card, [top, bottom], height);
             return None;
         }
-        let unseen = !answering.seen.whole();
         let s = self.card_row()?;
-        // Nothing is allowed unseen: an Allow that would arm waits until the card's view has
-        // shown every point of the ask.
-        if matches!(press, CardPress::Allow | CardPress::Always) && unseen && self.allow_gate(s) == AllowGate::Arm {
-            return None;
-        }
         let (key, jump, title) = (s.key.clone(), self.board.jump(s), s.title.clone());
         let request = s.top_ask()?.id.clone();
         let until = self.press_on_card(press, &key, (jump, title), clock);
@@ -433,9 +375,6 @@ impl CardHost for Composer {
     }
 }
 
-/// How much of what already showed Review keeps in view above what has not, as Page Down does.
-const REVIEW_OVERLAP: f32 = 38.0;
-
 /// `press` on the card shown for `request`. Review moves the card's own view; the rest go to
 /// the host.
 fn card_press<S: CardHost>(s: &mut S, request: Option<String>, press: CardPress, tx: &mut Tx) {
@@ -448,23 +387,6 @@ fn card_press<S: CardHost>(s: &mut S, request: Option<String>, press: CardPress,
 fn card_submit<S: CardHost>(s: &mut S, request: Option<String>, tx: &mut Tx) {
     let text = s.card_edit().text.clone();
     card_press(s, request, CardPress::Send(text), tx);
-}
-
-/// Tells the host where the card's view shows its body each time the body moves in it (a
-/// scroll, a new layout), unless `seen` already covers that.
-fn watch_seen<S: CardHost>(body: El, request: Option<String>, seen: Seen) -> El {
-    body.on_layout_tx(move |_: &mut S, [_, y, _, h]: [f32; 4], tx: &mut Tx| {
-        let (request, seen) = (request.clone(), seen.clone());
-        // The view's rect from the same layout as the body's.
-        tx.read_layout(CARD_SCROLL, move |s: &mut S, view, tx| {
-            let Some([_, view_y, _, view_h]) = view else { return };
-            let shown = [(view_y - y).max(0.0).ceil() as u32, (view_y + view_h - y).min(h).max(0.0).floor() as u32];
-            let height = h.round() as u32;
-            if !seen.covers(shown, height) {
-                card_press(s, request, CardPress::Showed { top: shown[0], bottom: shown[1], height }, tx);
-            }
-        });
-    })
 }
 
 /// The card, as wide as the open panel. Tab moves through the ask and its buttons and stays in
@@ -503,13 +425,11 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     } else if card.loading {
         body = body.child(text("Loading the change…").key("card-loading").font(SMALL).color(p.muted));
     }
-    // The ask has not all shown, and the view cannot show all of it at once. The view's size
-    // settles in the frame that draws it, so a card that fits never shows Review; the rail
-    // hears that it fits from `watch_seen` a frame later, before a press can reach it.
-    let fits = matches!((rune::memo::layout_size(CARD_SCROLL), rune::memo::layout_size("card-body")), (Some([_, view]), Some([_, body])) if body <= view + 0.5);
-    let review = card.seen.as_ref().filter(|seen| !seen.whole() && !fits).map(Seen::unseen_from);
+    // The ask has not all shown, and the view does not show all of it now.
+    let review = card.seen.as_ref().filter(|seen| !seen.whole() && !shows_now(CARD_SCROLL, "card-body")).map(Seen::unseen_from);
     if let Some(seen) = &card.seen {
-        body = watch_seen::<S>(body, card.request.clone(), seen.clone());
+        let request = card.request.clone();
+        body = watch_seen::<S>(body, CARD_SCROLL, seen.clone(), move |s, [top, bottom], height, tx| card_press(s, request.clone(), CardPress::Showed { top, bottom, height }, tx));
     }
 
     let mut buttons = row().key("card-buttons").w_full().flex_wrap().gap(6.0).center_y();
@@ -1047,7 +967,7 @@ mod tests {
         let mut rt = rail(only(claude_long_edit));
         open_card(&mut rt);
         review_then_allow(&mut rt);
-        let mut rt = rail(only(long_command));
+        let mut rt = rail(only(demo::long_command));
         open_card(&mut rt);
         review_then_allow(&mut rt);
     }
@@ -1089,18 +1009,9 @@ mod tests {
         assert_eq!(sent().len(), 1);
     }
 
-    /// A 41-line shell script whose last line removes a folder.
-    fn long_command(r: &mut Rail) {
-        let script: String = (0..40).map(|i| format!("echo step {i}\n")).collect();
-        let mut s = ward_core::Session::new(oc("sh1"), "Run the setup", "/w", ward_core::Base::Running, demo::NOW, Jump::None);
-        let reply = Some(Reply::opencode_permission("sh1", "sh1-a", vec![]));
-        s.asks.push(ward_core::Ask { id: "sh1-a".into(), kind: AskKind::Approval, summary: format!("shell: {script}rm -rf ~/work"), since: demo::NOW, live: true, reply });
-        r.board.upsert(s);
-    }
-
     #[test]
     fn a_command_longer_than_the_card_never_allows_before_it_all_shows() {
-        let mut rt = rail(only(long_command));
+        let mut rt = rail(only(demo::long_command));
         open_card(&mut rt);
         let [_, top, _, h] = rect(&rt, "card-scroll");
         let [_, text_top, _, text_h] = rect(&rt, "card-text");
@@ -1299,8 +1210,8 @@ mod tests {
         for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
             r.press_card(action, 0.0);
         }
+        assert!(r.seen_whole("oc1-a"), "the composer's view showed oc1 whole");
         let card = r.card().unwrap();
-        assert!(card.seen.as_ref().is_some_and(Seen::whole), "the composer's view showed oc1 whole");
         let rt = composer_of(card.clone());
         PRESSES.with(|q| q.borrow_mut().clear());
         (rt, card)

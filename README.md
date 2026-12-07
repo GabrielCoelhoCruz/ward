@@ -218,7 +218,9 @@ To open the rail at login: `ward login-item on`.
   iTerm2 or Terminal.app, or opens the thread in T3 Code. `⌥⇧Space` opens the oldest wait.
 - **Allow a command.** Click **Allow once**. It turns into **Confirm?** for 3 s. Click again.
 - **Review first.** When the rail cuts a long command or hides a diff, the button says
-  **Review**. The first click unfolds the full text. Then Allow once works as above.
+  **Review**. The first click unfolds the full text. When the ask is taller than the panel, the
+  button stays **Review**: each click scrolls to the part you have not seen, and Allow once
+  comes once all of it has shown.
 - **Allow a file edit.** Allow works only when the edit's own diff shows every added and
   removed line. A diff the rail cannot match to the request, or one too long for the row, makes
   the button **Open session**, which opens the session.
@@ -265,7 +267,7 @@ A feed that goes down dims its rows to `last seen 30s` and removes their buttons
   and T3 Code through their own commands. It sends nothing off your Mac and has no telemetry.
 - **Nothing allowed unseen.** Allow needs two clicks, pinned to one request, so it never allows
   a newer one. A cut command must unfold first. A file edit allows only when every changed line
-  of its own diff is on screen.
+  of its own diff is on screen. Allow comes only after every line of the ask has been in view.
 - **Secrets stay in memory.** The rail reads OpenCode's password from its `service.json` and
   never prints it. The T3 Code token lasts one hour and is revoked when you quit.
 - **Claude Code hook.** It reaches the rail on a socket with mode 0600, and the rail refuses

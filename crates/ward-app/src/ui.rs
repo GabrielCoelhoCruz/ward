@@ -24,7 +24,7 @@ use crate::gfx::{self, shot};
 
 mod card;
 use card::{Answering, CardHost, card_on_edge, card_view};
-pub use card::{CARD_HEAD, Card, CardAction, CardButton, CardLink, CardPress, CardPresser, Seen};
+pub use card::{CARD_HEAD, Card, CardAction, CardButton, CardLink, CardPress, CardPresser};
 mod receipt;
 pub use receipt::{Offer, RECEIPT_S, RECEIPT_SIZE, Receipt, ReceiptMaker, ReceiptStep, render_png, tilde, to_clipboard};
 
@@ -147,6 +147,10 @@ pub struct Rail {
     jump_errors: BTreeMap<String, (String, f64)>,
     /// The answer card that is open ([`Rail::answer_oldest`]).
     answering: Option<Answering>,
+    /// How much of each live ask's body has shown, by pane and request id. Nothing is allowed
+    /// unseen: an Allow that would arm waits until one pane has shown all of it
+    /// ([`Rail::seen_whole`]).
+    seen: BTreeMap<(Pane, String), Seen>,
     /// Shows the answer card in the composer overlay, or hides it. `None` in headless previews,
     /// where the rail draws the card itself.
     pub card_link: Option<CardLink>,
@@ -183,6 +187,97 @@ enum AllowGate {
     Review,
     /// A file edit the rail cannot show whole: the click opens the session instead.
     Open,
+}
+
+/// How much of an ask's body (its request and its change) has shown in one [`Pane`]'s scroll
+/// view: merged spans in points from the body's top, for a body `height` points tall. A new
+/// height starts over, since the old spans no longer say which lines showed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    height: u32,
+    spans: Vec<[u32; 2]>,
+}
+
+impl Seen {
+    /// The view showed the body from `top` to `bottom` of `height`.
+    fn show(&mut self, [top, bottom]: [u32; 2], height: u32) {
+        if height != self.height {
+            *self = Seen { height, spans: Vec::new() };
+        }
+        let bottom = bottom.min(height);
+        if bottom <= top {
+            return;
+        }
+        self.spans.push([top, bottom]);
+        self.spans.sort_unstable();
+        let mut merged: Vec<[u32; 2]> = Vec::with_capacity(self.spans.len());
+        for [a, b] in self.spans.drain(..) {
+            match merged.last_mut() {
+                Some(last) if a <= last[1] + 1 => last[1] = last[1].max(b),
+                _ => merged.push([a, b]),
+            }
+        }
+        self.spans = merged;
+    }
+
+    /// Every point of the body has shown, but for the last one's rounding.
+    pub fn whole(&self) -> bool {
+        self.height > 0 && self.spans.first().is_some_and(|&[a, b]| a == 0 && b + 1 >= self.height)
+    }
+
+    /// The first point of the body that has not shown.
+    fn unseen_from(&self) -> u32 {
+        match self.spans.first() {
+            Some(&[0, b]) => b,
+            _ => 0,
+        }
+    }
+
+    /// Showing `top` to `bottom` of `height` adds nothing.
+    fn covers(&self, [top, bottom]: [u32; 2], height: u32) -> bool {
+        height == self.height && self.spans.iter().any(|&[a, b]| a <= top && bottom.min(height) <= b)
+    }
+}
+
+/// Where an ask's body shows in a scroll view: its row in the panel's list, or the answer card.
+/// Each lays the body out at its own height, so each keeps its own [`Seen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pane {
+    Row,
+    Card,
+}
+
+/// The panel's list of rows, the scroll view a row's ask shows in.
+const LIST_SCROLL: &str = "session-scroll";
+
+/// How much of what already showed Review keeps in view above what has not, as Page Down does.
+const REVIEW_OVERLAP: f32 = 38.0;
+
+/// Reports where the scroll view keyed `view` shows `body` (from `top` to `bottom` points of its
+/// `height`, inside the window) each time the body moves in it (a scroll, a new layout), unless
+/// `seen` already covers that. Both rects come from the same layout.
+fn watch_seen<S: 'static>(body: El, view: &'static str, seen: Seen, report: impl Fn(&mut S, [u32; 2], u32, &mut Tx) + Clone + 'static) -> El {
+    body.on_layout_tx(move |_: &mut S, [_, y, _, h]: [f32; 4], tx: &mut Tx| {
+        let (seen, report) = (seen.clone(), report.clone());
+        tx.read_layout(view, move |s: &mut S, rect, tx| {
+            let Some([_, view_y, _, view_h]) = rect else { return };
+            let (top, bottom) = (view_y.max(0.0), (view_y + view_h).min(SIZE.1));
+            let shown = [(top - y).max(0.0).ceil() as u32, (bottom - y).min(h).max(0.0).floor() as u32];
+            let height = h.round() as u32;
+            if !seen.covers(shown, height) {
+                report(s, shown, height, tx);
+            }
+        });
+    })
+}
+
+/// The scroll view keyed `view` shows all of the element keyed `body` now, inside the window, as
+/// the last layout put them. Layout settles in the frame that draws it, so an ask that fits never
+/// shows Review; the rail hears that it showed from [`watch_seen`] before a press can reach it.
+fn shows_now(view: &str, body: &str) -> bool {
+    let Some([_, view_y, _, view_h]) = rune::memo::layout(view) else { return false };
+    let (top, bottom) = (view_y.max(0.0), (view_y + view_h).min(SIZE.1));
+    rune::memo::window_layout_with(body, move |[_, y, _, h]| y >= top - 0.5 && y + h <= bottom + 0.5).unwrap_or(false)
 }
 
 /// An ask's context as the rail has it.
@@ -380,6 +475,7 @@ impl Rail {
             feeds_seen: BTreeSet::new(),
             feeds_down: BTreeSet::new(),
             answering: None,
+            seen: BTreeMap::new(),
             card_link: None,
             card_shown: None,
             one_click: false,
@@ -533,10 +629,12 @@ impl Rail {
         if !self.settled(&reply, clock) {
             return None;
         }
-        // Nothing is allowed unseen: a cut command or a file change opens before Allow arms, and
-        // a file change the row cannot show whole opens the session instead.
+        // Nothing is allowed unseen: a cut command or a file change opens before Allow arms, a
+        // file change the row cannot show whole opens the session instead, and an Allow that
+        // would arm waits until a pane has shown every point of the ask.
         if let Some(s) = self.board.get(key) {
             match self.allow_gate(s) {
+                AllowGate::Arm if !self.seen_whole(reply.request()) => return None,
                 AllowGate::Arm => {}
                 AllowGate::Review => {
                     self.unfolded.insert(reply.request().to_owned());
@@ -623,6 +721,18 @@ impl Rail {
             let rows = self.board.rows(self.now);
             self.arrived.retain(|request, _| rows.iter().any(|s| s.asks.iter().any(|a| a.id == *request)));
         }
+    }
+
+    /// A press unfolded the ask under the pointer, at once ([`Tx::instant`]), so the list never
+    /// sweeps it past the view on the way, and it lets go of the held row: the row grew by the
+    /// user's own press, and the panel keeps on screen as it grows, so the ask's buttons stay
+    /// in reach. Buttons that move wait out [`SETTLE_S`] as ever.
+    fn unfolded_by_press(&mut self, reveal: String, tx: &mut Tx) {
+        if let Some(hold) = &mut self.hold {
+            hold.row = None;
+        }
+        tx.instant();
+        tx.scroll_into_view(reveal);
     }
 
     /// The pointer moved over `key`'s row, drawn `h` tall with its top at `top` (window points).
@@ -1037,6 +1147,24 @@ impl Rail {
     /// Where `s` works, told apart from every other row's folder of the same name.
     fn place(&self, s: &Session) -> String {
         ward_core::place_name_among(&s.dir, self.board.rows(self.now).into_iter().map(|o| o.dir.as_str()))
+    }
+
+    /// `pane`'s view showed `top` to `bottom` of `request`'s body, `height` tall. Records of asks
+    /// no longer on the board go.
+    fn showed(&mut self, request: &str, pane: Pane, shown: [u32; 2], height: u32) {
+        let live: BTreeSet<String> = self.board.rows(self.now).iter().flat_map(|s| s.asks.iter().map(|a| a.id.clone())).collect();
+        self.seen.retain(|(_, id), _| live.contains(id));
+        self.seen.entry((pane, request.to_owned())).or_default().show(shown, height);
+    }
+
+    /// Every point of `request`'s body has shown, in its row or on the card.
+    fn seen_whole(&self, request: &str) -> bool {
+        [Pane::Row, Pane::Card].into_iter().any(|pane| self.seen.get(&(pane, request.to_owned())).is_some_and(Seen::whole))
+    }
+
+    /// What of `request`'s body has shown in `pane`.
+    fn seen_in(&self, pane: Pane, request: &str) -> Seen {
+        self.seen.get(&(pane, request.to_owned())).cloned().unwrap_or_default()
     }
 
     /// `s`'s ask shows its whole text now.
@@ -1711,7 +1839,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
 
     let mut content = col().key("panel-face").child(header(r, p, k, reduced)).child(
         col()
-            .key("session-scroll")
+            .key(LIST_SCROLL)
             .w_full()
             .max_h(540.0)
             .on_layout_tx(|r: &mut Rail, rect, tx| {
@@ -1984,7 +2112,7 @@ fn why(p: Palette, s: &Session, ask: &Ask, c: &Context, (change, all, hides): (O
         .label(label)
         .on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
             r.toggle_context(&ask_id);
-            tx.scroll_into_view(card.clone());
+            r.unfolded_by_press(card.clone(), tx);
         })
 }
 
@@ -2180,16 +2308,30 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         if let Some(c) = context {
             ask_block = ask_block.child(why(p, s, ask, c, (r.change_of(s), all, r.hides_text(s))));
         }
-        ask_block = ask_block.child(request);
+        // The ask's body: the request and its change, which must all show before Allow.
+        let body_key = format!("ask-body-{id}");
+        let mut body = col().key(body_key.clone()).w_full().gap(8.0).child(request);
         if let Some(change) = r.change_of(s).filter(|_| all) {
-            ask_block = ask_block.child(diff_view(p, id, change));
+            body = body.child(diff_view(p, id, change));
         }
+        // Nothing is allowed unseen: the panel's view is at most 540 points tall, so until every
+        // point of an ask that would arm has shown in it, Allow says Review.
+        let unseen = match r.answerable(&s.key) {
+            Some(reply @ Reply { shape: Shape::Permission { .. }, .. }) if r.allow_gate(s) == AllowGate::Arm && !r.seen_whole(reply.request()) => Some((reply.request().to_owned(), r.seen_in(Pane::Row, reply.request()))),
+            _ => None,
+        };
+        let mut review = None;
+        if let Some((request, seen)) = unseen {
+            review = (!shows_now(LIST_SCROLL, &body_key)).then(|| seen.unseen_from());
+            body = watch_seen::<Rail>(body, LIST_SCROLL, seen, move |r, shown, height, _| r.showed(&request, Pane::Row, shown, height));
+        }
+        ask_block = ask_block.child(body);
         let step = r.answerable(&s.key).and_then(|reply| r.replies.get(reply.request()));
         match r.answerable(&s.key) {
             Some(reply @ Reply { shape: Shape::Permission { .. }, .. }) => {
                 let held = r.held.get(reply.request());
                 let gate = r.allow_gate(s);
-                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate), step, (held, burn.is_some()))));
+                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some()))));
                 ask_block = with_draft(ask_block, r, p, k, &DraftTarget::Reason { to: reply.clone() });
             }
             Some(reply @ Reply { shape: Shape::Question { choices, custom, .. }, .. }) => {
@@ -2365,15 +2507,18 @@ fn receipt_button(p: Palette, k: &Kit, id: &str, offer: &Offer) -> El {
 
 /// `Allow once`, `Always` (when the permission offers patterns to save), `Deny` and the
 /// deny-with-a-reason button under a permission, the patterns an armed Always saves, and why
-/// the last send failed.
+/// the last send failed. `review`: part of the ask's body has not shown, from that point on, so
+/// Allow says Review, moves the list to show it, and Always waits.
 /// `held`: a Deny went out while an allow was armed, so that button keeps its armed face,
 /// dimmed, until the ask clears. `on_fire`: the row burns, so the buttons sit on a solid chip
 /// over the flames.
-fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate): (&Reply, &[String], AllowGate), step: Option<&ReplyStep>, (held, on_fire): (Option<&Answer>, bool)) -> El {
+fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire): (Option<&Answer>, bool)) -> El {
     let id = &s.key.id;
     let sending = matches!(step, Some(ReplyStep::Sending(_)));
     let held = held.filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
-    let (allow_text, allow_armed) = face(step, held, Answer::Allow, allow_rest(gate));
+    let review = review.filter(|_| !sending);
+    let (allow_text, allow_armed) = if review.is_some() { (allow_rest(AllowGate::Review), false) } else { face(step, held, Answer::Allow, allow_rest(gate)) };
+    let always = if review.is_some() { &[] } else { always };
     let deny_text = if matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))) { "Sending…" } else { "Deny" };
 
     // Rune kit's own buttons, all Neutral. The first click on an allow button arms it: it turns
@@ -2413,14 +2558,20 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate): (&Repl
     // without one would pass the click to the row, which opens the session.
     let key = s.key.clone();
     let shown = format!("reply-{id}");
+    let body = format!("ask-body-{id}");
     allow = allow.on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
+        // Review: the list moves to the first part of the ask that has not shown.
+        if let Some(from) = review {
+            tx.scroll_key_to(body.clone(), -(from as f32 - REVIEW_OVERLAP).max(0.0));
+            return;
+        }
         let hidden = r.unfolded.len();
         if let Some(until) = r.press_allow(&key, tx.clock(), pressed_at(tx)) {
             tx.wake_at(until);
         }
         // The press unfolded the ask instead of arming: keep its buttons in the view.
         if r.unfolded.len() != hidden {
-            tx.scroll_into_view(shown.clone());
+            r.unfolded_by_press(shown.clone(), tx);
         }
     });
     let key = s.key.clone();
@@ -5009,6 +5160,240 @@ mod tests {
         click(&mut rt, "allow-cx8");
         assert_eq!(shown_text(&rt, "diff-line-cx8-0").as_deref(), Some("@@ fn alpha"));
         assert_eq!(shown_text(&rt, "diff-line-cx8-1").as_deref(), Some("    x();"));
+    }
+
+    // ------------------------------------------------------------ a row shows its whole ask
+    //
+    // Failure modes (recheck-r1 #1): an unfolded row allows while part of its diff or command
+    // lies outside the panel's view; Review never reaches the part that has not shown, or
+    // sends; a jump past the middle counts the middle as shown; a short ask flashes Review.
+
+    /// `board` with the panel open.
+    fn panel_of(mut board: Rail) -> Runtime<Rail> {
+        board.open = true;
+        runtime_of(board)
+    }
+
+    /// The panel's view, clipped to the window: `[top, bottom]`.
+    fn panel_view(rt: &Runtime<Rail>) -> [f32; 2] {
+        let [_, top, _, h] = rect(rt, "session-scroll");
+        [top.max(0.0), (top + h).min(SIZE.1)]
+    }
+
+    /// Row `id`'s request and diff lines, by key, with their rects.
+    fn ask_lines(rt: &Runtime<Rail>, id: &str) -> Vec<(String, [f32; 4])> {
+        let (ask, line) = (format!("ask-{id}"), format!("diff-line-{id}-"));
+        rt.elements().into_iter().filter_map(|e| e.key.filter(|k| *k == ask || k.starts_with(&line)).map(|k| (k, e.rect))).collect()
+    }
+
+    /// Some part of row `id`'s request or diff lies outside the panel's view.
+    fn a_row_line_is_hidden(rt: &Runtime<Rail>, id: &str) -> bool {
+        let [top, bottom] = panel_view(rt);
+        ask_lines(rt, id).iter().any(|(_, [_, y, _, h])| *y < top - 0.5 || y + h > bottom + 0.5)
+    }
+
+    /// What of each of row `id`'s lines has been inside the panel's view: spans in points from
+    /// the line's top.
+    type Shown = BTreeMap<String, Vec<[f32; 2]>>;
+
+    fn note_shown(rt: &Runtime<Rail>, id: &str, shown: &mut Shown) {
+        let [top, bottom] = panel_view(rt);
+        for (key, [_, y, _, h]) in ask_lines(rt, id) {
+            let span = [(top - y).max(0.0), (bottom - y).min(h)];
+            if span[1] > span[0] {
+                shown.entry(key).or_default().push(span);
+            }
+        }
+    }
+
+    /// The first point of row `id`'s lines, top to bottom, that has not been inside the panel's
+    /// view: its line's key and its offset from the line's top.
+    fn first_unshown(rt: &Runtime<Rail>, id: &str, shown: &Shown) -> Option<(String, f32)> {
+        let mut lines = ask_lines(rt, id);
+        lines.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+        lines.into_iter().find_map(|(key, [_, _, _, h])| {
+            let mut spans = shown.get(&key).cloned().unwrap_or_default();
+            spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let mut reach = 0.0_f32;
+            for [a, b] in spans {
+                if a > reach + 0.5 {
+                    break;
+                }
+                reach = reach.max(b);
+            }
+            (reach + 0.5 < h).then_some((key, reach))
+        })
+    }
+
+    /// Every point of each of row `id`'s lines has been inside the panel's view.
+    fn all_shown(rt: &Runtime<Rail>, id: &str, shown: &Shown) -> bool {
+        first_unshown(rt, id, shown).is_none()
+    }
+
+    /// The element keyed `key` lies whole inside the panel's view.
+    fn in_panel_view(rt: &Runtime<Rail>, key: &str) -> bool {
+        let [top, bottom] = panel_view(rt);
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).is_some_and(|e| e.rect[1] >= top - 0.5 && e.rect[1] + e.rect[3] <= bottom + 0.5)
+    }
+
+    /// Half a second of frames, noting after each one what of row `id` shows, as the rail
+    /// hears it.
+    fn settle_noting(rt: &mut Runtime<Rail>, id: &str, shown: &mut Shown) {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            note_shown(rt, id, shown);
+        }
+    }
+
+    /// A click on `key` where it shows, then [`settle_noting`].
+    fn click_noting(rt: &mut Runtime<Rail>, key: &str, id: &str, shown: &mut Shown) {
+        assert!(in_panel_view(rt, key), "{key} shows in the panel's view");
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_noting(rt, id, shown);
+    }
+
+    /// Wheels the panel's list down by hand, over what shows of it, until row `id`'s Allow shows.
+    fn wheel_to_allow(rt: &mut Runtime<Rail>, id: &str, shown: &mut Shown) {
+        let allow = format!("allow-{id}");
+        for _ in 0..40 {
+            if in_panel_view(rt, &allow) {
+                return;
+            }
+            let [x, _, w, _] = rect(rt, "session-scroll");
+            let [top, bottom] = panel_view(rt);
+            rt.wheel(x + w / 2.0, (top + bottom) / 2.0, -60.0);
+            settle_noting(rt, id, shown);
+        }
+        panic!("the wheel never reached {allow}");
+    }
+
+    /// Presses row `id`'s Allow while it says Review, wheeling the list down by hand when a page
+    /// left the button out of view, until it says Allow once. Nothing is sent on the way, and by
+    /// then every point of the request and its diff has been inside the panel's view. Allow then
+    /// takes its two clicks.
+    fn review_row_then_allow(rt: &mut Runtime<Rail>, id: &str, shown: &mut Shown) {
+        let allow = format!("allow-{id}");
+        let mut steps = 0;
+        while label(rt, &allow).as_deref() == Some("Review") {
+            if in_panel_view(rt, &allow) {
+                click_noting(rt, &allow, id, shown);
+            } else {
+                wheel_to_allow(rt, id, shown);
+            }
+            assert!(replied().is_empty(), "Review sent {:?}", replied());
+            steps += 1;
+            assert!(steps < 40, "Review never ended; shown {shown:?}");
+        }
+        assert!(all_shown(rt, id, shown), "Allow once before every line showed: {shown:?}");
+        assert_eq!(label(rt, &allow).as_deref(), Some("Allow once"));
+        wheel_to_allow(rt, id, shown);
+        click_noting(rt, &allow, id, shown);
+        assert!(replied().is_empty(), "one click arms");
+        click_noting(rt, &allow, id, shown);
+        assert_eq!(replied().len(), 1, "the second click sends");
+    }
+
+    /// Clicks `key` if it shows in the panel's view; a hidden button takes no click.
+    fn click_if_shown(rt: &mut Runtime<Rail>, key: &str) {
+        if in_panel_view(rt, key) {
+            click(rt, key);
+        }
+    }
+
+    #[test]
+    fn a_long_wrapped_codex_patch_never_allows_from_its_row_with_lines_out_of_view() {
+        // recheck-r1 #1: 12 added lines that each wrap to four need about 720 points; the
+        // panel's view is at most 540. Review unfolded the row, and Allow then armed and sent
+        // with the top of the diff above the view.
+        let mut rt = panel_of(demo::wrapped_patch_rail());
+        assert_eq!(label(&rt, "allow-cx-wrap").as_deref(), Some("Review"));
+        click(&mut rt, "allow-cx-wrap");
+        assert!(rt.find("diff-cx-wrap").is_some(), "the click unfolds the diff");
+        assert!(a_row_line_is_hidden(&rt, "cx-wrap"), "the panel's view cuts the diff");
+        assert_eq!(label(&rt, "allow-cx-wrap").as_deref(), Some("Review"), "Allow before the whole diff showed");
+        for _ in 0..2 {
+            click_if_shown(&mut rt, "allow-cx-wrap");
+        }
+        assert!(replied().is_empty(), "two clicks with changed lines out of view sent {:?}", replied());
+    }
+
+    #[test]
+    fn a_command_taller_than_the_panel_never_allows_from_its_row_before_it_all_shows() {
+        let mut rt = panel_of(demo::long_command_rail());
+        click(&mut rt, "allow-sh1");
+        assert!(a_row_line_is_hidden(&rt, "sh1"), "the panel's view cuts the unfolded command");
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Review"));
+        for _ in 0..2 {
+            click_if_shown(&mut rt, "allow-sh1");
+        }
+        assert!(replied().is_empty(), "two clicks with the command's top out of view sent {:?}", replied());
+    }
+
+    /// Unfolds row `id`'s ask with a click, wheels to its button, and checks that Review then
+    /// shows the first part that never showed, and pages on until Allow.
+    fn review_from_the_unfold(board: Rail, id: &str) {
+        let mut rt = panel_of(board);
+        let allow = format!("allow-{id}");
+        let mut shown = Shown::new();
+        note_shown(&rt, id, &mut shown);
+        click_noting(&mut rt, &allow, id, &mut shown);
+        wheel_to_allow(&mut rt, id, &mut shown);
+        assert_eq!(label(&rt, &allow).as_deref(), Some("Review"), "the unfold showed its end, not its start");
+        let (line, at) = first_unshown(&rt, id, &shown).expect("Review on an ask that showed whole");
+        click_noting(&mut rt, &allow, id, &mut shown);
+        let [top, bottom] = panel_view(&rt);
+        let y = rect(&rt, &line)[1] + at;
+        assert!(y >= top && y < bottom, "Review shows the first part that never showed, {line} at {at}");
+        review_row_then_allow(&mut rt, id, &mut shown);
+    }
+
+    #[test]
+    fn review_on_a_wrapped_patch_row_goes_to_what_has_not_shown_and_allows_once_all_of_it_has() {
+        review_from_the_unfold(demo::wrapped_patch_rail(), "cx-wrap");
+    }
+
+    #[test]
+    fn review_on_a_long_command_row_goes_to_what_has_not_shown_and_allows_once_all_of_it_has() {
+        review_from_the_unfold(demo::long_command_rail(), "sh1");
+    }
+
+    #[test]
+    fn a_jump_past_the_middle_of_a_row_keeps_review() {
+        // A Claude Code edit that adds 11 lines that each wrap to six: taller than two of the
+        // panel's views, so its top and its end leave a middle between them.
+        let new: Vec<String> = (0..11).map(|i| format!("row_{i:02}={}", "w".repeat(215))).collect();
+        let mut r = demo::rail(true);
+        r.board = Board::default();
+        for tool in Tool::ALL {
+            r.board.set_health(tool, Health::Live { since: 0 });
+        }
+        r.can_send = |_| true;
+        claude_edit(&mut r, "tall", serde_json::json!({ "file_path": "/w/a.rs", "old_string": "a", "new_string": new.join("\n") }));
+        r.unfolded.insert("tall-a".into());
+        let mut rt = panel_of(r);
+        assert!(rt.find("diff-tall").is_some(), "the diff shows");
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "only the top showed");
+        rt.update(|_, tx| tx.scroll_to_instant("session-scroll", 0.0, 10_000.0));
+        settle(&mut rt);
+        assert!(in_panel_view(&rt, "allow-tall"));
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "the middle of the diff never showed");
+        for _ in 0..2 {
+            click_if_shown(&mut rt, "allow-tall");
+        }
+        assert!(replied().is_empty());
+        assert!(!in_panel_view(&rt, "allow-tall"), "Review went back up to the middle");
+    }
+
+    #[test]
+    fn a_short_row_shows_allow_once_from_the_first_frame() {
+        let mut r = demo::stakes_rail();
+        r.open = true;
+        let mut rt = Runtime::new(r, view, SIZE, Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"), "no Review flash on a row that fits");
     }
 
     #[test]
