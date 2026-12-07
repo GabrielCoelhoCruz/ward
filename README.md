@@ -1,8 +1,10 @@
 # ward
 
-A ward for your coding agents: a thin rail on your Mac's screen edge that watches your Claude
-Code, OpenCode and T3 Code sessions and answers what they ask. Allow a dangerous command and its
-row catches fire. Built with [Rune](https://github.com/anomalyco/rune).
+**Answer your coding agents from the edge of your screen.**
+
+A thin rail on your Mac's screen edge watches your Claude Code, OpenCode and T3 Code sessions
+and answers what they ask. Allow a dangerous command and its row catches fire. Built with
+[Rune](https://github.com/anomalyco/rune).
 
 <a href="media/ward-burns.mp4"><img src="media/ward-burns.gif" width="400" alt="A real OpenCode session asks to run rm -rf target && git reset --hard. Allow once arms the rail row and it catches fire. A typed reason, use cargo clean, keep my changes, denies it with a shockwave, and the agent runs cargo clean instead."></a>
 
@@ -18,6 +20,10 @@ take, no cuts ([MP4](media/ward-burns.mp4)).
 Each ask shows the agent's last words before it asked. A file edit also shows its diff. Rex
 sessions show on the rail too, with no buttons. macOS only. The release zip is for Apple
 silicon (arm64).
+
+**What ward never does:** send data off your Mac, collect telemetry, allow a request you did not
+see, or ask for Accessibility or Input Monitoring access. Details in
+[Safety and privacy](#safety-and-privacy).
 
 ## Install (about 2 minutes)
 
@@ -86,11 +92,11 @@ To open the rail at login: `ward login-item on`.
   removed line. A diff the rail cannot match to the request, or one too long for the row, makes
   the button **Open session**, which opens the session.
 - **Keyboard.** `⌥⇧↩` (or **Answer oldest request** in the menu) opens a card for the oldest
-  ask. Tab moves, Return presses, Escape closes and gives the keys back. The card follows the
+  ask. `⇥` moves, `↩` presses, `⎋` closes and gives the keys back. The card follows the
   same rules as the row. The rail itself never takes the keyboard from your editor.
 - **Deny.** One click. Or click the speech bubble next to Deny, type what the agent should do
-  instead, and press Enter. The agent gets your text.
-- **Message a session.** Hover a row, click the speech bubble, type, press Enter.
+  instead, and press `↩`. The agent gets your text.
+- **Message a session.** Hover a row, click the speech bubble, type, press `↩`.
 - **Settings.** Right-click the menu bar icon: alerts, left or right edge, quit, and
   **Allow routine commands in one click** (off by default; only known read-only and test
   commands such as `git status` or `cargo test` with known flags, never Always or file edits.
@@ -131,6 +137,30 @@ seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
 - **What it writes.** Its own folder `~/Library/Application Support/ward/`. It changes
   `~/.claude/settings.json` only on `claude-hook install` or `uninstall`, and
   `~/Library/LaunchAgents/dev.ward.plist` only on `login-item on`.
+
+## FAQ
+
+**Does ward need Accessibility or Input Monitoring access?** No. The shortcuts `⌥⇧↩` and
+`⌥⇧Space` use a macOS hot key that needs no permission. macOS asks for two things only:
+notifications on first launch, and Automation for your terminal on the first row click.
+
+**What happens when ward is closed?** Each tool works as before. The Claude Code hook does
+nothing and Claude's own dialog decides. OpenCode and T3 Code ask in their own UI.
+
+**If I ignore the rail, does my agent wait forever?** No. Claude Code still shows its own dialog
+in the terminal, and the first answer wins. OpenCode and T3 Code still show the ask in their own
+UI.
+
+**What does "Allow routine commands in one click" allow?** Only known read-only and test
+commands with known flags, such as `git status` or `cargo test`. It is off by default. It never
+covers file edits, **Always**, `sudo`, redirects, `$` expansion or a program path.
+
+**Does ward change my Claude Code settings?** Only when you run `ward claude-hook install` or
+`uninstall`. Install adds one `PermissionRequest` hook and first saves
+`~/.claude/settings.json.ward-backup`.
+
+**Do I need all three tools?** No. Each tool is optional. `ward doctor` shows which ones the
+rail can see.
 
 ## Limits
 
