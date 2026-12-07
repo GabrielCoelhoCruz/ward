@@ -130,7 +130,9 @@ too, with no buttons. The release zip is for Apple silicon (arm64).
 
 Only Codex's terminal UI is answered from the rail. When the rail is down, or cannot show the
 request whole, the hook passes at once and Codex's own prompt decides. Otherwise Codex waits up
-to 10 minutes for your answer.
+to 10 minutes for your answer. The model itself may end its turn after about a minute with
+"pending your approval". A later Allow still runs the command; the model sees the result on its
+next turn.
 
 ## Install (about 1 minute)
 
@@ -139,7 +141,8 @@ curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts
 ```
 
 It checks the zip's SHA-256, puts `Ward.app` in `/Applications` and `ward` in `~/.local/bin`,
-asks before it adds the Claude Code hook or a login item, then opens the app. Run it again to
+asks before it adds the Claude Code hook, the Codex hook (when `codex` is installed) or a login
+item, then opens the app. Run it again to
 upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
 
 <details>
