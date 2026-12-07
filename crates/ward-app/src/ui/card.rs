@@ -432,7 +432,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     let review = card.seen.as_ref().filter(|seen| !seen.whole() && !shows_now(CARD_SCROLL, "card-body")).map(Seen::unseen_from);
     if let Some(seen) = &card.seen {
         let (request, content) = (card.request.clone(), seen.body);
-        body = watch_seen::<S>(body, CARD_SCROLL, seen.clone(), move |s, [top, bottom], height, clock, tx| {
+        body = watch_seen::<S>(body, CARD_SCROLL, move |s, [top, bottom], height, clock, tx| {
             s.card_press(CardAction { request: request.clone(), press: CardPress::Showed { top, bottom, height, body: content } }, clock, tx);
         });
     }

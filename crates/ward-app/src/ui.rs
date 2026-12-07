@@ -245,6 +245,11 @@ impl Seen {
         if height != self.height {
             *self = Seen { height, ..Seen::new(self.body) };
         }
+        if self.covers([top, bottom], height) {
+            // What showed before this, if it still waits, has left the view.
+            self.showing = None;
+            return;
+        }
         self.showing = Some(Showing { span: [top, bottom.min(height)], at: Some((clock + SETTLE_MOTION_S).max(drawn)) });
     }
 
@@ -309,21 +314,20 @@ const LIST_SCROLL: &str = "session-scroll";
 const REVIEW_OVERLAP: f32 = 38.0;
 
 /// Reports where the scroll view keyed `view` shows `body` (from `top` to `bottom` points of its
-/// `height`, inside the window) each time the body moves in it (a scroll, a new layout), unless
-/// `seen` already covers that. Both rects come from the same layout, which is where the body
-/// settles, not where its fade or spring draws it now: the rail counts a span only once it has
-/// stayed put for its wait ([`Rail::showed`]).
-fn watch_seen<S: 'static>(body: El, view: &'static str, seen: Seen, report: impl Fn(&mut S, [u32; 2], u32, f64, &mut Tx) + Clone + 'static) -> El {
+/// `height`, inside the window) each time the body moves in it (a scroll, a new layout), even
+/// over what has shown: a move back there ends the wait of what showed before it. Both rects
+/// come from the same layout, which is where the body settles, not where its fade or spring
+/// draws it now: the rail counts a span only once it has stayed put for its wait
+/// ([`Rail::showed`]).
+fn watch_seen<S: 'static>(body: El, view: &'static str, report: impl Fn(&mut S, [u32; 2], u32, f64, &mut Tx) + Clone + 'static) -> El {
     body.on_layout_tx(move |_: &mut S, [_, y, _, h]: [f32; 4], tx: &mut Tx| {
-        let (seen, report, clock) = (seen.clone(), report.clone(), tx.clock());
+        let (report, clock) = (report.clone(), tx.clock());
         tx.read_layout(view, move |s: &mut S, rect, tx| {
             let Some([_, view_y, _, view_h]) = rect else { return };
             let (top, bottom) = (view_y.max(0.0), (view_y + view_h).min(SIZE.1));
             let shown = [(top - y).max(0.0).ceil() as u32, (bottom - y).min(h).max(0.0).floor() as u32];
             let height = h.round() as u32;
-            if !seen.covers(shown, height) {
-                report(s, shown, height, clock, tx);
-            }
+            report(s, shown, height, clock, tx);
         });
     })
 }
@@ -2476,7 +2480,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         if let Some((request, seen)) = unseen {
             review = (!shows_now(LIST_SCROLL, &body_key)).then(|| seen.unseen_from());
             let content = seen.body;
-            body = watch_seen::<Rail>(body, LIST_SCROLL, seen, move |r, shown, height, clock, _| r.showed(&request, (Pane::Row, content), shown, height, clock));
+            body = watch_seen::<Rail>(body, LIST_SCROLL, move |r, shown, height, clock, _| r.showed(&request, (Pane::Row, content), shown, height, clock));
         }
         ask_block = ask_block.child(body);
         let step = r.answerable(&s.key).and_then(|reply| r.replies.get(reply.request()));
@@ -5601,6 +5605,38 @@ mod tests {
             click_if_shown(&mut rt, "allow-sh1");
         }
         assert!(replied().is_empty(), "{:?}", replied());
+    }
+
+    #[test]
+    fn a_return_to_seen_text_during_the_fade_drops_what_showed_before_it() {
+        // recheck-r6: the top and the end of a tall diff have shown, its middle has not. The
+        // panel opens again; the view stops on the middle while it fades in, then jumps back to
+        // the end, which has shown. The middle never showed drawn, so Review stays.
+        let new: Vec<String> = (0..11).map(|i| format!("row_{i:02}={}", "w".repeat(215))).collect();
+        let mut r = demo::rail(true);
+        r.board = Board::default();
+        for tool in Tool::ALL {
+            r.board.set_health(tool, Health::Live { since: 0 });
+        }
+        r.can_send = |_| true;
+        claude_edit(&mut r, "tall", serde_json::json!({ "file_path": "/w/a.rs", "old_string": "a", "new_string": new.join("\n") }));
+        r.unfolded.insert("tall-a".into());
+        let mut rt = panel_of(r);
+        rt.update(|_, tx| tx.scroll_to_instant(LIST_SCROLL, 0.0, 10_000.0));
+        settle(&mut rt);
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "the middle has not shown");
+        rt.update(|r, _| r.open = false);
+        settle(&mut rt);
+        rt.update(|r, _| r.open = true);
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.scroll_to_instant(LIST_SCROLL, 0.0, 450.0));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        rt.update(|_, tx| tx.scroll_to_instant(LIST_SCROLL, 0.0, 10_000.0));
+        settle(&mut rt);
+        settle(&mut rt);
+        assert!(in_panel_view(&rt, "allow-tall"));
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "the middle showed only before it was drawn");
     }
 
     #[test]
