@@ -11,7 +11,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ward_core::claude_hook::{self, Agent, Arrival, Control, HookReply, HookRequest};
 use ward_core::{Answer, Board, PromptTo, Reply, Route, claude, codex_hook};
@@ -79,12 +79,39 @@ pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
     let mut req: HookRequest = serde_json::from_str(stdin).ok()?;
     req.config = env.config.clone();
     req.pid = env.pid;
-    let mut stream = UnixStream::connect(socket).ok()?;
-    writeln!(stream, "{}", serde_json::to_string(&req).ok()?).ok()?;
-    let mut line = String::new();
-    BufReader::new(stream.take(LINE_CAP)).read_line(&mut line).ok()?;
-    let reply: HookReply = serde_json::from_str(line.trim()).ok()?;
+    let stream = UnixStream::connect(socket).ok()?;
+    let reply = exchange(&stream, &req, None)?;
     claude_hook::decision(&req.tool_input, &reply)
+}
+
+/// Sends `req` as one line and reads the rail's one reply: a line that ends in a newline (a rail
+/// that closes first gave no answer), by `deadline` when there is one. The deadline covers the
+/// send and every read, so a rail that stalls or answers in parts cannot run past it.
+fn exchange(mut stream: &UnixStream, req: &HookRequest, deadline: Option<Instant>) -> Option<HookReply> {
+    let left = || match deadline {
+        Some(end) => end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(Some),
+        None => Some(None),
+    };
+    let mut out = serde_json::to_vec(req).ok()?;
+    out.push(b'\n');
+    let mut sent = 0;
+    while sent < out.len() {
+        stream.set_write_timeout(left()?).ok()?;
+        sent += stream.write(&out[sent..]).ok().filter(|n| *n > 0)?;
+    }
+    let (mut line, mut buf) = (Vec::new(), [0u8; 4096]);
+    let end = loop {
+        stream.set_read_timeout(left()?).ok()?;
+        let n = stream.read(&mut buf).ok().filter(|n| *n > 0)?;
+        line.extend_from_slice(&buf[..n]);
+        if let Some(end) = line.iter().position(|b| *b == b'\n') {
+            break end;
+        }
+        if line.len() as u64 > LINE_CAP {
+            return None;
+        }
+    };
+    serde_json::from_slice(&line[..end]).ok()
 }
 
 /// How long `ward hook codex` waits for the rail. Codex shows its own prompt only after the hook
@@ -99,8 +126,10 @@ const META_CAP: u64 = 1 << 20;
 /// its answer. `parent` is the Codex process that runs the hook. Returns what to print, or `None`
 /// to print nothing, which leaves the ask to Codex's own prompt: a session outside Codex's
 /// terminal UI (its rollout says so), input that is not a hook's, no rail, a rail that passes or
-/// goes away, or no answer within `hold`.
+/// goes away, or no whole answer within `hold`. Codex takes only an allow, a deny with its reason,
+/// or a pass.
 pub fn hook_codex(stdin: &str, socket: &Path, parent: Option<u32>, hold: Duration) -> Option<String> {
+    let deadline = Instant::now() + hold;
     let mut req: HookRequest = serde_json::from_str(stdin).ok()?;
     let rollout = std::fs::File::open(req.transcript_path.as_deref()?).ok()?;
     let mut first = String::new();
@@ -110,12 +139,12 @@ pub fn hook_codex(stdin: &str, socket: &Path, parent: Option<u32>, hold: Duratio
     }
     (req.agent, req.pid, req.config) = (Agent::Codex, parent, None);
     req.title = codex_thread_name(&req.session_id);
-    let mut stream = UnixStream::connect(socket).ok()?;
-    writeln!(stream, "{}", serde_json::to_string(&req).ok()?).ok()?;
-    stream.set_read_timeout(Some(hold)).ok()?;
-    let mut line = String::new();
-    BufReader::new(stream.take(LINE_CAP)).read_line(&mut line).ok()?;
-    let reply: HookReply = serde_json::from_str(line.trim()).ok()?;
+    let stream = UnixStream::connect(socket).ok()?;
+    let reply = match exchange(&stream, &req, Some(deadline))? {
+        reply @ (HookReply::Allow | HookReply::Pass) => reply,
+        HookReply::Deny { message } if !message.trim().is_empty() => HookReply::Deny { message },
+        HookReply::Deny { .. } | HookReply::Answer { .. } => return None,
+    };
     claude_hook::decision(&req.tool_input, &reply)
 }
 
@@ -414,19 +443,26 @@ struct HookFile {
     path: PathBuf,
     /// The first copy of the file, made before the rail first changes it.
     backup: PathBuf,
+    /// Present while the file is one the rail made, so uninstall removes it when nothing else is
+    /// in it.
+    made: PathBuf,
     /// The word after `hook` in the rail's command: `claude` or `codex`.
     agent: &'static str,
 }
 
 impl HookFile {
+    fn new(dir: &Path, name: &str, agent: &'static str) -> Self {
+        Self { path: dir.join(name), backup: dir.join(format!("{name}.ward-backup")), made: dir.join(format!("{name}.ward-made")), agent }
+    }
+
     /// Claude Code's `settings.json` in `config`.
     fn claude(config: &Path) -> Self {
-        Self { path: config.join("settings.json"), backup: config.join("settings.json.ward-backup"), agent: "claude" }
+        Self::new(config, "settings.json", "claude")
     }
 
     /// Codex's `hooks.json` in `dir` (its `CODEX_HOME`).
     fn codex(dir: &Path) -> Self {
-        Self { path: dir.join("hooks.json"), backup: dir.join("hooks.json.ward-backup"), agent: "codex" }
+        Self::new(dir, "hooks.json", "codex")
     }
 }
 
@@ -506,17 +542,40 @@ fn put_entry(file: &HookFile, entry: Value) -> Result<Option<(Vec<String>, bool)
     let hooks = settings.as_object_mut().expect("read_settings checks").entry("hooks").or_insert_with(|| json!({}));
     let groups = hooks.as_object_mut().expect("checked above").entry("PermissionRequest").or_insert_with(|| json!([]));
     groups.as_array_mut().expect("checked above").push(entry);
-    Ok(Some((write_settings(file, &settings, existed)?, replaced)))
+    let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut changes = Vec::new();
+    if existed && !file.backup.exists() {
+        // `copy` follows a symlink and keeps the file's mode.
+        std::fs::copy(&file.path, &file.backup).map_err(|e| failed(&file.backup, e))?;
+        changes.push(format!("{}: saved a copy of the file before the first change", file.backup.display()));
+    }
+    write_settings(&file.path, &settings, existed)?;
+    if !existed {
+        std::fs::write(&file.made, "").map_err(|e| failed(&file.made, e))?;
+    }
+    Ok(Some((changes, replaced)))
 }
 
-/// Removes the rail's hook from `file`, and nothing else.
+/// Removes the rail's hook from `file`, and nothing else; a file the rail made goes too when the
+/// hook was all it held. It never saves a backup: the file now holds the rail's own hook.
 fn remove_entry(file: &HookFile) -> Result<Vec<String>, String> {
     let (mut settings, existed) = read_settings(&file.path)?;
     if !existed || !remove_ours(&mut settings, file.agent) {
         return Ok(vec![format!("{}: no ward hook to remove", file.path.display())]);
     }
-    let mut changes = write_settings(file, &settings, existed)?;
-    changes.push(format!("{}: removed the ward PermissionRequest hook", file.path.display()));
+    let made = file.made.exists();
+    let mut changes = Vec::new();
+    if made && settings.as_object().is_some_and(serde_json::Map::is_empty) {
+        std::fs::remove_file(&file.path).map_err(|e| format!("{}: {e}", file.path.display()))?;
+        changes.push(format!("{}: removed the file, which ward made", file.path.display()));
+    } else {
+        write_settings(&file.path, &settings, existed)?;
+        changes.push(format!("{}: removed the ward PermissionRequest hook", file.path.display()));
+    }
+    if made {
+        // Anything left in the file is the user's now.
+        let _ = std::fs::remove_file(&file.made);
+    }
     Ok(changes)
 }
 
@@ -577,22 +636,14 @@ fn read_settings(path: &Path) -> Result<(Value, bool), String> {
     Ok((settings, true))
 }
 
-/// Writes the settings after a first backup of the old ones. The new text goes to a temporary
-/// file beside the real file (the target of a symlinked file), with the old file's mode, and is
-/// synced before it replaces the old one, so a crash leaves the old or the new settings and a
-/// symlink stays a symlink.
-fn write_settings(file: &HookFile, settings: &Value, existed: bool) -> Result<Vec<String>, String> {
-    let (path, backup) = (&file.path, &file.backup);
+/// Writes the settings to `path`. The new text goes to a temporary file beside the real file (the
+/// target of a symlinked file), with the old file's mode, and is synced before it replaces the
+/// old one, so a crash leaves the old or the new settings and a symlink stays a symlink.
+fn write_settings(path: &Path, settings: &Value, existed: bool) -> Result<(), String> {
     let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let mut changes = Vec::new();
-    if existed && !backup.exists() {
-        // `copy` follows a symlink and keeps the file's mode.
-        std::fs::copy(path, backup).map_err(|e| failed(backup, e))?;
-        changes.push(format!("{}: saved a copy of the file before the first change", backup.display()));
-    }
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
-    let target = if existed { std::fs::canonicalize(path).map_err(|e| failed(path, e))? } else { path.clone() };
+    let target = if existed { std::fs::canonicalize(path).map_err(|e| failed(path, e))? } else { path.to_path_buf() };
     let mode = if existed { std::fs::metadata(&target).map_err(|e| failed(&target, e))?.permissions().mode() & 0o7777 } else { 0o600 };
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())? + "\n";
     let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
@@ -610,7 +661,7 @@ fn write_settings(file: &HookFile, settings: &Value, existed: bool) -> Result<Ve
         let _ = std::fs::remove_file(&tmp);
         return Err(failed(&target, e));
     }
-    Ok(changes)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1021,6 +1072,86 @@ mod tests {
         assert_eq!(server.answer(&reply, &Answer::Allow), Err(ReplyError::AlreadyAnswered), "too late");
     }
 
+    /// A fake rail at `socket` that reads the hook's line, then plays `script`: each step waits
+    /// until its time from the read, then writes its bytes. The rail closes after the last step.
+    fn scripted_rail(socket: &Path, script: Vec<(u64, &'static [u8])>) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            let start = Instant::now();
+            for (at, bytes) in script {
+                std::thread::sleep(Duration::from_millis(at).saturating_sub(start.elapsed()));
+                if conn.write_all(bytes).and_then(|_| conn.flush()).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_codex_reply_that_ends_after_the_hold_is_ignored() {
+        // verify-v2 #7: the timeout applied to each read, so a reply sent in parts could finish
+        // past the hold and still allow.
+        let socket = temp_dir("cx-late").file("claude.sock");
+        let rail = scripted_rail(&socket, vec![(60, b"{\"decision\":"), (200, b"\"allow\"}\n")]);
+        let dir = socket.parent().unwrap().to_owned();
+        let out = run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, Duration::from_millis(150)).join().unwrap();
+        assert_eq!(out, None, "past the hold, Codex's own prompt decides");
+        rail.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_without_its_newline_is_no_reply() {
+        // verify-v2 #7: EOF after a whole JSON object without a newline was taken as the answer.
+        let socket = temp_dir("cx-eof").file("claude.sock");
+        let rail = scripted_rail(&socket, vec![(0, b"{\"decision\":\"allow\"}")]);
+        let dir = socket.parent().unwrap().to_owned();
+        assert_eq!(run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, HOLD).join().unwrap(), None, "Codex");
+        rail.join().unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        let rail = scripted_rail(&socket, vec![(0, b"{\"decision\":\"allow\"}")]);
+        assert_eq!(run_hook(input("s1", "Bash", json!({ "command": "ls" })), env(), &socket).join().unwrap(), None, "Claude Code");
+        rail.join().unwrap();
+    }
+
+    #[test]
+    fn codex_takes_only_allow_a_deny_with_its_reason_or_a_pass() {
+        // verify-v2 #7: an `answer` reply became an allow with an `updatedInput` for Codex.
+        let replies: [&'static [u8]; 4] =
+            [b"{\"decision\":\"answer\",\"answers\":{\"q\":\"a\"}}\n", b"{\"decision\":\"deny\",\"message\":\"  \"}\n", b"{\"decision\":\"allow\"}\n{\"decision\":\"deny\",\"message\":\"x\"}\n", b"{\"decision\":\"pass\"}\n"];
+        for (i, reply) in replies.into_iter().enumerate() {
+            let socket = temp_dir(&format!("cx-shape{i}")).file("claude.sock");
+            let rail = scripted_rail(&socket, vec![(0, reply)]);
+            let dir = socket.parent().unwrap().to_owned();
+            let out = run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, HOLD).join().unwrap();
+            rail.join().unwrap();
+            let want = (i == 2).then(|| json!({ "behavior": "allow" }));
+            assert_eq!(out.as_deref().map(decision), want, "{}", String::from_utf8_lossy(reply));
+        }
+    }
+
+    #[test]
+    fn a_codex_hook_whose_rail_never_reads_still_ends_at_the_hold() {
+        // verify-v2 #7: the send came before any deadline, so a rail that stopped reading held
+        // Codex until Codex killed the hook.
+        let socket = temp_dir("cx-deaf").file("claude.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let deaf = std::thread::spawn(move || {
+            let conn = listener.accept().unwrap().0;
+            std::thread::sleep(Duration::from_secs(3));
+            drop(conn);
+        });
+        let dir = socket.parent().unwrap().to_owned();
+        let big: String = "x".repeat(8 << 20);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stdin, path) = (codex_input(&dir, "codex-tui", &big), socket.to_path_buf());
+        std::thread::spawn(move || tx.send(hook_codex(&stdin, &path, Some(77), Duration::from_millis(200))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None), "the hold covers the send");
+        deaf.join().unwrap();
+    }
+
     #[test]
     fn the_codex_hook_waits_less_than_codex_lets_it() {
         assert!(HOLD.as_secs() + 30 <= CODEX_HOOK_TIMEOUT_S, "the hook passes before Codex kills it");
@@ -1278,13 +1409,50 @@ mod tests {
         }
     }
 
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn install_into_a_fresh_config_creates_the_file_and_uninstall_leaves_no_trace() {
+        // verify-v1 #5: uninstall saved a "backup" that held ward's own hook.
         let config = temp_dir("fresh");
         install(&config, COMMAND).unwrap();
         assert!(!config.join("settings.json.ward-backup").exists(), "nothing to back up");
         uninstall(&config).unwrap();
-        assert_eq!(read(&config.join("settings.json")), json!({}));
+        assert_eq!(names(&config), Vec::<String>::new(), "the file ward made is gone, and no backup holds its hook");
+
+        let codex = temp_dir("cx-fresh");
+        codex_install(&codex, CODEX_COMMAND).unwrap();
+        codex_uninstall(&codex).unwrap();
+        assert_eq!(names(&codex), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_ward_made_keeps_what_the_user_added_and_uninstall_never_backs_up_ward_s_hook() {
+        for (config, file, command, put, remove) in [
+            (temp_dir("fresh-kept"), "settings.json", COMMAND, install as fn(&Path, &str) -> Result<Vec<String>, String>, uninstall as fn(&Path) -> Result<Vec<String>, String>),
+            (temp_dir("cx-fresh-kept"), "hooks.json", CODEX_COMMAND, codex_install, codex_uninstall),
+        ] {
+            put(&config, command).unwrap();
+            let path = config.join(file);
+            let mut v = read(&path);
+            v["model"] = json!("opus");
+            std::fs::write(&path, v.to_string()).unwrap();
+            remove(&config).unwrap();
+            assert_eq!(read(&path), json!({ "model": "opus" }), "{file}: the user's setting stays");
+            assert_eq!(names(&config), [file], "{file}: no backup with ward's hook");
+        }
+        // A file that existed, whose first backup the user deleted: uninstall saves no new one.
+        let config = temp_dir("no-backup");
+        std::fs::write(config.join("settings.json"), SETTINGS).unwrap();
+        install(&config, COMMAND).unwrap();
+        std::fs::remove_file(config.join("settings.json.ward-backup")).unwrap();
+        uninstall(&config).unwrap();
+        assert_eq!(names(&config), ["settings.json"]);
     }
 
     #[test]
