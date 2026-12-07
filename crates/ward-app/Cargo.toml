@@ -8,6 +8,11 @@ version.workspace = true
 name = "ward"
 path = "src/main.rs"
 
+[features]
+# Headless renders (`--snap`, `--video`, `--script`, keycaps and click ripples) in release builds.
+# Debug builds always have them.
+tooling = ["rune/tooling", "rune/keys-overlay"]
+
 [dependencies]
 base64 = "0.22"
 libc = "0.2"

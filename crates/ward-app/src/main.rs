@@ -49,6 +49,10 @@ fn main() {
         _ => {}
     }
     if std::env::args().any(|a| HEADLESS.contains(&a.as_str())) {
+        if !cfg!(any(debug_assertions, feature = "tooling")) {
+            eprintln!("ward: headless renders need a debug build or `--features tooling`: cargo run -p ward-app -- {}", args.join(" "));
+            std::process::exit(2);
+        }
         preview();
     } else {
         live(start);

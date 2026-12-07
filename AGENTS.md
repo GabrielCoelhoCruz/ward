@@ -12,8 +12,9 @@ This file is the engineering contract for ward. `README.md` describes what users
   old `agent-rail/` folder there once).
 - Write the test before the code. Assert what a user sees (button labels, what is sent), not
   helpers.
-- Render UI changes headless before and after (`ward --scene <name> --snap <png>`), in dark and
-  light, and keep the closed strip at 0 animating frames.
+- Render UI changes headless before and after (`cargo run -p ward-app -- --scene <name> --snap
+  <png>`), in dark and light, and keep the closed strip at 0 animating frames. Release builds have
+  headless renders only with `--features tooling`.
 
 ## Architecture
 
