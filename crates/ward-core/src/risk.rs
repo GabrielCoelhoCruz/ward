@@ -7,7 +7,20 @@
 /// split into words as a shell would, so quoted text (an `echo`, a `grep` pattern) stays an
 /// argument and is never read as a command; only `sh -c` and an SQL client read theirs.
 pub fn destructive(command: &str) -> bool {
-    commands(command).iter().any(|words| judged(words))
+    !kinds(command).is_empty()
+}
+
+/// The kinds of destructive command in `command`, once each in the order they appear, named
+/// without their arguments (`rm -r`, `git push --force`), so a report can count them and never
+/// print a path.
+pub fn kinds(command: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for kind in commands(command).iter().filter_map(|words| judged(words)) {
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
 }
 
 /// A command "Allow routine commands in one click" sends on the first press: a program, the
@@ -155,7 +168,7 @@ fn short(word: &str, flag: char) -> bool {
     word.starts_with('-') && !word.starts_with("--") && word.contains(flag)
 }
 
-fn judged(words: &[String]) -> bool {
+fn judged(words: &[String]) -> Option<&'static str> {
     let mut words = words.iter().map(String::as_str).peekable();
     let mut sudo = false;
     // Wrappers and `NAME=value` before the program, with their options.
@@ -175,42 +188,50 @@ fn judged(words: &[String]) -> bool {
             break;
         }
     }
-    let Some(program) = words.next() else { return false };
+    let program = words.next()?;
     let args: Vec<&str> = words.collect();
     let has = |w: &str| args.contains(&w);
+    let kind = |yes: bool, kind| yes.then_some(kind);
     match program.rsplit('/').next().unwrap_or(program) {
-        "rm" => sudo || has("--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R')),
+        "rm" if has("--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R')) => Some("rm -r"),
+        "rm" => kind(sudo, "sudo rm"),
         "git" => git(&args),
-        "sh" | "bash" | "zsh" | "dash" => args.iter().position(|a| short(a, 'c')).and_then(|i| args.get(i + 1)).is_some_and(|c| destructive(c)),
-        "chmod" => (has("--recursive") || args.iter().any(|a| short(a, 'R'))) && args.iter().any(|a| matches!(*a, "777" | "0777")),
-        "dd" => args.iter().any(|a| a.starts_with("of=")),
+        "sh" | "bash" | "zsh" | "dash" => args.iter().position(|a| short(a, 'c')).and_then(|i| args.get(i + 1)).and_then(|c| kinds(c).first().copied()),
+        "chmod" => kind((has("--recursive") || args.iter().any(|a| short(a, 'R'))) && args.iter().any(|a| matches!(*a, "777" | "0777")), "chmod -R 777"),
+        "dd" => kind(args.iter().any(|a| a.starts_with("of=")), "dd of="),
         "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" => drops(&args.join(" ")),
-        p if p == "mkfs" || p.starts_with("mkfs.") => true,
+        p if p == "mkfs" || p.starts_with("mkfs.") => Some("mkfs"),
         p if p.eq_ignore_ascii_case("drop") => drops(&format!("{p} {}", args.join(" "))),
-        _ => false,
+        _ => None,
     }
 }
 
 /// `git` after its own options (`-C path`, `-c key=value`).
-fn git(args: &[&str]) -> bool {
+fn git(args: &[&str]) -> Option<&'static str> {
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
         i += if matches!(*a, "-C" | "-c") { 2 } else { 1 };
     }
-    let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return false };
+    let (sub, rest) = args.get(i..).and_then(<[&str]>::split_first)?;
     let has = |w: &str| rest.contains(&w);
+    let forced = has("--force") || rest.iter().any(|a| short(a, 'f'));
     match *sub {
-        "push" => has("--force") || rest.iter().any(|a| short(a, 'f')),
-        "reset" => has("--hard"),
-        "clean" => (has("--force") || rest.iter().any(|a| short(a, 'f'))) && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')),
-        _ => false,
+        "push" if forced => Some("git push --force"),
+        "reset" if has("--hard") => Some("git reset --hard"),
+        "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => Some("git clean -f"),
+        _ => None,
     }
 }
 
-/// SQL text that drops a table or a database, in any case and spacing.
-fn drops(sql: &str) -> bool {
+/// SQL text that drops a table or a database, in any case and spacing: `DROP TABLE` or
+/// `DROP DATABASE`.
+fn drops(sql: &str) -> Option<&'static str> {
     let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
-    words.windows(2).any(|w| w[0] == "DROP" && matches!(w[1].as_str(), "TABLE" | "DATABASE"))
+    words.windows(2).find_map(|w| match (w[0].as_str(), w[1].as_str()) {
+        ("DROP", "TABLE") => Some("DROP TABLE"),
+        ("DROP", "DATABASE") => Some("DROP DATABASE"),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -381,6 +402,29 @@ mod tests {
             assert!(!ask(AskKind::Approval, summary).routine(), "{summary}");
         }
         assert!(!ask(AskKind::Input, "shell: ls").routine(), "a question is not a command");
+    }
+
+    #[test]
+    fn each_destructive_command_names_its_kind_without_its_paths() {
+        use super::kinds;
+        for (c, want) in [
+            ("rm -rf ~/code/secret", &["rm -r"][..]),
+            ("/bin/rm -R target", &["rm -r"]),
+            ("sudo rm notes.txt", &["sudo rm"]),
+            ("git -C ../repo push -f origin main", &["git push --force"]),
+            ("git reset --hard HEAD~3", &["git reset --hard"]),
+            ("git clean -fdx", &["git clean -f"]),
+            ("psql -c 'drop table users'", &["DROP TABLE"]),
+            ("chmod -R 777 .", &["chmod -R 777"]),
+            ("mkfs.ext4 /dev/sdb1", &["mkfs"]),
+            ("dd if=x.iso of=/dev/disk2", &["dd of="]),
+            ("bash -c 'git push --force'", &["git push --force"]),
+            ("rm -rf a && git reset --hard && rm -r b", &["rm -r", "git reset --hard"]),
+            ("cargo test", &[]),
+            ("echo 'rm -rf /'", &[]),
+        ] {
+            assert_eq!(kinds(c), want, "{c}");
+        }
     }
 
     #[test]
