@@ -104,13 +104,13 @@ pub fn collect(sources: &Sources, days: u64, now: Millis) -> Report {
     }
     if sources.opencode_db.is_file() {
         let mut tally = Tally::new("OpenCode");
-        match read_opencode(&sources.opencode_db, since).and_then(|json| opencode_rows(&json, &mut tally)) {
+        match read_opencode(&sources.opencode_db, since).and_then(|json| opencode_rows(&json, &mut tally).map_err(|_| "unknown format")) {
             Ok(()) => {
                 report.files += 1;
                 report.bytes += std::fs::metadata(&sources.opencode_db).map_or(0, |m| m.len());
                 report.tallies.push(tally);
             }
-            Err(e) => report.notes.push(format!("OpenCode: database not read ({})", e.lines().next().unwrap_or("unknown format"))),
+            Err(why) => report.notes.push(format!("OpenCode: database not read ({why})")),
         }
     }
     if sources.codex.is_dir() {
@@ -170,8 +170,9 @@ fn read_claude(path: &Path, since: Millis, tally: &mut Tally) -> Result<u64, Ski
 }
 
 /// OpenCode 2.x keeps each message as JSON in `session_message.data`; a shell call is a `tool`
-/// part named `shell` (`bash` before) with `state.input.command`.
-fn read_opencode(db: &Path, since: Millis) -> Result<String, String> {
+/// part named `shell` (`bash` before) with `state.input.command`. A failure is a fixed message:
+/// `sqlite3`'s own error names the file's path, which the report never prints.
+fn read_opencode(db: &Path, since: Millis) -> Result<String, &'static str> {
     let query = format!(
         "select m.session_id as session, json_extract(c.value, '$.state.input.command') as command \
          from session_message m, json_each(m.data, '$.content') c \
@@ -180,8 +181,8 @@ fn read_opencode(db: &Path, since: Millis) -> Result<String, String> {
     );
     let mut cmd = Command::new(feeds::find_bin("sqlite3"));
     cmd.args(["-readonly", "-json"]).arg(db).arg(query);
-    let done = feeds::run_within(cmd, SQLITE_DEADLINE, SQLITE_CAP)?;
-    if done.status.success() { Ok(done.stdout) } else { Err(done.stderr.trim().to_owned()) }
+    let done = feeds::run_within(cmd, SQLITE_DEADLINE, SQLITE_CAP).map_err(|_| "sqlite3 did not run to the end")?;
+    if done.status.success() { Ok(done.stdout) } else { Err("sqlite3 could not read it") }
 }
 
 #[cfg(test)]
@@ -304,5 +305,24 @@ mod tests {
         assert!(notes[0].starts_with("note: OpenCode: database not read"), "{out}");
         assert!(notes[1].starts_with("note: Codex:"), "{out}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_database_sqlite3_cannot_open_is_a_note_with_no_path() {
+        // verify-v2 #8: sqlite3's first error line names the file, and the note printed it.
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("private-name");
+        let db = root.join("private-name.db");
+        std::fs::write(&db, b"").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let sources = Sources { claude: vec![], opencode_db: db.clone(), codex: root.join("no-codex") };
+        let report = collect(&sources, 30, feeds::now_ms());
+        let (text, json) = (render(&report, false, ""), to_json(&report, false, "").to_string());
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+        assert!(text.contains("note: OpenCode: database not read"), "{text}");
+        for out in [&text, &json] {
+            assert!(!out.contains("private-name") && !out.contains(root.to_str().unwrap()), "no path:\n{out}");
+        }
     }
 }
