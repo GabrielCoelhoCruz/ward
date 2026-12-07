@@ -5,7 +5,7 @@ members = ["crates/ward-core", "crates/ward-app"]
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies]
 ward-core = { path = "crates/ward-core" }

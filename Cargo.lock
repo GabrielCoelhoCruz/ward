@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "ward-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "ward-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
