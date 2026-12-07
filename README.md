@@ -1,30 +1,136 @@
 # ward
 
-**Answer your coding agents from the edge of your screen.**
+**Answer your coding agents from one rail. Nothing gets allowed unseen.**
 
-A thin rail on your Mac's screen edge watches your Claude Code, Codex, OpenCode and T3 Code
-sessions and answers what they ask. Allow a dangerous command and its row catches fire. Built with
-[Rune](https://github.com/anomalyco/rune).
+For Claude Code, the Codex CLI, OpenCode and T3 Code, on macOS. Free and open source (MIT).
 
-<a href="media/ward-burns.mp4"><img src="media/ward-burns.gif" width="400" alt="A real OpenCode session asks to run rm -rf target && git reset --hard. Allow once arms the rail row and it catches fire. A typed reason, use cargo clean, keep my changes, denies it with a shockwave, and the agent runs cargo clean instead."></a>
+```sh
+curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts/install.sh | sh
+```
 
-The row burns, then Deny with a reason puts the fire out and the agent changes its plan. One real
-take, no cuts ([MP4](media/ward-burns.mp4)).
+Then run `ward try`.
 
-| Tool | You answer from the rail | Setup |
-|---|---|---|
-| Claude Code | Allow once, Deny (with a reason), a one-question choice, a message to an idle session | `ward claude-hook install` |
-| Codex CLI | Allow once, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install` |
-| OpenCode 2.4+ | Allow once, Always, Deny (with a reason), a question, a message | `opencode service start` |
-| T3 Code | Allow once, Deny (with a reason), a one-question choice, a message | Open T3 Code |
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="media/hero-light.png">
+  <img src="media/hero-dark.png" alt="A Mac desktop with two blurred windows. On the right screen edge, the ward panel is open: 4 need you, with one waiting ask each from OpenCode (bun test), T3 Code (rm -rf target/debug/incremental), Claude Code (cargo test) and Codex (rm -rf target && git reset --hard), each with Allow once and Deny.">
+</picture>
 
-Each ask shows the agent's last words before it asked. A file edit also shows its diff. Rex
-sessions show on the rail too, with no buttons. macOS only. The release zip is for Apple
-silicon (arm64).
+<table><tr>
+<td><img src="media/strip-dark.png" width="48" alt="The closed strip: 4 waiting, the oldest for 1m, one glyph per session"></td>
+<td>
+
+ward is a thin rail on the edge of your Mac's screen. Closed, it is a strip that counts the
+asks that wait and shows how long the oldest has waited. Point at it and the panel opens over
+your windows, with every waiting ask from every tool in one list. Answer one, and the agent
+goes on.
+
+</td>
+</tr></table>
 
 **What ward never does:** send data off your Mac, collect telemetry, allow a request you did not
 see, or ask for Accessibility or Input Monitoring access. Details in
 [Safety and privacy](#safety-and-privacy).
+
+## Try it in 30 seconds
+
+1. Install with the line above. The installer opens the app.
+2. Run `ward try`. A demo ask, labelled DEMO, shows on the rail.
+3. Point at the strip on the right screen edge. The panel opens.
+4. Click **Allow once**, then **Confirm?**. Or click **Deny**.
+
+The demo's answer goes to no tool and runs nothing. The menu bar icon's **Show a demo ask** and
+the empty panel's button do the same.
+
+## Dangerous commands catch fire
+
+<a href="media/ward-burns.mp4"><img src="media/ward-burns.gif" width="400" alt="A real OpenCode session asks to run rm -rf target && git reset --hard. Allow once arms the rail row and it catches fire. A typed reason, use cargo clean, keep my changes, denies it with a shockwave, and the agent runs cargo clean instead."></a>
+
+Arm Allow once on a destructive command and its row burns until you confirm, or it disarms
+after 3 s. Deny with a reason puts the fire out, and the agent changes its plan. One real take,
+no cuts ([MP4](media/ward-burns.mp4)). Destructive commands never offer **Always**. Under Reduce
+Motion the row gets a still red border instead.
+
+### What burns
+
+ward reads the command the way a shell splits it, so quoted text stays text. Every row below is
+a case in the tests of [`risk.rs`](crates/ward-core/src/risk.rs).
+
+| Burns | Does not burn | Why |
+|---|---|---|
+| `rm -rf target`, `rm -r`, `rm --recursive` | `rm -f notes.txt` | Only a recursive delete burns. |
+| `find . -name '*.o' \| xargs rm -rf` | `echo "rm -rf /"` | A command anywhere in a chain counts. Quoted text is not a command. |
+| `bash -c "rm -rf target"`, `sudo rm notes.txt` | `grep -rn "rm -rf" src` | `sh -c`, `sudo`, `env` and `nohup` do not hide the command. |
+| `git push --force`, `git push -f origin main` | `git push --force-with-lease` | A lease push stops when the remote changed. |
+| `git reset --hard` | `git reset --soft HEAD~1` | A soft reset keeps your changes. |
+| `git clean -fdx` | `git clean -n` | `-n` only lists files. |
+| `psql -c "DROP TABLE users"` | `cat drop_table.sql` | An SQL client runs its text; `cat` does not. |
+| `chmod -R 777 .`, `mkfs.ext4 /dev/sdb1`, `dd if=image.iso of=/dev/disk2` | `chmod -R 755 .`, `chmod 777 script.sh` | Only a recursive 777, a new file system or a write to a device. |
+
+## `ward audit`
+
+`ward audit` counts the destructive commands that your agents ran or asked for, from the local
+history of Claude Code and OpenCode. It only reads and sends nothing. By default it prints counts,
+not commands or paths. Add `--days N` (default 30), `--json`, or `--examples` to list each
+command, with home written as `~`.
+
+An illustrative run, from the test fixture in
+[`crates/ward-core/src/audit.rs`](crates/ward-core/src/audit.rs), not real numbers:
+
+```text
+ward audit · last 30 days · 3 sessions · 5 shell commands
+
+tool          commands  destructive   no ask  allowed   denied  blocked  unknown
+Claude Code          4            3        2        0        1        0        0
+OpenCode             1            1        0        0        0        0        1
+
+top kinds: rm -r ×2 · git push --force ×1 · git reset --hard ×1
+no ask: ran with no prompt (bypass, auto mode, allow rule). blocked: a rule, hook or classifier stopped it.
+
+read 3 files (2.4 MB) in 1.2 s
+
+ward would have set 4 of these on fire. github.com/GabrielCoelhoCruz/ward
+```
+
+**No ask** is the column to read: those commands ran before anyone saw them. Codex history is not
+read yet; the audit says so in a note.
+
+## Burn receipt
+
+After you deny a destructive command, its row offers **Copy receipt** for about 10 s. It puts a
+1200x630 image of the command and your reason on the clipboard, with home written as `~` and the
+project by name only. Nothing is saved or sent; you paste it where you like.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="media/receipt-light.png">
+  <img src="media/receipt-dark.png" width="600" alt="A burn receipt: An agent tried to run this, rm -rf target && git reset --hard on fire, then Denied, use cargo clean, keep my changes, and caught by ward.">
+</picture>
+
+This receipt comes from the demo ask (`cargo run -p ward-app --example receipt -- dark out.png`).
+
+## Tools
+
+| Tool | You answer from the rail | Setup |
+|---|---|---|
+| Claude Code | Allow once, Deny (with a reason), a one-question choice, a message to an idle session | `ward claude-hook install` |
+| Codex CLI | Allow once, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install`, then trust the hook in Codex |
+| OpenCode 2.4+ | Allow once, Always, Deny (with a reason), a question, a message | `opencode service start` |
+| T3 Code | Allow once, Deny (with a reason), a one-question choice, a message | Open T3 Code |
+
+Each ask shows the agent's last words before it asked. A file edit also shows its diff.
+Sessions in Rex, a terminal that reports each program's status
+([protocol](https://www.superlogical.com/rex/docs/build/program-status.md)), show on the rail
+too, with no buttons. The release zip is for Apple silicon (arm64).
+
+### Codex setup
+
+1. Run `ward codex-hook install`. It adds one hook to `~/.codex/hooks.json` (or
+   `$CODEX_HOME/hooks.json`) and backs the file up first.
+2. Start `codex`. Choose **Review hooks**, or run `/hooks`.
+3. Trust `ward hook codex`. Codex runs a new hook only after you trust it.
+
+Only Codex's terminal UI is answered from the rail. When the rail is down, or cannot show the
+request whole, the hook passes at once and Codex's own prompt decides. Otherwise Codex waits up
+to 10 minutes for your answer.
 
 ## Install (about 1 minute)
 
@@ -35,10 +141,6 @@ curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts
 It checks the zip's SHA-256, puts `Ward.app` in `/Applications` and `ward` in `~/.local/bin`,
 asks before it adds the Claude Code hook or a login item, then opens the app. Run it again to
 upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
-
-Then run `ward try`. A demo ask, labelled DEMO, shows on the rail: review it, arm Allow and see
-it burn, or deny it with a reason. Its answer goes to no tool and runs nothing. The menu bar
-icon's **Show a demo ask** and the empty panel's button do the same.
 
 <details>
 <summary>Install by hand (about 2 minutes)</summary>
@@ -103,7 +205,10 @@ To open the rail at login: `ward login-item on`.
 
 ## Daily use
 
-<img src="media/review-flow-dark.png" alt="Three frames: a Claude Code edit with Review, then its diff unfolded with Allow once, then Allow once turned into Confirm?">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="media/review-flow-light.png">
+  <img src="media/review-flow-dark.png" alt="Three frames: a Claude Code edit with Review, then its diff unfolded with Allow once, then Allow once turned into Confirm?">
+</picture>
 
 - **Open the panel.** Rest the pointer on the strip, or click the menu bar icon.
 - **Open a session.** Click its row. The rail focuses its terminal tab in Ghostty 1.4+, Rex,
@@ -122,31 +227,31 @@ To open the rail at login: `ward login-item on`.
   `<title> finished` with the agent's last words. Click it to open the session.
 - **Deny.** One click. Or click the speech bubble next to Deny, type what the agent should do
   instead, and press `↩`. The agent gets your text.
-- **Share a near miss.** After you deny a destructive command, its row offers **Copy receipt**
-  for about 10 s. It puts a 1200x630 image of the command and your reason on the clipboard, with
-  home written as `~` and the project by name only. Nothing is saved or sent; you paste it.
+- **Share a near miss.** After you deny a destructive command, **Copy receipt** puts its
+  [burn receipt](#burn-receipt) on the clipboard.
 - **Message a session.** Hover a row, click the speech bubble, type, press `↩`.
 - **Settings.** Right-click the menu bar icon: alerts, left or right edge, quit, and
   **Allow routine commands in one click** (off by default; only known read-only and test
   commands such as `git status` or `cargo test` with known flags, never Always or file edits.
   A test command still runs your project's own test code).
 
-<img src="media/deny-reason-dark.png" alt="Two frames: a burning rm -rf row with a reason typed in the box, then the shockwave as the deny goes out">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="media/deny-reason-light.png">
+  <img src="media/deny-reason-dark.png" alt="Two frames: a burning rm -rf row with a reason typed in the box, then the shockwave as the deny goes out">
+</picture>
 
-**The dangerous one burns.** Arm Allow once on `rm -rf`, `git reset --hard`, `git push --force`,
-`DROP TABLE` and similar, and the row catches fire until you confirm, or it disarms after 3 s. Deny, with or
-without a reason, puts it out with a shockwave. Those commands never offer **Always**. Under
-Reduce Motion the row gets a still red border instead.
+Deny with a reason on a burning row: the reason goes to the agent, and a shockwave puts the
+fire out. See [What burns](#what-burns).
 
 <table><tr>
-<td><img src="media/strip-dark.png" width="36" alt="The closed strip: a count of 3 and one pixel glyph per session"></td>
-<td><img src="media/empty-light.png" width="364" alt="The empty panel: All clear, a dot grid, No active or recent sessions"></td>
+<td><img src="media/strip-dark.png" width="48" alt="The closed strip: a count of 4, the oldest waited 1m, one pixel glyph per session"></td>
+<td><img src="media/empty-light.png" width="364" alt="The empty panel: All clear, a dot grid, To connect a tool, run ward doctor, and Show a demo ask"></td>
 <td><img src="media/stale-light.png" width="364" alt="A stale feed: rows dimmed, last seen 30s, no buttons"></td>
 </tr></table>
 
 The closed strip shows one glyph per session. Under the count, it shows how long the oldest
-ask has waited (`45s`, `7m`, `2h`). After 5 min the count, the age and that glyph turn amber. A feed that goes down dims its rows to `last
-seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
+ask has waited (`45s`, `7m`, `2h`). After 5 min the count, the age and that glyph turn amber.
+A feed that goes down dims its rows to `last seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
 [`media/`](media/) has a light and a dark copy.
 
 ## Safety and privacy
@@ -258,11 +363,12 @@ ditto "dist/Ward.app" "/Applications/Ward.app"
 
 Then follow install steps 3 to 6. A debug build renders demo scenes headless, with no screen:
 `cargo build -p ward-app && ./target/debug/ward --list-scenes`, then
-`./target/debug/ward --scene stakes --snap out.png`.
+`./target/debug/ward --scene stakes --snap out.png`. `scripts/media/render.sh` renders every
+still in `media/` this way.
 
 - `crates/ward-core`: the state model, each tool's parser and the replies. No UI, no I/O.
 - `crates/ward-app`: the Rune overlays, feeds, terminal jumps, `doctor` and the shaders.
-- `scripts/`: `bundle.sh` and `make-icon.sh`.
+- `scripts/`: `install.sh`, `bundle.sh`, `make-icon.sh` and `media/` (the README images).
 
 ## Credits
 
