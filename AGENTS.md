@@ -34,11 +34,13 @@ This file is the engineering contract for ward. `README.md` describes what users
 
 ## Product Invariants
 
-- Nothing is allowed unseen. Allow takes two presses and is pinned to one request. A clipped
-  command unfolds first. A file edit allows only when every changed line of its own diff shows;
-  otherwise the button is **Open session**. A row's and the answer card's Allow say **Review**
-  until a scroll view has shown the whole ask (one `Seen` record per request and pane, checked
-  where the press arms), and the rail drops a card press taken for an earlier request.
+- Nothing is allowed unseen. Allow takes two presses and is pinned to one request and its
+  content (`Rail::body`: text, diff, Always patterns). A clipped command unfolds first. A file
+  edit allows only when every changed line of its own diff shows; otherwise the button is
+  **Open session**. A row's and the answer card's Allow say **Review** until a scroll view has
+  shown the whole ask (one `Seen` record per request and pane for its current content, checked
+  where the press arms). A span counts only once it has rested in view, faded in and not under
+  the card. The rail drops a card press taken for an earlier request.
 - Destructive commands (`risk::destructive`) never offer Always and always need Confirm. The
   opt-in one-click setting applies only to the `ROUTINE` table with each program's known flags.
 - When the rail is down or unsure, a hook prints nothing and the tool's own dialog decides (Claude

@@ -327,9 +327,11 @@ fn preview() {
                 r.answer_oldest();
                 // oc1's short command shows whole in the card's view, as its first layout reports.
                 let request = Some("oc1-a".to_owned());
-                let showed = ui::CardPress::Showed { top: 0, bottom: 1, height: 1 };
+                let body = r.card().and_then(|c| c.seen).map_or(0, |s| s.body());
+                let showed = ui::CardPress::Showed { top: 0, bottom: 1, height: 1, body };
                 r.press_card(ui::CardAction { request: request.clone(), press: showed }, 0.0);
-                for clock in [0.0, 0.1] {
+                r.count_seen(1.0);
+                for clock in [1.0, 1.1] {
                     r.press_card(ui::CardAction { request: request.clone(), press: ui::CardPress::Allow }, clock);
                 }
                 if let Some(s) = r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")) {
@@ -432,7 +434,7 @@ fn preview() {
             // The first click on Allow once under the Claude Code permission.
             ("claude-armed", |r| {
                 *r = demo::claude_rail();
-                r.replies.insert("cc-1".into(), ui::ReplyStep::Confirm { until: f64::MAX, answer: ward_core::Answer::Allow });
+                r.arm("cc-1", ward_core::Answer::Allow, f64::MAX);
             }),
             // OpenCode offers "always" on the routine permissions, not on the destructive one.
             ("always", |r| *r = demo::always_rail()),

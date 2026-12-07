@@ -516,7 +516,7 @@ pub fn rows(n: usize) -> Rail {
 
 /// The first click on oc1's Allow, waiting for the second.
 pub fn armed(r: &mut Rail) {
-    r.replies.insert("oc1-a".into(), crate::ui::ReplyStep::Confirm { until: f64::MAX, answer: Answer::Allow });
+    r.arm("oc1-a", Answer::Allow, f64::MAX);
 }
 
 /// The stakes board where OpenCode offers "always" on the routine permissions: oc1 saves
@@ -543,7 +543,7 @@ pub fn always_rail() -> Rail {
 
 /// The first click on oc1's Always, waiting for the second.
 pub fn always_armed(r: &mut Rail) {
-    r.replies.insert("oc1-a".into(), crate::ui::ReplyStep::Confirm { until: f64::MAX, answer: Answer::AllowAlways });
+    r.arm("oc1-a", Answer::AllowAlways, f64::MAX);
 }
 
 /// The launch board with only what the control scenes need: the permission, the question,

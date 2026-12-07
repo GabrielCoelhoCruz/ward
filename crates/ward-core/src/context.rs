@@ -25,7 +25,7 @@ impl Context {
 }
 
 /// A file change, as diff lines with a little context around each edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Change {
     pub path: String,
     pub lines: Vec<DiffLine>,
@@ -33,7 +33,7 @@ pub struct Change {
     pub removed: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DiffLine {
     Same(String),
     Add(String),

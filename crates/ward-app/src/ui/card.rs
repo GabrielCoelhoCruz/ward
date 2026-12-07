@@ -12,7 +12,7 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answering {
     /// The ask it answers; `None` when none waited when it opened.
-    request: Option<String>,
+    pub(super) request: Option<String>,
     /// Its reason (or typed answer) box is open.
     typing: bool,
     /// An answer to it went out from the card: once the ask leaves, the card steps to the next.
@@ -77,8 +77,9 @@ pub enum CardPress {
     /// Allow while part of the ask has not shown: the card moves its view to show the body from
     /// `from`, the first point that has not shown. It never reaches the rail.
     Review { from: u32 },
-    /// Not a press: the card's view showed its body from `top` to `bottom` points of `height`.
-    Showed { top: u32, bottom: u32, height: u32 },
+    /// Not a press: the card's view showed its body, whose content is `body` ([`Rail::body`]),
+    /// from `top` to `bottom` points of `height`.
+    Showed { top: u32, bottom: u32, height: u32, body: u64 },
 }
 
 /// A press on the card, with the request the card showed when it was taken (`None` on the card
@@ -145,8 +146,7 @@ impl Rail {
 
     /// The row whose ask the card answers.
     fn card_row(&self) -> Option<&Session> {
-        let request = self.answering.as_ref()?.request.as_ref()?;
-        self.board.rows(self.now).into_iter().find(|s| s.top_ask().is_some_and(|a| a.id == *request))
+        self.asking(self.answering.as_ref()?.request.as_ref()?)
     }
 
     /// The open card as it shows now.
@@ -182,7 +182,8 @@ impl Rail {
                 let gate = self.allow_gate(s);
                 // Nothing is allowed unseen: the card's view is 380 points tall, so the card shows
                 // this Allow as Review until every point of the ask has shown.
-                seen = (gate == AllowGate::Arm && !self.seen_whole(&ask.id)).then(|| self.seen_in(Pane::Card, &ask.id));
+                let body = self.body(s)?;
+                seen = (gate == AllowGate::Arm && !self.seen_whole(&ask.id, body)).then(|| self.seen_in(Pane::Card, &ask.id, body));
                 let held = self.held.get(reply.request()).filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
                 let (label, armed) = face(step, held, Answer::Allow, allow_rest(gate));
                 let mut allow = CardButton { armed, ..button("card-allow", label, CardPress::Allow) };
@@ -259,8 +260,8 @@ impl Rail {
             return None;
         }
         self.answering.as_ref().filter(|a| a.request == request)?;
-        if let CardPress::Showed { top, bottom, height } = press {
-            self.showed(&request?, Pane::Card, [top, bottom], height);
+        if let CardPress::Showed { top, bottom, height, body } = press {
+            self.showed(&request?, (Pane::Card, body), [top, bottom], height, clock);
             return None;
         }
         let s = self.card_row()?;
@@ -344,7 +345,8 @@ impl Rail {
 /// Where the card's presses and text go: the rail in a preview, the composer live.
 pub trait CardHost: 'static {
     fn card_edit(&mut self) -> &mut TextEdit;
-    fn card_press(&mut self, action: CardAction, tx: &mut Tx);
+    /// `action` taken at `clock` (the host's frame clock: a layout read's own `Tx` has none).
+    fn card_press(&mut self, action: CardAction, clock: f64, tx: &mut Tx);
     fn card_close(&mut self);
 }
 
@@ -352,8 +354,8 @@ impl CardHost for Rail {
     fn card_edit(&mut self) -> &mut TextEdit {
         &mut self.preview
     }
-    fn card_press(&mut self, action: CardAction, tx: &mut Tx) {
-        if let Some(until) = self.press_card(action, tx.clock()) {
+    fn card_press(&mut self, action: CardAction, clock: f64, tx: &mut Tx) {
+        if let Some(until) = self.press_card(action, clock) {
             tx.wake_at(until);
         }
     }
@@ -366,7 +368,8 @@ impl CardHost for Composer {
     fn card_edit(&mut self) -> &mut TextEdit {
         &mut self.edit
     }
-    fn card_press(&mut self, action: CardAction, _: &mut Tx) {
+    /// The rail takes the press on its own clock.
+    fn card_press(&mut self, action: CardAction, _: f64, _: &mut Tx) {
         (self.press)(action);
     }
     fn card_close(&mut self) {
@@ -380,7 +383,7 @@ impl CardHost for Composer {
 fn card_press<S: CardHost>(s: &mut S, request: Option<String>, press: CardPress, tx: &mut Tx) {
     match press {
         CardPress::Review { from } => tx.scroll_to_y(CARD_SCROLL, (from as f32 - REVIEW_OVERLAP).max(0.0)),
-        press => s.card_press(CardAction { request, press }, tx),
+        press => s.card_press(CardAction { request, press }, tx.clock(), tx),
     }
 }
 
@@ -428,8 +431,10 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     // The ask has not all shown, and the view does not show all of it now.
     let review = card.seen.as_ref().filter(|seen| !seen.whole() && !shows_now(CARD_SCROLL, "card-body")).map(Seen::unseen_from);
     if let Some(seen) = &card.seen {
-        let request = card.request.clone();
-        body = watch_seen::<S>(body, CARD_SCROLL, seen.clone(), move |s, [top, bottom], height, tx| card_press(s, request.clone(), CardPress::Showed { top, bottom, height }, tx));
+        let (request, content) = (card.request.clone(), seen.body);
+        body = watch_seen::<S>(body, CARD_SCROLL, seen.clone(), move |s, [top, bottom], height, clock, tx| {
+            s.card_press(CardAction { request: request.clone(), press: CardPress::Showed { top, bottom, height, body: content } }, clock, tx);
+        });
     }
 
     let mut buttons = row().key("card-buttons").w_full().flex_wrap().gap(6.0).center_y();
@@ -1137,7 +1142,7 @@ mod tests {
         PRESSES.with(|q| q.borrow_mut().clear());
         drop(composer_of(card));
         for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
-            rt.update(move |r, tx| r.card_press(action, tx));
+            rt.update(move |r, tx| r.card_press(action, tx.clock(), tx));
         }
         settle(rt);
     }
@@ -1146,13 +1151,13 @@ mod tests {
     fn from_composer(rt: &mut Runtime<Rail>, press: CardPress) {
         composer_shows(rt);
         let request = rt.state.card().and_then(|c| c.request);
-        rt.update(move |r, tx| r.card_press(CardAction { request, press }, tx));
+        rt.update(move |r, tx| r.card_press(CardAction { request, press }, tx.clock(), tx));
         settle(rt);
     }
 
     /// A press the composer took on oc1's card, handed to the rail after the card stepped on.
     fn late(rt: &mut Runtime<Rail>, press: CardPress) {
-        rt.update(move |r, tx| r.card_press(on("oc1-a", press), tx));
+        rt.update(move |r, tx| r.card_press(on("oc1-a", press), tx.clock(), tx));
         settle(rt);
     }
 
@@ -1210,7 +1215,8 @@ mod tests {
         for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
             r.press_card(action, 0.0);
         }
-        assert!(r.seen_whole("oc1-a"), "the composer's view showed oc1 whole");
+        r.count_seen(1.0);
+        assert!(r.card().is_some_and(|c| c.seen.is_none()), "the composer's view showed oc1 whole");
         let card = r.card().unwrap();
         let rt = composer_of(card.clone());
         PRESSES.with(|q| q.borrow_mut().clear());
@@ -1240,12 +1246,16 @@ mod tests {
         let mut r = demo::wrapped_patch_rail();
         r.answer_oldest();
         let mut rt = composer_of(r.card().unwrap());
+        // The rail's clock: a second passes between the composer's reports and the next press.
+        let mut clock = 0.0;
         for _ in 0..10 {
             for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
                 assert!(matches!(action.press, CardPress::Showed { .. }), "Review went to the rail: {action:?}");
                 assert_eq!(action.request.as_deref(), Some("cx-wrap-a"));
-                r.press_card(action, 0.0);
+                r.press_card(action, clock);
             }
+            clock += 1.0;
+            r.count_seen(clock);
             let card = r.card().unwrap();
             rt.update(move |c, tx| c.set_card(Some(card), tx));
             settle(&mut rt);
@@ -1255,11 +1265,51 @@ mod tests {
             enter_on(&mut rt, "card-allow");
         }
         assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"));
-        r.press_card(on("cx-wrap-a", CardPress::Allow), 0.0);
+        r.press_card(on("cx-wrap-a", CardPress::Allow), clock);
         assert!(r.replies.get("cx-wrap-a").is_some_and(|s| matches!(s, ReplyStep::Confirm { .. })), "the rail arms it");
         let [_, top, _, h] = rect(&rt, CARD_SCROLL);
         let [_, body_top, _, body_h] = rect(&rt, "card-body");
         assert!(body_top + body_h <= top + h + 0.5, "the composer's view reached the end");
+    }
+
+    /// oc1's command, replaced under the same request as a feed's reconnect can.
+    fn replace_oc1(r: &mut Rail, summary: String) {
+        r.board.get_mut(&oc("oc1")).unwrap().asks.last_mut().unwrap().summary = summary;
+    }
+
+    #[test]
+    fn what_the_composer_showed_of_an_old_command_does_not_count_for_a_new_one() {
+        // The composer showed oc1's short card whole, but the rail's oc1 became a 41-line
+        // command under the same request before that report arrived.
+        let mut r = demo::stakes_rail();
+        r.answer_oldest();
+        let card = r.card().unwrap();
+        let script: String = (0..40).map(|i| format!("echo step {i}\n")).collect();
+        replace_oc1(&mut r, format!("shell: {script}rm -rf ~/work"));
+        drop(composer_of(card));
+        let shown = PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        assert!(shown.iter().any(|a| matches!(a.press, CardPress::Showed { .. })), "the composer reported its view");
+        for (i, action) in shown.into_iter().enumerate() {
+            r.press_card(action, i as f64);
+        }
+        for clock in [10.0, 10.5] {
+            r.press_card(on("oc1-a", CardPress::Allow), clock);
+        }
+        assert!(sent().is_empty() && r.replies.is_empty(), "the new command never showed: {:?}", r.replies);
+    }
+
+    #[test]
+    fn the_cards_armed_allow_does_not_survive_a_new_command_under_the_same_request() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        settle(&mut rt);
+        enter_on(&mut rt, "card-allow");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Confirm?"));
+        rt.update(|r, _| replace_oc1(r, "shell: cargo publish".into()));
+        settle(&mut rt);
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "the arm was for the old command");
+        key(&mut rt, K::Enter);
+        assert!(sent().is_empty(), "one press on the new command sent {:?}", sent());
     }
 
     #[test]
