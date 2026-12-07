@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod alert;
+pub mod audit;
 pub mod claude_hook;
 pub mod context_feed;
 pub mod demo;

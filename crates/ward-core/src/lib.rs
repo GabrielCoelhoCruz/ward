@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod audit;
 pub mod claude;
 pub mod claude_hook;
 pub mod context;

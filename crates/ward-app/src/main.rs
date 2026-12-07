@@ -43,6 +43,7 @@ fn main() {
         ["hook", "claude"] => return hook_claude(),
         ["claude-hook", action, rest @ ..] => return claude_hook_settings(action, rest),
         ["doctor", rest @ ..] => return ward_app::doctor::run(rest),
+        ["audit", rest @ ..] => return ward_app::audit::run(rest),
         ["login-item", action @ ("on" | "off")] => return login_item(*action == "on"),
         ["--version" | "-V"] => return println!("ward {}", env!("CARGO_PKG_VERSION")),
         ["--help" | "-h" | "help"] => return print!("{USAGE}"),
@@ -65,6 +66,7 @@ ward: a screen-edge rail for the coding-agent sessions that need you.
 usage:
   ward [--edge left|right] [--feeds opencode,claude,rex,t3]   run the rail
   ward doctor                          what the rail sees, and how to fix each gap
+  ward audit [--days N] [--json] [--examples]   destructive commands your agents ran or asked for
   ward claude-hook install|uninstall [--config DIR]   answer Claude Code from the rail
   ward login-item on|off               open the rail at login (a LaunchAgent)
   ward hook claude                     what Claude Code runs; not for you

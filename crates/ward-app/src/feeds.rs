@@ -175,7 +175,7 @@ const CLAUDE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The Claude Code config dirs on this Mac: `~/.claude`, the rail's own `CLAUDE_CONFIG_DIR`,
 /// and each `~/.claude-*` folder that holds running sessions (`claude::config_dirs`).
-fn claude_dirs() -> Vec<claude::ConfigDir> {
+pub(crate) fn claude_dirs() -> Vec<claude::ConfigDir> {
     let home = std::env::var("HOME").unwrap_or_default();
     let found: Vec<(String, bool)> = std::fs::read_dir(&home)
         .into_iter()
@@ -190,7 +190,7 @@ fn claude_dirs() -> Vec<claude::ConfigDir> {
     claude::config_dirs(&home, env.as_deref(), &found)
 }
 
-fn config_path(dir: &claude::ConfigDir) -> PathBuf {
+pub(crate) fn config_path(dir: &claude::ConfigDir) -> PathBuf {
     match dir {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude"),
