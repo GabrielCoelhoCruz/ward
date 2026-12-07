@@ -2,8 +2,8 @@
 
 **Answer your coding agents from the edge of your screen.**
 
-A thin rail on your Mac's screen edge watches your Claude Code, OpenCode and T3 Code sessions
-and answers what they ask. Allow a dangerous command and its row catches fire. Built with
+A thin rail on your Mac's screen edge watches your Claude Code, Codex, OpenCode and T3 Code
+sessions and answers what they ask. Allow a dangerous command and its row catches fire. Built with
 [Rune](https://github.com/anomalyco/rune).
 
 <a href="media/ward-burns.mp4"><img src="media/ward-burns.gif" width="400" alt="A real OpenCode session asks to run rm -rf target && git reset --hard. Allow once arms the rail row and it catches fire. A typed reason, use cargo clean, keep my changes, denies it with a shockwave, and the agent runs cargo clean instead."></a>
@@ -14,6 +14,7 @@ take, no cuts ([MP4](media/ward-burns.mp4)).
 | Tool | You answer from the rail | Setup |
 |---|---|---|
 | Claude Code | Allow once, Deny (with a reason), a one-question choice, a message to an idle session | `ward claude-hook install` |
+| Codex CLI | Allow once, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install` |
 | OpenCode 2.4+ | Allow once, Always, Deny (with a reason), a question, a message | `opencode service start` |
 | T3 Code | Allow once, Deny (with a reason), a one-question choice, a message | Open T3 Code |
 
@@ -87,6 +88,11 @@ upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
    sessions. The command adds one hook to `~/.claude/settings.json` and backs the file up first.
    Use `--config DIR` for another config folder.
 
+7. Optional, for the Codex CLI: `ward codex-hook install`. The command adds one hook to
+   `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) and backs the file up first. Codex runs
+   a new hook only after you trust it: at the next `codex` start, choose **Review hooks** (or run
+   `/hooks`) and trust `ward hook codex`.
+
 To open the rail at login: `ward login-item on`.
 
 </details>
@@ -148,11 +154,18 @@ seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
 - **Claude Code hook.** It reaches the rail on a socket with mode 0600, and the rail refuses
   other users. When the rail is not running, the hook does nothing and Claude's own dialog
   decides. That dialog still shows in the terminal, and the first answer wins.
+- **Codex hook.** The same socket and checks. Codex shows its own prompt only after the hook
+  ends, so the hook passes at once when the rail is not running, when the session is not
+  Codex's terminal UI, or when the rail cannot show the request whole (another tool, a patch
+  over several files, a diff too long for the row). Otherwise it waits up to 10 minutes for your
+  answer, and Codex's status line says `Waiting for your answer in ward`. Then Codex's own prompt
+  decides.
 - **Light polling.** Claude Code's session files are checked every 500 ms with no process
   started. `claude agents` runs only when they change, plus a safety read every 30 s, or every
   300 s while nothing changes.
 - **What it writes.** Its own folder `~/Library/Application Support/ward/`. It changes
-  `~/.claude/settings.json` only on `claude-hook install` or `uninstall`, and
+  `~/.claude/settings.json` only on `claude-hook install` or `uninstall`, Codex's `hooks.json`
+  only on `codex-hook install` or `uninstall`, and
   `~/Library/LaunchAgents/dev.ward.plist` only on `login-item on`.
 
 ## FAQ
@@ -161,12 +174,12 @@ seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
 `⌥⇧Space` use a macOS hot key that needs no permission. macOS asks for two things only:
 notifications on first launch, and Automation for your terminal on the first row click.
 
-**What happens when ward is closed?** Each tool works as before. The Claude Code hook does
-nothing and Claude's own dialog decides. OpenCode and T3 Code ask in their own UI.
+**What happens when ward is closed?** Each tool works as before. The Claude Code and Codex hooks
+do nothing, and each tool's own prompt decides. OpenCode and T3 Code ask in their own UI.
 
 **If I ignore the rail, does my agent wait forever?** No. Claude Code still shows its own dialog
-in the terminal, and the first answer wins. OpenCode and T3 Code still show the ask in their own
-UI.
+in the terminal, and the first answer wins. Codex waits up to 10 minutes for the rail, then shows
+its own prompt. OpenCode and T3 Code still show the ask in their own UI.
 
 **What does "Allow routine commands in one click" allow?** Only known read-only and test
 commands with known flags, such as `git status` or `cargo test`. It is off by default. It never
@@ -176,7 +189,7 @@ covers file edits, **Always**, `sudo`, redirects, `$` expansion or a program pat
 `uninstall`. Install adds one `PermissionRequest` hook and first saves
 `~/.claude/settings.json.ward-backup`.
 
-**Do I need all three tools?** No. Each tool is optional. `ward doctor` shows which ones the
+**Do I need all these tools?** No. Each tool is optional. `ward doctor` shows which ones the
 rail can see.
 
 ## Limits
@@ -184,7 +197,10 @@ rail can see.
 - macOS only, Apple silicon zip. Intel can build from source, untested.
 - Signed ad hoc, not notarized.
 - **Always** is OpenCode only. T3 Code reads an "always" answer as a deny, and the rail saves
-  no Claude Code rules.
+  no Claude Code or Codex rules.
+- Codex: only its terminal UI (`codex`) is answered from the rail. `codex exec` keeps its own
+  behavior, and Codex threads in T3 Code show through T3 Code. A Codex row takes no typed
+  message.
 - A typed message to Claude Code needs an idle session in Ghostty, Rex or iTerm2. Terminal.app
   is refused: its `do script` presses Enter at once, so the rail cannot check first.
 - iTerm2 jumps and typing are covered by unit tests only. Ghostty, Rex and Terminal.app were
@@ -202,12 +218,15 @@ Run `ward doctor` first. Each gap has its fix on the next line.
 - **No notification.** Turn on notifications for Ward in System Settings, Notifications.
 - **The Claude hook runs an old binary.** You moved the app. Run `ward claude-hook
   install` again.
+- **Codex asks in the terminal, not on the rail.** Codex skips a hook you have not trusted.
+  Run `/hooks` in Codex and trust `ward hook codex`. After `ward codex-hook install` points the
+  hook at a moved app, trust it again.
 
 ## Uninstall (under 1 minute)
 
 1. Click **Quit ward** in the menu bar icon's menu.
 2. Remove the Claude Code hook: `ward claude-hook uninstall` (add `--config DIR` for each
-   other folder).
+   other folder). Remove the Codex hook: `ward codex-hook uninstall`.
 3. Stop the login item: `ward login-item off`.
 4. Delete the app, the command and the settings:
 
