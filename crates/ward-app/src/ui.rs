@@ -25,6 +25,20 @@ use crate::gfx::{self, shot};
 mod card;
 use card::{Answering, card_on_edge, card_view};
 pub use card::{CARD_HEAD, Card, CardButton, CardLink, CardPress, CardPresser};
+mod receipt;
+pub use receipt::{Offer, RECEIPT_S, RECEIPT_SIZE, Receipt, ReceiptMaker, ReceiptStep, render_png, tilde, to_clipboard};
+
+/// Inter, the OpenCode theme's sans (`rune_theme_opencode::FONTS`), for UI text, and OpenMono
+/// (https://openmono.com, SIL OFL 1.1, `assets/fonts/openmono/OFL.txt`) in four weights for
+/// commands, requests, counts, ages, ids and keycaps.
+pub const FONTS: &[&[u8]] = &[
+    rune_theme_opencode::FONTS[0],
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-SemiBold.ttf"),
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-Bold.ttf"),
+];
+pub const FAMILIES: (&str, &str) = (rune_theme_opencode::FAMILIES.0, "OpenMono");
 
 /// Panel width when open, and the strip's width when closed.
 pub const PANEL_W: f32 = 352.0;
@@ -145,6 +159,13 @@ pub struct Rail {
     /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
     /// run started.
     running: BTreeMap<Key, Millis>,
+    /// The home folder, written as `~` on a receipt.
+    pub home: String,
+    /// Each row's receipt on offer after a deny on a destructive ask, by session id.
+    pub receipts: BTreeMap<String, Offer>,
+    /// Renders a receipt and puts it on the clipboard, off the UI thread; the result comes back
+    /// through [`Rail::receipt_copied`]. Tests swap in a recorder.
+    pub receipt_maker: ReceiptMaker,
 }
 
 /// A run at least this long alerts when it stops ([`Rail::take_finished`]).
@@ -363,7 +384,36 @@ impl Rail {
             card_shown: None,
             one_click: false,
             running: BTreeMap::new(),
+            home: std::env::var("HOME").unwrap_or_default(),
+            receipts: BTreeMap::new(),
+            receipt_maker: Arc::new(|_, _, _| {}),
         }
+    }
+
+    /// Puts a fresh demo ask on the rail and opens the panel on it, as a tray click does.
+    pub fn show_demo(&mut self, now: Millis) {
+        ward_core::demo::show(&mut self.board, now);
+        self.open = true;
+    }
+
+    /// A press on a row's "Copy receipt": renders its receipt in the rail's theme (`dark`) and
+    /// copies it, once at a time.
+    pub fn press_receipt(&mut self, session: &str, dark: bool) {
+        let Some(offer) = self.receipts.get_mut(session).filter(|o| o.step != ReceiptStep::Copying) else { return };
+        offer.step = ReceiptStep::Copying;
+        (self.receipt_maker)(session, &offer.receipt, dark);
+    }
+
+    /// The copy of `session`'s receipt ended. The row says so for at least [`SENT_S`]; returns
+    /// until when, for a wake.
+    pub fn receipt_copied(&mut self, session: &str, result: Result<(), String>, clock: f64) -> Option<f64> {
+        let offer = self.receipts.get_mut(session)?;
+        offer.step = match result {
+            Ok(()) => ReceiptStep::Copied,
+            Err(why) => ReceiptStep::Failed(why),
+        };
+        offer.until = offer.until.max(clock + SENT_S);
+        Some(offer.until)
     }
 
     /// The long runs that stopped since the last call, while the panel is closed and alerts are
@@ -381,7 +431,7 @@ impl Rail {
                 finished.push(s.clone());
             }
         }
-        self.running = self.board.rows(self.now).into_iter().filter(|s| !s.stale && s.base == Base::Running).map(|s| (s.key.clone(), s.since)).collect();
+        self.running = self.board.rows(self.now).into_iter().filter(|s| !s.stale && s.base == Base::Running && s.key.tool != Tool::Demo).map(|s| (s.key.clone(), s.since)).collect();
         if self.open || !self.alert { Vec::new() } else { finished }
     }
 
@@ -632,6 +682,11 @@ impl Rail {
         let key = to.route.key();
         let ask = self.board.get(&key).and_then(|s| s.asks.iter().find(|a| a.id == to.request())).cloned();
         self.sent.insert(to.request().to_owned(), (key, glyph, ask));
+        // The demo's answer goes to no tool: the rail settles it on its own board.
+        if let ward_core::Route::Demo { ask } = &to.route {
+            ward_core::demo::answer(&mut self.board, ask, &answer, self.now);
+            return;
+        }
         (self.replier)(&Outgoing::Answer { to, answer });
     }
 
@@ -803,17 +858,20 @@ impl Rail {
     /// Ends confirms whose time ran out and "Sent" notes past their time, and forgets asks,
     /// messages and a draft whose row is gone. True when something changed.
     pub fn expire_replies(&mut self, clock: f64) -> bool {
-        let jump_errors = self.jump_errors.len();
+        let (jump_errors, offers) = (self.jump_errors.len(), self.receipts.len());
         self.jump_errors.retain(|_, (_, until)| clock < *until);
+        self.receipts.retain(|_, o| clock < o.until);
+        let notes = jump_errors != self.jump_errors.len() || offers != self.receipts.len();
         if self.replies.is_empty() && self.prompts.is_empty() && self.draft.is_none() {
-            return jump_errors != self.jump_errors.len();
+            return notes;
         }
         let rows = self.board.rows(self.now);
         let asks: BTreeSet<String> = rows.iter().filter_map(|s| s.top_ask()).map(|a| a.id.clone()).collect();
         let live: BTreeSet<String> = rows.iter().filter(|s| self.messageable(s).is_some()).map(|s| s.key.id.clone()).collect();
         let before = (self.replies.len(), self.prompts.len());
         // An answer from the rail went through: its glyph dissolves on its row, and a deny is
-        // noted there with the reason the rail sent.
+        // noted there with the reason the rail sent. A deny on a destructive command offers its
+        // receipt.
         for (request, step) in &self.replies {
             if let ReplyStep::Sending(answer) = step
                 && !asks.contains(request)
@@ -823,7 +881,12 @@ impl Rail {
                 if let (Answer::Deny { reason }, Some(ask)) = (answer, ask)
                     && let Some(s) = self.board.get_mut(key)
                 {
-                    s.denied = Some(ward_core::Denied { reason: reason.clone(), ..ward_core::Denied::of(ask) });
+                    let denied = ward_core::Denied { reason: reason.clone(), ..ward_core::Denied::of(ask) };
+                    if ask.destructive() {
+                        let receipt = Receipt::of(s, &denied, self.now, &self.home);
+                        self.receipts.insert(key.id.clone(), Offer { receipt, until: clock + RECEIPT_S, step: ReceiptStep::Offered });
+                    }
+                    s.denied = Some(denied);
                 }
             }
         }
@@ -847,7 +910,7 @@ impl Rail {
         if draft_gone {
             self.close_draft();
         }
-        draft_gone || before != (self.replies.len(), self.prompts.len()) || jump_errors != self.jump_errors.len()
+        draft_gone || before != (self.replies.len(), self.prompts.len()) || notes || offers != self.receipts.len()
     }
 
     /// The clock's once-a-second tick. The open panel redraws each second for its ages; the
@@ -899,12 +962,16 @@ impl Rail {
         if !self.open && self.answering.is_none() {
             return changed;
         }
-        for s in rows.iter().filter(|s| !s.stale && matches!(s.key.tool, Tool::OpenCode | Tool::Claude | Tool::T3 | Tool::Codex)) {
+        for s in rows.iter().filter(|s| !s.stale && matches!(s.key.tool, Tool::OpenCode | Tool::Claude | Tool::T3 | Tool::Codex | Tool::Demo)) {
             if let Some(ask) = s.top_ask()
                 && !self.contexts.contains_key(&ask.id)
             {
-                self.contexts.insert(ask.id.clone(), Loaded::Loading);
-                (self.context_loader)(s, &ask.id);
+                if s.key.tool == Tool::Demo {
+                    self.contexts.insert(ask.id.clone(), Loaded::Ready(ward_core::demo::context()));
+                } else {
+                    self.contexts.insert(ask.id.clone(), Loaded::Loading);
+                    (self.context_loader)(s, &ask.id);
+                }
                 changed = true;
             }
         }
@@ -958,7 +1025,8 @@ impl Rail {
                 None => AllowGate::Open,
             };
         }
-        if self.hides_text(s) && !shown { AllowGate::Review } else { AllowGate::Arm }
+        // The demo shows Review first, so a new user sees the whole turn open before Allow.
+        if (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { AllowGate::Arm }
     }
 
     /// `ask`'s change may still come: its context is on its way. A hook's change came with the ask.
@@ -1054,6 +1122,9 @@ pub fn poll(r: &mut Rail, clock: f64, tx: &mut Tx) -> bool {
     changed |= r.flares.len() != before;
     for f in &r.flares {
         tx.wake_at(f.start + f.kind.seconds());
+    }
+    for o in r.receipts.values() {
+        tx.wake_at(o.until);
     }
     changed
 }
@@ -1340,6 +1411,7 @@ fn provider(tool: Tool) -> &'static Icon {
         // Rex is a terminal and T3 Code a desktop app, not model providers.
         Tool::Rex => return &icons::TERMINAL,
         Tool::T3 => return &icons::WINDOW_CURSOR,
+        Tool::Demo => return &icons::TERMINAL,
     };
     provider_icons::named(id).expect("the OpenCode theme has this provider mark")
 }
@@ -1578,14 +1650,14 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         list = list.child(problem_card(p, tool, problem));
     }
     if rows.is_empty() {
-        list = list.child(empty_state(p));
+        list = list.child(empty_state(p, k));
     }
 
     // Only a live wait is the next decision on its row; a stale one may have moved on.
     let next = r.board.next_decision().filter(|s| !s.stale).map(|s| s.key.clone());
     // With one agent tool on screen, its name on every row is noise. A Rex row keeps it: it
     // names the program that reported.
-    let one_tool = rows.first().is_some_and(|first| first.key.tool != Tool::Rex && rows.iter().all(|s| s.key.tool == first.key.tool));
+    let one_tool = rows.first().is_some_and(|first| !matches!(first.key.tool, Tool::Rex | Tool::Demo) && rows.iter().all(|s| s.key.tool == first.key.tool));
     // The row under the pointer keeps its height; one that left its place leaves a blank there.
     let held = r.hold.as_ref().and_then(|h| h.row.as_ref());
     let blank = held.filter(|h| !held_in_place(r, h));
@@ -1691,8 +1763,9 @@ fn problem_card(p: Palette, tool: Tool, problem: &ward_core::Problem) -> El {
     card
 }
 
-/// The only place the panel shows the dot grid: the empty field when nothing is on the board.
-fn empty_state(p: Palette) -> El {
+/// The only place the panel shows the dot grid: the empty field when nothing is on the board. It
+/// says how to connect a tool, and offers the demo ask.
+fn empty_state(p: Palette, k: &Kit) -> El {
     col()
         .key("empty")
         .w_full()
@@ -1710,7 +1783,20 @@ fn empty_state(p: Palette) -> El {
                 .shader(fx::dots(p.faint, 0.5))
                 .child(row().size(23.0, 23.0).center().fill(p.surface).child(pixel_glyph(&IDLE, 3.0, p.muted))),
         )
-        .child(row().w_full().center().child(text("No active or recent sessions").font(META).color(p.muted)))
+        .child(
+            row()
+                .key("empty-hint")
+                .label("To connect a tool, run ward doctor in a terminal.")
+                .w_full()
+                .gap(5.0)
+                .center()
+                .child(text("To connect a tool, run").font(META).color(p.muted))
+                .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text("ward doctor").font(MONO).color(p.ink))),
+        )
+        .child(row().w_full().center().child(kit_button(k, "demo-button".into(), "Show a demo ask", ButtonVariant::Neutral).on_press(|r: &mut Rail| {
+            let now = r.now;
+            r.show_demo(now);
+        })))
 }
 
 fn header(r: &Rail, p: Palette, k: &Kit, reduced: bool) -> El {
@@ -2002,9 +2088,12 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
             .child(age_text.group_opacity(1.0, 0.0))
             .child(tools.pin(None, Some(-3.0), Some(-4.0), None).group_opacity(0.0, 1.0));
     }
-    let mut title_line = row().w_full().h(18.0).center_y().gap(8.0).child(
-        text(s.title.clone()).font(TITLE).color(title_ink).truncate().help(s.title.clone()).grow(1.0).min_w(0.0),
-    );
+    let mut title_line = row().w_full().h(18.0).center_y().gap(8.0);
+    if s.key.tool == Tool::Demo {
+        // The demo stays labelled, before and after its answer, so it never reads as a real ask.
+        title_line = title_line.child(row().px(4.0).h(16.0).center().radius(4.0).fill(p.raised).child(text("DEMO").key("demo-badge").font(SMALL.mono()).color(p.accent_ink)));
+    }
+    title_line = title_line.child(text(s.title.clone()).font(TITLE).color(title_ink).truncate().help(s.title.clone()).grow(1.0).min_w(0.0));
     title_line = title_line.child(age_slot);
 
     // Meta line: tool and folder, "last seen" for a down feed, and the state's word at the end.
@@ -2032,12 +2121,17 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         && let Some(summary) = &s.summary
     {
         // What the run did, in one line; the session itself has the rest.
-        detail = detail.child(text(summary.clone()).key(format!("summary-{id}")).font(META).color(p.muted).max_lines(1).help(summary.clone()).w_full());
+        // The demo's line says what a real agent would have done: it wraps, so it reads whole.
+        let lines = if s.key.tool == Tool::Demo { 2 } else { 1 };
+        detail = detail.child(text(summary.clone()).key(format!("summary-{id}")).font(META).color(p.muted).max_lines(lines).help(summary.clone()).w_full());
     }
     if let Some(denied) = &s.denied {
         // The session works on without the command: say so, in the summary's style.
         let line = denied.line();
         detail = detail.child(text(line.clone()).key(format!("denied-{id}")).font(META).color(p.muted).max_lines(1).help(line).w_full());
+    }
+    if let Some(offer) = r.receipts.get(id) {
+        detail = detail.child(receipt_button(p, k, id, offer));
     }
     if let Some(message) = &s.detail {
         // The red mark says it failed; the message stays neutral, as in OpenCode's sidebar.
@@ -2238,6 +2332,24 @@ fn draft_button(k: &Kit, glyph: &'static Icon, label: &str, target: DraftTarget)
         .build(k)
         .help(label)
         .focusable(false)
+}
+
+/// "Copy receipt" under a denied destructive command, and what the copy did.
+fn receipt_button(p: Palette, k: &Kit, id: &str, offer: &Offer) -> El {
+    let label = match offer.step {
+        ReceiptStep::Offered | ReceiptStep::Failed(_) => "Copy receipt",
+        ReceiptStep::Copying => "Copying…",
+        ReceiptStep::Copied => "Copied",
+    };
+    let (session, dark) = (id.to_owned(), k.dark);
+    let button = kit_button(k, format!("receipt-{id}"), label, ButtonVariant::Neutral)
+        .help("Copy an image of this command and your reason, to paste where you choose")
+        .on_press(move |r: &mut Rail| r.press_receipt(&session, dark));
+    let mut line = row().key(format!("receipt-line-{id}")).w_full().mt(4.0).gap(8.0).center_y().child(button);
+    if let ReceiptStep::Failed(why) = &offer.step {
+        line = line.child(text(why.clone()).font(SMALL).color(p.danger).truncate().help(why.clone()).grow(1.0).min_w(0.0));
+    }
+    line
 }
 
 /// `Allow once`, `Always` (when the permission offers patterns to save), `Deny` and the
@@ -5170,5 +5282,192 @@ mod tests {
         click(&mut rt, "allow-lg1");
         assert!(replied().is_empty(), "the long command arms after its review");
         assert_eq!(label(&rt, "allow-lg1").as_deref(), Some("Confirm?"));
+    }
+
+    // ------------------------------------------------------------ first run: the demo ask
+    //
+    // Failure modes: the empty panel gives a new user nothing to do; the demo ask reaches a tool
+    // or the replier; it skips Review or Confirm, or never burns; its row does not say it is a
+    // demo or what a real agent would have done; it counts as one of today's waits.
+
+    fn empty() -> Runtime<Rail> {
+        let mut r = demo::launch_rail(true);
+        r.board = demo::launch_health();
+        r.waits = WaitLog::default();
+        runtime_of(r)
+    }
+
+    #[test]
+    fn the_empty_panel_says_how_to_connect_a_tool_and_offers_the_demo() {
+        let rt = empty();
+        let hint = label(&rt, "empty-hint").expect("a line on how to connect a tool");
+        assert!(hint.contains("ward doctor"), "{hint}");
+        assert_eq!(label(&rt, "demo-button").as_deref(), Some("Show a demo ask"));
+    }
+
+    #[test]
+    fn the_demo_button_shows_one_labelled_destructive_ask() {
+        let mut rt = empty();
+        click(&mut rt, "demo-button");
+        assert!(rt.find("empty").is_none(), "the demo row takes the empty field's place");
+        assert_eq!(shown_text(&rt, "demo-badge").as_deref(), Some("DEMO"));
+        assert_eq!(shown_text(&rt, "ask-demo").as_deref(), Some("$ rm -rf target && git reset --hard"));
+        assert!(shown_text(&rt, "meta-demo").unwrap_or_default().starts_with("ward demo · "), "{:?}", shown_text(&rt, "meta-demo"));
+        assert!(shown_text(&rt, "said-demo").is_some_and(|s| !s.is_empty()), "its last words, as a real ask has");
+        assert_eq!(label(&rt, "allow-demo").as_deref(), Some("Review"), "the first press shows the whole turn");
+        assert!(rt.find("always-demo").is_none());
+        assert!(opened().is_empty() && replied().is_empty());
+    }
+
+    #[test]
+    fn the_demo_reviews_arms_burns_and_its_allow_reaches_no_tool() {
+        let mut rt = empty();
+        click(&mut rt, "demo-button");
+        click(&mut rt, "allow-demo");
+        assert_eq!(label(&rt, "allow-demo").as_deref(), Some("Allow once"));
+        click(&mut rt, "allow-demo");
+        assert_eq!(label(&rt, "allow-demo").as_deref(), Some("Confirm?"));
+        assert!(rt.effect_slots().any(|s| s.mark == gfx::FIRE), "the demo burns like a real destructive ask");
+        click(&mut rt, "allow-demo");
+        assert!(replied().is_empty(), "the demo's answer goes to no tool");
+        assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: allowed once. A real agent would run the command now."));
+        assert!(rt.state.board.take_answered().is_empty(), "a demo is not one of today's waits");
+        assert!(rt.find("receipt-demo").is_none(), "an allow earns no receipt");
+    }
+
+    #[test]
+    fn a_demo_deny_with_a_reason_says_what_a_real_agent_would_do_and_offers_a_receipt() {
+        let mut rt = empty();
+        click(&mut rt, "demo-button");
+        click(&mut rt, "reason-demo");
+        type_text(&mut rt, "use cargo clean, keep my changes");
+        press(&mut rt, rune::Key::Enter);
+        assert!(replied().is_empty(), "the demo's answer goes to no tool");
+        assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied with your reason. A real agent would read it."));
+        assert_eq!(shown_text(&rt, "denied-demo").as_deref(), Some("Denied: rm -rf target && git reset --hard · “use cargo clean, keep my changes”"));
+        assert_eq!(shown_text(&rt, "demo-badge").as_deref(), Some("DEMO"), "the row stays labelled");
+        assert_eq!(label(&rt, "receipt-demo").as_deref(), Some("Copy receipt"));
+    }
+
+    #[test]
+    fn a_plain_demo_deny_says_so() {
+        let mut rt = empty();
+        click(&mut rt, "demo-button");
+        click(&mut rt, "deny-demo");
+        assert!(replied().is_empty());
+        assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied. A real agent would stop and try another way."));
+    }
+
+    // ------------------------------------------------------------ burn receipt
+    //
+    // Failure modes: a receipt is offered after an allow, a routine deny, or a deny that did not go
+    // through; the offer never leaves; the image names a path under home or any folder path; the
+    // press sends anything to a tool; the PNG is not 1200x630 or never reaches the clipboard.
+
+    thread_local! {
+        static RECEIPTS: RefCell<Vec<Receipt>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn receipts_made() -> Vec<Receipt> {
+        RECEIPTS.with(|r| r.borrow().clone())
+    }
+
+    fn stakes_with_receipts() -> Runtime<Rail> {
+        let mut r = demo::stakes_rail();
+        r.receipt_maker = Arc::new(|_, receipt, _| RECEIPTS.with(|r| r.borrow_mut().push(receipt.clone())));
+        r.home = "/Users/me".into();
+        runtime_of(r)
+    }
+
+    /// OpenCode reports the ask answered: it leaves its row.
+    fn answered_upstream(rt: &mut Runtime<Rail>, id: &str) {
+        rt.state.board.get_mut(&oc(id)).unwrap().asks.clear();
+        rt.invalidate();
+        settle(rt);
+    }
+
+    fn run_for(rt: &mut Runtime<Rail>, seconds: f64) {
+        for _ in 0..(seconds * 60.0).ceil() as usize {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn a_deny_on_a_destructive_ask_offers_a_receipt_for_ten_seconds() {
+        let mut rt = stakes_with_receipts();
+        click(&mut rt, "deny-rm1");
+        assert!(rt.find("receipt-rm1").is_none(), "not before the deny went through");
+        answered_upstream(&mut rt, "rm1");
+        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copy receipt"));
+        run_for(&mut rt, RECEIPT_S + 0.2);
+        assert!(rt.find("receipt-rm1").is_none(), "the offer goes after about 10 s");
+    }
+
+    #[test]
+    fn a_routine_deny_and_an_allow_offer_no_receipt() {
+        let mut rt = stakes_with_receipts();
+        click(&mut rt, "deny-oc1");
+        answered_upstream(&mut rt, "oc1");
+        assert!(rt.find("receipt-oc1").is_none());
+        let mut rt = stakes_with_receipts();
+        click(&mut rt, "allow-rm1");
+        click(&mut rt, "allow-rm1");
+        answered_upstream(&mut rt, "rm1");
+        assert!(rt.find("receipt-rm1").is_none());
+    }
+
+    #[test]
+    fn copy_receipt_makes_the_receipt_of_what_was_denied_and_sends_nothing_to_the_tool() {
+        let mut rt = stakes_with_receipts();
+        click(&mut rt, "reason-rm1");
+        type_text(&mut rt, "keep /Users/me/code/ward/target");
+        press(&mut rt, rune::Key::Enter);
+        answered_upstream(&mut rt, "rm1");
+        let sent = replied().len();
+        click(&mut rt, "receipt-rm1");
+        assert_eq!(replied().len(), sent, "the receipt goes to no tool");
+        let made = receipts_made();
+        assert_eq!(made.len(), 1);
+        let r = &made[0];
+        assert_eq!(r.command, "rm -rf target && git reset --hard");
+        assert_eq!(r.reason.as_deref(), Some("keep ~/code/ward/target"), "home reads as ~");
+        assert_eq!((r.tool, r.project.as_str()), (Tool::OpenCode, "ward"), "the project's name, not its path");
+        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copying…"));
+        click(&mut rt, "receipt-rm1");
+        assert_eq!(receipts_made().len(), 1, "one copy at a time");
+        rt.update(|r, tx| {
+            r.receipt_copied("rm1", Ok(()), tx.clock());
+        });
+        settle(&mut rt);
+        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copied"));
+    }
+
+    #[test]
+    fn a_receipt_shows_home_as_a_tilde_and_no_folder_path() {
+        assert_eq!(tilde("rm -rf /Users/me/code/app/target", "/Users/me"), "rm -rf ~/code/app/target");
+        assert_eq!(tilde("cd /Users/me && rm -rf .", "/Users/me/"), "cd ~ && rm -rf .");
+        assert_eq!(tilde("rm -rf /Users/meg/x", "/Users/me"), "rm -rf /Users/meg/x", "another user's home stays");
+        assert_eq!(tilde("rm -rf /tmp/x", ""), "rm -rf /tmp/x");
+        let s = Session::new(oc("x"), "t", "/Users/me/code/shop-api", Base::Running, 0, Jump::None);
+        let d = ward_core::Denied { command: "rm -rf /Users/me/.ssh".into(), reason: None };
+        let r = Receipt::of(&s, &d, 0, "/Users/me");
+        assert_eq!((r.command.as_str(), r.project.as_str()), ("rm -rf ~/.ssh", "shop-api"));
+        let home = Session::new(oc("x"), "t", "/Users/me", Base::Running, 0, Jump::None);
+        assert_eq!(Receipt::of(&home, &d, 0, "/Users/me").project, "~", "a session in home is not named by the user's name");
+    }
+
+    #[test]
+    fn the_receipt_png_is_1200_by_630_and_goes_on_the_clipboard() {
+        let receipt = Receipt { command: "rm -rf target && git reset --hard".into(), reason: Some("use cargo clean".into()), tool: Tool::Claude, project: "ward".into(), at: demo::NOW };
+        for dark in [true, false] {
+            let png = render_png(&receipt, dark).expect("renders off screen");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            let (w, h) = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
+            assert_eq!((w, h), (1200, 630));
+            let mut rt = stakes_with_receipts();
+            rt.update(|_, tx| to_clipboard(tx, png.clone()).expect("a PNG the clipboard takes"));
+            let image = rt.copy_request.as_ref().and_then(|c| c.content().image().cloned()).expect("an image on the clipboard");
+            assert_eq!(image.size(), (1200, 630));
+        }
     }
 }

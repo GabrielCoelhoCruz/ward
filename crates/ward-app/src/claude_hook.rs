@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ward_core::claude_hook::{self, Agent, Arrival, HookReply, HookRequest};
+use ward_core::claude_hook::{self, Agent, Arrival, Control, HookReply, HookRequest};
 use ward_core::{Answer, Board, PromptTo, Reply, Route, claude, codex_hook};
 use serde_json::{Value, json};
 
@@ -134,14 +134,33 @@ fn codex_thread_name(session: &str) -> Option<String> {
     codex_hook::thread_name(&String::from_utf8_lossy(&bytes), session)
 }
 
+/// `ward try`: asks the running rail at `socket` to show the demo ask. The error says how to
+/// open the app when no rail listens there.
+pub fn try_demo(socket: &Path) -> Result<(), String> {
+    let closed = "the ward app is not running. Open it with: open -a Ward\nThen run: ward try".to_owned();
+    let mut stream = UnixStream::connect(socket).map_err(|_| closed.clone())?;
+    let _ = stream.set_read_timeout(Some(WRITE_DEADLINE));
+    writeln!(stream, "{}", serde_json::to_string(&Control::Demo).map_err(|e| e.to_string())?).map_err(|_| closed.clone())?;
+    let mut line = String::new();
+    BufReader::new(stream.take(1024)).read_line(&mut line).map_err(|_| closed.clone())?;
+    match serde_json::from_str::<Control>(line.trim()) {
+        Ok(Control::Shown) => Ok(()),
+        _ => Err("the running ward did not show the demo; quit it from the menu bar icon, open it again, then run: ward try".to_owned()),
+    }
+}
+
 // ---------------------------------------------------------------- the server
 
 static SERVER: OnceLock<Arc<Server>> = OnceLock::new();
 
-/// Starts the rail's hook server at [`socket_path`] for the sender to use.
-pub fn serve(sink: Sink) -> Result<(), String> {
+/// Shows the demo ask on the rail ([`try_demo`]).
+pub type Demo = Arc<dyn Fn() + Send + Sync>;
+
+/// Starts the rail's hook server at [`socket_path`] for the sender to use. `demo` shows the demo
+/// ask when `ward try` asks for it.
+pub fn serve(sink: Sink, demo: Demo) -> Result<(), String> {
     let path = socket_path();
-    let server = Server::start(&path, sink).map_err(|e| format!("{}: {e}", path.display()))?;
+    let server = Server::start_full(&path, sink, None, Some(demo)).map_err(|e| format!("{}: {e}", path.display()))?;
     SERVER.set(server).map_err(|_| "the hook server already runs".to_owned())
 }
 
@@ -155,6 +174,8 @@ pub struct Server {
     pending: Mutex<HashMap<String, UnixStream>>,
     next: AtomicU64,
     sink: Sink,
+    /// Shows the demo ask for `ward try`.
+    demo: Demo,
     /// The only user whose hooks the rail hears.
     uid: u32,
 }
@@ -166,6 +187,15 @@ impl Server {
 
     /// [`Server::start`] for hooks run by `uid`; `None` for the user that runs the rail.
     pub fn start_for(path: &Path, sink: Sink, uid: Option<u32>) -> std::io::Result<Arc<Server>> {
+        Self::start_full(path, sink, uid, None)
+    }
+
+    /// [`Server::start_for`] with what shows the demo ask; `None` puts it on the board alone.
+    fn start_full(path: &Path, sink: Sink, uid: Option<u32>, demo: Option<Demo>) -> std::io::Result<Arc<Server>> {
+        let demo = demo.unwrap_or_else(|| {
+            let sink = sink.clone();
+            Arc::new(move || sink(Box::new(ward_core::demo::show)))
+        });
         let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
         if !dir.exists() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -184,7 +214,7 @@ impl Server {
             Some(uid) => uid,
             None => std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path)?),
         };
-        let server = Arc::new(Server { pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), sink, uid });
+        let server = Arc::new(Server { pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), sink, demo, uid });
         let accepting = server.clone();
         std::thread::Builder::new().name("rail-claude-hook".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -205,6 +235,11 @@ impl Server {
         let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
         let mut line = String::new();
         let read = (&mut reader).take(LINE_CAP).read_line(&mut line);
+        if read.is_ok() && matches!(serde_json::from_str::<Control>(line.trim()), Ok(Control::Demo)) {
+            (self.demo)();
+            reply_control(&stream, Control::Shown);
+            return;
+        }
         let Some(req) = read.ok().and_then(|_| serde_json::from_str::<HookRequest>(line.trim()).ok()) else {
             reply(&stream, &HookReply::Pass);
             return;
@@ -273,6 +308,13 @@ impl Server {
 fn reply(mut stream: &UnixStream, message: &HookReply) -> bool {
     let Ok(line) = serde_json::to_string(message) else { return false };
     writeln!(stream, "{line}").and_then(|_| stream.flush()).is_ok()
+}
+
+/// Writes one control line, as [`reply`] does.
+fn reply_control(mut stream: &UnixStream, message: Control) {
+    if let Ok(line) = serde_json::to_string(&message) {
+        let _ = writeln!(stream, "{line}").and_then(|_| stream.flush());
+    }
 }
 
 /// The user that runs the other end of `stream`.
@@ -1263,5 +1305,33 @@ mod tests {
         assert_eq!(hook_command(Path::new("/Users/me/My Apps/ward")), "'/Users/me/My Apps/ward' hook claude");
         assert!(ours(&json!({ "command": hook_command(Path::new("/Users/me/My Apps/ward")) }), "claude"));
         assert!(!ours(&json!({ "command": "/usr/local/bin/other-hook" }), "claude"));
+    }
+
+    // ------------------------------------------------------------ ward try
+
+    #[test]
+    fn ward_try_puts_the_demo_ask_on_the_running_rail_and_no_claude_row() {
+        let (socket, _server, board) = started("try");
+        assert_eq!(try_demo(&socket), Ok(()));
+        wait_for("the demo row", || board.lock().unwrap().get(&ward_core::demo::key()).is_some());
+        assert!(board.lock().unwrap().keys(Tool::Claude).is_empty(), "it is no Claude Code ask");
+    }
+
+    #[test]
+    fn ward_try_with_no_rail_says_how_to_open_it() {
+        let dir = temp_dir("trydown");
+        let err = try_demo(&dir.join("absent.sock")).unwrap_err();
+        assert!(err.contains("open -a Ward") && err.contains("ward try"), "{err}");
+    }
+
+    #[test]
+    fn another_user_s_ward_try_is_refused() {
+        let socket = temp_dir("tryuid").file("claude.sock");
+        let (sink, board) = board_sink();
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(socket.parent().unwrap()).unwrap());
+        let _strict = Server::start_for(&socket, sink, Some(me + 1)).unwrap();
+        assert!(try_demo(&socket).is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(board.lock().unwrap().get(&ward_core::demo::key()).is_none());
     }
 }

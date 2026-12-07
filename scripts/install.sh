@@ -113,8 +113,9 @@ if [ -n "$running" ]; then
   say "The old ward is still running: quit it from the menu bar icon, then run: open \"$app\""
 fi
 say "Next:"
-say "  1. Click Allow when macOS asks about notifications."
-say "  2. Start a new Claude Code or OpenCode session. Sessions already running are not connected."
-say "  3. When an agent asks, point at the strip on the right edge of the screen to answer."
+say "  1. Run: ward try   (or ~/.local/bin/ward try). A demo ask shows on the rail; answer it there. It runs nothing."
+say "  2. Click Allow when macOS asks about notifications."
+say "  3. Start a new Claude Code or OpenCode session. Sessions already running are not connected."
+say "  4. When an agent asks, point at the strip on the right edge of the screen to answer."
 say "Uninstall: quit ward, then run"
 say "  ~/.local/bin/ward claude-hook uninstall; ~/.local/bin/ward login-item off; rm -rf \"$app\" ~/.local/bin/ward \"\$HOME/Library/Application Support/ward\""

@@ -85,7 +85,7 @@ fn a_real_codex_session_is_answered_from_the_rail() {
     let board = Arc::new(Mutex::new(Board::default()));
     let b = board.clone();
     let sink: feeds::Sink = Arc::new(move |change| change(&mut b.lock().unwrap(), feeds::now_ms()));
-    claude_hook::serve(sink).expect("the hook server starts on the test socket");
+    claude_hook::serve(sink, Arc::new(|| {})).expect("the hook server starts on the test socket");
 
     let codex = format!(
         "env CODEX_HOME='{}' {}='{}' codex -s read-only -c 'approval_policy=\"on-request\"' '{}'",

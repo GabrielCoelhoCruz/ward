@@ -26,6 +26,7 @@ pub fn load(s: &Session) -> Option<Context> {
         Tool::Codex => context::from_codex_rollout(&tail(Path::new(s.transcript.as_deref().filter(|p| is_rollout(p))?))?),
         // Rex reports no turns.
         Tool::Rex => None,
+        Tool::Demo => Some(ward_core::demo::context()),
     }
 }
 

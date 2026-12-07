@@ -11,6 +11,7 @@ pub mod claude;
 pub mod claude_hook;
 pub mod codex_hook;
 pub mod context;
+pub mod demo;
 pub mod opencode;
 pub mod problem;
 pub mod rex;
@@ -36,10 +37,13 @@ pub enum Tool {
     T3,
     /// The Codex CLI's terminal UI. It has no feed: its rows exist only while its hook holds an ask.
     Codex,
+    /// The demo ask (`ward try`, [`demo`]): no feed, and its answer goes to no tool.
+    Demo,
 }
 
 impl Tool {
-    /// The tools with a feed, which `--feeds` names and the header lists. [`Tool::Codex`] has none.
+    /// The tools with a feed, which `--feeds` names and the header lists. [`Tool::Codex`] and
+    /// [`Tool::Demo`] have none.
     pub const ALL: [Tool; 4] = [Tool::OpenCode, Tool::Claude, Tool::Rex, Tool::T3];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +53,7 @@ impl Tool {
             Tool::Rex => "Rex",
             Tool::T3 => "T3 Code",
             Tool::Codex => "Codex",
+            Tool::Demo => "ward demo",
         }
     }
 }
@@ -188,6 +193,8 @@ pub enum Route {
     T3 { thread: String, request: String },
     /// An ask of a Codex session, by the id the rail's hook server gave it.
     Codex { session: String, ask: String },
+    /// The demo ask ([`demo`]). The rail answers it on the board; nothing leaves the rail.
+    Demo { ask: String },
 }
 
 impl Route {
@@ -197,6 +204,7 @@ impl Route {
             Route::Claude { .. } => Tool::Claude,
             Route::T3 { .. } => Tool::T3,
             Route::Codex { .. } => Tool::Codex,
+            Route::Demo { .. } => Tool::Demo,
         }
     }
 
@@ -204,7 +212,7 @@ impl Route {
     pub fn request(&self) -> &str {
         match self {
             Route::OpenCode { request, .. } | Route::T3 { request, .. } => request,
-            Route::Claude { ask, .. } | Route::Codex { ask, .. } => ask,
+            Route::Claude { ask, .. } | Route::Codex { ask, .. } | Route::Demo { ask } => ask,
         }
     }
 
@@ -213,6 +221,7 @@ impl Route {
         match self {
             Route::OpenCode { session, .. } | Route::Claude { session, .. } | Route::Codex { session, .. } => Key::new(self.tool(), session.clone()),
             Route::T3 { thread, .. } => Key::new(Tool::T3, thread.clone()),
+            Route::Demo { .. } => demo::key(),
         }
     }
 }

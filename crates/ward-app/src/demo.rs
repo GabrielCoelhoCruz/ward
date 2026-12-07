@@ -121,6 +121,26 @@ pub fn launch_rail(open: bool) -> Rail {
     r
 }
 
+/// A new user's rail, open: the feeds connected, no sessions and no waits yet.
+pub fn first_run() -> Rail {
+    let mut r = rail(true);
+    r.board = launch_health();
+    r
+}
+
+/// The demo ask after a Deny with a reason, as `ward try` and the reason box leave it: the row
+/// says what a real agent would do and offers its receipt.
+pub fn demo_denied(r: &mut Rail) {
+    r.show_demo(r.now);
+    let to = r.board.get(&ward_core::demo::key()).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the demo's ask");
+    let target = crate::ui::DraftTarget::Reason { to: to.clone() };
+    r.open_draft(target.clone());
+    let reason = Some("use cargo clean, keep my changes".into());
+    r.finish(&target, Some(ward_core::Outgoing::Answer { to, answer: Answer::Deny { reason } }), 0.0);
+    // The pointer is still on the panel.
+    r.open = true;
+}
+
 /// Fourteen asks cleared today; the median waited 38 s.
 const WAITS_S: [u64; 14] = [6, 11, 19, 24, 31, 36, 38, 38, 44, 52, 70, 95, 140, 310];
 

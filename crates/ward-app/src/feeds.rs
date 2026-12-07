@@ -33,6 +33,7 @@ pub fn start(sink: Sink, tools: &[Tool], optional: bool) {
             Tool::T3 => ("rail-t3", Box::new(move |sink| crate::t3_feed::run(sink, optional))),
             // No feed: Codex rows come only from its hook, through the hook server.
             Tool::Codex => continue,
+            Tool::Demo => continue,
         };
         std::thread::Builder::new().name(name.into()).spawn(move || run(sink)).ok();
     }
@@ -549,13 +550,15 @@ fn sender(tool: Tool) -> Option<Sender> {
         Tool::Claude => Some(send_claude),
         Tool::T3 => Some(crate::t3_feed::send),
         Tool::Codex => Some(send_codex),
-        Tool::Rex => None,
+        // The demo's answer never leaves the rail: `Rail::answer` settles it on the board.
+        Tool::Rex | Tool::Demo => None,
     }
 }
 
-/// The rail can send answers and messages to `tool`'s sessions.
+/// The rail can answer `tool`'s asks and message its sessions: a tool with a sender, and the
+/// demo ask, which the rail answers itself.
 pub fn can_send(tool: Tool) -> bool {
-    sender(tool).is_some()
+    tool == Tool::Demo || sender(tool).is_some()
 }
 
 /// Sends an answer or a message to its tool. Blocks up to 5 s; call it off the UI thread.

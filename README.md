@@ -36,6 +36,10 @@ It checks the zip's SHA-256, puts `Ward.app` in `/Applications` and `ward` in `~
 asks before it adds the Claude Code hook or a login item, then opens the app. Run it again to
 upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
 
+Then run `ward try`. A demo ask, labelled DEMO, shows on the rail: review it, arm Allow and see
+it burn, or deny it with a reason. Its answer goes to no tool and runs nothing. The menu bar
+icon's **Show a demo ask** and the empty panel's button do the same.
+
 <details>
 <summary>Install by hand (about 2 minutes)</summary>
 
@@ -118,6 +122,9 @@ To open the rail at login: `ward login-item on`.
   `<title> finished` with the agent's last words. Click it to open the session.
 - **Deny.** One click. Or click the speech bubble next to Deny, type what the agent should do
   instead, and press `↩`. The agent gets your text.
+- **Share a near miss.** After you deny a destructive command, its row offers **Copy receipt**
+  for about 10 s. It puts a 1200x630 image of the command and your reason on the clipboard, with
+  home written as `~` and the project by name only. Nothing is saved or sent; you paste it.
 - **Message a session.** Hover a row, click the speech bubble, type, press `↩`.
 - **Settings.** Right-click the menu bar icon: alerts, left or right edge, quit, and
   **Allow routine commands in one click** (off by default; only known read-only and test

@@ -63,6 +63,15 @@ pub enum HookReply {
     Pass,
 }
 
+/// A line that is no hook's ask, on the same socket: `ward try` sends `{"ward":"demo"}` and the
+/// rail answers `{"ward":"shown"}` once the demo ask is on its board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ward", rename_all = "lowercase")]
+pub enum Control {
+    Demo,
+    Shown,
+}
+
 /// A poll that does not show the session waiting clears a hook's ask only once a poll has seen
 /// it wait, or once the ask is this old: a poll read just before the ask arrived must not clear it.
 /// `claude agents` shows the wait about 1 s after the hook starts (proof/control/w2/e2e-steps.txt),

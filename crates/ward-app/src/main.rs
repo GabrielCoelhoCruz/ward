@@ -21,17 +21,7 @@ use ward_app::{alert, claude_hook, context_feed, demo, feeds, gfx, jump, ui};
 use ward_core::{Health, Outgoing, PromptTo, Reply, Tool, WaitLog, problem};
 use ui::Rail;
 
-/// Inter, the OpenCode theme's sans (`rune_theme_opencode::FONTS`), for UI text, and OpenMono
-/// (https://openmono.com, SIL OFL 1.1, `assets/fonts/openmono/OFL.txt`) in four weights for
-/// commands, requests, counts, ages, ids and keycaps.
-const FONTS: &[&[u8]] = &[
-    rune_theme_opencode::FONTS[0],
-    include_bytes!("../../../assets/fonts/openmono/OpenMono-Regular.ttf"),
-    include_bytes!("../../../assets/fonts/openmono/OpenMono-Medium.ttf"),
-    include_bytes!("../../../assets/fonts/openmono/OpenMono-SemiBold.ttf"),
-    include_bytes!("../../../assets/fonts/openmono/OpenMono-Bold.ttf"),
-];
-const FAMILIES: (&str, &str) = (rune_theme_opencode::FAMILIES.0, "OpenMono");
+use ui::{FAMILIES, FONTS};
 
 /// Args that ask Rune's headless tooling to render instead of opening the live rail.
 const HEADLESS: &[&str] = &["--snap", "--tree", "--script", "--list-scenes", "--trace", "--strip", "--video", "--html"];
@@ -46,6 +36,7 @@ fn main() {
         ["codex-hook", action, rest @ ..] => return codex_hook_settings(action, rest),
         ["doctor", rest @ ..] => return ward_app::doctor::run(rest),
         ["audit", rest @ ..] => return ward_app::audit::run(rest),
+        ["try"] => return ward_try(),
         ["login-item", action @ ("on" | "off")] => return login_item(*action == "on"),
         ["--version" | "-V"] => return println!("ward {}", env!("CARGO_PKG_VERSION")),
         ["--help" | "-h" | "help"] => return print!("{USAGE}"),
@@ -67,6 +58,7 @@ ward: a screen-edge rail for the coding-agent sessions that need you.
 
 usage:
   ward [--edge left|right] [--feeds opencode,claude,rex,t3]   run the rail
+  ward try                             show a demo ask on the running rail; it runs nothing
   ward doctor                          what the rail sees, and how to fix each gap
   ward audit [--days N] [--json] [--examples]   destructive commands your agents ran or asked for
   ward claude-hook install|uninstall [--config DIR]   answer Claude Code from the rail
@@ -75,6 +67,17 @@ usage:
   ward hook claude|codex               what Claude Code and Codex run; not for you
   ward --version
 ";
+
+/// `ward try`: one demo ask on the running rail. Its answer goes to no tool.
+fn ward_try() {
+    match claude_hook::try_demo(&claude_hook::socket_path()) {
+        Ok(()) => println!("A demo ask is on the rail. Point at the strip on the screen edge to answer it. It runs nothing."),
+        Err(e) => {
+            eprintln!("ward: {e}");
+            std::process::exit(1);
+        }
+    }
+}
 
 /// `ward login-item on|off`.
 fn login_item(on: bool) {
@@ -224,6 +227,18 @@ fn preview() {
             ("empty", |r| {
                 *r = demo::launch_rail(true);
                 r.board = demo::launch_health();
+            }),
+            // A new user's empty panel: how to connect a tool, and the demo ask.
+            ("first-run", |r| *r = demo::first_run()),
+            // The demo ask (`ward try`); `--script` arms it to show the fire.
+            ("demo", |r| {
+                *r = demo::first_run();
+                r.show_demo(demo::NOW);
+            }),
+            // The demo after Deny with a reason: what a real agent would do, and Copy receipt.
+            ("demo-denied", |r| {
+                *r = demo::first_run();
+                demo::demo_denied(r);
             }),
             // Why an empty rail is empty: each feed that cannot work, with its fix.
             ("no-opencode", |r| *r = demo::broken(true, Tool::OpenCode, Health::Down { since: demo::NOW, reason: problem::opencode_no_service() })),
@@ -588,11 +603,26 @@ fn live(start: Instant) {
             rail.update(move |r, _| r.context_loaded(&ask, context));
         });
     });
+    // A receipt renders off screen on its own thread, then goes on the clipboard from the rail.
+    let receipt_rail = rail.clone();
+    let receipt_maker: ui::ReceiptMaker = Arc::new(move |session: &str, receipt: &ui::Receipt, dark: bool| {
+        let (session, receipt, rail) = (session.to_owned(), receipt.clone(), receipt_rail.clone());
+        std::thread::spawn(move || {
+            let png = ui::render_png(&receipt, dark);
+            rail.update(move |r, tx| {
+                let result = png.and_then(|png| ui::to_clipboard(tx, png));
+                if let Some(until) = r.receipt_copied(&session, result, tx.clock()) {
+                    tx.wake_at(until);
+                }
+            });
+        });
+    });
     rail.update(move |r, _| {
         r.replier = replier;
         r.composer = Some(link);
         r.card_link = Some(card_link);
         r.context_loader = loader;
+        r.receipt_maker = receipt_maker;
     });
     rail.show();
     if std::env::var_os("WARD_TIMING").is_some_and(|v| v == "1") {
@@ -632,8 +662,10 @@ fn live(start: Instant) {
         rail.update(move |r, _| r.board.set_health(tool, Health::Off { reason: "turned off with --feeds".into() }));
     }
     let rex_optional = !args.iter().any(|a| a == "--feeds");
+    let demo_rail = rail.clone();
+    let demo: claude_hook::Demo = Arc::new(move || demo_rail.update(|r, _| r.show_demo(feeds::now_ms())));
     if tools.contains(&Tool::Claude)
-        && let Err(e) = claude_hook::serve(sink.clone())
+        && let Err(e) = claude_hook::serve(sink.clone(), demo)
     {
         // Claude Code rows still show; their asks are answered in the terminal.
         eprintln!("ward: Claude Code hook server not started: {e}");
@@ -662,6 +694,10 @@ fn live(start: Instant) {
         }),
         Some(TrayAction::Next) => tray_rail.update(|r, _| r.jump_next()),
         Some(TrayAction::Answer) => tray_rail.update(|r, _| r.answer_oldest()),
+        Some(TrayAction::Demo) => tray_rail.update(|r, tx| {
+            r.show_demo(feeds::now_ms());
+            tx.unclipped_flights();
+        }),
         Some(TrayAction::Quit) => {
             ward_app::t3_feed::revoke();
             tray_app.quit()
@@ -735,6 +771,7 @@ enum TrayAction {
     Quit,
     Edge { left: bool },
     ToggleAlert,
+    Demo,
 }
 
 fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
@@ -748,6 +785,7 @@ fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
             "edge-left" => Some(TrayAction::Edge { left: true }),
             "edge-right" => Some(TrayAction::Edge { left: false }),
             "alert" => Some(TrayAction::ToggleAlert),
+            "demo" => Some(TrayAction::Demo),
             _ => None,
         },
         _ => None,
@@ -765,6 +803,7 @@ fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
         TrayItem::action("next", "Open next decision  ⌥⇧Space"),
         TrayItem::check("alert", "Alert on new ask or finished run", chosen.alert),
         TrayItem::check("one-click", "Allow routine commands in one click", chosen.one_click),
+        TrayItem::action("demo", "Show a demo ask"),
         TrayItem::Separator,
         TrayItem::check("edge-right", "Right edge", !left),
         TrayItem::check("edge-left", "Left edge", left),
@@ -938,7 +977,18 @@ mod tests {
         assert_eq!(menu("edge-left"), Some(TrayAction::Edge { left: true }));
         assert_eq!(menu("edge-right"), Some(TrayAction::Edge { left: false }));
         assert_eq!(menu("alert"), Some(TrayAction::ToggleAlert));
+        assert_eq!(menu("demo"), Some(TrayAction::Demo));
         assert_eq!(menu("other"), None);
+    }
+
+    #[test]
+    fn the_menu_offers_the_demo_ask() {
+        use rune::TrayItem;
+        let demo = super::tray_menu(&ward_app::settings::Settings::default()).into_iter().find_map(|i| match i {
+            TrayItem::Action { id, label, .. } if id == "demo" => Some(label),
+            _ => None,
+        });
+        assert_eq!(demo.as_deref(), Some("Show a demo ask"));
     }
 
     #[test]
