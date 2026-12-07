@@ -23,8 +23,8 @@ use crate::fx;
 use crate::gfx::{self, shot};
 
 mod card;
-use card::{Answering, card_on_edge, card_view};
-pub use card::{CARD_HEAD, Card, CardButton, CardLink, CardPress, CardPresser};
+use card::{Answering, CardHost, card_on_edge, card_view};
+pub use card::{CARD_HEAD, Card, CardAction, CardButton, CardLink, CardPress, CardPresser, Seen};
 mod receipt;
 pub use receipt::{Offer, RECEIPT_S, RECEIPT_SIZE, Receipt, ReceiptMaker, ReceiptStep, render_png, tilde, to_clipboard};
 
@@ -2553,7 +2553,7 @@ fn draft_input<S: 'static>(
     target: &DraftTarget,
     edit: &TextEdit,
     edit_of: fn(&mut S) -> &mut TextEdit,
-    submit: fn(&mut S, &mut Tx),
+    submit: impl Fn(&mut S, &mut Tx) + 'static,
     cancel: fn(&mut S),
 ) -> El {
     let placeholder = target.placeholder();
@@ -2649,7 +2649,7 @@ impl Composer {
             self.focused = self.open.is_some() || self.card.is_some();
         } else if std::mem::take(&mut self.focused) {
             if self.card.is_some() {
-                (self.press)(CardPress::Close);
+                self.card_close();
             } else {
                 self.cancel();
             }

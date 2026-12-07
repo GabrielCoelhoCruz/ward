@@ -325,8 +325,12 @@ fn preview() {
                 *r = demo::stakes_rail();
                 r.open = false;
                 r.answer_oldest();
+                // oc1's short command shows whole in the card's view, as its first layout reports.
+                let request = Some("oc1-a".to_owned());
+                let showed = ui::CardPress::Showed { top: 0, bottom: 1, height: 1 };
+                r.press_card(ui::CardAction { request: request.clone(), press: showed }, 0.0);
                 for clock in [0.0, 0.1] {
-                    r.press_card(ui::CardPress::Allow, clock);
+                    r.press_card(ui::CardAction { request: request.clone(), press: ui::CardPress::Allow }, clock);
                 }
                 if let Some(s) = r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")) {
                     s.asks.clear();
@@ -343,6 +347,11 @@ fn preview() {
                 r.open = false;
                 r.unfolded.clear();
                 r.board.remove(&ward_core::Key::new(Tool::Claude, "ce-none"));
+                r.answer_oldest();
+            }),
+            // A Codex patch whose wrapped lines run past the card's view: Allow reviews first.
+            ("answer-wrapped", |r| {
+                *r = demo::wrapped_patch_rail();
                 r.answer_oldest();
             }),
             ("answer-question", |r| {
@@ -553,9 +562,9 @@ fn live(start: Instant) {
     });
     // The answer card's presses go to the rail, through the calls a click makes.
     let press_rail = rail.clone();
-    let presser: ui::CardPresser = Arc::new(move |press: ui::CardPress| {
+    let presser: ui::CardPresser = Arc::new(move |action: ui::CardAction| {
         press_rail.update(move |r, tx| {
-            if let Some(until) = r.press_card(press, tx.clock()) {
+            if let Some(until) = r.press_card(action, tx.clock()) {
                 tx.wake_at(until);
             }
         });

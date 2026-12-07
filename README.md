@@ -225,7 +225,9 @@ To open the rail at login: `ward login-item on`.
 - **Keyboard.** `⌥⇧↩` (or **Answer oldest request** in the menu) opens a card for the oldest
   ask. `⇥` moves, `↩` presses, `⎋` closes and gives the keys back. After each answer the card
   moves to the next oldest ask, until none is left. The card follows the same rules as the row,
-  so each ask needs its own two presses. The rail itself never takes the keyboard from your editor.
+  so each ask needs its own two presses. When the ask is taller than the card, its Allow says
+  **Review**: each `↩` scrolls to the part you have not seen, and Allow comes once all of it has
+  shown. The rail itself never takes the keyboard from your editor.
 - **Finished runs.** When a session that worked for 2 min or more stops, a notification says
   `<title> finished` with the agent's last words. Click it to open the session.
 - **Deny.** One click. Or click the speech bubble next to Deny, type what the agent should do

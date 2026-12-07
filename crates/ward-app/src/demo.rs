@@ -382,6 +382,37 @@ pub fn long_edit_rail() -> Rail {
     r
 }
 
+/// A Codex patch that adds one file of 12 long lines, each about 150 characters, so each wraps
+/// to four lines in a diff (verify-v2 finding 2). The row's fit test passes it, and the card's
+/// view shows only part of it, so the card's Allow reviews first.
+pub fn wrapped_patch_rail() -> Rail {
+    use ward_core::claude_hook::{Agent, HookRequest};
+    let mut r = Rail::new(|_, _| {});
+    r.open = false;
+    r.now = NOW;
+    for tool in [Tool::Codex, Tool::Claude, Tool::OpenCode] {
+        r.board.set_health(tool, Health::Live { since: 0 });
+    }
+    r.board.set_health(Tool::T3, t3_off());
+    let added: String = (0..12)
+        .map(|i| format!("+    Route {{ name: \"shard-{i:02}\", upstream: \"https://shard-{i:02}.internal.example.dev/api/v2\", retries: {i}, timeout_ms: 2_500, fallback: Some(\"shard-{:02}\") }},\n", (i + 1) % 12))
+        .collect();
+    let patch = format!("*** Begin Patch\n*** Add File: src/routes.rs\n{added}*** End Patch");
+    let req = HookRequest {
+        agent: Agent::Codex,
+        session_id: "cx-wrap".into(),
+        cwd: "/Users/me/code/api".into(),
+        tool_name: "apply_patch".into(),
+        tool_input: serde_json::json!({ "command": patch }),
+        pid: Some(5152),
+        title: Some("Split the routes table into shards".into()),
+        ..Default::default()
+    };
+    ward_core::codex_hook::arrive(&mut r.board, &req, "cx-wrap-a", NOW - 8_000, &crate::ui::shows_whole);
+    r.can_send = |_| true;
+    r
+}
+
 /// The same board with the OpenCode feed down, so its rows read as stale.
 pub fn stale(r: &mut Rail) {
     feed_loss(r, NOW - 30_000);

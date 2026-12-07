@@ -3,7 +3,8 @@
 //! "Answer oldest request" or its shortcut. The rail keeps what the card answers
 //! ([`Rail::answering`]) and every rule a click follows; the card is a snapshot of it
 //! ([`Card`]) that the composer overlay draws live, and the rail itself draws in a headless
-//! preview. Each press comes back as a [`CardPress`] through the same calls the pointer uses.
+//! preview. Each press comes back as a [`CardAction`], named by the request its card showed,
+//! through the same calls the pointer uses.
 
 use super::*;
 
@@ -16,6 +17,58 @@ pub struct Answering {
     typing: bool,
     /// An answer to it went out from the card: once the ask leaves, the card steps to the next.
     answered: bool,
+    /// How much of the ask has shown in the card's view.
+    seen: Seen,
+}
+
+/// How much of the card's scrolling body has shown in its view: merged spans in points from the
+/// body's top, for a body `height` points tall. A new height starts over, since the old spans no
+/// longer say which lines showed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    height: u32,
+    spans: Vec<[u32; 2]>,
+}
+
+impl Seen {
+    /// The view showed the body from `top` to `bottom` of `height`.
+    fn show(&mut self, [top, bottom]: [u32; 2], height: u32) {
+        if height != self.height {
+            *self = Seen { height, spans: Vec::new() };
+        }
+        let bottom = bottom.min(height);
+        if bottom <= top {
+            return;
+        }
+        self.spans.push([top, bottom]);
+        self.spans.sort_unstable();
+        let mut merged: Vec<[u32; 2]> = Vec::with_capacity(self.spans.len());
+        for [a, b] in self.spans.drain(..) {
+            match merged.last_mut() {
+                Some(last) if a <= last[1] + 1 => last[1] = last[1].max(b),
+                _ => merged.push([a, b]),
+            }
+        }
+        self.spans = merged;
+    }
+
+    /// Every point of the body has shown, but for the last one's rounding.
+    pub fn whole(&self) -> bool {
+        self.height > 0 && self.spans.first().is_some_and(|&[a, b]| a == 0 && b + 1 >= self.height)
+    }
+
+    /// The first point of the body that has not shown.
+    fn unseen_from(&self) -> u32 {
+        match self.spans.first() {
+            Some(&[0, b]) => b,
+            _ => 0,
+        }
+    }
+
+    /// Showing `top` to `bottom` of `height` adds nothing.
+    fn covers(&self, [top, bottom]: [u32; 2], height: u32) -> bool {
+        height == self.height && self.spans.iter().any(|&[a, b]| a <= top && bottom.min(height) <= b)
+    }
 }
 
 /// What the card shows, built by [`Rail::card`].
@@ -34,6 +87,10 @@ pub struct Card {
     pub change: Option<Change>,
     /// A file change that may still come.
     pub loading: bool,
+    /// For a permission whose Allow arms, how much of it has shown in the card's view. Until all
+    /// of it has, and while it is taller than the view, the card shows Allow as Review, which
+    /// moves the view to what has not shown, and hides Always.
+    pub seen: Option<Seen>,
     pub buttons: Vec<CardButton>,
     /// The box open under the buttons, and what Return sends from it.
     pub typing: Option<DraftTarget>,
@@ -69,12 +126,28 @@ pub enum CardPress {
     /// Opens the session (a question with more options than the card shows).
     Open,
     Close,
+    /// Allow while part of the ask has not shown: the card moves its view to show the body from
+    /// `from`, the first point that has not shown. It never reaches the rail.
+    Review { from: u32 },
+    /// Not a press: the card's view showed its body from `top` to `bottom` points of `height`.
+    Showed { top: u32, bottom: u32, height: u32 },
+}
+
+/// A press on the card, with the request the card showed when it was taken (`None` on the card
+/// that says nothing waits). The rail drops one whose request is no longer the card's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardAction {
+    pub request: Option<String>,
+    pub press: CardPress,
 }
 
 /// Shows the card in the composer overlay and gives it the keyboard, or hides it.
 pub type CardLink = Arc<dyn Fn(Option<Card>) + Send + Sync>;
 /// What the composer's card hands back to the rail.
-pub type CardPresser = Arc<dyn Fn(CardPress) + Send + Sync>;
+pub type CardPresser = Arc<dyn Fn(CardAction) + Send + Sync>;
+
+/// The card's scroll view, which shows the ask and its change.
+const CARD_SCROLL: &str = "card-scroll";
 
 /// The card's first Tab stop, which VoiceOver reads as the ask.
 pub const CARD_HEAD: &str = "card-head";
@@ -82,8 +155,9 @@ pub const CARD_HEAD: &str = "card-head";
 impl Rail {
     /// The tray's "Answer oldest request" and its shortcut: opens the card on the oldest live ask
     /// the rail can answer, or closes the card that is open. A text box open under a row closes,
-    /// so one box at a time takes the keys. The card shows the ask whole, so its Allow needs no
-    /// Review first; a file change still arms only once its diff shows ([`Rail::allow_gate`]).
+    /// so one box at a time takes the keys. The card's Allow says Review until every point of the
+    /// ask has shown in the card's view ([`Seen`]); a file change still arms only once its diff
+    /// shows ([`Rail::allow_gate`]).
     pub fn answer_oldest(&mut self) {
         if self.answering.take().is_some() {
             return;
@@ -114,7 +188,7 @@ impl Rail {
         if let Some(request) = &request {
             self.unfolded.insert(request.clone());
         }
-        self.answering = Some(Answering { request, typing: false, answered: false });
+        self.answering = Some(Answering { request, typing: false, answered: false, seen: Seen::default() });
     }
 
     pub fn close_card(&mut self) {
@@ -140,6 +214,7 @@ impl Rail {
                 destructive: false,
                 change: None,
                 loading: false,
+                seen: None,
                 buttons: Vec::new(),
                 typing: None,
                 note: None,
@@ -153,9 +228,13 @@ impl Rail {
         let button = |key: &str, label: &str, press: CardPress| CardButton { key: key.into(), label: label.into(), press, armed: false, dim: sending, help: None };
         let mut buttons = Vec::new();
         let mut note = None;
+        let mut seen = None;
         let typing = match &reply.shape {
             Shape::Permission { .. } => {
                 let gate = self.allow_gate(s);
+                // Nothing is allowed unseen: the card's view is 380 points tall, so the card shows
+                // this Allow as Review until every point of the ask has shown in it.
+                seen = (gate == AllowGate::Arm).then(|| answering.seen.clone());
                 let held = self.held.get(reply.request()).filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
                 let (label, armed) = face(step, held, Answer::Allow, allow_rest(gate));
                 let mut allow = CardButton { armed, ..button("card-allow", label, CardPress::Allow) };
@@ -211,6 +290,7 @@ impl Rail {
             destructive: ask.destructive(),
             loading: change.is_none() && ask.edits_file() && self.loading(ask),
             change,
+            seen,
             buttons,
             typing: answering.typing.then_some(typing),
             note,
@@ -222,13 +302,26 @@ impl Rail {
     }
 
     /// A press on the card at `clock`, through the call a click on the row makes. Returns when
-    /// an armed allow runs out, for a wake.
-    pub fn press_card(&mut self, press: CardPress, clock: f64) -> Option<f64> {
+    /// an armed allow runs out, for a wake. A press taken on the card for another request (it
+    /// reached the rail after the card stepped on) does nothing; Close closes any card, since it
+    /// answers nothing and gives the keys back.
+    pub fn press_card(&mut self, CardAction { request, press }: CardAction, clock: f64) -> Option<f64> {
         if press == CardPress::Close {
             self.close_card();
             return None;
         }
+        let answering = self.answering.as_mut().filter(|a| a.request == request)?;
+        if let CardPress::Showed { top, bottom, height } = press {
+            answering.seen.show([top, bottom], height);
+            return None;
+        }
+        let unseen = !answering.seen.whole();
         let s = self.card_row()?;
+        // Nothing is allowed unseen: an Allow that would arm waits until the card's view has
+        // shown every point of the ask.
+        if matches!(press, CardPress::Allow | CardPress::Always) && unseen && self.allow_gate(s) == AllowGate::Arm {
+            return None;
+        }
         let (key, jump, title) = (s.key.clone(), self.board.jump(s), s.title.clone());
         let request = s.top_ask()?.id.clone();
         let until = self.press_on_card(press, &key, (jump, title), clock);
@@ -268,7 +361,7 @@ impl Rail {
                 (self.opener)(&jump, &title);
                 self.close_card();
             }
-            CardPress::Close => {}
+            CardPress::Close | CardPress::Review { .. } | CardPress::Showed { .. } => {}
         }
         None
     }
@@ -309,7 +402,7 @@ impl Rail {
 /// Where the card's presses and text go: the rail in a preview, the composer live.
 pub trait CardHost: 'static {
     fn card_edit(&mut self) -> &mut TextEdit;
-    fn card_press(&mut self, press: CardPress, tx: &mut Tx);
+    fn card_press(&mut self, action: CardAction, tx: &mut Tx);
     fn card_close(&mut self);
 }
 
@@ -317,8 +410,8 @@ impl CardHost for Rail {
     fn card_edit(&mut self) -> &mut TextEdit {
         &mut self.preview
     }
-    fn card_press(&mut self, press: CardPress, tx: &mut Tx) {
-        if let Some(until) = self.press_card(press, tx.clock()) {
+    fn card_press(&mut self, action: CardAction, tx: &mut Tx) {
+        if let Some(until) = self.press_card(action, tx.clock()) {
             tx.wake_at(until);
         }
     }
@@ -331,17 +424,47 @@ impl CardHost for Composer {
     fn card_edit(&mut self) -> &mut TextEdit {
         &mut self.edit
     }
-    fn card_press(&mut self, press: CardPress, _: &mut Tx) {
-        (self.press)(press);
+    fn card_press(&mut self, action: CardAction, _: &mut Tx) {
+        (self.press)(action);
     }
     fn card_close(&mut self) {
-        (self.press)(CardPress::Close);
+        let request = self.card.as_ref().and_then(|c| c.request.clone());
+        (self.press)(CardAction { request, press: CardPress::Close });
     }
 }
 
-fn card_submit<S: CardHost>(s: &mut S, tx: &mut Tx) {
+/// How much of what already showed Review keeps in view above what has not, as Page Down does.
+const REVIEW_OVERLAP: f32 = 38.0;
+
+/// `press` on the card shown for `request`. Review moves the card's own view; the rest go to
+/// the host.
+fn card_press<S: CardHost>(s: &mut S, request: Option<String>, press: CardPress, tx: &mut Tx) {
+    match press {
+        CardPress::Review { from } => tx.scroll_to_y(CARD_SCROLL, (from as f32 - REVIEW_OVERLAP).max(0.0)),
+        press => s.card_press(CardAction { request, press }, tx),
+    }
+}
+
+fn card_submit<S: CardHost>(s: &mut S, request: Option<String>, tx: &mut Tx) {
     let text = s.card_edit().text.clone();
-    s.card_press(CardPress::Send(text), tx);
+    card_press(s, request, CardPress::Send(text), tx);
+}
+
+/// Tells the host where the card's view shows its body each time the body moves in it (a
+/// scroll, a new layout), unless `seen` already covers that.
+fn watch_seen<S: CardHost>(body: El, request: Option<String>, seen: Seen) -> El {
+    body.on_layout_tx(move |_: &mut S, [_, y, _, h]: [f32; 4], tx: &mut Tx| {
+        let (request, seen) = (request.clone(), seen.clone());
+        // The view's rect from the same layout as the body's.
+        tx.read_layout(CARD_SCROLL, move |s: &mut S, view, tx| {
+            let Some([_, view_y, _, view_h]) = view else { return };
+            let shown = [(view_y - y).max(0.0).ceil() as u32, (view_y + view_h - y).min(h).max(0.0).floor() as u32];
+            let height = h.round() as u32;
+            if !seen.covers(shown, height) {
+                card_press(s, request, CardPress::Showed { top: shown[0], bottom: shown[1], height }, tx);
+            }
+        });
+    })
 }
 
 /// The card, as wide as the open panel. Tab moves through the ask and its buttons and stays in
@@ -374,24 +497,42 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         let t = text(card.text.clone()).key("card-text").font(CODE).color(p.ink).w_full().wrap_anywhere().no_wrap_ranges(whole_tokens(&card.text, code_fits)).px(8.0).py(5.0).radius(4.0).fill(p.raised);
         if card.destructive { t.border(1.0, p.danger.alpha(0.6)) } else { t }
     };
-    let mut body = col().w_full().gap(8.0).child(request);
+    let mut body = col().key("card-body").w_full().gap(8.0).child(request);
     if let Some(change) = &card.change {
         body = body.child(diff_view(p, "card", change));
     } else if card.loading {
         body = body.child(text("Loading the change…").key("card-loading").font(SMALL).color(p.muted));
     }
+    // The ask has not all shown, and the view cannot show all of it at once. The view's size
+    // settles in the frame that draws it, so a card that fits never shows Review; the rail
+    // hears that it fits from `watch_seen` a frame later, before a press can reach it.
+    let fits = matches!((rune::memo::layout_size(CARD_SCROLL), rune::memo::layout_size("card-body")), (Some([_, view]), Some([_, body])) if body <= view + 0.5);
+    let review = card.seen.as_ref().filter(|seen| !seen.whole() && !fits).map(Seen::unseen_from);
+    if let Some(seen) = &card.seen {
+        body = watch_seen::<S>(body, card.request.clone(), seen.clone());
+    }
 
     let mut buttons = row().key("card-buttons").w_full().flex_wrap().gap(6.0).center_y();
     for b in &card.buttons {
+        let review_face;
+        let b = match (review, b.press.clone()) {
+            (Some(_), CardPress::Always) => continue,
+            (Some(from), CardPress::Allow) => {
+                let help = "Shows the rest of the request. Allow comes once all of it has shown.".to_owned();
+                review_face = CardButton { label: allow_rest(AllowGate::Review).into(), press: CardPress::Review { from }, armed: false, help: Some(help), ..b.clone() };
+                &review_face
+            }
+            _ => b,
+        };
         let variant = if b.armed { ButtonVariant::Submit } else { ButtonVariant::Neutral };
-        let press = b.press.clone();
+        let (press, request) = (b.press.clone(), card.request.clone());
         let mut button = tab_stop(Button::new(b.label.clone()).variant(variant).control_size(ControlSize::Small).build(k))
             .key(b.key.clone())
             .label(b.label.clone())
             // Return presses the focused button as Space does; the card has no default button,
             // so Return on its head presses nothing.
             .press_on_return()
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.card_press(press.clone(), tx));
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| card_press(s, request.clone(), press.clone(), tx));
         if let Some(help) = &b.help {
             button = button.help(help.clone());
         }
@@ -407,12 +548,14 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         .py(16.0)
         .gap(10.0)
         .child(head)
-        .child(col().key("card-scroll").w_full().max_h(380.0).scroll(ScrollSpec::default()).scroll_edge_fade(14.0).child(body));
+        .child(col().key(CARD_SCROLL).w_full().max_h(380.0).scroll(ScrollSpec::default()).scroll_edge_fade(14.0).child(body));
     if !card.buttons.is_empty() {
         content = content.child(buttons);
     }
     if let Some(target) = &card.typing {
-        content = content.child(draft_input(p, k, target, edit, S::card_edit, card_submit::<S>, S::card_close));
+        let request = card.request.clone();
+        let submit = move |s: &mut S, tx: &mut Tx| card_submit(s, request.clone(), tx);
+        content = content.child(draft_input(p, k, target, edit, S::card_edit, submit, S::card_close));
     }
     if let Some(note) = &card.note {
         content = content.child(text(note.clone()).key("card-note").font(META).color(p.muted).truncate().help(note.clone()).w_full());
@@ -466,7 +609,7 @@ mod tests {
         static OPENED: RefCell<Vec<Jump>> = const { RefCell::new(Vec::new()) };
         static CARDS: RefCell<Vec<Option<Option<String>>>> = const { RefCell::new(Vec::new()) };
         static BOXES: RefCell<Vec<Option<Open>>> = const { RefCell::new(Vec::new()) };
-        static PRESSES: RefCell<Vec<CardPress>> = const { RefCell::new(Vec::new()) };
+        static PRESSES: RefCell<Vec<CardAction>> = const { RefCell::new(Vec::new()) };
     }
 
     fn sent() -> Vec<Outgoing> {
@@ -709,7 +852,7 @@ mod tests {
         settle(&mut rt);
         rt.window_focus(false);
         settle(&mut rt);
-        assert_eq!(PRESSES.with(|q| q.borrow().clone()), [CardPress::Close]);
+        assert_eq!(pressed(), [on("rm1-a", CardPress::Close)]);
     }
 
     #[test]
@@ -798,6 +941,216 @@ mod tests {
         assert!(sent().is_empty(), "no Allow before the diff arrives");
     }
 
+    /// A board with only `add`'s asks, every tool live and answerable.
+    fn only(add: impl FnOnce(&mut Rail)) -> Rail {
+        let mut r = demo::rail(false);
+        r.board = ward_core::Board::default();
+        for tool in Tool::ALL {
+            r.board.set_health(tool, ward_core::Health::Live { since: 0 });
+        }
+        r.can_send = |_| true;
+        add(&mut r);
+        r
+    }
+
+    /// A line of `n` characters, which wraps in a diff.
+    fn long_line(n: usize, tag: usize) -> String {
+        let word = format!("value_{tag:02}_");
+        word.repeat(n / word.len() + 1)[..n].to_owned()
+    }
+
+    /// A Claude Code edit that swaps one line for 10 that each wrap to four: 11 changed lines,
+    /// within the 12 the row's fit test counts.
+    fn claude_long_edit(r: &mut Rail) {
+        let new: Vec<String> = (0..10).map(|i| long_line(150, i)).collect();
+        let req = ward_core::claude_hook::HookRequest {
+            session_id: "ce-long".into(),
+            cwd: "/w".into(),
+            tool_name: "Edit".into(),
+            tool_input: serde_json::json!({ "file_path": "/w/src/table.rs", "old_string": "let table = [];", "new_string": new.join("\n") }),
+            pid: Some(7),
+            ..Default::default()
+        };
+        ward_core::claude_hook::arrive(&mut r.board, &req, "ce-long-a", demo::NOW);
+    }
+
+    /// The window rect of the element keyed `key`.
+    fn rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
+    }
+
+    /// Some changed line of the card's diff lies outside the card's scroll view.
+    fn a_diff_line_is_hidden(rt: &Runtime<Rail>) -> bool {
+        let [_, top, _, h] = rect(rt, "card-scroll");
+        let lines = rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("diff-line-card-")));
+        lines.into_iter().any(|e| e.rect[1] < top - 0.5 || e.rect[1] + e.rect[3] > top + h + 0.5)
+    }
+
+    /// The card's view is at the end of its body.
+    fn at_the_end(rt: &Runtime<Rail>) -> bool {
+        let [_, top, _, h] = rect(rt, "card-scroll");
+        let [_, body_top, _, body_h] = rect(rt, "card-body");
+        body_top + body_h <= top + h + 0.5
+    }
+
+    /// Return on the card's Allow, which says Review, pages its view down and sends nothing,
+    /// until the view has shown the whole ask; then Allow takes its two Returns.
+    fn review_then_allow(rt: &mut Runtime<Rail>) {
+        tab_to(rt, "card-allow");
+        assert_eq!(label(rt, "card-allow").as_deref(), Some("Review"));
+        assert!(rt.find("card-always").is_none(), "no Always before the ask has shown");
+        let mut pages = 0;
+        while label(rt, "card-allow").as_deref() == Some("Review") {
+            assert!(!at_the_end(rt), "Review at the end of the ask");
+            key(rt, K::Enter);
+            pages += 1;
+            assert!(sent().is_empty(), "Review sent {:?}", sent());
+            assert!(pages < 10, "Review never reached the end");
+        }
+        assert!(at_the_end(rt), "Allow before the end of the ask showed");
+        assert_eq!(focus(rt).as_deref(), Some("card-allow"), "focus stays on the button");
+        assert_eq!(label(rt, "card-allow").as_deref(), Some("Allow once"));
+        key(rt, K::Enter);
+        assert!(sent().is_empty(), "one Return arms");
+        key(rt, K::Enter);
+        assert_eq!(sent().len(), 1);
+    }
+
+    #[test]
+    fn a_long_wrapped_codex_patch_never_allows_with_lines_outside_the_card() {
+        // verify-v2 finding 2: 12 added lines that each wrap to four in the diff.
+        let mut rt = rail(demo::wrapped_patch_rail());
+        open_card(&mut rt);
+        assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("cx-wrap-a"), "the row's fit test passes it");
+        assert!(a_diff_line_is_hidden(&rt), "the card's view cuts the diff");
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Enter);
+        assert!(sent().is_empty(), "two Returns with changed lines out of view sent {:?}", sent());
+    }
+
+    #[test]
+    fn a_long_claude_edit_never_allows_with_lines_outside_the_card() {
+        let mut rt = rail(only(claude_long_edit));
+        open_card(&mut rt);
+        assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("ce-long-a"));
+        assert!(a_diff_line_is_hidden(&rt), "the card's view cuts the diff");
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Enter);
+        assert!(sent().is_empty(), "two Returns with changed lines out of view sent {:?}", sent());
+    }
+
+    #[test]
+    fn review_pages_a_long_ask_until_all_of_it_showed_and_only_then_allows() {
+        let mut rt = rail(demo::wrapped_patch_rail());
+        open_card(&mut rt);
+        review_then_allow(&mut rt);
+        let mut rt = rail(only(claude_long_edit));
+        open_card(&mut rt);
+        review_then_allow(&mut rt);
+        let mut rt = rail(only(long_command));
+        open_card(&mut rt);
+        review_then_allow(&mut rt);
+    }
+
+    #[test]
+    fn a_short_ask_shows_allow_once_from_the_first_frame() {
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        r.answer_oldest();
+        let mut rt = Runtime::new(r, view, SIZE, Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "no Review flash on a card that fits");
+    }
+
+    #[test]
+    fn scrolling_the_card_by_hand_through_the_ask_unlocks_allow_but_a_jump_to_its_end_does_not() {
+        let mut rt = rail(demo::wrapped_patch_rail());
+        open_card(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_instant(CARD_SCROLL, 0.0, 10_000.0));
+        settle(&mut rt);
+        assert!(at_the_end(&rt));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Review"), "the middle of the diff never showed");
+        enter_on(&mut rt, "card-allow");
+        assert!(!at_the_end(&rt), "Review goes back to the part that never showed");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "that was the last part");
+        assert!(sent().is_empty());
+
+        let mut rt = rail(demo::wrapped_patch_rail());
+        open_card(&mut rt);
+        let [x, y, w, h] = rect(&rt, CARD_SCROLL);
+        for _ in 0..40 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, -40.0);
+            settle(&mut rt);
+        }
+        assert!(at_the_end(&rt), "the wheel scrolled to the end");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"));
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Enter);
+        assert_eq!(sent().len(), 1);
+    }
+
+    /// A 41-line shell script whose last line removes a folder.
+    fn long_command(r: &mut Rail) {
+        let script: String = (0..40).map(|i| format!("echo step {i}\n")).collect();
+        let mut s = ward_core::Session::new(oc("sh1"), "Run the setup", "/w", ward_core::Base::Running, demo::NOW, Jump::None);
+        let reply = Some(Reply::opencode_permission("sh1", "sh1-a", vec![]));
+        s.asks.push(ward_core::Ask { id: "sh1-a".into(), kind: AskKind::Approval, summary: format!("shell: {script}rm -rf ~/work"), since: demo::NOW, live: true, reply });
+        r.board.upsert(s);
+    }
+
+    #[test]
+    fn a_command_longer_than_the_card_never_allows_before_it_all_shows() {
+        let mut rt = rail(only(long_command));
+        open_card(&mut rt);
+        let [_, top, _, h] = rect(&rt, "card-scroll");
+        let [_, text_top, _, text_h] = rect(&rt, "card-text");
+        assert!(text_top + text_h > top + h + 0.5, "the card's view cuts the command");
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Enter);
+        assert!(sent().is_empty(), "two Returns with the command's tail out of view sent {:?}", sent());
+    }
+
+    /// oc1's routine `cargo test` (40 s), then oc5's routine `cargo check` (20 s), one-click on.
+    fn two_routine() -> Rail {
+        let mut r = demo::stakes_rail();
+        r.board.remove(&oc("rm1"));
+        let mut s = ward_core::Session::new(oc("oc5"), "Check the build", "~/code/ward", ward_core::Base::Running, demo::NOW - 60_000, Jump::None);
+        let reply = Some(Reply::opencode_permission("oc5", "oc5-a", vec![]));
+        s.asks.push(ward_core::Ask { id: "oc5-a".into(), kind: AskKind::Approval, summary: "shell: cargo check".into(), since: demo::NOW - 20_000, live: true, reply });
+        r.board.upsert(s);
+        r.one_click = true;
+        r
+    }
+
+    #[test]
+    fn a_late_press_for_an_earlier_request_never_answers_the_next() {
+        // verify-v2 finding 4: Return on oc1's card sends its one-click Allow; a second Return
+        // for oc1 reaches the rail only after the card stepped to oc5.
+        let mut rt = linked(two_routine());
+        open_card(&mut rt);
+        from_composer(&mut rt, CardPress::Allow);
+        assert_eq!(sent(), [allow("oc1")]);
+        answered(&mut rt, "oc1");
+        assert_eq!(rt.state.card().and_then(|c| c.request).as_deref(), Some("oc5-a"));
+        late(&mut rt, CardPress::Allow);
+        assert_eq!(sent(), [allow("oc1")], "the late Allow answered oc5");
+    }
+
+    #[test]
+    fn a_late_deny_reason_or_choice_never_reaches_the_next_request() {
+        for press in [CardPress::Deny, CardPress::Type, CardPress::Send("use cargo clean".into()), CardPress::Choose("yes".into()), CardPress::Open] {
+            let mut rt = linked(two_routine());
+            open_card(&mut rt);
+            from_composer(&mut rt, CardPress::Allow);
+            answered(&mut rt, "oc1");
+            late(&mut rt, press.clone());
+            assert_eq!(sent(), [allow("oc1")], "{press:?} answered oc5");
+            let card = rt.state.card().unwrap();
+            assert_eq!((card.request.as_deref(), card.typing.is_some()), (Some("oc5-a"), false), "{press:?} changed oc5's card");
+            assert!(OPENED.with(|o| o.borrow().is_empty()), "{press:?} opened oc5's session");
+        }
+    }
+
     #[test]
     fn deny_with_a_reason_sends_the_typed_reason_and_an_empty_one_sends_nothing() {
         let mut rt = rail(rm1_only());
@@ -858,9 +1211,37 @@ mod tests {
         assert!(sent().is_empty() && rt.state.card().is_none());
     }
 
+    /// What the composer handed the rail: each press, without the view's reports of what showed.
+    fn pressed() -> Vec<CardAction> {
+        PRESSES.with(|q| q.borrow().iter().filter(|a| !matches!(a.press, CardPress::Showed { .. })).cloned().collect())
+    }
+
+    fn on(request: &str, press: CardPress) -> CardAction {
+        CardAction { request: Some(request.into()), press }
+    }
+
+    /// The composer draws the rail's card, and what its view shows reaches the rail, as live.
+    fn composer_shows(rt: &mut Runtime<Rail>) {
+        let Some(card) = rt.state.card() else { return };
+        PRESSES.with(|q| q.borrow_mut().clear());
+        drop(composer_of(card));
+        for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+            rt.update(move |r, tx| r.card_press(action, tx));
+        }
+        settle(rt);
+    }
+
     /// A press on the card in the composer, as `main` hands it to the rail.
     fn from_composer(rt: &mut Runtime<Rail>, press: CardPress) {
-        rt.update(move |r, tx| r.card_press(press, tx));
+        composer_shows(rt);
+        let request = rt.state.card().and_then(|c| c.request);
+        rt.update(move |r, tx| r.card_press(CardAction { request, press }, tx));
+        settle(rt);
+    }
+
+    /// A press the composer took on oc1's card, handed to the rail after the card stepped on.
+    fn late(rt: &mut Runtime<Rail>, press: CardPress) {
+        rt.update(move |r, tx| r.card_press(on("oc1-a", press), tx));
         settle(rt);
     }
 
@@ -899,17 +1280,29 @@ mod tests {
         assert_eq!(CARDS.with(|c| c.borrow().last().cloned()), Some(None));
     }
 
-    fn composer_card() -> (Runtime<Composer>, Card) {
-        let mut r = demo::stakes_rail();
-        r.answer_oldest();
-        let card = r.card().unwrap();
+    /// The composer showing `card`; what it hands the rail goes to `PRESSES`.
+    fn composer_of(card: Card) -> Runtime<Composer> {
         let press: CardPresser = Arc::new(|p| PRESSES.with(|q| q.borrow_mut().push(p)));
         let mut c = Composer::new(Arc::new(|_: &DraftTarget, _| {}));
         c.press = press;
         let mut rt = Runtime::new(c, composer_view, SIZE, Env { system_dark: true, scale: 2.0 });
-        let shown = card.clone();
-        rt.update(move |c, tx| c.set_card(Some(shown), tx));
+        rt.update(move |c, tx| c.set_card(Some(card), tx));
         settle(&mut rt);
+        rt
+    }
+
+    /// The composer showing oc1's card once its view reported it whole to the rail.
+    fn composer_card() -> (Runtime<Composer>, Card) {
+        let mut r = demo::stakes_rail();
+        r.answer_oldest();
+        drop(composer_of(r.card().unwrap()));
+        for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+            r.press_card(action, 0.0);
+        }
+        let card = r.card().unwrap();
+        assert!(card.seen.as_ref().is_some_and(Seen::whole), "the composer's view showed oc1 whole");
+        let rt = composer_of(card.clone());
+        PRESSES.with(|q| q.borrow_mut().clear());
         (rt, card)
     }
 
@@ -925,7 +1318,37 @@ mod tests {
         type_text(&mut rt, "why");
         key(&mut rt, K::Enter);
         key(&mut rt, K::Escape);
-        assert_eq!(PRESSES.with(|q| q.borrow().clone()), [CardPress::Allow, CardPress::Type, CardPress::Send("why".into()), CardPress::Close]);
+        let each = [CardPress::Allow, CardPress::Type, CardPress::Send("why".into()), CardPress::Close];
+        assert_eq!(pressed(), each.map(|p| on("oc1-a", p)), "each press names the request its card showed");
+    }
+
+    #[test]
+    fn in_the_composer_review_scrolls_the_card_and_reports_what_showed_to_the_rail() {
+        // Live: the composer draws the card, Review moves its view, and what the view shows
+        // reaches the rail, which hands back the card with Allow once all of it has shown.
+        let mut r = demo::wrapped_patch_rail();
+        r.answer_oldest();
+        let mut rt = composer_of(r.card().unwrap());
+        for _ in 0..10 {
+            for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+                assert!(matches!(action.press, CardPress::Showed { .. }), "Review went to the rail: {action:?}");
+                assert_eq!(action.request.as_deref(), Some("cx-wrap-a"));
+                r.press_card(action, 0.0);
+            }
+            let card = r.card().unwrap();
+            rt.update(move |c, tx| c.set_card(Some(card), tx));
+            settle(&mut rt);
+            if label(&rt, "card-allow").as_deref() != Some("Review") {
+                break;
+            }
+            enter_on(&mut rt, "card-allow");
+        }
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"));
+        r.press_card(on("cx-wrap-a", CardPress::Allow), 0.0);
+        assert!(r.replies.get("cx-wrap-a").is_some_and(|s| matches!(s, ReplyStep::Confirm { .. })), "the rail arms it");
+        let [_, top, _, h] = rect(&rt, CARD_SCROLL);
+        let [_, body_top, _, body_h] = rect(&rt, "card-body");
+        assert!(body_top + body_h <= top + h + 0.5, "the composer's view reached the end");
     }
 
     #[test]
@@ -933,11 +1356,11 @@ mod tests {
         let (mut rt, _) = composer_card();
         rt.window_focus(false);
         settle(&mut rt);
-        assert!(PRESSES.with(|q| q.borrow().is_empty()), "a blur before the card had the keys is not a click away");
+        assert!(pressed().is_empty(), "a blur before the card had the keys is not a click away");
         rt.window_focus(true);
         rt.window_focus(false);
         settle(&mut rt);
-        assert_eq!(PRESSES.with(|q| q.borrow().clone()), [CardPress::Close]);
+        assert_eq!(pressed(), [on("oc1-a", CardPress::Close)]);
     }
 
     #[test]
@@ -954,7 +1377,7 @@ mod tests {
         }
         assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD]);
         enter_on(&mut rt, "card-allow");
-        assert_eq!(PRESSES.with(|q| q.borrow().clone()), [CardPress::Allow], "Return presses the focused button");
+        assert_eq!(pressed(), [on("oc1-a", CardPress::Allow)], "Return presses the focused button");
 
         let mut rt = rail(demo::stakes_rail());
         rt.set_full_keyboard_access(false);
