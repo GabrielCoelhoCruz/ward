@@ -80,16 +80,17 @@ pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
     req.config = env.config.clone();
     req.pid = env.pid;
     let stream = UnixStream::connect(socket).ok()?;
-    let reply = exchange(&stream, &req, None)?;
+    let reply = exchange(&stream, &req, None, &Instant::now)?;
     claude_hook::decision(&req.tool_input, &reply)
 }
 
 /// Sends `req` as one line and reads the rail's one reply: a line that ends in a newline (a rail
 /// that closes first gave no answer), by `deadline` when there is one. The deadline covers the
-/// send and every read, so a rail that stalls or answers in parts cannot run past it.
-fn exchange(mut stream: &UnixStream, req: &HookRequest, deadline: Option<Instant>) -> Option<HookReply> {
+/// send and every read, so a rail that stalls or answers in parts cannot run past it. `now` is
+/// the clock.
+fn exchange(mut stream: &UnixStream, req: &HookRequest, deadline: Option<Instant>, now: &dyn Fn() -> Instant) -> Option<HookReply> {
     let left = || match deadline {
-        Some(end) => end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(Some),
+        Some(end) => end.checked_duration_since(now()).filter(|d| !d.is_zero()).map(Some),
         None => Some(None),
     };
     let mut out = serde_json::to_vec(req).ok()?;
@@ -111,6 +112,8 @@ fn exchange(mut stream: &UnixStream, req: &HookRequest, deadline: Option<Instant
             return None;
         }
     };
+    // A read can return at its timeout with the line's end: a reply whole only by then is late.
+    left()?;
     serde_json::from_slice(&line[..end]).ok()
 }
 
@@ -140,7 +143,7 @@ pub fn hook_codex(stdin: &str, socket: &Path, parent: Option<u32>, hold: Duratio
     (req.agent, req.pid, req.config) = (Agent::Codex, parent, None);
     req.title = codex_thread_name(&req.session_id);
     let stream = UnixStream::connect(socket).ok()?;
-    let reply = match exchange(&stream, &req, Some(deadline))? {
+    let reply = match exchange(&stream, &req, Some(deadline), &Instant::now)? {
         reply @ (HookReply::Allow | HookReply::Pass) => reply,
         HookReply::Deny { message } if !message.trim().is_empty() => HookReply::Deny { message },
         HookReply::Deny { .. } | HookReply::Answer { .. } => return None,
@@ -1100,6 +1103,27 @@ mod tests {
         let out = run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, Duration::from_millis(150)).join().unwrap();
         assert_eq!(out, None, "past the hold, Codex's own prompt decides");
         rail.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_whose_last_read_ends_at_the_hold_is_ignored() {
+        // recheck-r1 #7: the deadline was checked before each read but not after the last one, so
+        // a read that returned at the hold's end still allowed. Here each look at the clock takes
+        // one tick: the send looks at tick 0, the read at tick 1, and the whole line is back at
+        // tick 2. A hold of 2 ticks ends as the line comes back; a hold of 3 does not.
+        let tick = Duration::from_millis(1);
+        for (ticks, want) in [(2, None), (3, Some(HookReply::Allow))] {
+            let (hook, rail) = UnixStream::pair().unwrap();
+            (&rail).write_all(b"{\"decision\":\"allow\"}\n").unwrap();
+            let start = Instant::now();
+            let looks = std::cell::Cell::new(0);
+            let clock = || {
+                looks.set(looks.get() + 1);
+                start + tick * (looks.get() - 1)
+            };
+            let got = exchange(&hook, &HookRequest::default(), Some(start + tick * ticks), &clock);
+            assert_eq!(got, want, "a hold of {ticks} ticks");
+        }
     }
 
     #[test]
