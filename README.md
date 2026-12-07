@@ -36,7 +36,7 @@ see, or ask for Accessibility or Input Monitoring access. Details in
 1. Install with the line above. The installer opens the app.
 2. Run `ward try`. A demo ask, labelled DEMO, shows on the rail.
 3. Point at the strip on the right screen edge. The panel opens.
-4. Click **Allow once**, then **Confirm?**. Or click **Deny**.
+4. Click **Review** to unfold the ask, then **Allow once** and **Confirm?** while the row burns. Or click **Deny**, or the speech bubble to deny with a reason.
 
 The demo's answer goes to no tool and runs nothing. The menu bar icon's **Show a demo ask** and
 the empty panel's button do the same.
@@ -148,12 +148,12 @@ upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
 1. Download the zip and unpack the app into `/Applications`:
 
    ```sh
-   curl -fL -o /tmp/ward.zip https://github.com/GabrielCoelhoCruz/ward/releases/download/v0.1.0/ward-0.1.0-macos-arm64.zip
+   curl -fL -o /tmp/ward.zip https://github.com/GabrielCoelhoCruz/ward/releases/download/v0.2.0/ward-0.2.0-macos-arm64.zip
    ditto -x -k /tmp/ward.zip /Applications
    ```
 
    Or download the zip from the Releases page in a browser, then run
-   `ditto -x -k ~/Downloads/ward-0.1.0-macos-arm64.zip /Applications`. If Safari already
+   `ditto -x -k ~/Downloads/ward-0.2.0-macos-arm64.zip /Applications`. If Safari already
    unzipped it, move `~/Downloads/Ward.app` to `/Applications`.
 
 2. Only if you downloaded in a browser, clear the quarantine flag. The app is signed ad hoc,
