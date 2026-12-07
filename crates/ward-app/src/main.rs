@@ -327,6 +327,11 @@ fn preview() {
                 *r = demo::launch_rail(true);
                 r.reduce_motion = true;
             }),
+            // Close-ups of the full demo take (proof/video-full).
+            ("take-panel", |r| *r = demo::take_rail("panel")),
+            ("take-edit", |r| *r = demo::take_rail("edit")),
+            ("take-fire", |r| *r = demo::take_rail("fire")),
+            ("take-card", |r| *r = demo::take_rail("card")),
             ("reduced-closed", |r| {
                 *r = demo::launch_rail(false);
                 r.reduce_motion = true;

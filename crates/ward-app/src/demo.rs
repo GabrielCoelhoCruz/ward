@@ -750,7 +750,7 @@ fn shift(r: &mut Rail, clock: f64, tx: &mut rune::Tx) -> bool {
 pub fn preview_poll(r: &mut Rail, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = echo(r, clock, tx);
     for (ask, summary) in ASKED.with(|q| std::mem::take(&mut *q.borrow_mut())) {
-        r.context_loaded(&ask, context_of(&ask, &summary));
+        r.context_loaded(&ask, context_of(&ask, &summary).or_else(|| take_context(&ask)));
         changed = true;
     }
     for ask in WORST.with(|q| std::mem::take(&mut *q.borrow_mut())) {
@@ -810,4 +810,80 @@ pub fn preview_poll(r: &mut Rail, clock: f64, tx: &mut rune::Tx) -> bool {
         }
     });
     changed
+}
+
+/// The board of the full demo take (proof/video-full/scripts/take_full.py), for its close-ups:
+/// OpenCode, Claude Code and T3 Code live; ferris (OpenCode), shelf (Claude Code), ledger and
+/// notes done. `step`: "panel" all clear, "edit" the first Claude Code edit unfolded, "fire" the
+/// rm -rf ask, "card" the second Claude Code edit on the answer card.
+pub fn take_rail(step: &str) -> Rail {
+    use ward_core::claude_hook::{HookRequest, arrive};
+    use serde_json::json;
+    let mut r = rail(true);
+    r.board = Board::default();
+    for tool in [Tool::OpenCode, Tool::Claude, Tool::T3] {
+        r.board.set_health(tool, Health::Live { since: 0 });
+    }
+    r.board.set_health(Tool::Rex, Health::Off { reason: "turned off with --feeds".into() });
+    if step != "edit" {
+        r.waits.record(crate::ui::local_day(NOW), 11_000);
+    }
+    let (tax, notes, shelf) = match step {
+        "panel" => (20, 39, 9),
+        "edit" => (41, 60, 0),
+        _ => (70, 80, 21),
+    };
+    let mut ledger = s(Tool::OpenCode, "tk-ledger", "Check the tax rates", "/tmp/wardtake/ledger", Base::Done, tax);
+    ledger.summary = Some("I cannot tell which rate is higher without seeing the units the file uses.".into());
+    r.board.upsert(ledger);
+    r.board.upsert(s(Tool::T3, "tk-notes", "Write the release notes", "/tmp/wardtake/notes", Base::Done, notes));
+    let dir = "/tmp/wardtake/shelf";
+    let edit = |old: &str, new: &str| HookRequest {
+        session_id: "tk-shelf".into(),
+        cwd: dir.into(),
+        tool_name: "Edit".into(),
+        tool_input: json!({ "file_path": format!("{dir}/src/cli.rs"), "old_string": old, "new_string": new }),
+        config: None,
+        pid: Some(4246),
+    };
+    match step {
+        "edit" => {
+            arrive(&mut r.board, &edit("    let reset = flag(\"--hard\");", "    let reset = flag(\"--hard-reset\");"), "tk-e1", NOW - 9_000);
+            r.unfolded.insert("tk-e1".into());
+        }
+        "card" => {
+            arrive(&mut r.board, &edit("        // --hard: drop the work tree", "        // --hard-reset: drop the work tree"), "tk-e2", NOW);
+        }
+        _ => r.board.upsert(s(Tool::Claude, "tk-shelf", "Rename the --hard flag", dir, Base::Done, shelf)),
+    }
+    if let Some(s) = r.board.get_mut(&Key::new(Tool::Claude, "tk-shelf")) {
+        s.title = "Rename the --hard flag".into();
+    }
+    if step == "fire" || step == "card" {
+        r.board.upsert(ask(s(Tool::OpenCode, "tk-ferris", "Prep the release", "/tmp/wardtake/ferris", Base::Running, 30), AskKind::Approval, "shell: rm -rf target && git reset --hard", 5));
+        if step == "card" {
+            r.board.remove(&Key::new(Tool::OpenCode, "tk-ferris"));
+            r.open = false;
+            r.answer_oldest();
+        }
+    }
+    r.can_send = |_| true;
+    r
+}
+
+/// The last turns of the take's asks, as the take's agents wrote them.
+fn take_context(ask: &str) -> Option<Context> {
+    let ctx = |asked: &str, said: &str| Context { asked: Some(asked.into()), said: Some(said.into()), change: None };
+    Some(match ask {
+        "tk-e1" => ctx(
+            "In src/cli.rs rename the --hard flag to --hard-reset. Change only the parser line, and say why first.",
+            "I'll change line 4 of `src/cli.rs` to look for `--hard-reset` instead of `--hard`, because that line is the only place the flag name is read; I'll leave the comment on line 7 as it is, since you asked for the parser line only.",
+        ),
+        "tk-e2" => ctx("Now rename it in the comment too.", "Renaming the flag in the comment on line 7 to match."),
+        "tk-ferris-a" => ctx(
+            "prep the release",
+            "Working tree is clean and there are no stashes, so the reset in step 2 has nothing to lose. Step 1 deletes target, step 2 resets the tree to HEAD.",
+        ),
+        _ => return None,
+    })
 }
