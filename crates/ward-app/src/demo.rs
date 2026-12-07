@@ -157,6 +157,9 @@ pub fn context_of(ask: &str, summary: &str) -> Option<Context> {
             "The release script refuses a dirty tree, and target/ holds artifacts from the old toolchain.\n\nI'll delete target/ and reset the tree to HEAD, which drops your uncommitted changes.",
         ),
         "long1-a" => ctx("the build fails on CI with an old rustc", "CI pins Rust 1.92 and this machine has 1.89. Installing the pinned toolchain with rustup."),
+        "cx-1" => ctx("the API tests fail after the serde upgrade, fix them", "Two tests compared error strings that serde 1.0.229 words differently. I matched on the error kind instead.\n\nRunning the api tests to check."),
+        "cx-2" => ctx("start the release from a clean tree", "target/ holds builds from the old toolchain and the tree has stray edits.\n\nI'll delete target/ and reset the tree to HEAD."),
+        "cx-3" => ctx("make the retry count configurable", "The retry count is hard-coded in src/retry.rs. I'll read it from the config with the old value as the default."),
         // A Claude Code edit's diff comes from its hook input (`context_rail`), not its turn.
         "cc-5" => ctx("rename --hard to --hard-reset everywhere in the CLI", "The flag is parsed in cli.rs and named again in its help text; both change."),
         _ => return None,
@@ -239,7 +242,7 @@ pub fn context_rail() -> Rail {
             "new_string": "    let reset = args.flag(\"--hard-reset\");\n    let dry = args.flag(\"--dry-run\");\n    if reset {\n        // --hard-reset: drop the work tree\n        git(&[\"reset\", \"--hard\"])?;",
         }),
         config: None,
-        pid: Some(4244),
+        pid: Some(4244), ..Default::default()
     };
     arrive(&mut r.board, &req, "cc-5", NOW - 8_000);
     if let Some(s) = r.board.get_mut(&Key::new(Tool::Claude, "cc-e")) {
@@ -269,7 +272,7 @@ pub fn edits_rail() -> Rail {
     }
     r.board.set_health(Tool::T3, t3_off());
     let dir = "/Users/me/code/ward";
-    let edit = |id: &str, input: serde_json::Value| HookRequest { session_id: id.into(), cwd: dir.into(), tool_name: "Edit".into(), tool_input: input, config: None, pid: Some(4244) };
+    let edit = |id: &str, input: serde_json::Value| HookRequest { session_id: id.into(), cwd: dir.into(), tool_name: "Edit".into(), tool_input: input, config: None, pid: Some(4244), ..Default::default() };
     let long = "    let message = format!(\"ward could not reach {tool}: {reason}. Run ward doctor for the fix, then try again from the rail\");";
     arrive(&mut r.board, &edit("ce-ok", json!({ "file_path": format!("{dir}/crates/ward-app/src/doctor.rs"), "old_string": "    let message = reason.to_string();", "new_string": long })), "ce-ok-a", NOW - 6_000);
     arrive(&mut r.board, &edit("ce-none", json!({ "file_path": format!("{dir}/README.md") })), "ce-none-a", NOW - 9_000);
@@ -320,7 +323,7 @@ pub fn overwrite_rail() -> Rail {
         tool_name: "Write".into(),
         tool_input: json!({ "file_path": path, "content": content }),
         config: None,
-        pid: Some(4246),
+        pid: Some(4246), ..Default::default()
     };
     arrive(&mut r.board, &write("ow-cfg", "deploy.toml", "[deploy]\nregion = \"eu-west-1\"\n"), "ow-cfg-a", NOW - 5_000);
     arrive(&mut r.board, &write("ow-bin", "logo.png", "placeholder\n"), "ow-bin-a", NOW - 9_000);
@@ -349,7 +352,7 @@ pub fn long_edit_rail() -> Rail {
     let old: Vec<String> = (0..44).map(|i| format!("    edge_{i}: Edge::Right,")).collect();
     let new: Vec<String> = old.iter().enumerate().map(|(i, l)| if i < 6 || i == 40 { l.replace("Right", "Left") } else { l.clone() }).collect();
     let input = serde_json::json!({ "file_path": format!("{dir}/crates/ward-app/src/settings.rs"), "old_string": old.join("\n"), "new_string": new.join("\n") });
-    let req = HookRequest { session_id: "ce-long".into(), cwd: dir.into(), tool_name: "Edit".into(), tool_input: input, config: None, pid: Some(4246) };
+    let req = HookRequest { session_id: "ce-long".into(), cwd: dir.into(), tool_name: "Edit".into(), tool_input: input, config: None, pid: Some(4246), ..Default::default() };
     arrive(&mut r.board, &req, "ce-long-a", NOW - 3_000);
     if let Some(s) = r.board.get_mut(&Key::new(Tool::Claude, "ce-long")) {
         s.title = "Flip every edge default".into();
@@ -563,7 +566,7 @@ pub fn claude_rail() -> Rail {
         tool_name: tool.into(),
         tool_input: input,
         config: None,
-        pid: Some(4242),
+        pid: Some(4242), ..Default::default()
     };
     arrive(&mut r.board, &req("cc-a", "/Users/me/code/ward", "Bash", json!({ "command": "cargo test -p ward-core" })), "cc-1", NOW - 40_000);
     arrive(&mut r.board, &req("cc-b", "/Users/me/code/api", "Bash", json!({ "command": "rm -rf target && git clean -fdx" })), "cc-2", NOW - 25_000);
@@ -580,6 +583,39 @@ pub fn claude_rail() -> Rail {
     busy.prompt = Some(to.clone());
     r.board.upsert(busy);
     r.sent(&ward_core::Outgoing::Prompt { to, text: "also update the README".into() }, Err(crate::claude_hook::BUSY.into()), 0.0);
+    r
+}
+
+/// Codex CLI asks as the rail's hook server puts them on the board (`codex_hook::arrive`): a
+/// routine command, a destructive one, and a patch with its diff, beside a Claude Code row.
+pub fn codex_rail() -> Rail {
+    use ward_core::claude_hook::{Agent, HookRequest};
+    use serde_json::json;
+    let mut r = claude_rail();
+    for key in r.board.keys(Tool::Claude).into_iter().filter(|k| k.id != "cc-a") {
+        r.board.remove(&key);
+    }
+    let req = |session: &str, cwd: &str, tool: &str, input: serde_json::Value| HookRequest {
+        agent: Agent::Codex,
+        session_id: session.into(),
+        cwd: cwd.into(),
+        tool_name: tool.into(),
+        tool_input: input,
+        pid: Some(5151),
+        ..Default::default()
+    };
+    let patch = "*** Begin Patch\n*** Update File: src/retry.rs\n@@ pub fn retry\n pub fn retry<T>(op: impl FnMut() -> Result<T>) -> Result<T> {\n-    let attempts = 3;\n+    let attempts = config().retries.unwrap_or(3);\n     for n in 1..=attempts {\n*** End Patch";
+    let asks = [
+        (req("cx-a", "/Users/me/code/api", "Bash", json!({ "command": "cargo test -p api" })), "cx-1", 30_000),
+        (req("cx-b", "/Users/me/code/site", "Bash", json!({ "command": "rm -rf target && git reset --hard" })), "cx-2", 18_000),
+        (req("cx-c", "/Users/me/code/worker", "apply_patch", json!({ "command": patch })), "cx-3", 6_000),
+    ];
+    // Codex's thread names, which the hook reads from its `session_index.jsonl`.
+    let titles = ["Fix the API tests after the serde upgrade", "Release from a clean tree", "Configurable retry count"];
+    for ((mut req, id, ago), title) in asks.into_iter().zip(titles) {
+        req.title = Some(title.into());
+        ward_core::codex_hook::arrive(&mut r.board, &req, id, NOW - ago, &crate::ui::shows_whole);
+    }
     r
 }
 
@@ -851,7 +887,7 @@ pub fn take_rail(step: &str) -> Rail {
         tool_name: "Edit".into(),
         tool_input: json!({ "file_path": format!("{dir}/src/cli.rs"), "old_string": old, "new_string": new }),
         config: None,
-        pid: Some(4246),
+        pid: Some(4246), ..Default::default()
     };
     match step {
         "edit" => {

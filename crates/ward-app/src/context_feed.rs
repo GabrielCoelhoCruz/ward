@@ -1,5 +1,5 @@
 //! Reads why a session asks, off the UI thread: OpenCode's messages over its HTTP API, Claude
-//! Code's transcript from disk, T3 Code's thread projection over its WebSocket. Each read happens once per ask (`ui::Rail::want_contexts`).
+//! Code's transcript and Codex's rollout from disk, T3 Code's thread projection over its WebSocket. Each read happens once per ask (`ui::Rail::want_contexts`).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ pub fn load(s: &Session) -> Option<Context> {
         }
         Tool::Claude => context::from_claude_transcript(&tail(&transcript(s)?)?),
         Tool::T3 => crate::t3_feed::context(&s.key.id, &s.top_ask()?.id),
+        Tool::Codex => context::from_codex_rollout(&tail(Path::new(s.transcript.as_deref().filter(|p| is_rollout(p))?))?),
         // Rex reports no turns.
         Tool::Rex => None,
     }
@@ -73,6 +74,12 @@ fn transcript(s: &Session) -> Option<PathBuf> {
         }
     }
     configs.iter().find_map(|c| std::fs::read_dir(c.join("projects")).ok()?.flatten().map(|e| e.path().join(&file)).find(|p| p.is_file()))
+}
+
+/// `path` names a Codex rollout file (`…/rollout-<time>-<session>.jsonl`), the only file a
+/// Codex row's transcript may be.
+fn is_rollout(path: &str) -> bool {
+    Path::new(path).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
 }
 
 /// The last [`TAIL_BYTES`] of `path`, from its first whole line.

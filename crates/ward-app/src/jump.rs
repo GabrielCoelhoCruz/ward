@@ -113,6 +113,17 @@ fn run(jump: &Jump, title: &str) -> Result<(), String> {
             }
             resume(cwd, title, &claude_argv(config, &["--resume", session]))
         }
+        // The hook's Codex process is alive while its row shows: focus its terminal.
+        Jump::Codex { pid } => {
+            let Some(pid) = pid.filter(|p| alive(*p)) else { return Err("Codex no longer runs this session".into()) };
+            if focus_running(pid)? {
+                return Ok(());
+            }
+            match owning_app(pid) {
+                Some(app) => command("open", &[&app]),
+                None => Err("no terminal found for this Codex session".into()),
+            }
+        }
         Jump::ClaudeAttach { id, config } => {
             let home = std::env::var("HOME").unwrap_or_default();
             resume(&home, title, &claude_argv(config, &["attach", id]))

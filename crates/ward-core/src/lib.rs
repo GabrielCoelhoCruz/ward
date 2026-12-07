@@ -1,13 +1,15 @@
 //! The rail's state model, free of any UI. Feeds (`opencode`, `claude`, `rex`) turn tool output into
 //! [`Session`]s on a [`Board`]; the app only reads [`Board::rows`] and calls [`Board::dismiss`].
 //! Claude Code asks become answerable through the rail's `PermissionRequest` hook ([`claude_hook`]);
-//! T3 Code threads come from its server's shell stream ([`t3`]).
+//! Codex CLI asks arrive through the same hook server ([`codex_hook`]). T3 Code threads come from
+//! its server's shell stream ([`t3`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod audit;
 pub mod claude;
 pub mod claude_hook;
+pub mod codex_hook;
 pub mod context;
 pub mod opencode;
 pub mod problem;
@@ -32,9 +34,12 @@ pub enum Tool {
     /// Any program that reports through Rex's Program Status Protocol (OSC 7501).
     Rex,
     T3,
+    /// The Codex CLI's terminal UI. It has no feed: its rows exist only while its hook holds an ask.
+    Codex,
 }
 
 impl Tool {
+    /// The tools with a feed, which `--feeds` names and the header lists. [`Tool::Codex`] has none.
     pub const ALL: [Tool; 4] = [Tool::OpenCode, Tool::Claude, Tool::Rex, Tool::T3];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +48,7 @@ impl Tool {
             Tool::Claude => "Claude Code",
             Tool::Rex => "Rex",
             Tool::T3 => "T3 Code",
+            Tool::Codex => "Codex",
         }
     }
 }
@@ -180,6 +186,8 @@ pub enum Route {
     Claude { session: String, ask: String },
     /// A pending request of a T3 Code thread.
     T3 { thread: String, request: String },
+    /// An ask of a Codex session, by the id the rail's hook server gave it.
+    Codex { session: String, ask: String },
 }
 
 impl Route {
@@ -188,6 +196,7 @@ impl Route {
             Route::OpenCode { .. } => Tool::OpenCode,
             Route::Claude { .. } => Tool::Claude,
             Route::T3 { .. } => Tool::T3,
+            Route::Codex { .. } => Tool::Codex,
         }
     }
 
@@ -195,14 +204,14 @@ impl Route {
     pub fn request(&self) -> &str {
         match self {
             Route::OpenCode { request, .. } | Route::T3 { request, .. } => request,
-            Route::Claude { ask, .. } => ask,
+            Route::Claude { ask, .. } | Route::Codex { ask, .. } => ask,
         }
     }
 
     /// The row that holds the ask.
     pub fn key(&self) -> Key {
         match self {
-            Route::OpenCode { session, .. } | Route::Claude { session, .. } => Key::new(self.tool(), session.clone()),
+            Route::OpenCode { session, .. } | Route::Claude { session, .. } | Route::Codex { session, .. } => Key::new(self.tool(), session.clone()),
             Route::T3 { thread, .. } => Key::new(Tool::T3, thread.clone()),
         }
     }
@@ -291,6 +300,8 @@ pub enum Jump {
     Rex { session: String, block: String },
     /// A T3 Code thread, opened in the desktop app.
     T3 { thread: String },
+    /// The terminal that runs a Codex process.
+    Codex { pid: Option<u32> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -321,6 +332,8 @@ pub struct Session {
     pub denied: Option<Denied>,
     /// Where a message typed under this row goes, when its tool takes one.
     pub prompt: Option<PromptTo>,
+    /// The file that records the session's turns, when the tool names it (Codex's hook does).
+    pub transcript: Option<String>,
 }
 
 /// A permission the user denied: its command, and the reason sent with it.
@@ -348,7 +361,7 @@ impl Denied {
 
 impl Session {
     pub fn new(key: Key, title: impl Into<String>, dir: impl Into<String>, base: Base, since: Millis, jump: Jump) -> Self {
-        Self { key, title: title.into(), dir: dir.into(), base, since, asks: Vec::new(), detail: None, jump, stale: false, app: None, pid: None, dismissed: false, summary: None, denied: None, prompt: None }
+        Self { key, title: title.into(), dir: dir.into(), base, since, asks: Vec::new(), detail: None, jump, stale: false, app: None, pid: None, dismissed: false, summary: None, denied: None, prompt: None, transcript: None }
     }
 
     pub fn state(&self) -> State {
@@ -417,8 +430,8 @@ pub struct Board {
     /// A live feed that could read only part of its sources (a Claude Code config dir whose poll
     /// failed), and why. Rows from that part are stale.
     partial: BTreeMap<Tool, Problem>,
-    /// The Claude Code asks that the rail's hook holds open.
-    pub(crate) claude_hooks: claude_hook::Hooks,
+    /// The Claude Code and Codex asks that the rail's hook server holds open.
+    pub(crate) hooks: claude_hook::Hooks,
     /// T3 Code's project folders, by project id.
     pub(crate) t3: t3::Projects,
 }

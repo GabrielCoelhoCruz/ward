@@ -41,7 +41,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["hook", "claude"] => return hook_claude(),
+        ["hook", "codex"] => return hook_codex(),
         ["claude-hook", action, rest @ ..] => return claude_hook_settings(action, rest),
+        ["codex-hook", action, rest @ ..] => return codex_hook_settings(action, rest),
         ["doctor", rest @ ..] => return ward_app::doctor::run(rest),
         ["audit", rest @ ..] => return ward_app::audit::run(rest),
         ["login-item", action @ ("on" | "off")] => return login_item(*action == "on"),
@@ -68,8 +70,9 @@ usage:
   ward doctor                          what the rail sees, and how to fix each gap
   ward audit [--days N] [--json] [--examples]   destructive commands your agents ran or asked for
   ward claude-hook install|uninstall [--config DIR]   answer Claude Code from the rail
+  ward codex-hook install|uninstall [--config DIR]    answer the Codex CLI from the rail
   ward login-item on|off               open the rail at login (a LaunchAgent)
-  ward hook claude                     what Claude Code runs; not for you
+  ward hook claude|codex               what Claude Code and Codex run; not for you
   ward --version
 ";
 
@@ -98,6 +101,58 @@ fn hook_claude() {
         && let Some(out) = claude_hook::hook(&stdin, &claude_hook::HookEnv::from_env(), &claude_hook::socket_path())
     {
         println!("{out}");
+    }
+}
+
+/// `ward hook codex`, which Codex runs on each permission request: prints the rail's answer, or
+/// nothing so Codex's own prompt decides. Always exits 0.
+fn hook_codex() {
+    use std::io::Read;
+    let mut stdin = String::new();
+    if std::io::stdin().read_to_string(&mut stdin).is_ok()
+        && let Some(out) = claude_hook::hook_codex(&stdin, &claude_hook::socket_path(), Some(std::os::unix::process::parent_id()), claude_hook::HOLD)
+    {
+        println!("{out}");
+    }
+}
+
+/// `ward codex-hook install|uninstall [--config DIR]`: adds or removes the rail's hook in
+/// `DIR/hooks.json` (default `$CODEX_HOME`, else `~/.codex`).
+fn codex_hook_settings(action: &str, rest: &[&str]) {
+    let usage = "usage: ward codex-hook install|uninstall [--config DIR]";
+    let dir = match rest {
+        [] => codex_home(),
+        ["--config", dir] => std::path::PathBuf::from(dir),
+        _ => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+    let result = match action {
+        "install" => std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .map_err(|e| format!("cannot find this binary: {e}"))
+            .and_then(|bin| claude_hook::codex_install(&dir, &claude_hook::codex_hook_command(&bin))),
+        "uninstall" => claude_hook::codex_uninstall(&dir),
+        _ => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+    match result {
+        Ok(changes) => changes.iter().for_each(|c| println!("{c}")),
+        Err(e) => {
+            eprintln!("ward: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Codex's config folder: `$CODEX_HOME`, else `~/.codex`.
+fn codex_home() -> std::path::PathBuf {
+    match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => dir.into(),
+        None => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".codex"),
     }
 }
 
@@ -299,6 +354,15 @@ fn preview() {
             // Claude Code asks through the rail's hook: Allow once and Deny with no Always, a
             // destructive command, a one-question choice, and a busy session that refused a prompt.
             ("claude", |r| *r = demo::claude_rail()),
+            // Codex CLI asks from its hook, and the patch unfolded to its diff.
+            ("codex", |r| *r = demo::codex_rail()),
+            ("codex-review", |r| {
+                *r = demo::codex_rail();
+                for (tool, id) in [(Tool::Claude, "cc-a"), (Tool::Codex, "cx-a"), (Tool::Codex, "cx-b")] {
+                    r.board.remove(&ward_core::Key::new(tool, id));
+                }
+                r.toggle_context("cx-3");
+            }),
             // T3 Code threads: a command to approve, a one-question choice, a file change with no
             // buttons, a working thread and a finished one.
             ("t3", |r| *r = demo::t3_rail()),

@@ -2,6 +2,10 @@
 //! sends Claude's ask to the rail as one [`HookRequest`] line over a Unix socket and blocks for
 //! one [`HookReply`] line; the rail shows the ask on the session's row while the hook holds it.
 //! Claude's own dialog shows at the same time, and the first answer wins.
+//!
+//! Codex's hook (`ward hook codex`) sends the same line with [`Agent::Codex`]; the rail puts its
+//! ask on the board with [`crate::codex_hook::arrive`]. The held asks, the answers and the hook's
+//! output are shared.
 
 use std::collections::BTreeMap;
 
@@ -11,10 +15,22 @@ use serde_json::{Value, json};
 use crate::context::{self, Change};
 use crate::{Answer, Ask, AskKind, Base, Board, Choice, Jump, Key, Millis, Reply, Route, Session, Shape, Tool, place_name};
 
-/// What the hook sends: the fields of Claude's hook input that the rail reads (Claude's own
-/// extra fields are ignored), plus what the hook knows from its environment.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The tool whose hook sent a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    /// Also every line from a hook older than Codex support, which sends no `agent`.
+    #[default]
+    Claude,
+    Codex,
+}
+
+/// What the hook sends: the fields of the tool's hook input that the rail reads (its own extra
+/// fields are ignored), plus what the hook knows from its environment.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HookRequest {
+    #[serde(default)]
+    pub agent: Agent,
     pub session_id: String,
     #[serde(default)]
     pub cwd: String,
@@ -24,9 +40,15 @@ pub struct HookRequest {
     /// The session's `CLAUDE_CONFIG_DIR`; `None` for the default `~/.claude`.
     #[serde(default)]
     pub config: Option<String>,
-    /// The Claude Code process (`CLAUDE_PID`), when the hook knows it.
+    /// The tool's process: Claude Code's `CLAUDE_PID`, or the Codex process that ran the hook.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The session's transcript, as the tool's hook input names it.
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    /// The session's name, when the hook finds one (Codex's thread name).
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// What the rail answers. `Pass`: the rail will not answer, so the hook prints nothing and
@@ -50,7 +72,7 @@ pub const GRACE_MS: Millis = 8_000;
 /// After the rail answers, polls that still show the session waiting are this long behind.
 pub const QUIET_MS: Millis = 8_000;
 
-/// The text Claude gets for a deny sent with no reason.
+/// The text the agent gets for a deny sent with no reason.
 const DENIED: &str = "The user denied this from ward.";
 
 /// The asks that hooks hold open.
@@ -97,48 +119,61 @@ pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Ar
     s.set_base(Base::Running, now);
     let reply = Reply { route: Route::Claude { session: req.session_id.clone(), ask: id.to_owned() }, shape };
     s.asks.push(Ask { id: id.to_owned(), kind, summary, since: now, live: true, reply: Some(reply) });
-    board.claude_hooks.quiet.remove(&key);
-    let change = context::claude_change(&req.tool_name, &req.tool_input, &req.cwd);
-    board.claude_hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change });
+    board.hooks.quiet.remove(&key);
+    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd));
     Arrival::Shown
+}
+
+/// Records that a hook holds ask `id` on `key`'s row, with the change it makes.
+pub(crate) fn hold(board: &mut Board, id: &str, key: Key, change: Option<Change>) {
+    board.hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change });
 }
 
 /// The change the held file edit `id` makes, built from its own hook input, so a parallel call
 /// in the same turn never lends it another call's diff. `None` for any other ask, and for an
 /// edit whose input the rail cannot read.
 pub fn change<'a>(board: &'a Board, id: &str) -> Option<&'a Change> {
-    board.claude_hooks.held.get(id)?.change.as_ref()
+    board.hooks.held.get(id)?.change.as_ref()
 }
 
 /// The rail's answer to `id` reached its hook.
 pub fn answered(board: &mut Board, id: &str, rejected: bool, now: Millis) {
-    let Some(held) = board.claude_hooks.held.remove(id) else { return };
+    let Some(held) = board.hooks.held.remove(id) else { return };
     board.answer_ask(&held.key, id, rejected, now);
-    board.claude_hooks.quiet.insert(held.key, now + QUIET_MS);
+    drop_hook_only_row(board, &held.key);
+    board.hooks.quiet.insert(held.key, now + QUIET_MS);
 }
 
 /// The hook holding `id` went away (killed, timed out, or done after a pass).
 pub fn closed(board: &mut Board, id: &str) {
-    let Some(held) = board.claude_hooks.held.remove(id) else { return };
+    let Some(held) = board.hooks.held.remove(id) else { return };
     if let Some(s) = board.get_mut(&held.key) {
         s.asks.retain(|a| a.id != id);
+    }
+    drop_hook_only_row(board, &held.key);
+}
+
+/// Removes a Codex row with no ask left: no feed would ever move it on from Working.
+fn drop_hook_only_row(board: &mut Board, key: &Key) {
+    if key.tool == Tool::Codex && board.get(key).is_some_and(|s| s.asks.is_empty()) {
+        board.remove(key);
     }
 }
 
 /// Takes the asks the rail cleared without answering since the last call.
 pub fn take_dropped(board: &mut Board) -> Vec<String> {
-    std::mem::take(&mut board.claude_hooks.dropped)
+    std::mem::take(&mut board.hooks.dropped)
 }
 
 /// Settles `key`'s hook asks against a poll that saw the session `waiting` or not. An ask
 /// leaves when the poll no longer shows a wait it saw, or shows none past [`GRACE_MS`]: someone
 /// answered in the terminal. True while asks remain.
 pub(crate) fn settle(board: &mut Board, key: &Key, waiting: bool, now: Millis) -> bool {
-    let ids: Vec<String> = board.claude_hooks.held.iter().filter(|(_, h)| &h.key == key).map(|(id, _)| id.clone()).collect();
+    let ids: Vec<String> = board.hooks.held.iter().filter(|(_, h)| &h.key == key).map(|(id, _)| id.clone()).collect();
     let mut left = false;
     for id in ids {
         let since = board.get(key).and_then(|s| s.asks.iter().find(|a| a.id == id)).map_or(0, |a| a.since);
-        let held = board.claude_hooks.held.get_mut(&id).expect("listed above");
+        let held = board.hooks.held.get_mut(&id).expect("listed above");
         if waiting {
             held.seen_waiting = true;
         }
@@ -146,8 +181,8 @@ pub(crate) fn settle(board: &mut Board, key: &Key, waiting: bool, now: Millis) -
             left = true;
             continue;
         }
-        board.claude_hooks.held.remove(&id);
-        board.claude_hooks.dropped.push(id.clone());
+        board.hooks.held.remove(&id);
+        board.hooks.dropped.push(id.clone());
         if let Some(s) = board.get_mut(key) {
             s.asks.retain(|a| a.id != id);
         }
@@ -157,7 +192,7 @@ pub(crate) fn settle(board: &mut Board, key: &Key, waiting: bool, now: Millis) -
 
 /// The rail answered `key` so recently that a poll showing it waiting is behind.
 pub(crate) fn quiet(board: &Board, key: &Key, now: Millis) -> bool {
-    board.claude_hooks.quiet.get(key).is_some_and(|until| now < *until)
+    board.hooks.quiet.get(key).is_some_and(|until| now < *until)
 }
 
 /// An ask a hook holds, as opposed to a poll's.
@@ -211,7 +246,7 @@ pub fn hook_reply(reply: &Reply, answer: &Answer) -> Result<HookReply, String> {
             let message = reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).unwrap_or(DENIED);
             Ok(HookReply::Deny { message: message.to_owned() })
         }
-        (Shape::Permission { .. }, Answer::AllowAlways) => Err("Claude Code takes no Always from the rail".to_owned()),
+        (Shape::Permission { .. }, Answer::AllowAlways) => Err(format!("{} takes no Always from the rail", reply.route.tool().label())),
         (Shape::Question { question, choices, .. }, Answer::Choose(value)) if choices.iter().any(|c| &c.value == value) => {
             Ok(HookReply::Answer { answers: [(question.clone(), value.clone())].into() })
         }
@@ -222,8 +257,8 @@ pub fn hook_reply(reply: &Reply, answer: &Answer) -> Result<HookReply, String> {
     }
 }
 
-/// What the hook prints for Claude, from the tool input it was given. `None` on a pass: no
-/// output leaves the decision to Claude's dialog.
+/// What the hook prints, from the tool input it was given. Claude Code and Codex read the same
+/// format. `None` on a pass: no output leaves the decision to the tool's own dialog.
 pub fn decision(tool_input: &Value, reply: &HookReply) -> Option<String> {
     let decision = match reply {
         HookReply::Pass => return None,

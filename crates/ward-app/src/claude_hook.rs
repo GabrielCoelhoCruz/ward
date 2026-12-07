@@ -1,6 +1,7 @@
-//! The rail's side of Claude Code control: the socket server that holds each hook's ask, the
-//! hook itself (`ward hook claude`), a prompt typed into a session's terminal, and the
-//! hook's entry in Claude's settings (`ward claude-hook install|uninstall`).
+//! The rail's side of Claude Code and Codex control: the socket server that holds each hook's
+//! ask, the hooks themselves (`ward hook claude`, `ward hook codex`), a prompt typed into a
+//! Claude session's terminal, and each hook's entry in its tool's settings (`ward claude-hook
+//! install|uninstall`, `ward codex-hook install|uninstall`).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -12,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ward_core::claude_hook::{self, Arrival, HookReply, HookRequest};
-use ward_core::{Answer, Board, PromptTo, Reply, Route, claude};
+use ward_core::claude_hook::{self, Agent, Arrival, HookReply, HookRequest};
+use ward_core::{Answer, Board, PromptTo, Reply, Route, claude, codex_hook};
 use serde_json::{Value, json};
 
 use crate::feeds::{ReplyError, Sink};
@@ -84,6 +85,53 @@ pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
     BufReader::new(stream.take(LINE_CAP)).read_line(&mut line).ok()?;
     let reply: HookReply = serde_json::from_str(line.trim()).ok()?;
     claude_hook::decision(&req.tool_input, &reply)
+}
+
+/// How long `ward hook codex` waits for the rail. Codex shows its own prompt only after the hook
+/// returns (codex-spike.md), so past this the hook prints nothing and Codex asks in the terminal.
+pub const HOLD: Duration = Duration::from_secs(600);
+
+/// The longest first line of a rollout the Codex hook reads: Codex's `session_meta` line, about
+/// 29 KB in Codex 0.174.
+const META_CAP: u64 = 1 << 20;
+
+/// `ward hook codex`: sends Codex's hook input to the rail at `socket` and waits up to `hold` for
+/// its answer. `parent` is the Codex process that runs the hook. Returns what to print, or `None`
+/// to print nothing, which leaves the ask to Codex's own prompt: a session outside Codex's
+/// terminal UI (its rollout says so), input that is not a hook's, no rail, a rail that passes or
+/// goes away, or no answer within `hold`.
+pub fn hook_codex(stdin: &str, socket: &Path, parent: Option<u32>, hold: Duration) -> Option<String> {
+    let mut req: HookRequest = serde_json::from_str(stdin).ok()?;
+    let rollout = std::fs::File::open(req.transcript_path.as_deref()?).ok()?;
+    let mut first = String::new();
+    BufReader::new(rollout.take(META_CAP)).read_line(&mut first).ok()?;
+    if !codex_hook::terminal_session(first.trim()) {
+        return None;
+    }
+    (req.agent, req.pid, req.config) = (Agent::Codex, parent, None);
+    req.title = codex_thread_name(&req.session_id);
+    let mut stream = UnixStream::connect(socket).ok()?;
+    writeln!(stream, "{}", serde_json::to_string(&req).ok()?).ok()?;
+    stream.set_read_timeout(Some(hold)).ok()?;
+    let mut line = String::new();
+    BufReader::new(stream.take(LINE_CAP)).read_line(&mut line).ok()?;
+    let reply: HookReply = serde_json::from_str(line.trim()).ok()?;
+    claude_hook::decision(&req.tool_input, &reply)
+}
+
+/// The tail of `session_index.jsonl` the hook reads for a thread's name.
+const INDEX_TAIL: u64 = 256 << 10;
+
+/// Codex's name for thread `session`, from `$CODEX_HOME/session_index.jsonl` (else `~/.codex`).
+/// Codex names a thread after its first prompt, so a first ask can come before its name.
+fn codex_thread_name(session: &str) -> Option<String> {
+    let dir = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map_or_else(|| home().join(".codex"), PathBuf::from);
+    let mut file = std::fs::File::open(dir.join("session_index.jsonl")).ok()?;
+    let len = file.metadata().ok()?.len();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len.saturating_sub(INDEX_TAIL))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    codex_hook::thread_name(&String::from_utf8_lossy(&bytes), session)
 }
 
 // ---------------------------------------------------------------- the server
@@ -162,12 +210,21 @@ impl Server {
             return;
         };
         let _ = stream.set_read_timeout(None);
-        let id = format!("cc-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let prefix = match req.agent {
+            Agent::Claude => "cc",
+            Agent::Codex => "cx",
+        };
+        let id = format!("{prefix}-{}", self.next.fetch_add(1, Ordering::Relaxed));
         let Ok(held) = stream.try_clone() else { return };
         self.pending.lock().expect("not poisoned").insert(id.clone(), held);
         let (server, ask) = (self.clone(), id.clone());
         (self.sink)(Box::new(move |b, now| {
-            if claude_hook::arrive(b, &req, &ask, now) == Arrival::Pass {
+            let arrival = match req.agent {
+                Agent::Claude => claude_hook::arrive(b, &req, &ask, now),
+                // On the UI thread, where the row's layout can be measured.
+                Agent::Codex => codex_hook::arrive(b, &req, &ask, now, &crate::ui::shows_whole),
+            };
+            if arrival == Arrival::Pass {
                 server.pass(&ask);
             }
         }));
@@ -184,7 +241,7 @@ impl Server {
     /// Sends the rail's `answer` to the hook that holds `to`'s ask. One answer per ask: a second,
     /// or one after the hook went, is [`ReplyError::AlreadyAnswered`].
     pub fn answer(&self, to: &Reply, answer: &Answer) -> Result<(), ReplyError> {
-        let Route::Claude { ask, .. } = &to.route else { return Err(ReplyError::Failed("not a Claude Code ask".into())) };
+        let (Route::Claude { ask, .. } | Route::Codex { ask, .. }) = &to.route else { return Err(ReplyError::Failed("not an ask a hook holds".into())) };
         let message = claude_hook::hook_reply(to, answer).map_err(ReplyError::Failed)?;
         let stream = self.pending.lock().expect("not poisoned").remove(ask).ok_or(ReplyError::AlreadyAnswered)?;
         if !reply(&stream, &message) {
@@ -310,44 +367,74 @@ fn vim_mode(home: &Path, config: Option<&str>) -> bool {
 
 // ---------------------------------------------------------------- install
 
-/// The settings file the hook goes in.
-fn settings_file(config: &Path) -> PathBuf {
-    config.join("settings.json")
+/// A tool's file of hooks, which the rail adds its one `PermissionRequest` entry to.
+struct HookFile {
+    path: PathBuf,
+    /// The first copy of the file, made before the rail first changes it.
+    backup: PathBuf,
+    /// The word after `hook` in the rail's command: `claude` or `codex`.
+    agent: &'static str,
 }
 
-/// The first copy of the settings, made before the rail first changes them.
-fn backup_file(config: &Path) -> PathBuf {
-    config.join("settings.json.ward-backup")
+impl HookFile {
+    /// Claude Code's `settings.json` in `config`.
+    fn claude(config: &Path) -> Self {
+        Self { path: config.join("settings.json"), backup: config.join("settings.json.ward-backup"), agent: "claude" }
+    }
+
+    /// Codex's `hooks.json` in `dir` (its `CODEX_HOME`).
+    fn codex(dir: &Path) -> Self {
+        Self { path: dir.join("hooks.json"), backup: dir.join("hooks.json.ward-backup"), agent: "codex" }
+    }
 }
 
 /// How long Claude lets the hook wait for the rail, in seconds.
 const HOOK_TIMEOUT_S: u64 = 3600;
 
+/// How long Codex lets the hook run, in seconds: a backstop a little past [`HOLD`].
+const CODEX_HOOK_TIMEOUT_S: u64 = 660;
+
+/// What Codex's status line shows while the hook waits for the rail.
+const CODEX_STATUS: &str = "Waiting for your answer in ward";
+
+/// The tools Codex asks about that the rail can show; any other tool never runs the hook.
+const CODEX_MATCHER: &str = "^(Bash|apply_patch)$";
+
 /// The hook's command line: `<binary> hook claude`, the binary quoted when it needs it.
 pub fn hook_command(binary: &Path) -> String {
-    let bin = binary.to_string_lossy();
-    let quoted = if bin.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c)) { bin.into_owned() } else { format!("'{}'", bin.replace('\'', "'\\''")) };
-    format!("{quoted} hook claude")
+    command_for(binary, "claude")
 }
 
-/// A hook entry the rail installed, from any binary path: `<…/ward> hook claude`, or the
-/// `agent-rail` binary from before the rename, so an install replaces that one in place.
-fn ours(hook: &Value) -> bool {
-    let Some(program) = hook.get("command").and_then(Value::as_str).and_then(|c| c.trim_end().strip_suffix(" hook claude")) else { return false };
+/// Codex's hook command line: `<binary> hook codex`.
+pub fn codex_hook_command(binary: &Path) -> String {
+    command_for(binary, "codex")
+}
+
+fn command_for(binary: &Path, agent: &str) -> String {
+    let bin = binary.to_string_lossy();
+    let quoted = if bin.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c)) { bin.into_owned() } else { format!("'{}'", bin.replace('\'', "'\\''")) };
+    format!("{quoted} hook {agent}")
+}
+
+/// A hook entry the rail installed for `agent`, from any binary path: `<…/ward> hook <agent>`, or
+/// the `agent-rail` binary from before the rename, so an install replaces that one in place.
+fn ours(hook: &Value, agent: &str) -> bool {
+    let suffix = format!(" hook {agent}");
+    let Some(program) = hook.get("command").and_then(Value::as_str).and_then(|c| c.trim_end().strip_suffix(suffix.as_str())) else { return false };
     let program = program.trim().trim_matches('\'');
     matches!(Path::new(program).file_name().and_then(|n| n.to_str()), Some("ward" | "agent-rail"))
 }
 
-/// Removes the rail's hook entries from `PermissionRequest`, and each group and list that
+/// Removes the rail's `agent` hook entries from `PermissionRequest`, and each group and list that
 /// leaves empty. True when it removed one.
-fn remove_ours(settings: &mut Value) -> bool {
+fn remove_ours(settings: &mut Value, agent: &str) -> bool {
     let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else { return false };
     let Some(groups) = hooks.get_mut("PermissionRequest").and_then(Value::as_array_mut) else { return false };
     let mut removed = false;
     groups.retain_mut(|group| {
         let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
         let before = list.len();
-        list.retain(|h| !ours(h));
+        list.retain(|h| !ours(h, agent));
         removed |= list.len() != before;
         !(list.is_empty() && before > 0)
     });
@@ -360,42 +447,78 @@ fn remove_ours(settings: &mut Value) -> bool {
     removed
 }
 
-/// Adds the rail's `PermissionRequest` hook to `config`'s settings, or updates its command.
-/// Returns what changed, one line each.
-pub fn install(config: &Path, command: &str) -> Result<Vec<String>, String> {
-    let path = settings_file(config);
-    let (mut settings, existed) = read_settings(&path)?;
-    let entry = json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_S }] });
-    let current = settings.pointer("/hooks/PermissionRequest").and_then(Value::as_array).map(|groups| groups.iter().filter(|g| g.get("hooks").and_then(Value::as_array).is_some_and(|l| l.iter().any(ours))).collect::<Vec<_>>());
+/// Puts `entry` in `file`'s `PermissionRequest` list in place of the rail's own. `None` when it
+/// is there already, unchanged; else what changed, and whether it replaced an older entry.
+fn put_entry(file: &HookFile, entry: Value) -> Result<Option<(Vec<String>, bool)>, String> {
+    let (mut settings, existed) = read_settings(&file.path)?;
+    let current = settings.pointer("/hooks/PermissionRequest").and_then(Value::as_array).map(|groups| {
+        groups.iter().filter(|g| g.get("hooks").and_then(Value::as_array).is_some_and(|l| l.iter().any(|h| ours(h, file.agent)))).collect::<Vec<_>>()
+    });
     if current.as_deref() == Some(&[&entry]) {
-        return Ok(vec![format!("{}: the ward hook is already installed", path.display())]);
+        return Ok(None);
     }
     if settings.pointer("/hooks").is_some_and(|h| !h.is_object()) || settings.pointer("/hooks/PermissionRequest").is_some_and(|p| !p.is_array()) {
-        return Err(format!("{}: `hooks.PermissionRequest` is not a list; left unchanged", path.display()));
+        return Err(format!("{}: `hooks.PermissionRequest` is not a list; left unchanged", file.path.display()));
     }
-    let replaced = remove_ours(&mut settings);
+    let replaced = remove_ours(&mut settings, file.agent);
     let hooks = settings.as_object_mut().expect("read_settings checks").entry("hooks").or_insert_with(|| json!({}));
     let groups = hooks.as_object_mut().expect("checked above").entry("PermissionRequest").or_insert_with(|| json!([]));
     groups.as_array_mut().expect("checked above").push(entry);
-    let mut changes = write_settings(config, &settings, existed)?;
+    Ok(Some((write_settings(file, &settings, existed)?, replaced)))
+}
+
+/// Removes the rail's hook from `file`, and nothing else.
+fn remove_entry(file: &HookFile) -> Result<Vec<String>, String> {
+    let (mut settings, existed) = read_settings(&file.path)?;
+    if !existed || !remove_ours(&mut settings, file.agent) {
+        return Ok(vec![format!("{}: no ward hook to remove", file.path.display())]);
+    }
+    let mut changes = write_settings(file, &settings, existed)?;
+    changes.push(format!("{}: removed the ward PermissionRequest hook", file.path.display()));
+    Ok(changes)
+}
+
+/// Adds the rail's `PermissionRequest` hook to `config`'s settings, or updates its command.
+/// Returns what changed, one line each.
+pub fn install(config: &Path, command: &str) -> Result<Vec<String>, String> {
+    let file = HookFile::claude(config);
+    let entry = json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_S }] });
+    let Some((mut changes, replaced)) = put_entry(&file, entry)? else {
+        return Ok(vec![format!("{}: the ward hook is already installed", file.path.display())]);
+    };
     changes.push(if replaced {
-        format!("{}: updated the ward PermissionRequest hook to `{command}`", path.display())
+        format!("{}: updated the ward PermissionRequest hook to `{command}`", file.path.display())
     } else {
-        format!("{}: added a PermissionRequest hook (matcher `*`, timeout {HOOK_TIMEOUT_S} s) that runs `{command}`", path.display())
+        format!("{}: added a PermissionRequest hook (matcher `*`, timeout {HOOK_TIMEOUT_S} s) that runs `{command}`", file.path.display())
     });
     Ok(changes)
 }
 
 /// Removes the rail's hook from `config`'s settings, and nothing else.
 pub fn uninstall(config: &Path) -> Result<Vec<String>, String> {
-    let path = settings_file(config);
-    let (mut settings, existed) = read_settings(&path)?;
-    if !existed || !remove_ours(&mut settings) {
-        return Ok(vec![format!("{}: no ward hook to remove", path.display())]);
-    }
-    let mut changes = write_settings(config, &settings, existed)?;
-    changes.push(format!("{}: removed the ward PermissionRequest hook", path.display()));
+    remove_entry(&HookFile::claude(config))
+}
+
+/// Adds the rail's `PermissionRequest` hook to Codex's `dir/hooks.json`, or updates its command.
+/// Codex runs a new or changed hook only once the user trusts it, so the last line says how.
+pub fn codex_install(dir: &Path, command: &str) -> Result<Vec<String>, String> {
+    let file = HookFile::codex(dir);
+    let entry = json!({ "matcher": CODEX_MATCHER, "hooks": [{ "type": "command", "command": command, "timeout": CODEX_HOOK_TIMEOUT_S, "statusMessage": CODEX_STATUS }] });
+    let Some((mut changes, replaced)) = put_entry(&file, entry)? else {
+        return Ok(vec![format!("{}: the ward hook is already installed", file.path.display())]);
+    };
+    changes.push(if replaced {
+        format!("{}: updated the ward PermissionRequest hook to `{command}`", file.path.display())
+    } else {
+        format!("{}: added a PermissionRequest hook (shell commands and patches) that runs `{command}`", file.path.display())
+    });
+    changes.push("Codex skips a new or changed hook until you trust it: start codex and choose \"Review hooks\", or run /hooks".to_owned());
     Ok(changes)
+}
+
+/// Removes the rail's hook from Codex's `dir/hooks.json`, and nothing else.
+pub fn codex_uninstall(dir: &Path) -> Result<Vec<String>, String> {
+    remove_entry(&HookFile::codex(dir))
 }
 
 /// The settings as JSON, `{}` when the file does not exist yet, and whether it did.
@@ -413,20 +536,21 @@ fn read_settings(path: &Path) -> Result<(Value, bool), String> {
 }
 
 /// Writes the settings after a first backup of the old ones. The new text goes to a temporary
-/// file beside the real file (the target of a symlinked `settings.json`), with the old file's
-/// mode, and is synced before it replaces the old one, so a crash leaves the old or the new
-/// settings and a symlink stays a symlink.
-fn write_settings(config: &Path, settings: &Value, existed: bool) -> Result<Vec<String>, String> {
-    let (path, backup) = (settings_file(config), backup_file(config));
+/// file beside the real file (the target of a symlinked file), with the old file's mode, and is
+/// synced before it replaces the old one, so a crash leaves the old or the new settings and a
+/// symlink stays a symlink.
+fn write_settings(file: &HookFile, settings: &Value, existed: bool) -> Result<Vec<String>, String> {
+    let (path, backup) = (&file.path, &file.backup);
     let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let mut changes = Vec::new();
     if existed && !backup.exists() {
         // `copy` follows a symlink and keeps the file's mode.
-        std::fs::copy(&path, &backup).map_err(|e| failed(&backup, e))?;
-        changes.push(format!("{}: saved a copy of the settings before the first change", backup.display()));
+        std::fs::copy(path, backup).map_err(|e| failed(backup, e))?;
+        changes.push(format!("{}: saved a copy of the file before the first change", backup.display()));
     }
-    std::fs::create_dir_all(config).map_err(|e| failed(config, e))?;
-    let target = if existed { std::fs::canonicalize(&path).map_err(|e| failed(&path, e))? } else { path.clone() };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+    let target = if existed { std::fs::canonicalize(path).map_err(|e| failed(path, e))? } else { path.clone() };
     let mode = if existed { std::fs::metadata(&target).map_err(|e| failed(&target, e))?.permissions().mode() & 0o7777 } else { 0o600 };
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())? + "\n";
     let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
@@ -646,7 +770,7 @@ mod tests {
     fn a_killed_hook_takes_its_ask_off_the_rail() {
         let (socket, server, board) = started("killed");
         let mut conn = UnixStream::connect(&socket).unwrap();
-        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "ls" }), config: None, pid: None };
+        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "ls" }), config: None, pid: None, ..Default::default() };
         writeln!(conn, "{}", serde_json::to_string(&req).unwrap()).unwrap();
         wait_for("the ask", || top_reply(&board, "s1").is_some());
         let reply = top_reply(&board, "s1").unwrap();
@@ -659,7 +783,7 @@ mod tests {
     fn a_duplicate_answer_is_refused_and_the_hook_reads_one_line() {
         let (socket, server, board) = started("dup");
         let conn = UnixStream::connect(&socket).unwrap();
-        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "ls" }), config: None, pid: None };
+        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "ls" }), config: None, pid: None, ..Default::default() };
         writeln!(&conn, "{}", serde_json::to_string(&req).unwrap()).unwrap();
         wait_for("the ask", || top_reply(&board, "s1").is_some());
         let reply = top_reply(&board, "s1").unwrap();
@@ -772,6 +896,133 @@ mod tests {
         if let Err(e) = Server::start(&stale, sink) {
             panic!("a socket left by a rail that quit: {e}");
         }
+    }
+
+    // ------------------------------------------------------------ Codex
+    //
+    // Failure modes: with no rail the hook makes Codex wait; a session outside Codex's terminal UI
+    // (T3 Code, `codex exec`) is held; an allow or a deny never reaches Codex in its format; a hook
+    // holds Codex's prompt forever; a Codex answer is refused by the server; the ask stays after
+    // its hook ends.
+
+    /// A rollout file whose first line names `originator`, and Codex's hook input that points at it.
+    fn codex_input(dir: &Path, originator: &str, command: &str) -> String {
+        let rollout = dir.join(format!("rollout-{originator}.jsonl"));
+        std::fs::write(&rollout, format!("{}\n", json!({ "type": "session_meta", "payload": { "id": "x1", "originator": originator } }))).unwrap();
+        json!({ "session_id": "x1", "turn_id": "t1", "transcript_path": rollout, "cwd": "/work/api", "hook_event_name": "PermissionRequest",
+            "model": "gpt-6.2-sol", "permission_mode": "default", "tool_name": "Bash", "tool_input": { "command": command, "description": "?" } })
+        .to_string()
+    }
+
+    fn run_codex(stdin: String, socket: &Path, hold: Duration) -> std::thread::JoinHandle<Option<String>> {
+        let socket = socket.to_owned();
+        std::thread::spawn(move || hook_codex(&stdin, &socket, Some(77), hold))
+    }
+
+    fn codex_row(board: &Mutex<Board>) -> Option<Reply> {
+        board.lock().unwrap().get(&Key::new(Tool::Codex, "x1"))?.top_ask()?.reply.clone()
+    }
+
+    #[test]
+    fn a_codex_hook_with_no_rail_prints_nothing_at_once() {
+        let dir = temp_dir("cx-down");
+        let start = Instant::now();
+        assert_eq!(hook_codex(&codex_input(&dir, "codex-tui", "ls"), &dir.join("absent.sock"), Some(77), HOLD), None);
+        assert!(start.elapsed() < Duration::from_secs(1), "Codex's prompt is not held up");
+    }
+
+    #[test]
+    fn a_codex_session_outside_the_terminal_ui_never_reaches_the_rail() {
+        let (socket, _server, board) = started("cx-other");
+        let dir = socket.parent().unwrap().to_owned();
+        for originator in ["codex_exec", "t3code"] {
+            let out = run_codex(codex_input(&dir, originator, "ls"), &socket, HOLD);
+            assert_eq!(out.join().unwrap(), None, "{originator}");
+        }
+        let no_transcript = json!({ "session_id": "x1", "cwd": "/w", "tool_name": "Bash", "tool_input": { "command": "ls" } }).to_string();
+        assert_eq!(hook_codex(&no_transcript, &socket, Some(77), HOLD), None);
+        assert!(board.lock().unwrap().keys(Tool::Codex).is_empty());
+    }
+
+    #[test]
+    fn a_codex_allow_and_a_deny_with_its_reason_reach_codex_and_clear_the_row() {
+        let (socket, server, board) = started("cx-answer");
+        let dir = socket.parent().unwrap().to_owned();
+        let hook = run_codex(codex_input(&dir, "codex-tui", "touch b.txt"), &socket, HOLD);
+        wait_for("the Codex ask", || codex_row(&board).is_some());
+        {
+            let b = board.lock().unwrap();
+            let s = b.get(&Key::new(Tool::Codex, "x1")).unwrap();
+            assert_eq!((s.top_ask().unwrap().summary.as_str(), &s.jump), ("shell: touch b.txt", &ward_core::Jump::Codex { pid: Some(77) }));
+        }
+        let reply = codex_row(&board).unwrap();
+        assert!(server.answer(&reply, &Answer::AllowAlways).is_err(), "no Always for Codex");
+        server.answer(&reply, &Answer::Allow).unwrap();
+        assert_eq!(decision(&hook.join().unwrap().expect("printed")), json!({ "behavior": "allow" }));
+        wait_for("the row to go", || board.lock().unwrap().keys(Tool::Codex).is_empty());
+
+        let hook = run_codex(codex_input(&dir, "codex-tui", "rm -rf target"), &socket, HOLD);
+        wait_for("the second ask", || codex_row(&board).is_some());
+        server.answer(&codex_row(&board).unwrap(), &Answer::Deny { reason: Some("use cargo clean".into()) }).unwrap();
+        assert_eq!(decision(&hook.join().unwrap().unwrap()), json!({ "behavior": "deny", "message": "use cargo clean" }));
+    }
+
+    #[test]
+    fn a_codex_ask_nobody_answers_goes_back_to_codex_s_prompt_after_the_hold() {
+        let (socket, server, board) = started("cx-hold");
+        let dir = socket.parent().unwrap().to_owned();
+        let hook = run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, Duration::from_millis(300));
+        wait_for("the Codex ask", || codex_row(&board).is_some());
+        let reply = codex_row(&board).unwrap();
+        assert_eq!(hook.join().unwrap(), None, "no output: Codex shows its own prompt");
+        wait_for("the row to go", || board.lock().unwrap().keys(Tool::Codex).is_empty());
+        assert_eq!(server.answer(&reply, &Answer::Allow), Err(ReplyError::AlreadyAnswered), "too late");
+    }
+
+    #[test]
+    fn the_codex_hook_waits_less_than_codex_lets_it() {
+        assert!(HOLD.as_secs() + 30 <= CODEX_HOOK_TIMEOUT_S, "the hook passes before Codex kills it");
+    }
+
+    const CODEX_COMMAND: &str = "/Applications/ward hook codex";
+
+    #[test]
+    fn codex_install_adds_one_entry_keeps_other_hooks_backs_up_once_and_uninstall_restores() {
+        let dir = temp_dir("cx-install");
+        let file = dir.join("hooks.json");
+        let original = r#"{ "hooks": { "PermissionRequest": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "/usr/local/bin/policy" } ] } ],
+            "Stop": [ { "hooks": [ { "type": "command", "command": "say done" } ] } ] } }"#;
+        std::fs::write(&file, original).unwrap();
+        let changes = codex_install(&dir, CODEX_COMMAND).unwrap();
+        assert!(changes.iter().any(|c| c.contains("/hooks")), "says how to trust it in Codex: {changes:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("hooks.json.ward-backup")).unwrap(), original);
+        let after = read(&file);
+        let groups = after["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(groups[0]["hooks"][0]["command"], "/usr/local/bin/policy");
+        assert_eq!(
+            groups[1],
+            json!({ "matcher": "^(Bash|apply_patch)$", "hooks": [{ "type": "command", "command": CODEX_COMMAND, "timeout": CODEX_HOOK_TIMEOUT_S, "statusMessage": CODEX_STATUS }] })
+        );
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(codex_install(&dir, CODEX_COMMAND).unwrap()[0].contains("already installed"));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "a second install changes nothing, so Codex's trust holds");
+        assert!(install(&dir, COMMAND).is_ok() && read(&file) == after, "Claude's install never touches hooks.json");
+        assert!(codex_uninstall(&dir).unwrap().last().unwrap().contains("removed"));
+        assert_eq!(read(&file), serde_json::from_str::<Value>(original).unwrap());
+        assert!(codex_uninstall(&dir).unwrap()[0].contains("no ward hook"));
+    }
+
+    #[test]
+    fn codex_and_claude_installs_each_remove_only_their_own_hook() {
+        let dir = temp_dir("cx-mixed");
+        codex_install(&dir, CODEX_COMMAND).unwrap();
+        let file = dir.join("hooks.json");
+        let mut v = read(&file);
+        v["hooks"]["PermissionRequest"].as_array_mut().unwrap().push(json!({ "matcher": "*", "hooks": [{ "type": "command", "command": "/Applications/ward hook claude" }] }));
+        std::fs::write(&file, v.to_string()).unwrap();
+        codex_uninstall(&dir).unwrap();
+        let left = read(&file);
+        assert_eq!(left["hooks"]["PermissionRequest"][0]["hooks"][0]["command"], "/Applications/ward hook claude");
     }
 
     // ------------------------------------------------------------ a typed prompt
@@ -1010,7 +1261,7 @@ mod tests {
     fn the_command_quotes_a_path_with_spaces() {
         assert_eq!(hook_command(Path::new("/opt/ward")), "/opt/ward hook claude");
         assert_eq!(hook_command(Path::new("/Users/me/My Apps/ward")), "'/Users/me/My Apps/ward' hook claude");
-        assert!(ours(&json!({ "command": hook_command(Path::new("/Users/me/My Apps/ward")) })));
-        assert!(!ours(&json!({ "command": "/usr/local/bin/other-hook" })));
+        assert!(ours(&json!({ "command": hook_command(Path::new("/Users/me/My Apps/ward")) }), "claude"));
+        assert!(!ours(&json!({ "command": "/usr/local/bin/other-hook" }), "claude"));
     }
 }

@@ -31,6 +31,8 @@ pub fn start(sink: Sink, tools: &[Tool], optional: bool) {
             Tool::Claude => ("rail-claude", Box::new(claude_loop)),
             Tool::Rex => ("rail-rex", Box::new(move |sink| rex_loop(sink, optional))),
             Tool::T3 => ("rail-t3", Box::new(move |sink| crate::t3_feed::run(sink, optional))),
+            // No feed: Codex rows come only from its hook, through the hook server.
+            Tool::Codex => continue,
         };
         std::thread::Builder::new().name(name.into()).spawn(move || run(sink)).ok();
     }
@@ -546,6 +548,7 @@ fn sender(tool: Tool) -> Option<Sender> {
         Tool::OpenCode => Some(send_opencode),
         Tool::Claude => Some(send_claude),
         Tool::T3 => Some(crate::t3_feed::send),
+        Tool::Codex => Some(send_codex),
         Tool::Rex => None,
     }
 }
@@ -567,6 +570,15 @@ fn send_claude(out: &Outgoing) -> Result<(), ReplyError> {
     match out {
         Outgoing::Answer { to, answer } => crate::claude_hook::server().ok_or_else(|| ReplyError::Failed("the rail's Claude Code hook server is not running".into()))?.answer(to, answer),
         Outgoing::Prompt { to, text } => crate::claude_hook::prompt(std::path::Path::new(&std::env::var("HOME").unwrap_or_default()), to, text),
+    }
+}
+
+/// An answer goes back over the connection of the hook that holds the ask. Codex takes no typed
+/// message: its rows have no message box.
+fn send_codex(out: &Outgoing) -> Result<(), ReplyError> {
+    match out {
+        Outgoing::Answer { to, answer } => crate::claude_hook::server().ok_or_else(|| ReplyError::Failed("the rail's hook server is not running".into()))?.answer(to, answer),
+        Outgoing::Prompt { .. } => Err(ReplyError::Unsupported(Tool::Codex)),
     }
 }
 
@@ -1080,7 +1092,7 @@ mod tests {
         use ward_core::claude_hook::{Arrival, HookRequest, arrive};
         let mut b = Board::default();
         let started = 100_000;
-        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: serde_json::json!({ "command": "ls" }), config: None, pid: None };
+        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: serde_json::json!({ "command": "ls" }), config: None, pid: None, ..Default::default() };
         assert_eq!(arrive(&mut b, &req, "cc-1", started + 1_000), Arrival::Shown);
         let read = ClaudeRead { snapshots: vec![(None, Ok("[]".into()))], t3: Default::default(), taken: started };
         apply_claude(&mut b, read, started + 12_000);

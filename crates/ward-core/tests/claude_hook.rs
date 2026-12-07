@@ -32,7 +32,7 @@ fn bash(session: &str, command: &str) -> HookRequest {
 }
 
 fn request(session: &str, tool: &str, input: Value) -> HookRequest {
-    HookRequest { session_id: session.into(), cwd: "/work/app".into(), tool_name: tool.into(), tool_input: input, config: None, pid: Some(42) }
+    HookRequest { session_id: session.into(), cwd: "/work/app".into(), tool_name: tool.into(), tool_input: input, config: None, pid: Some(42), ..Default::default() }
 }
 
 fn edge_question() -> Value {

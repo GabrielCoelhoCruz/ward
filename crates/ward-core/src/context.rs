@@ -1,7 +1,7 @@
 //! Why an agent asks: the last turn of its session, read from the tool's own record. OpenCode
 //! gives it over its HTTP API (`/api/session/{id}/message`, newest first); Claude Code writes it
-//! to the session's transcript (`projects/<cwd>/<session>.jsonl`, oldest first). Both come out as
-//! one [`Context`]: what the user asked, what the agent said before the call, and the change a
+//! to the session's transcript (`projects/<cwd>/<session>.jsonl`, oldest first); Codex to its
+//! rollout file, which its hook names. Each comes out as one [`Context`]: what the user asked, what the agent said before the call, and the change a
 //! file edit makes.
 
 use serde_json::Value;
@@ -88,6 +88,40 @@ pub fn from_claude_transcript(jsonl: &str) -> Option<Context> {
                     }
                 }
             }
+            _ => {}
+        }
+    }
+    finish(asked, said, None)
+}
+
+/// The context of a Codex ask from the session's rollout file (`transcript_path`, oldest first):
+/// the agent's messages after the user's last prompt, and that prompt. It reads the completed
+/// `UserMessage` and `AgentMessage` items, which leave out the instructions and environment
+/// context Codex adds as messages. No change: an ask's diff comes from its own patch
+/// (`codex_hook::patch_change`). `None` for a rollout with no text.
+pub fn from_codex_rollout(jsonl: &str) -> Option<Context> {
+    let mut asked = None;
+    let mut said: Vec<String> = Vec::new();
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.pointer("/payload/type").and_then(Value::as_str) != Some("item_completed") {
+            continue;
+        }
+        let Some(item) = v.pointer("/payload/item") else { continue };
+        let text: Vec<&str> = item
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("text" | "Text")))
+            .filter_map(|p| p.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()))
+            .collect();
+        match item.get("type").and_then(Value::as_str) {
+            Some("UserMessage") if !text.is_empty() => {
+                asked = Some(text.join(" "));
+                said.clear();
+            }
+            Some("AgentMessage") => said.extend(text.into_iter().map(str::to_owned)),
             _ => {}
         }
     }

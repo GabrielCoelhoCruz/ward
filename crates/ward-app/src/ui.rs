@@ -899,7 +899,7 @@ impl Rail {
         if !self.open && self.answering.is_none() {
             return changed;
         }
-        for s in rows.iter().filter(|s| !s.stale && matches!(s.key.tool, Tool::OpenCode | Tool::Claude | Tool::T3)) {
+        for s in rows.iter().filter(|s| !s.stale && matches!(s.key.tool, Tool::OpenCode | Tool::Claude | Tool::T3 | Tool::Codex)) {
             if let Some(ask) = s.top_ask()
                 && !self.contexts.contains_key(&ask.id)
             {
@@ -933,11 +933,12 @@ impl Rail {
         clipped(&request_text(&ask.summary, &s.dir)) || ask.edits_file() || self.change_of(s).is_some()
     }
 
-    /// The change `s`'s ask makes, as the rail shows it: a Claude Code edit's from its own hook
-    /// input, else from the session's last turn when it changes the file the ask names.
+    /// The change `s`'s ask makes, as the rail shows it: a Claude Code edit's or a Codex patch's
+    /// from its own hook input, else from the session's last turn when it changes the file the ask
+    /// names.
     fn change_of(&self, s: &Session) -> Option<&Change> {
         let ask = s.top_ask()?;
-        if let Some(Reply { route: ward_core::Route::Claude { .. }, .. }) = &ask.reply {
+        if held_by_hook(ask) {
             return ward_core::claude_hook::change(&self.board, &ask.id);
         }
         self.context(&ask.id)?.change.as_ref().filter(|c| names_file(&ask.summary, &c.path))
@@ -960,11 +961,9 @@ impl Rail {
         if self.hides_text(s) && !shown { AllowGate::Review } else { AllowGate::Arm }
     }
 
-    /// `ask`'s change may still come: its context is on its way. A Claude Code hook's change
-    /// came with the ask.
+    /// `ask`'s change may still come: its context is on its way. A hook's change came with the ask.
     fn loading(&self, ask: &Ask) -> bool {
-        let hook = matches!(&ask.reply, Some(Reply { route: ward_core::Route::Claude { .. }, .. }));
-        !hook && matches!(self.contexts.get(&ask.id), None | Some(Loaded::Loading))
+        !held_by_hook(ask) && matches!(self.contexts.get(&ask.id), None | Some(Loaded::Loading))
     }
 
     /// `s`'s ask shows its whole text now.
@@ -978,6 +977,11 @@ impl Rail {
             self.unfolded.insert(ask.to_owned());
         }
     }
+}
+
+/// A Claude Code or Codex ask that the rail's hook server holds, with its change from its own input.
+fn held_by_hook(ask: &Ask) -> bool {
+    matches!(&ask.reply, Some(Reply { route: ward_core::Route::Claude { .. } | ward_core::Route::Codex { .. }, .. }))
 }
 
 /// What a permission's inset shows: a shell command after `$ `, so the tool's name never costs
@@ -1003,7 +1007,7 @@ fn names_file(summary: &str, path: &str) -> bool {
 /// The row shows every added and removed line of `change`: all of them fall in its first
 /// [`DIFF_ROWS`] lines (a diff cut at its cap counts fewer than its totals), and each line shown
 /// fits [`DIFF_WRAP`] lines, so none hides its tail.
-fn shows_whole(change: &Change) -> bool {
+pub(crate) fn shows_whole(change: &Change) -> bool {
     let shown = &change.lines[..change.lines.len().min(DIFF_ROWS)];
     let changed = shown.iter().filter(|l| matches!(l, DiffLine::Add(_) | DiffLine::Del(_))).count();
     changed == change.added + change.removed
@@ -1332,6 +1336,7 @@ fn provider(tool: Tool) -> &'static Icon {
     let id = match tool {
         Tool::OpenCode => "opencode",
         Tool::Claude => "anthropic",
+        Tool::Codex => "openai",
         // Rex is a terminal and T3 Code a desktop app, not model providers.
         Tool::Rex => return &icons::TERMINAL,
         Tool::T3 => return &icons::WINDOW_CURSOR,
@@ -4755,7 +4760,7 @@ mod tests {
 
     /// A Claude Code `Edit` from the hook on a new row `id`, with this tool input.
     fn claude_edit(r: &mut Rail, id: &str, input: serde_json::Value) {
-        let req = ward_core::claude_hook::HookRequest { session_id: id.into(), cwd: "/w".into(), tool_name: "Edit".into(), tool_input: input, config: None, pid: Some(7) };
+        let req = ward_core::claude_hook::HookRequest { session_id: id.into(), cwd: "/w".into(), tool_name: "Edit".into(), tool_input: input, config: None, pid: Some(7), ..Default::default() };
         ward_core::claude_hook::arrive(&mut r.board, &req, &format!("{id}-a"), demo::NOW);
         r.board.get_mut(&Key::new(Tool::Claude, id)).unwrap().title = format!("Row {id}");
     }
@@ -4778,6 +4783,96 @@ mod tests {
         r.can_send = |_| true;
         add(&mut r);
         runtime_of(r)
+    }
+
+    // ------------------------------------------------------------ Codex
+    //
+    // Failure modes: a Codex row reads as another tool; Allow sends on one click or to another
+    // ask; Always shows for Codex, or for a destructive command; a deny loses its typed reason; a
+    // patch allows before its diff shows, or shows a diff the row cuts.
+
+    /// A Codex ask from its hook on a new row `id`, as the hook server puts it on the board.
+    fn codex_ask(r: &mut Rail, id: &str, tool: &str, input: serde_json::Value) {
+        let req = ward_core::claude_hook::HookRequest {
+            agent: ward_core::claude_hook::Agent::Codex,
+            session_id: id.into(),
+            cwd: "/Users/me/code/api".into(),
+            tool_name: tool.into(),
+            tool_input: input,
+            pid: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(ward_core::codex_hook::arrive(&mut r.board, &req, &format!("{id}-a"), demo::NOW, &shows_whole), ward_core::claude_hook::Arrival::Shown);
+    }
+
+    fn codex_reply(id: &str, answer: Answer) -> Outgoing {
+        let route = ward_core::Route::Codex { session: id.into(), ask: format!("{id}-a") };
+        Outgoing::Answer { to: Reply { route, shape: ward_core::Shape::Permission { always: vec![] } }, answer }
+    }
+
+    #[test]
+    fn a_codex_command_shows_as_codex_and_allows_once_on_the_second_click() {
+        let mut rt = only(|r| {
+            codex_ask(r, "cx1", "Bash", serde_json::json!({ "command": "cargo test -p api" }));
+            claude_edit(r, "ce9", serde_json::json!({ "file_path": "/w/a.rs" }));
+        });
+        assert_eq!(shown_text(&rt, "meta-cx1").as_deref().map(|m| m.starts_with("Codex · api")), Some(true), "{:?}", shown_text(&rt, "meta-cx1"));
+        assert_eq!(shown_text(&rt, "ask-cx1").as_deref(), Some("$ cargo test -p api"));
+        assert!(rt.find("always-cx1").is_none(), "Codex takes no Always from the rail");
+        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some("Allow once"));
+        click(&mut rt, "allow-cx1");
+        assert!(replied().is_empty(), "one click sends nothing");
+        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some("Confirm?"));
+        click(&mut rt, "allow-cx1");
+        assert_eq!(replied(), [codex_reply("cx1", Answer::Allow)]);
+    }
+
+    #[test]
+    fn a_destructive_codex_command_needs_confirm_and_never_offers_always() {
+        let mut rt = only(|r| codex_ask(r, "cx2", "Bash", serde_json::json!({ "command": "rm -rf target && git reset --hard" })));
+        assert!(border(&rt, "ask-cx2").is_some(), "the danger hairline");
+        assert!(rt.find("always-cx2").is_none());
+        click(&mut rt, "allow-cx2");
+        assert_eq!(label(&rt, "allow-cx2").as_deref(), Some("Confirm?"));
+        assert!(replied().is_empty());
+    }
+
+    #[test]
+    fn a_codex_deny_sends_its_typed_reason() {
+        let mut rt = only(|r| codex_ask(r, "cx3", "Bash", serde_json::json!({ "command": "rm -rf target" })));
+        click(&mut rt, "reason-cx3");
+        type_text(&mut rt, "use cargo clean");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [codex_reply("cx3", Answer::Deny { reason: Some("use cargo clean".into()) })]);
+    }
+
+    #[test]
+    fn a_codex_patch_shows_its_own_diff_before_allow_arms() {
+        let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-pub fn old() {}\n+pub fn new() {}\n*** End Patch";
+        let mut rt = only(|r| codex_ask(r, "cx4", "apply_patch", serde_json::json!({ "command": patch })));
+        assert_eq!(label(&rt, "allow-cx4").as_deref(), Some("Review"));
+        click(&mut rt, "allow-cx4");
+        assert_eq!(shown_text(&rt, "diff-line-cx4-0").as_deref(), Some("pub fn old() {}"));
+        assert_eq!(shown_text(&rt, "diff-line-cx4-1").as_deref(), Some("pub fn new() {}"));
+        assert!(replied().is_empty());
+        click(&mut rt, "allow-cx4");
+        click(&mut rt, "allow-cx4");
+        assert_eq!(replied(), [codex_reply("cx4", Answer::Allow)]);
+    }
+
+    #[test]
+    fn a_codex_patch_too_long_for_the_row_never_reaches_it() {
+        let long: String = (0..60).map(|i| format!("+line {i}\n")).collect();
+        let patch = format!("*** Begin Patch\n*** Add File: big.txt\n{long}*** End Patch");
+        let req = ward_core::claude_hook::HookRequest {
+            agent: ward_core::claude_hook::Agent::Codex,
+            session_id: "cx5".into(),
+            tool_name: "apply_patch".into(),
+            tool_input: serde_json::json!({ "command": patch }),
+            ..Default::default()
+        };
+        let mut b = Board::default();
+        assert_eq!(ward_core::codex_hook::arrive(&mut b, &req, "a", 0, &shows_whole), ward_core::claude_hook::Arrival::Pass, "Codex's own prompt shows it");
     }
 
     #[test]
@@ -4850,7 +4945,7 @@ mod tests {
         let cwd = dir.to_string_lossy().into_owned();
         let write = |r: &mut Rail, id: &str, path: &str| {
             let input = serde_json::json!({ "file_path": path, "content": "keep\n" });
-            let req = ward_core::claude_hook::HookRequest { session_id: id.into(), cwd: cwd.clone(), tool_name: "Write".into(), tool_input: input, config: None, pid: Some(7) };
+            let req = ward_core::claude_hook::HookRequest { session_id: id.into(), cwd: cwd.clone(), tool_name: "Write".into(), tool_input: input, config: None, pid: Some(7), ..Default::default() };
             ward_core::claude_hook::arrive(&mut r.board, &req, &format!("{id}-a"), demo::NOW);
         };
         let mut rt = only(|r| {
@@ -4886,7 +4981,7 @@ mod tests {
         let mut rt = only(|r| {
             claude_edit(r, "ln1", serde_json::json!({ "file_path": "/w/a.rs", "old_string": old1, "new_string": new1 }));
             claude_edit(r, "ln2", serde_json::json!({ "file_path": "/w/b.rs", "old_string": old2, "new_string": new2 }));
-            let req = ward_core::claude_hook::HookRequest { session_id: "ln3".into(), cwd: "/w".into(), tool_name: "Write".into(), tool_input: serde_json::json!({ "file_path": "/w/c.rs", "content": write }), config: None, pid: Some(7) };
+            let req = ward_core::claude_hook::HookRequest { session_id: "ln3".into(), cwd: "/w".into(), tool_name: "Write".into(), tool_input: serde_json::json!({ "file_path": "/w/c.rs", "content": write }), config: None, pid: Some(7), ..Default::default() };
             ward_core::claude_hook::arrive(&mut r.board, &req, "ln3-a", demo::NOW);
         });
         click(&mut rt, "allow-ln1");

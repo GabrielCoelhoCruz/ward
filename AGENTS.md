@@ -26,7 +26,10 @@ This file is the engineering contract for ward. `README.md` describes what users
 - One answer model for every tool: `Reply { route, shape }` with `Answer::{Allow, AllowAlways,
   Deny, Choose, Text}`. `feeds::sender(tool)` is the one table of what each tool can receive.
 - Claude Code reaches the rail through a `PermissionRequest` hook (`ward hook claude`) on a 0600
-  Unix socket. OpenCode is SSE plus HTTP on loopback. T3 Code is its WebSocket orchestration API
+  Unix socket. The Codex CLI's terminal UI uses the same socket through its own `PermissionRequest`
+  hook (`ward hook codex`); Codex shows its prompt only after the hook returns, so the hook passes
+  at once for an ask the rail cannot show whole and waits at most 10 minutes. OpenCode is SSE plus
+  HTTP on loopback. T3 Code is its WebSocket orchestration API
   with an in-memory token.
 
 ## Product Invariants
@@ -36,7 +39,8 @@ This file is the engineering contract for ward. `README.md` describes what users
   otherwise the button is **Open session**.
 - Destructive commands (`risk::destructive`) never offer Always and always need Confirm. The
   opt-in one-click setting applies only to the `ROUTINE` table with each program's known flags.
-- When the rail is down or unsure, the hook prints nothing and Claude Code's own dialog decides.
+- When the rail is down or unsure, a hook prints nothing and the tool's own dialog decides (Claude
+  Code, Codex).
 - A typed prompt goes only to an idle session: stash the draft, paste once, check idle again
   before Enter.
 - The rail never takes the keyboard from the editor. Only the answer card and the reason box take

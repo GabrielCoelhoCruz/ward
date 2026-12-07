@@ -138,6 +138,12 @@ fn all() -> Vec<Check> {
         }
         checks.push(check);
     }
+    // Codex: `$CODEX_HOME`, else `~/.codex`, where `codex-hook install` writes by default.
+    let codex_dir = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map_or_else(|| home.join(".codex"), PathBuf::from);
+    let codex_in_use = feeds::find_on_path("codex").is_some() || codex_dir.is_dir();
+    let codex_want = bin.as_deref().map(claude_hook::codex_hook_command);
+    let hooks = std::fs::read_to_string(codex_dir.join("hooks.json")).ok();
+    checks.push(codex_hook_check(&codex_dir, hooks.as_deref(), codex_want.as_deref(), &me, codex_in_use));
     checks.push(t3(&t3_home(&home), probe_tcp));
     checks.push(terminals(ghostty_version(&home), rex_cli::bin().is_some(), rex_running(), &other_terminals(&home)));
     checks.push(notifications(bin.as_deref().and_then(app_bundle).is_some(), bin.as_deref().and_then(notification_permission)));
@@ -250,26 +256,59 @@ fn claude_cli(path: Option<PathBuf>) -> Check {
 /// runs `want` (this binary's hook command). `in_use`: Claude Code's CLI or this config folder
 /// exists; without either, a missing hook is a note, not a fix.
 pub fn claude_hook_check(config: &Path, settings: Option<&str>, want: Option<&str>, me: &str, in_use: bool) -> Check {
-    let flag = if config == home().join(".claude") { String::new() } else { format!(" --config {}", config.display()) };
-    let install = format!("{me} claude-hook install{flag}");
-    let found: Vec<String> = settings
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-        .and_then(|v| v.pointer("/hooks/PermissionRequest").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|g| g.get("hooks").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|h| h.get("command").and_then(Value::as_str))
-        .filter(|c| c.contains("ward") && c.trim_end().ends_with(" hook claude"))
-        .map(str::to_owned)
-        .collect();
-    let file = config.join("settings.json");
-    match (found.as_slice(), want) {
-        ([], _) if !in_use => Check::note("Claude hook", "Claude Code is not set up on this Mac (optional)"),
-        ([], _) => Check::gap("Claude hook", format!("not installed in {} (rows show; answers stay in the terminal)", file.display()), install),
-        ([one], Some(want)) if one == want => Check::ok("Claude hook", format!("installed in {}, runs this binary", file.display())),
-        ([one], _) => Check::gap("Claude hook", format!("runs another binary: {one}"), format!("{install}  (points it here)")),
-        (_, _) => Check::gap("Claude hook", format!("{} ward hooks in {}", found.len(), file.display()), format!("{me} claude-hook uninstall{flag}, then {install}")),
+    let default = config == home().join(".claude");
+    let hook = HookLine { label: "Claude hook", agent: "claude", file: config.join("settings.json"), tool: "Claude Code", missing: "rows show; answers stay in the terminal", done: "" };
+    hook.check(default, config, settings, want, me, in_use)
+}
+
+/// Whether `hooks` (the text of Codex's `dir/hooks.json`) holds the rail's hook, and whether it
+/// runs `want`. `in_use`: the codex CLI or this folder exists. An installed hook still needs the
+/// user's trust in Codex, which only Codex can check.
+pub fn codex_hook_check(dir: &Path, hooks: Option<&str>, want: Option<&str>, me: &str, in_use: bool) -> Check {
+    let codex_home = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let default = dir == home().join(".codex") || codex_home.as_deref() == Some(dir);
+    let hook = HookLine { label: "Codex hook", agent: "codex", file: dir.join("hooks.json"), tool: "Codex", missing: "asks stay in Codex's own prompt", done: "; trust it once in Codex (/hooks)" };
+    hook.check(default, dir, hooks, want, me, in_use)
+}
+
+/// One tool's hook line in the report.
+struct HookLine {
+    label: &'static str,
+    /// The word after `hook` in the rail's command, and after `ward` in its install command.
+    agent: &'static str,
+    file: PathBuf,
+    tool: &'static str,
+    /// Why a missing hook matters.
+    missing: &'static str,
+    /// What the line adds once the hook is installed here.
+    done: &'static str,
+}
+
+impl HookLine {
+    /// `default`: `dir` is where `<agent>-hook install` writes with no `--config`.
+    fn check(&self, default: bool, dir: &Path, text: Option<&str>, want: Option<&str>, me: &str, in_use: bool) -> Check {
+        let flag = if default { String::new() } else { format!(" --config {}", dir.display()) };
+        let install = format!("{me} {}-hook install{flag}", self.agent);
+        let suffix = format!(" hook {}", self.agent);
+        let found: Vec<String> = text
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .and_then(|v| v.pointer("/hooks/PermissionRequest").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|h| h.get("command").and_then(Value::as_str))
+            .filter(|c| c.contains("ward") && c.trim_end().ends_with(suffix.as_str()))
+            .map(str::to_owned)
+            .collect();
+        let (label, file) = (self.label, &self.file);
+        match (found.as_slice(), want) {
+            ([], _) if !in_use => Check::note(label, format!("{} is not set up on this Mac (optional)", self.tool)),
+            ([], _) => Check::gap(label, format!("not installed in {} ({})", file.display(), self.missing), install),
+            ([one], Some(want)) if one == want => Check::ok(label, format!("installed in {}, runs this binary{}", file.display(), self.done)),
+            ([one], _) => Check::gap(label, format!("runs another binary: {one}"), format!("{install}  (points it here)")),
+            (_, _) => Check::gap(label, format!("{} ward hooks in {}", found.len(), file.display()), format!("{me} {}-hook uninstall{flag}, then {install}", self.agent)),
+        }
     }
 }
 
@@ -526,6 +565,27 @@ mod tests {
         assert!(terminal.what.contains("Terminal.app"), "{terminal:?}");
         let iterm = terminals(None, false, false, &[App::ITerm, App::Terminal]);
         assert!(iterm.what.contains("iTerm2"), "{iterm:?}");
+    }
+
+    #[test]
+    fn the_codex_hook_check_reads_hooks_json_and_says_to_trust_it_in_codex() {
+        let dir = home().join(".codex");
+        let want = claude_hook::codex_hook_command(Path::new("/Applications/Ward.app/Contents/MacOS/ward"));
+        let hooks = |cmd: &str| serde_json::json!({"hooks": {"PermissionRequest": [{"matcher": "^(Bash|apply_patch)$", "hooks": [{"type": "command", "command": cmd}]}]}}).to_string();
+
+        let ok = codex_hook_check(&dir, Some(&hooks(&want)), Some(&want), "ward", true);
+        assert_eq!(ok.status, Status::Ok, "{ok:?}");
+        assert!(ok.what.contains("hooks.json") && ok.what.contains("/hooks"), "where, and how Codex trusts it: {ok:?}");
+
+        let other = codex_hook_check(&dir, Some(&hooks("/tmp/x/ward hook codex")), Some(&want), "ward", true);
+        assert_eq!((other.status, other.fix.as_deref()), (Status::Gap, Some("ward codex-hook install  (points it here)")));
+
+        let claude_only = codex_hook_check(&dir, Some(&hooks("/Applications/ward hook claude")), Some(&want), "ward", true);
+        assert_eq!((claude_only.status, claude_only.fix.as_deref()), (Status::Gap, Some("ward codex-hook install")), "a Claude hook is not Codex's");
+        let unused = codex_hook_check(&dir, None, Some(&want), "ward", false);
+        assert_eq!((unused.status, unused.fix.as_deref()), (Status::Note, None), "no Codex on this Mac: {unused:?}");
+        let elsewhere = codex_hook_check(Path::new("/tmp/codex-home"), None, Some(&want), "ward", true);
+        assert_eq!(elsewhere.fix.as_deref(), Some("ward codex-hook install --config /tmp/codex-home"));
     }
 
     #[test]
