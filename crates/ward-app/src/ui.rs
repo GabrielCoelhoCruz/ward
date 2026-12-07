@@ -1621,9 +1621,12 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     shell(p.strip, p.edge, "strip", 8.0, cells)
         .w(STRIP_W)
         .hit()
-        .label(match &wait {
-            Some((shown, _)) => format!("{attention} need your attention, the oldest waited {shown}. Hover to open ward."),
-            None => format!("{attention} need your attention. Hover to open ward."),
+        .label({
+            let needs = if attention == 1 { "needs" } else { "need" };
+            match &wait {
+                Some((shown, _)) => format!("{attention} {needs} your attention, the oldest waited {shown}. Hover to open ward."),
+                None => format!("{attention} {needs} your attention. Hover to open ward."),
+            }
         })
         .hover_delays(Duration::from_millis(80), Duration::ZERO)
         .on_hover_change(|r: &mut Rail, hover, tx| {
