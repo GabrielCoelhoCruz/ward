@@ -1,0 +1,37 @@
+//! The README hero: the rail on the right edge of a whole desktop, with asks from Claude Code,
+//! Codex, OpenCode and T3 Code. The rail is a transparent, borderless window placed on the
+//! screen edge, as the live overlay is, so `--desktop` composites it over a backdrop. Headless
+//! only; it never opens a window on the screen.
+//!
+//! ```sh
+//! scripts/media/backdrop.py dark 2880 1800 /tmp/backdrop-dark.png
+//! cargo run -p ward-app --example hero -- --scene open --desktop /tmp/backdrop-dark.png --theme dark --snap hero.png
+//! ```
+//!
+//! Scenes: `open` (the panel) and `closed` (the strip).
+
+use rune::{App, AppSpec, MacWindowOptions, WindowOptions, WindowSpec};
+use ward_app::{demo, gfx, ui};
+
+fn main() {
+    if !rune::is_headless() || !std::env::args().any(|a| a == "--desktop") {
+        eprintln!("hero: renders headless only; pass --desktop BACKDROP.png and --snap OUT.png");
+        std::process::exit(2);
+    }
+    rune::run_windows(|displays| {
+        let d = displays.iter().find(|d| d.primary).or_else(|| displays.first()).expect("a display");
+        let (w, h) = (d.size.0 as f64 / d.scale, d.size.1 as f64 / d.scale);
+        let size = (ui::SIZE.0, h as f32);
+        let spec = AppSpec::<ui::Rail> {
+            scenes: &[("open", |r| *r = demo::hero_rail(true)), ("closed", |r| *r = demo::hero_rail(false))],
+            fonts: ui::FONTS,
+            families: ui::FAMILIES,
+            poll: Some(demo::preview_poll),
+            ..AppSpec::new("ward hero", size, || demo::hero_rail(true), ui::view)
+        };
+        let x = d.position.0 + ((w - f64::from(size.0)) * d.scale) as i32;
+        let at = WindowOptions { borderless: true, transparent: true, resizable: false, position: Some((x, d.position.1)), ..Default::default() };
+        let rail = App::new(spec).compositor(gfx::Gfx::default());
+        vec![WindowSpec::from_app("rail", rail).configured_options(at.macos(MacWindowOptions::default().shadow(false))).into()] as Vec<rune::AnyWindowSpec>
+    });
+}

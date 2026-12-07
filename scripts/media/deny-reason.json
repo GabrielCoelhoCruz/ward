@@ -1,0 +1,8 @@
+{"events": [
+  {"t": 0.3, "type": "move", "key": "allow-rm1"},
+  {"t": 0.5, "type": "tap", "key": "allow-rm1", "hold": 0.06},
+  {"t": 0.8, "type": "move", "key": "reason-rm1"},
+  {"t": 0.9, "type": "tap", "key": "reason-rm1", "hold": 0.06},
+  {"t": 1.1, "type": "type", "text": "use cargo clean, keep my changes", "every": 0.03},
+  {"t": 2.3, "type": "key", "name": "Enter"}
+]}

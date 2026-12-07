@@ -1,0 +1,4 @@
+{"events": [
+  {"t": 0.3, "type": "move", "key": "allow-rm1"},
+  {"t": 0.5, "type": "tap", "key": "allow-rm1", "hold": 0.06}
+]}

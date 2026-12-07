@@ -689,6 +689,32 @@ pub fn t3_rail() -> Rail {
     r
 }
 
+/// The README hero and social preview: one ask from each of the four tools at once. A Claude
+/// Code command, a destructive Codex command, an OpenCode command and a destructive T3 Code
+/// command. Codex has no feed line entry: its asks come through the hook.
+pub fn hero_rail(open: bool) -> Rail {
+    let mut r = codex_rail();
+    for id in ["cx-a", "cx-c"] {
+        r.board.remove(&Key::new(Tool::Codex, id));
+    }
+    let t3 = t3_rail();
+    for tool in [Tool::OpenCode, Tool::Claude, Tool::Codex, Tool::T3] {
+        r.board.set_health(tool, Health::Live { since: 0 });
+    }
+    r.board.set_health(Tool::Rex, Health::Off { reason: "turned off with --feeds".into() });
+    if let Some(s) = t3.board.get(&Key::new(Tool::T3, "t3-a")) {
+        r.board.upsert(s.clone());
+    }
+    r.board.upsert(ask(
+        s(Tool::OpenCode, "oc1", "TUI scrollback jumps on resize", "~/code/opencode", Base::Running, 600),
+        AskKind::Approval,
+        "shell: bun test packages/tui",
+        70,
+    ));
+    r.open = open;
+    r
+}
+
 /// The question with more options than fit, and one that takes typed text.
 pub fn questions(r: &mut Rail) {
     r.board.upsert(question(

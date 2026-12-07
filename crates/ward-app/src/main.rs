@@ -358,6 +358,14 @@ fn preview() {
             }),
             // Why each agent asks: its last words at rest, the whole turn and a diff unfolded.
             ("context", |r| *r = demo::context_rail()),
+            // The README's review flow: the Claude Code edit alone, so its unfolded diff and its
+            // buttons fit above the footer.
+            ("review", |r| {
+                *r = demo::context_rail();
+                for id in ["oc1", "rm1", "long1", "oc5"] {
+                    r.board.remove(&ward_core::Key::new(Tool::OpenCode, id));
+                }
+            }),
             // File edits the rail can and cannot show, an ask with no buttons, a failed jump.
             ("edits", |r| *r = demo::edits_rail()),
             // Writes over files on disk: one shows the lines it deletes, one opens the session.
@@ -378,6 +386,9 @@ fn preview() {
                 }
                 r.toggle_context("cx-3");
             }),
+            // The README hero: asks from Claude Code, Codex, OpenCode and T3 Code at once.
+            ("hero", |r| *r = demo::hero_rail(true)),
+            ("hero-closed", |r| *r = demo::hero_rail(false)),
             // T3 Code threads: a command to approve, a one-question choice, a file change with no
             // buttons, a working thread and a finished one.
             ("t3", |r| *r = demo::t3_rail()),
