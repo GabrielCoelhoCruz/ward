@@ -1,0 +1,4 @@
+target/
+/dist
+/proof/
+.DS_Store

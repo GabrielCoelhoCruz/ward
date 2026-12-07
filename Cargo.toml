@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/ward-core", "crates/ward-app"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+ward-core = { path = "crates/ward-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f", default-features = false }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+serde_json = "1"
+
+# Rune is pre-release. Every Rune line uses the same rev. Cargo does not inherit
+# [patch.crates-io] from a dependency, so the list from Rune's README lives here.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616ff143668c5e697c3cdaeb9d1deb7f" }
+
+[profile.dev.package."*"]
+opt-level = 2

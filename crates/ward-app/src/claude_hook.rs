@@ -1,0 +1,1016 @@
+//! The rail's side of Claude Code control: the socket server that holds each hook's ask, the
+//! hook itself (`ward hook claude`), a prompt typed into a session's terminal, and the
+//! hook's entry in Claude's settings (`ward claude-hook install|uninstall`).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use ward_core::claude_hook::{self, Arrival, HookReply, HookRequest};
+use ward_core::{Answer, Board, PromptTo, Reply, Route, claude};
+use serde_json::{Value, json};
+
+use crate::feeds::{ReplyError, Sink};
+
+/// Overrides the socket path, for tests and for a second rail.
+pub const SOCKET_ENV: &str = "WARD_CLAUDE_SOCKET";
+
+/// Where the rail listens for its hook: `~/Library/Application Support/ward/claude.sock`,
+/// or `$WARD_CLAUDE_SOCKET`.
+pub fn socket_path() -> PathBuf {
+    match std::env::var_os(SOCKET_ENV).filter(|p| !p.is_empty()) {
+        Some(path) => path.into(),
+        None => home().join("Library/Application Support/ward/claude.sock"),
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// The longest line either side reads: a `Write` ask carries the whole file.
+const LINE_CAP: u64 = 32 << 20;
+
+/// A hook that connects must send its ask within this.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+
+/// A hook that stops reading must not hold up an answer.
+const WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------- the hook
+
+/// What the hook reads from its environment.
+#[derive(Clone, Debug, Default)]
+pub struct HookEnv {
+    /// `CLAUDE_CODE_ENTRYPOINT`: `cli` in a terminal, `t3-code` for T3 Code, `sdk-cli` for `claude -p`.
+    pub entrypoint: Option<String>,
+    /// `CLAUDE_CONFIG_DIR`, unless it is the default `~/.claude`.
+    pub config: Option<String>,
+    /// `CLAUDE_PID`.
+    pub pid: Option<u32>,
+}
+
+impl HookEnv {
+    pub fn from_env() -> Self {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let default = home().join(".claude");
+        let config = var("CLAUDE_CONFIG_DIR").filter(|c| Path::new(c.trim_end_matches('/')) != default);
+        Self { entrypoint: var("CLAUDE_CODE_ENTRYPOINT"), config, pid: var("CLAUDE_PID").and_then(|p| p.parse().ok()) }
+    }
+}
+
+/// `ward hook claude`: sends Claude's hook input to the rail at `socket` and waits for its
+/// answer. Returns what to print, or `None` to print nothing, which leaves the ask to Claude's
+/// own dialog: a session not run in a terminal (`CLAUDE_CODE_ENTRYPOINT` other than `cli`: T3
+/// Code, `claude -p`, the SDK, an IDE), input that is not a hook's, no rail, or a rail that passes
+/// or goes away. A session outside a terminal never shows `waiting` to `claude agents`, so the
+/// rail could not tell when its ask ends, and it would hold the session up.
+pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
+    if env.entrypoint.as_deref().is_some_and(|e| e != "cli") {
+        return None;
+    }
+    let mut req: HookRequest = serde_json::from_str(stdin).ok()?;
+    req.config = env.config.clone();
+    req.pid = env.pid;
+    let mut stream = UnixStream::connect(socket).ok()?;
+    writeln!(stream, "{}", serde_json::to_string(&req).ok()?).ok()?;
+    let mut line = String::new();
+    BufReader::new(stream.take(LINE_CAP)).read_line(&mut line).ok()?;
+    let reply: HookReply = serde_json::from_str(line.trim()).ok()?;
+    claude_hook::decision(&req.tool_input, &reply)
+}
+
+// ---------------------------------------------------------------- the server
+
+static SERVER: OnceLock<Arc<Server>> = OnceLock::new();
+
+/// Starts the rail's hook server at [`socket_path`] for the sender to use.
+pub fn serve(sink: Sink) -> Result<(), String> {
+    let path = socket_path();
+    let server = Server::start(&path, sink).map_err(|e| format!("{}: {e}", path.display()))?;
+    SERVER.set(server).map_err(|_| "the hook server already runs".to_owned())
+}
+
+/// The running hook server, if [`serve`] started one.
+pub fn server() -> Option<&'static Arc<Server>> {
+    SERVER.get()
+}
+
+/// Holds each hook's connection until the rail answers, passes, or the hook goes.
+pub struct Server {
+    pending: Mutex<HashMap<String, UnixStream>>,
+    next: AtomicU64,
+    sink: Sink,
+    /// The only user whose hooks the rail hears.
+    uid: u32,
+}
+
+impl Server {
+    pub fn start(path: &Path, sink: Sink) -> std::io::Result<Arc<Server>> {
+        Self::start_for(path, sink, None)
+    }
+
+    /// [`Server::start`] for hooks run by `uid`; `None` for the user that runs the rail.
+    pub fn start_for(path: &Path, sink: Sink, uid: Option<u32>) -> std::io::Result<Arc<Server>> {
+        let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        if !dir.exists() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        if path.exists() {
+            if UnixStream::connect(path).is_ok() {
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "another rail is listening"));
+            }
+            // Left by a rail that quit.
+            std::fs::remove_file(path)?;
+        }
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        // The rail made the socket, so it owns it.
+        let uid = match uid {
+            Some(uid) => uid,
+            None => std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path)?),
+        };
+        let server = Arc::new(Server { pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), sink, uid });
+        let accepting = server.clone();
+        std::thread::Builder::new().name("rail-claude-hook".into()).spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let server = accepting.clone();
+                std::thread::spawn(move || server.hold(stream));
+            }
+        })?;
+        Ok(server)
+    }
+
+    /// One hook's connection, from its ask until it goes.
+    fn hold(self: Arc<Self>, stream: UnixStream) {
+        if peer_uid(&stream) != Some(self.uid) {
+            return;
+        }
+        let Ok(mut reader) = stream.try_clone().map(BufReader::new) else { return };
+        let _ = stream.set_read_timeout(Some(REQUEST_DEADLINE));
+        let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
+        let mut line = String::new();
+        let read = (&mut reader).take(LINE_CAP).read_line(&mut line);
+        let Some(req) = read.ok().and_then(|_| serde_json::from_str::<HookRequest>(line.trim()).ok()) else {
+            reply(&stream, &HookReply::Pass);
+            return;
+        };
+        let _ = stream.set_read_timeout(None);
+        let id = format!("cc-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let Ok(held) = stream.try_clone() else { return };
+        self.pending.lock().expect("not poisoned").insert(id.clone(), held);
+        let (server, ask) = (self.clone(), id.clone());
+        (self.sink)(Box::new(move |b, now| {
+            if claude_hook::arrive(b, &req, &ask, now) == Arrival::Pass {
+                server.pass(&ask);
+            }
+        }));
+        // The hook sends nothing more: the read ends when it exits or is killed.
+        let mut buf = [0u8; 64];
+        while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+        // An ask the rail took out of `pending` was answered or passed: whoever took it tells the
+        // board, so a hook that exits at once cannot overtake the answer.
+        if self.pending.lock().expect("not poisoned").remove(&id).is_some() {
+            (self.sink)(Box::new(move |b, _| claude_hook::closed(b, &id)));
+        }
+    }
+
+    /// Sends the rail's `answer` to the hook that holds `to`'s ask. One answer per ask: a second,
+    /// or one after the hook went, is [`ReplyError::AlreadyAnswered`].
+    pub fn answer(&self, to: &Reply, answer: &Answer) -> Result<(), ReplyError> {
+        let Route::Claude { ask, .. } = &to.route else { return Err(ReplyError::Failed("not a Claude Code ask".into())) };
+        let message = claude_hook::hook_reply(to, answer).map_err(ReplyError::Failed)?;
+        let stream = self.pending.lock().expect("not poisoned").remove(ask).ok_or(ReplyError::AlreadyAnswered)?;
+        if !reply(&stream, &message) {
+            let ask = ask.clone();
+            (self.sink)(Box::new(move |b, _| claude_hook::closed(b, &ask)));
+            return Err(ReplyError::AlreadyAnswered);
+        }
+        let (ask, rejected) = (ask.clone(), matches!(answer, Answer::Deny { .. }));
+        (self.sink)(Box::new(move |b, now| claude_hook::answered(b, &ask, rejected, now)));
+        Ok(())
+    }
+
+    /// Tells the hook holding `ask` that the rail will not answer, so it exits with no output.
+    pub fn pass(&self, ask: &str) {
+        if let Some(stream) = self.pending.lock().expect("not poisoned").remove(ask) {
+            reply(&stream, &HookReply::Pass);
+        }
+    }
+
+    /// Passes each ask the board cleared without an answer (answered in the terminal).
+    pub fn pass_dropped(&self, board: &mut Board) {
+        for ask in claude_hook::take_dropped(board) {
+            self.pass(&ask);
+        }
+    }
+}
+
+/// Writes one reply line; false when the hook is gone.
+fn reply(mut stream: &UnixStream, message: &HookReply) -> bool {
+    let Ok(line) = serde_json::to_string(message) else { return false };
+    writeln!(stream, "{line}").and_then(|_| stream.flush()).is_ok()
+}
+
+/// The user that runs the other end of `stream`.
+#[allow(unsafe_code)]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the fd is a live Unix socket and both pointers are to valid locals.
+    let ok = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
+    ok.then_some(uid)
+}
+
+// ---------------------------------------------------------------- a typed prompt
+
+/// The answer when a session is not idle: typed text would join its work or answer its dialog.
+pub const BUSY: &str = "Claude is busy; send when it is idle";
+
+/// The answer when the session left idle between the paste and Enter.
+const WOKE: &str = "Claude started working before the rail pressed Enter; nothing was sent, so check its input box";
+
+/// What a prompt does to the terminal that runs a session.
+pub(crate) trait Typist {
+    /// Stashes any unsent draft in Claude's input box (Ctrl-S; Claude puts it back after the next
+    /// submit) and pastes `text` as one bracketed paste, which a permission dialog ignores.
+    fn stash_and_paste(&self, text: &str) -> Result<(), String>;
+    fn enter(&self) -> Result<(), String>;
+}
+
+impl Typist for crate::jump::Terminal {
+    fn stash_and_paste(&self, text: &str) -> Result<(), String> {
+        crate::jump::Terminal::stash_and_paste(self, text)
+    }
+    fn enter(&self) -> Result<(), String> {
+        crate::jump::Terminal::enter(self)
+    }
+}
+
+/// Types `text` into the terminal that runs `to`'s session and presses Enter, so it arrives as
+/// the user's own prompt. Only an idle session takes one, as its session file under `home`'s
+/// config dir says, read again just before Enter: a dialog that opened meanwhile would take
+/// Enter as its first option. A draft in the input box is stashed, not joined to the text.
+pub fn prompt(home: &Path, to: &PromptTo, text: &str) -> Result<(), ReplyError> {
+    prompt_via(home, to, text, |pid| crate::jump::terminal_of(pid).map(|t| Box::new(t) as Box<dyn Typist>))
+}
+
+pub(crate) fn prompt_via(home: &Path, to: &PromptTo, text: &str, find: impl FnOnce(u32) -> Result<Box<dyn Typist>, String>) -> Result<(), ReplyError> {
+    let failed = |m: &str| ReplyError::Failed(m.to_owned());
+    let PromptTo::Claude { session, pid, config } = to else { return Err(failed("not a Claude Code session")) };
+    // Enter in the middle would send the first line alone; a control character could end the
+    // bracketed paste early.
+    let text: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
+    if text.is_empty() {
+        return Err(failed("nothing to send"));
+    }
+    let pid = pid.ok_or_else(|| failed("the rail does not know this session's process"))?;
+    let dir = config.as_ref().map_or_else(|| home.join(".claude"), PathBuf::from);
+    let idle = || -> Result<bool, ReplyError> {
+        let file = std::fs::read_to_string(dir.join(format!("sessions/{pid}.json"))).ok().and_then(|f| claude::session_file(&f));
+        let file = file.filter(|f| &f.session_id == session).ok_or_else(|| failed("Claude Code no longer runs this session"))?;
+        Ok(file.status.as_deref() == Some("idle"))
+    };
+    if !idle()? {
+        return Err(failed(BUSY));
+    }
+    if vim_mode(home, config.as_deref()) {
+        return Err(failed("Claude Code is in vim mode, where typed text can run as commands; type it in the terminal"));
+    }
+    let terminal = find(pid).map_err(ReplyError::Failed)?;
+    // Finding the terminal can take a second: look again.
+    if !idle()? {
+        return Err(failed(BUSY));
+    }
+    terminal.stash_and_paste(&text).map_err(ReplyError::Failed)?;
+    if !idle()? {
+        return Err(failed(WOKE));
+    }
+    terminal.enter().map_err(ReplyError::Failed)
+}
+
+/// Claude Code's `editorMode` is `vim`: in the config dir's `settings.json`, where Claude Code
+/// keeps it now, or in its older global config, `~/.claude.json` for the default dir (or
+/// `~/.claude/.claude.json` when `CLAUDE_CONFIG_DIR` names it), else `<dir>/.claude.json`.
+fn vim_mode(home: &Path, config: Option<&str>) -> bool {
+    let files = match config {
+        Some(dir) => vec![PathBuf::from(dir).join("settings.json"), PathBuf::from(dir).join(".claude.json")],
+        None => vec![home.join(".claude/settings.json"), home.join(".claude.json"), home.join(".claude/.claude.json")],
+    };
+    files.iter().any(|f| {
+        let Ok(text) = std::fs::read_to_string(f) else { return false };
+        serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("editorMode")?.as_str().map(|m| m == "vim")).unwrap_or(false)
+    })
+}
+
+// ---------------------------------------------------------------- install
+
+/// The settings file the hook goes in.
+fn settings_file(config: &Path) -> PathBuf {
+    config.join("settings.json")
+}
+
+/// The first copy of the settings, made before the rail first changes them.
+fn backup_file(config: &Path) -> PathBuf {
+    config.join("settings.json.ward-backup")
+}
+
+/// How long Claude lets the hook wait for the rail, in seconds.
+const HOOK_TIMEOUT_S: u64 = 3600;
+
+/// The hook's command line: `<binary> hook claude`, the binary quoted when it needs it.
+pub fn hook_command(binary: &Path) -> String {
+    let bin = binary.to_string_lossy();
+    let quoted = if bin.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c)) { bin.into_owned() } else { format!("'{}'", bin.replace('\'', "'\\''")) };
+    format!("{quoted} hook claude")
+}
+
+/// A hook entry the rail installed, from any binary path: `<…/ward> hook claude`, or the
+/// `agent-rail` binary from before the rename, so an install replaces that one in place.
+fn ours(hook: &Value) -> bool {
+    let Some(program) = hook.get("command").and_then(Value::as_str).and_then(|c| c.trim_end().strip_suffix(" hook claude")) else { return false };
+    let program = program.trim().trim_matches('\'');
+    matches!(Path::new(program).file_name().and_then(|n| n.to_str()), Some("ward" | "agent-rail"))
+}
+
+/// Removes the rail's hook entries from `PermissionRequest`, and each group and list that
+/// leaves empty. True when it removed one.
+fn remove_ours(settings: &mut Value) -> bool {
+    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else { return false };
+    let Some(groups) = hooks.get_mut("PermissionRequest").and_then(Value::as_array_mut) else { return false };
+    let mut removed = false;
+    groups.retain_mut(|group| {
+        let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+        let before = list.len();
+        list.retain(|h| !ours(h));
+        removed |= list.len() != before;
+        !(list.is_empty() && before > 0)
+    });
+    if groups.is_empty() {
+        hooks.remove("PermissionRequest");
+    }
+    if hooks.is_empty() {
+        settings.as_object_mut().expect("checked by the caller").remove("hooks");
+    }
+    removed
+}
+
+/// Adds the rail's `PermissionRequest` hook to `config`'s settings, or updates its command.
+/// Returns what changed, one line each.
+pub fn install(config: &Path, command: &str) -> Result<Vec<String>, String> {
+    let path = settings_file(config);
+    let (mut settings, existed) = read_settings(&path)?;
+    let entry = json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_S }] });
+    let current = settings.pointer("/hooks/PermissionRequest").and_then(Value::as_array).map(|groups| groups.iter().filter(|g| g.get("hooks").and_then(Value::as_array).is_some_and(|l| l.iter().any(ours))).collect::<Vec<_>>());
+    if current.as_deref() == Some(&[&entry]) {
+        return Ok(vec![format!("{}: the ward hook is already installed", path.display())]);
+    }
+    if settings.pointer("/hooks").is_some_and(|h| !h.is_object()) || settings.pointer("/hooks/PermissionRequest").is_some_and(|p| !p.is_array()) {
+        return Err(format!("{}: `hooks.PermissionRequest` is not a list; left unchanged", path.display()));
+    }
+    let replaced = remove_ours(&mut settings);
+    let hooks = settings.as_object_mut().expect("read_settings checks").entry("hooks").or_insert_with(|| json!({}));
+    let groups = hooks.as_object_mut().expect("checked above").entry("PermissionRequest").or_insert_with(|| json!([]));
+    groups.as_array_mut().expect("checked above").push(entry);
+    let mut changes = write_settings(config, &settings, existed)?;
+    changes.push(if replaced {
+        format!("{}: updated the ward PermissionRequest hook to `{command}`", path.display())
+    } else {
+        format!("{}: added a PermissionRequest hook (matcher `*`, timeout {HOOK_TIMEOUT_S} s) that runs `{command}`", path.display())
+    });
+    Ok(changes)
+}
+
+/// Removes the rail's hook from `config`'s settings, and nothing else.
+pub fn uninstall(config: &Path) -> Result<Vec<String>, String> {
+    let path = settings_file(config);
+    let (mut settings, existed) = read_settings(&path)?;
+    if !existed || !remove_ours(&mut settings) {
+        return Ok(vec![format!("{}: no ward hook to remove", path.display())]);
+    }
+    let mut changes = write_settings(config, &settings, existed)?;
+    changes.push(format!("{}: removed the ward PermissionRequest hook", path.display()));
+    Ok(changes)
+}
+
+/// The settings as JSON, `{}` when the file does not exist yet, and whether it did.
+fn read_settings(path: &Path) -> Result<(Value, bool), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((json!({}), false)),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let settings: Value = serde_json::from_str(&text).map_err(|e| format!("{}: not valid JSON ({e}); left unchanged", path.display()))?;
+    if !settings.is_object() {
+        return Err(format!("{}: not a JSON object; left unchanged", path.display()));
+    }
+    Ok((settings, true))
+}
+
+/// Writes the settings after a first backup of the old ones. The new text goes to a temporary
+/// file beside the real file (the target of a symlinked `settings.json`), with the old file's
+/// mode, and is synced before it replaces the old one, so a crash leaves the old or the new
+/// settings and a symlink stays a symlink.
+fn write_settings(config: &Path, settings: &Value, existed: bool) -> Result<Vec<String>, String> {
+    let (path, backup) = (settings_file(config), backup_file(config));
+    let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut changes = Vec::new();
+    if existed && !backup.exists() {
+        // `copy` follows a symlink and keeps the file's mode.
+        std::fs::copy(&path, &backup).map_err(|e| failed(&backup, e))?;
+        changes.push(format!("{}: saved a copy of the settings before the first change", backup.display()));
+    }
+    std::fs::create_dir_all(config).map_err(|e| failed(config, e))?;
+    let target = if existed { std::fs::canonicalize(&path).map_err(|e| failed(&path, e))? } else { path.clone() };
+    let mode = if existed { std::fs::metadata(&target).map_err(|e| failed(&target, e))?.permissions().mode() & 0o7777 } else { 0o600 };
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())? + "\n";
+    let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
+    tmp_name.push(".ward-tmp");
+    let tmp = target.with_file_name(tmp_name);
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+        // `mode` on open is masked by the umask; set it exactly.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed(&target, e));
+    }
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ward_core::{Key, Shape, State, Tool};
+    use std::time::Instant;
+
+    /// A path in a fresh folder that is removed when the value drops.
+    struct Scratch {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        /// `name` in this folder, which then lives as long as the result.
+        fn file(self, name: &str) -> Scratch {
+            let me = std::mem::ManuallyDrop::new(self);
+            let dir = me.dir.clone();
+            Scratch { path: dir.join(name), dir }
+        }
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for Scratch {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn temp_dir(name: &str) -> Scratch {
+        // Short: a socket path must fit in 104 bytes.
+        let dir = PathBuf::from(format!("/tmp/ar-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch { path: dir.clone(), dir }
+    }
+
+    fn board_sink() -> (Sink, Arc<Mutex<Board>>) {
+        let board = Arc::new(Mutex::new(Board::default()));
+        let b = board.clone();
+        let sink: Sink = Arc::new(move |change| change(&mut b.lock().unwrap(), crate::feeds::now_ms()));
+        (sink, board)
+    }
+
+    fn input(session: &str, tool: &str, tool_input: Value) -> String {
+        json!({ "session_id": session, "transcript_path": "/t.jsonl", "cwd": "/work/app", "permission_mode": "default",
+            "hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": tool_input, "permission_suggestions": [] })
+        .to_string()
+    }
+
+    fn env() -> HookEnv {
+        HookEnv { entrypoint: Some("cli".into()), config: None, pid: Some(4242) }
+    }
+
+    /// Runs the hook on its own thread, as Claude would.
+    fn run_hook(stdin: String, env: HookEnv, socket: &Path) -> std::thread::JoinHandle<Option<String>> {
+        let socket = socket.to_owned();
+        std::thread::spawn(move || hook(&stdin, &env, &socket))
+    }
+
+    /// What the hook printed, if it ended within 3 s: a hook the rail should refuse must not hang.
+    fn hook_within(stdin: String, env: HookEnv, socket: &Path) -> Option<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let socket = socket.to_owned();
+        std::thread::spawn(move || tx.send(hook(&stdin, &env, &socket)));
+        rx.recv_timeout(Duration::from_secs(3)).ok()
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn top_reply(board: &Mutex<Board>, session: &str) -> Option<Reply> {
+        board.lock().unwrap().get(&Key::new(Tool::Claude, session))?.top_ask()?.reply.clone()
+    }
+
+    fn started(name: &str) -> (Scratch, Arc<Server>, Arc<Mutex<Board>>) {
+        let socket = temp_dir(name).file("claude.sock");
+        let (sink, board) = board_sink();
+        let server = Server::start(&socket, sink).unwrap();
+        (socket, server, board)
+    }
+
+    /// A Bash ask through the hook, until the rail shows it. Returns the hook and the ask's reply.
+    fn ask(socket: &Path, board: &Mutex<Board>, session: &str, command: &str) -> (std::thread::JoinHandle<Option<String>>, Reply) {
+        let hook = run_hook(input(session, "Bash", json!({ "command": command })), env(), socket);
+        wait_for("the ask", || top_reply(board, session).is_some());
+        (hook, top_reply(board, session).unwrap())
+    }
+
+    fn decision(out: &str) -> Value {
+        serde_json::from_str::<Value>(out).unwrap()["hookSpecificOutput"]["decision"].clone()
+    }
+
+    #[test]
+    fn with_no_rail_the_hook_prints_nothing_at_once() {
+        let dir = temp_dir("down");
+        let start = Instant::now();
+        assert_eq!(hook(&input("s1", "Bash", json!({ "command": "ls" })), &env(), &dir.join("absent.sock")), None);
+        // A socket file left by a rail that quit refuses.
+        let stale = dir.join("stale.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        assert_eq!(hook(&input("s1", "Bash", json!({ "command": "ls" })), &env(), &stale), None);
+        assert!(start.elapsed() < Duration::from_secs(1), "Claude's dialog is not held up");
+    }
+
+    #[test]
+    fn allow_reaches_claude_and_clears_the_ask() {
+        let (socket, server, board) = started("allow");
+        let (hook, reply) = ask(&socket, &board, "s1", "ls -la");
+        {
+            let b = board.lock().unwrap();
+            let s = b.get(&Key::new(Tool::Claude, "s1")).unwrap();
+            assert_eq!(s.state(), State::NeedsApproval);
+            assert_eq!(s.top_ask().unwrap().summary, "shell: ls -la");
+            assert!(matches!(s.jump, ward_core::Jump::ClaudeSession { pid: Some(4242), .. }), "the hook's CLAUDE_PID finds the terminal");
+        }
+        server.answer(&reply, &Answer::Allow).unwrap();
+        assert_eq!(decision(&hook.join().unwrap().expect("printed")), json!({ "behavior": "allow" }));
+        let mut b = board.lock().unwrap();
+        assert!(b.get(&Key::new(Tool::Claude, "s1")).unwrap().asks.is_empty());
+        assert_eq!(b.take_answered().len(), 1);
+    }
+
+    #[test]
+    fn an_answer_counts_its_wait_even_when_the_hook_exits_before_the_rail_records_it() {
+        // Finding 10: the hook reads the answer and exits; if its "closed" reached the board
+        // before the answerer's "answered", the ask went with no wait counted. A sink that is slow
+        // on the answering thread forces that order.
+        let board = Arc::new(Mutex::new(Board::default()));
+        let b = board.clone();
+        let sink: Sink = Arc::new(move |change| {
+            if std::thread::current().name() == Some("answerer") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            change(&mut b.lock().unwrap(), crate::feeds::now_ms())
+        });
+        let socket = temp_dir("race").file("claude.sock");
+        let server = Server::start(&socket, sink).unwrap();
+        let (hook, reply) = ask(&socket, &board, "s1", "ls");
+        let answerer = std::thread::Builder::new().name("answerer".into()).spawn(move || server.answer(&reply, &Answer::Deny { reason: None })).unwrap();
+        hook.join().unwrap();
+        answerer.join().unwrap().unwrap();
+        let mut b = board.lock().unwrap();
+        assert_eq!(b.take_answered().len(), 1, "the answer is counted");
+        assert!(b.get(&Key::new(Tool::Claude, "s1")).unwrap().denied.is_some(), "the row shows the deny");
+    }
+
+    #[test]
+    fn a_deny_carries_its_reason_and_a_second_answer_is_refused() {
+        let (socket, server, board) = started("deny");
+        let (hook, reply) = ask(&socket, &board, "s1", "rm -rf build");
+        server.answer(&reply, &Answer::Deny { reason: Some("use cargo clean".into()) }).unwrap();
+        assert_eq!(decision(&hook.join().unwrap().unwrap()), json!({ "behavior": "deny", "message": "use cargo clean" }));
+        assert_eq!(server.answer(&reply, &Answer::Allow), Err(ReplyError::AlreadyAnswered), "one answer per ask");
+        assert!(board.lock().unwrap().get(&Key::new(Tool::Claude, "s1")).unwrap().denied.is_some());
+    }
+
+    #[test]
+    fn a_question_is_answered_by_its_label() {
+        let (socket, server, board) = started("question");
+        let question = json!({ "questions": [{ "question": "Which edge?", "header": "Edge", "multiSelect": false, "options": [{ "label": "Left" }, { "label": "Right" }] }] });
+        let hook = run_hook(input("s1", "AskUserQuestion", question), env(), &socket);
+        wait_for("the question", || top_reply(&board, "s1").is_some());
+        let reply = top_reply(&board, "s1").unwrap();
+        assert!(matches!(reply.shape, Shape::Question { .. }));
+        assert!(server.answer(&reply, &Answer::Choose("Up".into())).is_err(), "not one of its options");
+        server.answer(&reply, &Answer::Choose("Right".into())).unwrap();
+        let d = decision(&hook.join().unwrap().unwrap());
+        assert_eq!((d["behavior"].as_str(), &d["updatedInput"]["answers"]), (Some("allow"), &json!({ "Which edge?": "Right" })));
+    }
+
+    #[test]
+    fn a_question_the_rail_cannot_answer_passes_at_once() {
+        let (socket, _server, board) = started("passq");
+        let multi = json!({ "questions": [{ "question": "Which?", "multiSelect": true, "options": [{ "label": "A" }, { "label": "B" }] }] });
+        assert_eq!(run_hook(input("s1", "AskUserQuestion", multi), env(), &socket).join().unwrap(), None);
+        assert!(board.lock().unwrap().get(&Key::new(Tool::Claude, "s1")).is_none());
+    }
+
+    #[test]
+    fn a_killed_hook_takes_its_ask_off_the_rail() {
+        let (socket, server, board) = started("killed");
+        let mut conn = UnixStream::connect(&socket).unwrap();
+        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "ls" }), config: None, pid: None };
+        writeln!(conn, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        wait_for("the ask", || top_reply(&board, "s1").is_some());
+        let reply = top_reply(&board, "s1").unwrap();
+        drop(conn);
+        wait_for("the ask to go", || top_reply(&board, "s1").is_none());
+        assert_eq!(server.answer(&reply, &Answer::Allow), Err(ReplyError::AlreadyAnswered), "too late");
+    }
+
+    #[test]
+    fn a_duplicate_answer_is_refused_and_the_hook_reads_one_line() {
+        let (socket, server, board) = started("dup");
+        let conn = UnixStream::connect(&socket).unwrap();
+        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "ls" }), config: None, pid: None };
+        writeln!(&conn, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        wait_for("the ask", || top_reply(&board, "s1").is_some());
+        let reply = top_reply(&board, "s1").unwrap();
+        server.answer(&reply, &Answer::Allow).unwrap();
+        assert_eq!(server.answer(&reply, &Answer::Deny { reason: None }), Err(ReplyError::AlreadyAnswered), "the hook is still connected");
+        conn.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut lines = String::new();
+        BufReader::new(&conn).read_to_string(&mut lines).unwrap();
+        assert_eq!(lines.lines().collect::<Vec<_>>(), [r#"{"decision":"allow"}"#]);
+    }
+
+    #[test]
+    fn an_answer_in_the_terminal_ends_the_hook_with_no_output() {
+        let (socket, server, board) = started("terminal");
+        let (hook, _) = ask(&socket, &board, "s1", "ls");
+        let listed = |status: &str| json!([{ "kind": "interactive", "cwd": "/work/app", "startedAt": 1, "pid": 4242, "sessionId": "s1", "status": status, "waitingFor": "permission prompt" }]).to_string();
+        {
+            let mut b = board.lock().unwrap();
+            claude::apply_snapshot(&mut b, &listed("waiting"), crate::feeds::now_ms()).unwrap();
+            claude::apply_snapshot(&mut b, &listed("busy"), crate::feeds::now_ms()).unwrap();
+            server.pass_dropped(&mut b);
+        }
+        assert_eq!(hook.join().unwrap(), None, "Claude keeps the terminal's answer");
+        assert!(top_reply(&board, "s1").is_none());
+    }
+
+    #[test]
+    fn a_rail_that_goes_away_mid_wait_leaves_claude_s_dialog() {
+        let socket = temp_dir("restart").file("claude.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let hook = run_hook(input("s1", "Bash", json!({ "command": "ls" })), env(), &socket);
+        let (conn, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&conn).read_line(&mut line).unwrap();
+        drop(conn);
+        drop(listener);
+        assert_eq!(hook.join().unwrap(), None);
+    }
+
+    #[test]
+    fn a_malformed_line_gets_a_pass_and_shows_nothing() {
+        let (socket, _server, board) = started("malformed");
+        let mut conn = UnixStream::connect(&socket).unwrap();
+        writeln!(conn, "{{\"cwd\": 3}}").unwrap();
+        let mut line = String::new();
+        BufReader::new(&conn).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<HookReply>(line.trim()).unwrap(), HookReply::Pass);
+        assert!(board.lock().unwrap().keys(Tool::Claude).is_empty());
+        // Malformed stdin never reaches the rail.
+        assert_eq!(hook("not json", &env(), &socket), None);
+        assert!(board.lock().unwrap().keys(Tool::Claude).is_empty());
+    }
+
+    #[test]
+    fn a_t3_code_session_s_hook_stays_out_of_the_rail() {
+        let (socket, _server, board) = started("t3");
+        let t3 = HookEnv { entrypoint: Some("t3-code".into()), ..env() };
+        assert_eq!(hook_within(input("s1", "Bash", json!({ "command": "ls" })), t3, &socket), Some(None), "prints nothing, at once");
+        assert!(board.lock().unwrap().keys(Tool::Claude).is_empty());
+    }
+
+    #[test]
+    fn a_print_mode_sdk_or_ide_session_s_hook_stays_out_of_the_rail() {
+        // Finding 8: `claude -p` (entrypoint `sdk-cli`, proof/w5/print-mode-probe-*.txt) never
+        // shows `waiting`, so its ask held the session until the board dropped it.
+        let (socket, _server, board) = started("sdk");
+        for entry in ["sdk-cli", "sdk-ts", "claude-vscode"] {
+            let other = HookEnv { entrypoint: Some(entry.into()), ..env() };
+            assert_eq!(hook_within(input("s1", "Bash", json!({ "command": "ls" })), other, &socket), Some(None), "{entry}: prints nothing, at once");
+        }
+        assert!(board.lock().unwrap().keys(Tool::Claude).is_empty());
+    }
+
+    #[test]
+    fn two_asks_in_one_session_are_answered_apart() {
+        let (socket, server, board) = started("two");
+        let (first, reply1) = ask(&socket, &board, "s1", "ls");
+        let second = run_hook(input("s1", "Bash", json!({ "command": "pwd" })), env(), &socket);
+        wait_for("both asks", || board.lock().unwrap().get(&Key::new(Tool::Claude, "s1")).unwrap().asks.len() == 2);
+        server.answer(&reply1, &Answer::Deny { reason: None }).unwrap();
+        assert_eq!(decision(&first.join().unwrap().unwrap())["behavior"], "deny");
+        let reply2 = top_reply(&board, "s1").expect("the second still waits");
+        assert_ne!(reply2.request(), reply1.request());
+        server.answer(&reply2, &Answer::Allow).unwrap();
+        assert_eq!(decision(&second.join().unwrap().unwrap())["behavior"], "allow");
+    }
+
+    #[test]
+    fn only_the_owner_can_reach_the_socket() {
+        let (socket, _server, _board) = started("perms");
+        assert_eq!(std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
+        let fresh = temp_dir("perms2").file("sub/claude.sock");
+        let (sink, board) = board_sink();
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&socket).unwrap());
+        let _strict = Server::start_for(&fresh, sink, Some(me + 1)).unwrap();
+        assert_eq!(std::fs::metadata(fresh.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700, "a dir the rail makes is private");
+        assert_eq!(hook_within(input("s1", "Bash", json!({ "command": "ls" })), env(), &fresh), Some(None), "another user's hook is refused at once");
+        assert!(board.lock().unwrap().keys(Tool::Claude).is_empty());
+    }
+
+    #[test]
+    fn a_second_rail_does_not_take_a_live_socket_but_reuses_a_stale_one() {
+        let (socket, _server, _board) = started("second");
+        let (sink, _) = board_sink();
+        assert_eq!(Server::start(&socket, sink.clone()).err().map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse));
+        let stale = temp_dir("stale").file("claude.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        // A fork in another test can hold the listener's fd for a moment before its exec.
+        wait_for("the old listener to close", || UnixStream::connect(&stale).is_err());
+        if let Err(e) = Server::start(&stale, sink) {
+            panic!("a socket left by a rail that quit: {e}");
+        }
+    }
+
+    // ------------------------------------------------------------ a typed prompt
+
+    fn session_file(home: &Path, pid: u32, session: &str, status: &str) {
+        let dir = home.join(".claude/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{pid}.json")), json!({ "pid": pid, "sessionId": session, "kind": "interactive", "status": status }).to_string()).unwrap();
+    }
+
+    fn to(session: &str, pid: u32) -> PromptTo {
+        PromptTo::Claude { session: session.into(), pid: Some(pid), config: None }
+    }
+
+    #[test]
+    fn a_busy_or_waiting_session_refuses_a_prompt() {
+        let home = temp_dir("busy");
+        for status in ["busy", "waiting"] {
+            session_file(&home, 1, "s1", status);
+            assert_eq!(prompt(&home, &to("s1", 1), "run the tests"), Err(ReplyError::Failed(BUSY.into())), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_to_a_session_that_is_gone_or_has_no_terminal_says_why() {
+        let home = temp_dir("noterm");
+        let err = |to: &PromptTo, text: &str| match prompt(&home, to, text) {
+            Err(ReplyError::Failed(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(err(&to("s1", 1), "hi"), "Claude Code no longer runs this session");
+        session_file(&home, 1, "another", "idle");
+        assert_eq!(err(&to("s1", 1), "hi"), "Claude Code no longer runs this session", "a reused pid");
+        // launchd: idle by its file, with no terminal.
+        session_file(&home, 1, "s1", "idle");
+        assert!(err(&to("s1", 1), "hi").contains("terminal"));
+        assert_eq!(err(&to("s1", 1), " \n "), "nothing to send");
+    }
+
+    /// A terminal that records what the rail sends it, and runs `on_paste` when the text lands.
+    struct FakeTerminal {
+        sent: Arc<Mutex<Vec<String>>>,
+        on_paste: Box<dyn Fn()>,
+    }
+
+    impl Typist for FakeTerminal {
+        fn stash_and_paste(&self, text: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push(format!("stash+paste {text}"));
+            (self.on_paste)();
+            Ok(())
+        }
+        fn enter(&self) -> Result<(), String> {
+            self.sent.lock().unwrap().push("enter".into());
+            Ok(())
+        }
+    }
+
+    fn fake_prompt(home: &Path, text: &str, on_paste: impl Fn() + 'static) -> (Result<(), ReplyError>, Vec<String>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let term = FakeTerminal { sent: sent.clone(), on_paste: Box::new(on_paste) };
+        let result = prompt_via(home, &to("s1", 7), text, move |_| Ok(Box::new(term) as Box<dyn Typist>));
+        let sent = sent.lock().unwrap().clone();
+        (result, sent)
+    }
+
+    #[test]
+    fn an_idle_session_gets_its_draft_stashed_then_one_line_of_text_then_enter() {
+        let home = temp_dir("typed");
+        session_file(&home, 7, "s1", "idle");
+        let (result, sent) = fake_prompt(&home, "run the\n tests\u{1b}[201~ now", || {});
+        assert_eq!(result, Ok(()));
+        assert_eq!(sent, ["stash+paste run the tests[201~ now", "enter"], "one line, no control characters that could end the paste");
+    }
+
+    #[test]
+    fn a_session_that_wakes_up_before_enter_gets_no_enter() {
+        // Finding 1: a permission dialog that opens while the rail types takes Enter as "1. Yes".
+        let home = temp_dir("woke");
+        session_file(&home, 7, "s1", "idle");
+        let h = home.to_path_buf();
+        let (result, sent) = fake_prompt(&home, "2 more tests", move || session_file(&h, 7, "s1", "waiting"));
+        assert!(matches!(&result, Err(ReplyError::Failed(m)) if m.contains("before")), "{result:?}");
+        assert!(!sent.contains(&"enter".to_owned()), "{sent:?}");
+    }
+
+    #[test]
+    fn a_session_in_vim_mode_refuses_a_prompt_before_any_key() {
+        // Finding 2: in vim's normal mode the text runs as commands.
+        let home = temp_dir("vim");
+        session_file(&home, 7, "s1", "idle");
+        for (file, mode) in [(".claude/settings.json", "normal"), (".claude.json", "vim")] {
+            std::fs::write(home.join(file), format!(r#"{{ "editorMode": "{mode}", "numStartups": 3 }}"#)).unwrap();
+        }
+        let (result, sent) = fake_prompt(&home, "run the tests", || {});
+        assert!(matches!(&result, Err(ReplyError::Failed(m)) if m.contains("vim")), "the older global config: {result:?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        // Where Claude Code keeps it now.
+        std::fs::write(home.join(".claude.json"), "{}").unwrap();
+        std::fs::write(home.join(".claude/settings.json"), r#"{ "editorMode": "vim" }"#).unwrap();
+        let (result, sent) = fake_prompt(&home, "run the tests", || {});
+        assert!(matches!(&result, Err(ReplyError::Failed(m)) if m.contains("vim")), "settings.json: {result:?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        std::fs::write(home.join(".claude/settings.json"), r#"{ "editorMode": "normal" }"#).unwrap();
+        assert_eq!(fake_prompt(&home, "run the tests", || {}).0, Ok(()), "normal mode takes the prompt");
+    }
+
+    #[test]
+    fn rex_gets_ctrl_s_then_the_text_as_one_bracketed_paste() {
+        assert_eq!(crate::jump::rex_paste("run the tests"), "\u{13}\u{1b}[200~run the tests\u{1b}[201~");
+    }
+
+    // ------------------------------------------------------------ install
+
+    const SETTINGS: &str = r#"{
+  "model": "opus",
+  "permissions": { "allow": ["Bash(ls:*)"] },
+  "hooks": {
+    "PermissionRequest": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "/usr/local/bin/other-hook" } ] } ],
+    "Stop": [ { "hooks": [ { "type": "command", "command": "say done" } ] } ]
+  },
+  "env": { "A": "1" }
+}
+"#;
+
+    const COMMAND: &str = "/Applications/ward hook claude";
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn install_adds_one_entry_backs_up_once_and_uninstall_restores_the_rest() {
+        let config = temp_dir("install");
+        let settings = config.join("settings.json");
+        std::fs::write(&settings, SETTINGS).unwrap();
+        let original: Value = serde_json::from_str(SETTINGS).unwrap();
+
+        let changes = install(&config, COMMAND).unwrap();
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(std::fs::read_to_string(config.join("settings.json.ward-backup")).unwrap(), SETTINGS, "the backup is the file as it was");
+        let after = read(&settings);
+        let groups = after["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], original["hooks"]["PermissionRequest"][0], "the other hook is kept");
+        assert_eq!(groups[1], json!({ "matcher": "*", "hooks": [{ "type": "command", "command": COMMAND, "timeout": 3600 }] }));
+        for k in ["model", "permissions", "env"] {
+            assert_eq!(after[k], original[k], "{k}");
+        }
+        assert_eq!(after["hooks"]["Stop"], original["hooks"]["Stop"]);
+        let keys: Vec<&String> = after.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["model", "permissions", "hooks", "env"], "the keys keep their order");
+
+        let bytes = std::fs::read(&settings).unwrap();
+        assert!(install(&config, COMMAND).unwrap()[0].contains("already installed"));
+        assert_eq!(std::fs::read(&settings).unwrap(), bytes, "a second install writes nothing");
+
+        let moved = install(&config, "/elsewhere/ward hook claude").unwrap();
+        assert!(moved.last().unwrap().contains("updated"), "{moved:?}");
+        assert_eq!(read(&settings)["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2, "replaced, not added");
+        assert_eq!(std::fs::read_to_string(config.join("settings.json.ward-backup")).unwrap(), SETTINGS, "the first backup stays");
+
+        assert!(uninstall(&config).unwrap().last().unwrap().contains("removed"));
+        assert_eq!(read(&settings), original, "everything else as it was");
+        assert!(uninstall(&config).unwrap()[0].contains("no ward hook"));
+    }
+
+    #[test]
+    fn install_replaces_the_old_agent_rail_hook_and_leaves_a_hook_that_only_contains_ward() {
+        let config = temp_dir("rename");
+        let settings = config.join("settings.json");
+        let old = r#"{ "hooks": { "PermissionRequest": [
+            { "matcher": "*", "hooks": [ { "type": "command", "command": "/repo/agent-rail/target/release/agent-rail hook claude", "timeout": 3600 } ] },
+            { "matcher": "*", "hooks": [ { "type": "command", "command": "/usr/local/bin/forward hook claude" } ] }
+        ] } }"#;
+        std::fs::write(&settings, old).unwrap();
+        let changes = install(&config, COMMAND).unwrap();
+        assert!(changes.last().unwrap().contains("updated"), "{changes:?}");
+        let groups = read(&settings)["hooks"]["PermissionRequest"].as_array().unwrap().clone();
+        let commands: Vec<&str> = groups.iter().map(|g| g["hooks"][0]["command"].as_str().unwrap()).collect();
+        assert_eq!(commands, ["/usr/local/bin/forward hook claude", COMMAND], "the old hook is replaced; the other one stays");
+    }
+
+    #[test]
+    fn install_writes_through_a_symlinked_private_settings_file_and_leaves_no_temp_file() {
+        // Finding 3: a dotfiles symlink became a plain file, and a 0600 file with secrets in `env`
+        // became 0644.
+        let root = temp_dir("symlink");
+        let (dotfiles, config) = (root.join("dotfiles"), root.join("config"));
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let real = dotfiles.join("claude-settings.json");
+        std::fs::write(&real, SETTINGS).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = config.join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        install(&config, COMMAND).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600, "the file stays private");
+        assert_eq!(read(&real)["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2, "the change is in the real file");
+        let backup = config.join("settings.json.ward-backup");
+        assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600, "the backup is as private");
+
+        uninstall(&config).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        for dir in [&dotfiles, &config] {
+            let names: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            assert!(names.iter().all(|n| !n.contains("tmp")), "no temp file left in {}: {names:?}", dir.display());
+        }
+    }
+
+    #[test]
+    fn install_into_a_fresh_config_creates_the_file_and_uninstall_leaves_no_trace() {
+        let config = temp_dir("fresh");
+        install(&config, COMMAND).unwrap();
+        assert!(!config.join("settings.json.ward-backup").exists(), "nothing to back up");
+        uninstall(&config).unwrap();
+        assert_eq!(read(&config.join("settings.json")), json!({}));
+    }
+
+    #[test]
+    fn broken_settings_are_left_alone() {
+        let config = temp_dir("broken");
+        let settings = config.join("settings.json");
+        for text in ["{ not json", "[1, 2]", r#"{ "hooks": { "PermissionRequest": {} } }"#] {
+            std::fs::write(&settings, text).unwrap();
+            assert!(install(&config, COMMAND).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+        }
+        assert!(!config.join("settings.json.ward-backup").exists());
+    }
+
+    #[test]
+    fn the_command_quotes_a_path_with_spaces() {
+        assert_eq!(hook_command(Path::new("/opt/ward")), "/opt/ward hook claude");
+        assert_eq!(hook_command(Path::new("/Users/me/My Apps/ward")), "'/Users/me/My Apps/ward' hook claude");
+        assert!(ours(&json!({ "command": hook_command(Path::new("/Users/me/My Apps/ward")) })));
+        assert!(!ours(&json!({ "command": "/usr/local/bin/other-hook" })));
+    }
+}

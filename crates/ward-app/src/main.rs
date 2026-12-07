@@ -1,0 +1,864 @@
+//! ward: an edge rail that shows which coding agents need you.
+//!
+//! ```sh
+//! cargo run -p ward-app --release                      # the live rail, right edge
+//! cargo run -p ward-app --release -- --edge left        # on the left edge
+//! cargo run -p ward-app --release -- --feeds opencode,rex # only these feeds
+//! cargo run -p ward-app -- --scene open --snap out.png # headless render of a demo board
+//! ```
+
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rune::{
+    Align, App, AppSpec, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
+    OverlaySpec, PresentedOutcome, ScreenEdge, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, el,
+};
+use ward_app::settings::{self, Edge, Settings};
+use ward_app::{alert, claude_hook, context_feed, demo, feeds, gfx, jump, ui};
+use ward_core::{Health, Outgoing, PromptTo, Reply, Tool, WaitLog, problem};
+use ui::Rail;
+
+/// Inter, the OpenCode theme's sans (`rune_theme_opencode::FONTS`), for UI text, and OpenMono
+/// (https://openmono.com, SIL OFL 1.1, `assets/fonts/openmono/OFL.txt`) in four weights for
+/// commands, requests, counts, ages, ids and keycaps.
+const FONTS: &[&[u8]] = &[
+    rune_theme_opencode::FONTS[0],
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-SemiBold.ttf"),
+    include_bytes!("../../../assets/fonts/openmono/OpenMono-Bold.ttf"),
+];
+const FAMILIES: (&str, &str) = (rune_theme_opencode::FAMILIES.0, "OpenMono");
+
+/// Args that ask Rune's headless tooling to render instead of opening the live rail.
+const HEADLESS: &[&str] = &["--snap", "--tree", "--script", "--list-scenes", "--trace", "--strip", "--video", "--html"];
+
+fn main() {
+    let start = Instant::now();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["hook", "claude"] => return hook_claude(),
+        ["claude-hook", action, rest @ ..] => return claude_hook_settings(action, rest),
+        ["doctor", rest @ ..] => return ward_app::doctor::run(rest),
+        ["login-item", action @ ("on" | "off")] => return login_item(*action == "on"),
+        ["--version" | "-V"] => return println!("ward {}", env!("CARGO_PKG_VERSION")),
+        ["--help" | "-h" | "help"] => return print!("{USAGE}"),
+        _ => {}
+    }
+    if std::env::args().any(|a| HEADLESS.contains(&a.as_str())) {
+        preview();
+    } else {
+        live(start);
+    }
+}
+
+const USAGE: &str = "\
+ward: a screen-edge rail for the coding-agent sessions that need you.
+
+usage:
+  ward [--edge left|right] [--feeds opencode,claude,rex,t3]   run the rail
+  ward doctor                          what the rail sees, and how to fix each gap
+  ward claude-hook install|uninstall [--config DIR]   answer Claude Code from the rail
+  ward login-item on|off               open the rail at login (a LaunchAgent)
+  ward hook claude                     what Claude Code runs; not for you
+  ward --version
+";
+
+/// `ward login-item on|off`.
+fn login_item(on: bool) {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let result = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("cannot find this binary: {e}"))
+        .and_then(|bin| ward_app::login_item::set(&home, on, &bin));
+    match result {
+        Ok(changes) => changes.iter().for_each(|c| println!("{c}")),
+        Err(e) => {
+            eprintln!("ward: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `ward hook claude`, which Claude Code runs on each permission request: prints the
+/// rail's answer, or nothing so Claude's own dialog decides. Always exits 0.
+fn hook_claude() {
+    use std::io::Read;
+    let mut stdin = String::new();
+    if std::io::stdin().read_to_string(&mut stdin).is_ok()
+        && let Some(out) = claude_hook::hook(&stdin, &claude_hook::HookEnv::from_env(), &claude_hook::socket_path())
+    {
+        println!("{out}");
+    }
+}
+
+/// `ward claude-hook install|uninstall [--config DIR]`: adds or removes the rail's hook in
+/// `DIR/settings.json` (default `~/.claude`).
+fn claude_hook_settings(action: &str, rest: &[&str]) {
+    let usage = "usage: ward claude-hook install|uninstall [--config DIR]";
+    let config = match rest {
+        [] => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude"),
+        ["--config", dir] => std::path::PathBuf::from(dir),
+        _ => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+    let result = match action {
+        "install" => std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .map_err(|e| format!("cannot find this binary: {e}"))
+            .and_then(|bin| claude_hook::install(&config, &claude_hook::hook_command(&bin))),
+        "uninstall" => claude_hook::uninstall(&config),
+        _ => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+    match result {
+        Ok(changes) => changes.iter().for_each(|c| println!("{c}")),
+        Err(e) => {
+            eprintln!("ward: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The rail view in an ordinary window with demo data, for headless renders. It draws through
+/// the live overlay's compositor (`gfx::Gfx`), so the effects render as they do live.
+fn preview() {
+    let spec = AppSpec::<Rail> {
+        scenes: &[
+            ("open", |r| *r = demo::launch_rail(true)),
+            ("closed", |r| *r = demo::launch_rail(false)),
+            // The board the view tests use, with Claude Code rows.
+            ("tests", |r| *r = demo::rail(true)),
+            ("idle-strip", |r| *r = demo::idle_strip()),
+            ("full-panel", |r| *r = demo::full_panel()),
+            // Twelve rows; `--script proof/scripts/scroll-full-panel.json` scrolls to the last one.
+            ("twelve", |r| *r = demo::rows(12)),
+            // The first click on Allow armed it: the button asks to confirm.
+            ("confirm", |r| {
+                *r = demo::launch_rail(true);
+                demo::armed(r);
+            }),
+            ("signal-loss", |r| {
+                *r = demo::launch_rail(false);
+                demo::feed_loss(r, demo::NOW);
+            }),
+            ("stale", |r| {
+                *r = demo::launch_rail(true);
+                demo::stale(r);
+            }),
+            ("rex", |r| {
+                *r = demo::rail(true);
+                demo::rex(r);
+            }),
+            ("empty", |r| {
+                *r = demo::launch_rail(true);
+                r.board = demo::launch_health();
+            }),
+            // Why an empty rail is empty: each feed that cannot work, with its fix.
+            ("no-opencode", |r| *r = demo::broken(true, Tool::OpenCode, Health::Down { since: demo::NOW, reason: problem::opencode_no_service() })),
+            ("no-opencode-closed", |r| *r = demo::broken(false, Tool::OpenCode, Health::Down { since: demo::NOW - 5_000, reason: problem::opencode_no_service() })),
+            ("opencode-refused", |r| {
+                let reason = problem::opencode_unreachable("http://127.0.0.1:4096", problem::Unreachable::Refused);
+                *r = demo::broken(true, Tool::OpenCode, Health::Down { since: demo::NOW, reason });
+            }),
+            ("opencode-401", |r| {
+                let reason = problem::opencode_unreachable("http://127.0.0.1:4096", problem::Unreachable::Unauthorized);
+                *r = demo::broken(true, Tool::OpenCode, Health::Down { since: demo::NOW, reason });
+            }),
+            ("no-claude", |r| *r = demo::broken(true, Tool::Claude, Health::Down { since: demo::NOW, reason: problem::claude_missing() })),
+            ("no-rex", |r| *r = demo::broken(true, Tool::Rex, Health::Off { reason: problem::rex_missing() })),
+            // Real data from this Mac's OpenCode service and Claude Code, read once.
+            ("live", |r| {
+                *r = demo::rail(true);
+                r.board = feeds::snapshot();
+                r.now = feeds::now_ms();
+            }),
+            // The same real data with Claude Code off, as `--feeds opencode,rex` runs the rail.
+            ("real", |r| {
+                *r = demo::rail(true);
+                r.board = feeds::snapshot();
+                r.now = feeds::now_ms();
+                for key in r.board.keys(Tool::Claude) {
+                    r.board.forget(key);
+                }
+                r.board.set_health(Tool::Claude, Health::Off { reason: "turned off with --feeds".into() });
+            }),
+            ("live-left", |r| {
+                *r = demo::rail(true);
+                r.board = feeds::snapshot();
+                r.now = feeds::now_ms();
+                r.left = true;
+            }),
+            // The shot list of proof/RECORDING.md on the Rune clock, for a preview video.
+            ("clip", |r| *r = demo::clip_rail()),
+            // Control from the rail: a question with Left and Right, one with more options than
+            // fit and one that takes typed text.
+            ("question", |r| {
+                *r = demo::control_rail();
+                demo::questions(r);
+            }),
+            // A message typed under the working session, before Enter.
+            ("prompt-draft", |r| {
+                *r = demo::control_rail();
+                demo::draft(r, ui::DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc3".into() } }, "Run the tests again, then stop");
+            }),
+            // A deny reason typed under the permission, before Enter.
+            ("reason-draft", |r| {
+                *r = demo::control_rail();
+                let to = Reply::opencode_permission("oc1", "oc1-a", vec![]);
+                demo::draft(r, ui::DraftTarget::Reason { to }, "Use cargo clean instead");
+            }),
+            // The control board, closed, for the scripted videos.
+            ("control", |r| {
+                *r = demo::control_rail();
+                r.open = false;
+            }),
+            // The control board under Reduce Motion: an answered glyph goes with no dots.
+            ("control-reduced", |r| {
+                *r = demo::control_rail();
+                r.open = false;
+                r.reduce_motion = true;
+            }),
+            // A routine permission over a destructive one, for the stakes video: arming the
+            // destructive one burns, Deny quenches it, a routine send ripples.
+            ("stakes", |r| {
+                *r = demo::stakes_rail();
+                r.open = false;
+            }),
+            ("stakes-open", |r| *r = demo::stakes_rail()),
+            // The answer card on the oldest ask the rail can answer, as ⌥⇧↩ opens it: oc1's
+            // `cargo test`; then rm1 alone, the destructive one; a file edit with its diff; a
+            // question; and the card with nothing to answer. Keys in `--script` drive it.
+            ("answer", |r| {
+                *r = demo::stakes_rail();
+                r.open = false;
+                r.answer_oldest();
+            }),
+            ("answer-rm", |r| {
+                *r = demo::stakes_rail();
+                r.open = false;
+                r.board.remove(&ward_core::Key::new(Tool::OpenCode, "oc1"));
+                r.answer_oldest();
+            }),
+            ("answer-edit", |r| {
+                *r = demo::edits_rail();
+                r.open = false;
+                r.unfolded.clear();
+                r.board.remove(&ward_core::Key::new(Tool::Claude, "ce-none"));
+                r.answer_oldest();
+            }),
+            ("answer-question", |r| {
+                *r = demo::control_rail();
+                r.open = false;
+                r.board.remove(&ward_core::Key::new(Tool::OpenCode, "oc1"));
+                r.answer_oldest();
+            }),
+            ("answer-none", |r| {
+                *r = demo::launch_rail(false);
+                r.board = demo::launch_health();
+                r.answer_oldest();
+            }),
+            // Why each agent asks: its last words at rest, the whole turn and a diff unfolded.
+            ("context", |r| *r = demo::context_rail()),
+            // File edits the rail can and cannot show, an ask with no buttons, a failed jump.
+            ("edits", |r| *r = demo::edits_rail()),
+            // Writes over files on disk: one shows the lines it deletes, one opens the session.
+            ("overwrite", |r| *r = demo::overwrite_rail()),
+            // A file edit with a changed line past the rows its diff shows: Open session, not Allow.
+            ("long-edit", |r| *r = demo::long_edit_rail()),
+            // Worst-case data, every ask unfolded (`break-ui`).
+            ("worst", |r| *r = demo::worst_rail()),
+            // Claude Code asks through the rail's hook: Allow once and Deny with no Always, a
+            // destructive command, a one-question choice, and a busy session that refused a prompt.
+            ("claude", |r| *r = demo::claude_rail()),
+            // T3 Code threads: a command to approve, a one-question choice, a file change with no
+            // buttons, a working thread and a finished one.
+            ("t3", |r| *r = demo::t3_rail()),
+            // A deny reason typed under the T3 Code command.
+            ("t3-reason", |r| {
+                *r = demo::t3_rail();
+                let to = r.board.get(&ward_core::Key::new(Tool::T3, "t3-a")).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the command's reply");
+                demo::draft(r, ui::DraftTarget::Reason { to }, "Delete only target/debug instead");
+            }),
+            // The message box under the working T3 Code thread, empty: it says a busy thread
+            // gets the message as its next turn.
+            ("t3-prompt", |r| {
+                *r = demo::t3_rail();
+                demo::draft(r, ui::DraftTarget::Prompt { to: PromptTo::T3 { thread: "t3-d".into() } }, "");
+            }),
+            // A deny reason typed under the Claude Code permission.
+            ("claude-reason", |r| {
+                *r = demo::claude_rail();
+                let to = r.board.get(&ward_core::Key::new(Tool::Claude, "cc-a")).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the hook's ask");
+                demo::draft(r, ui::DraftTarget::Reason { to }, "Run only the claude_hook tests");
+            }),
+            // The first click on Allow once under the Claude Code permission.
+            ("claude-armed", |r| {
+                *r = demo::claude_rail();
+                r.replies.insert("cc-1".into(), ui::ReplyStep::Confirm { until: f64::MAX, answer: ward_core::Answer::Allow });
+            }),
+            // OpenCode offers "always" on the routine permissions, not on the destructive one.
+            ("always", |r| *r = demo::always_rail()),
+            // The first click on Always: it names the rule before the second click saves it.
+            ("always-armed", |r| {
+                *r = demo::always_rail();
+                demo::always_armed(r);
+            }),
+            // Rows come and go above rm1 while the pointer rests on its Deny
+            // (`--script proof/scripts/shift.json`).
+            ("shift", |r| *r = demo::shift_rail()),
+            ("stakes-reduced", |r| {
+                *r = demo::stakes_rail();
+                r.open = false;
+                r.reduce_motion = true;
+            }),
+            ("reduced", |r| {
+                *r = demo::launch_rail(true);
+                r.reduce_motion = true;
+            }),
+            ("reduced-closed", |r| {
+                *r = demo::launch_rail(false);
+                r.reduce_motion = true;
+            }),
+        ],
+        fonts: FONTS,
+        families: FAMILIES,
+        poll: Some(demo::preview_poll),
+        ..AppSpec::new("ward preview", ui::SIZE, || demo::launch_rail(true), ui::view)
+    };
+    rune::run_with(spec, gfx::Gfx::default());
+}
+
+/// The app's own state: it owns no window, only the overlay and the tray.
+struct Main {
+    rail: Option<OverlayHandle<Rail>>,
+}
+
+fn nothing(_: &Main, _: &mut Cx<Main>) -> El {
+    el()
+}
+
+/// The feeds that `--feeds opencode,claude,rex,t3` names, in that order. All of them without it.
+fn feeds_arg(args: &[String]) -> Result<Vec<Tool>, String> {
+    let Some(i) = args.iter().position(|a| a == "--feeds") else { return Ok(Tool::ALL.to_vec()) };
+    let list = args.get(i + 1).filter(|v| !v.is_empty()).ok_or("--feeds needs a list: opencode,claude,rex,t3")?;
+    let mut tools = Vec::new();
+    for name in list.split(',') {
+        let tool = match name.trim() {
+            "opencode" => Tool::OpenCode,
+            "claude" => Tool::Claude,
+            "rex" => Tool::Rex,
+            "t3" => Tool::T3,
+            other => return Err(format!("--feeds: unknown feed `{other}`; use opencode, claude, rex or t3")),
+        };
+        tools.push(tool);
+    }
+    Ok(Tool::ALL.into_iter().filter(|t| tools.contains(t)).collect())
+}
+
+fn live(start: Instant) {
+    let args: Vec<String> = std::env::args().collect();
+    let tools = feeds_arg(&args).unwrap_or_else(|e| {
+        eprintln!("ward: {e}");
+        std::process::exit(2);
+    });
+    let spec = AppSpec {
+        // Overlays take the app's fonts.
+        fonts: FONTS,
+        families: FAMILIES,
+        ..AppSpec::new("ward", (1.0, 1.0), || Main { rail: None }, nothing)
+    };
+    let mut app = App::new(spec)
+        .windowless()
+        .accessory()
+        .keep_running()
+        .global_shortcut("alt+shift+space", |m, _| {
+            if let Some(rail) = &m.rail {
+                rail.update(|r, _| r.jump_next());
+            }
+        })
+        .global_shortcut(ANSWER_SHORTCUT, |m, _| {
+            if let Some(rail) = &m.rail {
+                rail.update(|r, _| r.answer_oldest());
+            }
+        });
+
+    if let Some(home) = std::env::var_os("HOME") {
+        settings::adopt_old_folder(&std::path::PathBuf::from(home).join("Library/Application Support"));
+    }
+    // The menu's choice, unless `--edge` names one for this run.
+    let settings_path = settings::path();
+    let saved = settings_path.as_deref().map(Settings::load).unwrap_or_default();
+    let left = settings::edge_for_run(&args, saved.edge) == Edge::Left;
+    let alert_on = saved.alert;
+    let one_click = saved.one_click;
+    if alert_on {
+        alert::prepare();
+    }
+    let spec = OverlaySpec::new("ward", ui::SIZE, ui::view).options(rail_options(left)).srgb_blend(true).poll(ui::poll).compositor(gfx::Gfx::default());
+    let mut state = Rail::new(jump::open);
+    state.left = left;
+    state.alert = alert_on;
+    state.one_click = one_click;
+    state.waits = load_waits();
+    let rail = app.overlay(spec, state);
+    // A click on a row that cannot open its session says why on that row for a moment.
+    let jump_rail = rail.clone();
+    jump::on_failure(move |jump, why| {
+        let jump = jump.clone();
+        jump_rail.update(move |r, tx| {
+            let until = r.jump_failed(&jump, why, tx.clock());
+            tx.wake_at(until);
+        });
+    });
+    let handle = rail.clone();
+    app.handle().update(move |m, _| m.rail = Some(handle));
+
+    // The composer: the one window that takes the keyboard, made after the rail and a level
+    // above it. It shows only while a text box is open; hiding it gives the keys back.
+    let done_rail = rail.clone();
+    let done: ui::Done = Arc::new(move |target: &ui::DraftTarget, out: Option<Outgoing>| {
+        let target = target.clone();
+        done_rail.update(move |r, tx| r.finish(&target, out, tx.clock()));
+    });
+    // The answer card's presses go to the rail, through the calls a click makes.
+    let press_rail = rail.clone();
+    let presser: ui::CardPresser = Arc::new(move |press: ui::CardPress| {
+        press_rail.update(move |r, tx| {
+            if let Some(until) = r.press_card(press, tx.clock()) {
+                tx.wake_at(until);
+            }
+        });
+    });
+    let mut composing = ui::Composer::new(done);
+    composing.press = presser;
+    composing.left = left;
+    let spec = OverlaySpec::new("ward-composer", ui::SIZE, ui::composer_view).options(composer_options(left)).srgb_blend(true);
+    let composer = app.overlay(spec, composing);
+    let edge_composer = composer.clone();
+    // The answer card shows in the composer, which takes the keyboard while it shows; hiding it
+    // gives the keys back to the app that had them.
+    let card_composer = composer.clone();
+    let card_shown = std::sync::atomic::AtomicBool::new(false);
+    let card_link: ui::CardLink = Arc::new(move |card: Option<ui::Card>| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let shown = card.is_some();
+        card_composer.update(move |c, tx| c.set_card(card, tx));
+        if shown && !card_shown.swap(true, SeqCst) {
+            card_composer.show();
+            card_composer.request_keys();
+        } else if !shown && card_shown.swap(false, SeqCst) {
+            card_composer.hide();
+        }
+    });
+    let link: ui::ComposerLink = Arc::new(move |open: Option<ui::Open>| {
+        let shown = open.is_some();
+        composer.update(move |c, _| c.set(open));
+        if shown {
+            composer.show();
+            composer.request_keys();
+        } else {
+            composer.hide();
+        }
+    });
+
+    // What the rail sends goes out on its own thread; the result comes back to its row.
+    let send_rail = rail.clone();
+    let replier: ui::Replier = Arc::new(move |out: &Outgoing| {
+        let (out, rail) = (out.clone(), send_rail.clone());
+        std::thread::spawn(move || {
+            let result = feeds::send(&out).map_err(|e| e.to_string());
+            rail.update(move |r, tx| {
+                if let Some(due) = r.sent(&out, result, tx.clock()) {
+                    tx.wake_at(due);
+                }
+            });
+        });
+    });
+    // Why an ask was made: read once per ask on its own thread, then shown on its row.
+    let context_rail = rail.clone();
+    let loader: ui::ContextLoader = Arc::new(move |s: &ward_core::Session, ask: &str| {
+        let (s, ask, rail) = (s.clone(), ask.to_owned(), context_rail.clone());
+        std::thread::spawn(move || {
+            let context = context_feed::load(&s);
+            rail.update(move |r, _| r.context_loaded(&ask, context));
+        });
+    });
+    rail.update(move |r, _| {
+        r.replier = replier;
+        r.composer = Some(link);
+        r.card_link = Some(card_link);
+        r.context_loader = loader;
+    });
+    rail.show();
+    if std::env::var_os("WARD_TIMING").is_some_and(|v| v == "1") {
+        report_first_frame(&rail, start);
+    }
+
+    let sink_rail = rail.clone();
+    let sink: feeds::Sink = Arc::new(move |change| {
+        sink_rail.update(move |r, _| {
+            let now = feeds::now_ms();
+            r.now = now;
+            change(&mut r.board, now);
+            let asks = r.take_alerts();
+            if !asks.is_empty() {
+                alert::ring(&asks);
+            }
+            let answered = r.board.take_answered();
+            if !answered.is_empty() {
+                let day = ui::local_day(now);
+                for wait in answered {
+                    r.waits.record(day, wait);
+                }
+                save_waits(&r.waits);
+            }
+        });
+    });
+    let trace_rail = rail.clone();
+    let sink = feeds::traced(sink, Arc::new(move |f| trace_rail.after_presented(move |r, outcome, _| f(&r.board, r.now, r.open, outcome))));
+    for tool in Tool::ALL.into_iter().filter(|t| !tools.contains(t)) {
+        rail.update(move |r, _| r.board.set_health(tool, Health::Off { reason: "turned off with --feeds".into() }));
+    }
+    let rex_optional = !args.iter().any(|a| a == "--feeds");
+    if tools.contains(&Tool::Claude)
+        && let Err(e) = claude_hook::serve(sink.clone())
+    {
+        // Claude Code rows still show; their asks are answered in the terminal.
+        eprintln!("ward: Claude Code hook server not started: {e}");
+    }
+    feeds::start(sink, &tools, rex_optional);
+
+    // Ages tick once a second while the panel is open. Feeds still set `now` on each change,
+    // which keeps done rows expiring while it is closed.
+    let clock = rail.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        clock.update_if(|r, _| r.tick(feeds::now_ms()));
+    });
+
+    let tray_rail = rail.clone();
+    let tray_app = app.handle();
+    let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
+    let menu_tray = tray_slot.clone();
+    // What the menu chose; each change saves both choices.
+    let chosen = Mutex::new(Settings { edge: if left { Edge::Left } else { Edge::Right }, alert: alert_on, one_click });
+    let spec = TraySpec::new("dev.ward", "ward", tray_icon()).tooltip(TRAY_TOOLTIP).menu(tray_menu(&chosen.lock().expect("not poisoned")));
+    let tray = Tray::new(spec, move |event| match tray_action(&event) {
+        Some(TrayAction::TogglePanel) => tray_rail.update(|r, tx| {
+            r.toggle();
+            tx.unclipped_flights();
+        }),
+        Some(TrayAction::Next) => tray_rail.update(|r, _| r.jump_next()),
+        Some(TrayAction::Answer) => tray_rail.update(|r, _| r.answer_oldest()),
+        Some(TrayAction::Quit) => {
+            ward_app::t3_feed::revoke();
+            tray_app.quit()
+        }
+        Some(TrayAction::Edge { left }) => {
+            // Moves the rail and the composer live, and keeps the choice for the next launch.
+            tray_rail.set_placement(rail_options(left).placement);
+            edge_composer.set_placement(composer_options(left).placement);
+            edge_composer.update(move |c, _| c.left = left);
+            tray_rail.update(move |r, _| {
+                r.close_draft();
+                r.close_card();
+                r.left = left;
+            });
+            if let Ok(mut chosen) = chosen.lock() {
+                chosen.edge = if left { Edge::Left } else { Edge::Right };
+                keep(&chosen, settings_path.as_deref(), &menu_tray);
+            }
+        }
+        Some(TrayAction::ToggleAlert) => {
+            if let Ok(mut chosen) = chosen.lock() {
+                chosen.alert = !chosen.alert;
+                let on = chosen.alert;
+                tray_rail.update(move |r, _| r.alert = on);
+                keep(&chosen, settings_path.as_deref(), &menu_tray);
+            }
+        }
+        Some(TrayAction::ToggleOneClick) => {
+            if let Ok(mut chosen) = chosen.lock() {
+                chosen.one_click = !chosen.one_click;
+                let on = chosen.one_click;
+                tray_rail.update(move |r, _| r.one_click = on);
+                keep(&chosen, settings_path.as_deref(), &menu_tray);
+            }
+        }
+        None => {}
+    });
+    match tray {
+        Ok(tray) => *tray_slot.lock().expect("not poisoned") = Some(tray),
+        Err(e) => eprintln!("ward: tray unavailable: {e}"),
+    }
+
+    app.run();
+    tray_slot.lock().expect("not poisoned").take();
+}
+
+/// Saves the menu's choices to `path` and checks them in the menu.
+fn keep(chosen: &Settings, path: Option<&std::path::Path>, tray: &Mutex<Option<Tray>>) {
+    if let Some(path) = path
+        && let Err(e) = chosen.save(path)
+    {
+        eprintln!("ward: cannot save {}: {e}", path.display());
+    }
+    if let Ok(guard) = tray.lock()
+        && let Some(tray) = guard.as_ref()
+    {
+        tray.set_menu(tray_menu(chosen));
+    }
+}
+
+/// Rune opens the menu on a right-click or Control-click and reports a left click as
+/// `Activate`; it has no call that opens the menu from code, so a left click opens the panel.
+const TRAY_TOOLTIP: &str = "ward: click to open the rail. Right-click for the menu.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayAction {
+    TogglePanel,
+    Next,
+    Answer,
+    ToggleOneClick,
+    Quit,
+    Edge { left: bool },
+    ToggleAlert,
+}
+
+fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
+    match event {
+        TrayEvent::Activate { .. } => Some(TrayAction::TogglePanel),
+        TrayEvent::Menu(id) => match id.as_str() {
+            "next" => Some(TrayAction::Next),
+            "answer" => Some(TrayAction::Answer),
+            "one-click" => Some(TrayAction::ToggleOneClick),
+            "quit" => Some(TrayAction::Quit),
+            "edge-left" => Some(TrayAction::Edge { left: true }),
+            "edge-right" => Some(TrayAction::Edge { left: false }),
+            "alert" => Some(TrayAction::ToggleAlert),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Opens the answer card from any app: Option-Shift-Return.
+const ANSWER_SHORTCUT: &str = "alt+shift+enter";
+
+/// The menu bar menu, with the rail's edge checked, and the alert and one-click when they are on.
+fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
+    let left = chosen.edge == Edge::Left;
+    vec![
+        TrayItem::action("answer", "Answer oldest request  ⌥⇧↩"),
+        TrayItem::action("next", "Open next decision  ⌥⇧Space"),
+        TrayItem::check("alert", "Alert on new ask", chosen.alert),
+        TrayItem::check("one-click", "Allow routine commands in one click", chosen.one_click),
+        TrayItem::Separator,
+        TrayItem::check("edge-right", "Right edge", !left),
+        TrayItem::check("edge-left", "Left edge", left),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit ward"),
+    ]
+}
+
+/// Today's wait log: `~/Library/Application Support/ward/waits.json`. Only the live rail
+/// reads and writes it; headless scenes never do.
+fn waits_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join("Library/Application Support/ward/waits.json"))
+}
+
+/// The saved log, or an empty one when the file is missing or broken.
+fn load_waits() -> WaitLog {
+    waits_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| WaitLog::from_json(&t)).unwrap_or_default()
+}
+
+fn save_waits(log: &WaitLog) {
+    let Some(path) = waits_path() else { return };
+    let saved = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, log.to_json()));
+    if let Err(e) = saved {
+        eprintln!("ward: cannot save {}: {e}", path.display());
+    }
+}
+
+/// The rail: on the screen edge, clicks only on its own shapes, and never the keyboard, so a
+/// click on Allow leaves the keys with the editor the user types in.
+fn rail_options(left: bool) -> OverlayOptions {
+    OverlayOptions {
+        display: DisplayTarget::Primary,
+        placement: Some(OverlayPlacement::Edge {
+            edge: if left { ScreenEdge::Left } else { ScreenEdge::Right },
+            // The window touches the screen edge; `ui::EDGE_GAP` keeps the rail off it.
+            margin: 0.0,
+            align: Align::Center,
+            inset: 0.0,
+        }),
+        input: OverlayInput::Regions,
+        keys: KeyPolicy::None,
+        prewarm: true,
+        ..Default::default()
+    }
+}
+
+/// The composer: the rail's size and place, so the slot rects the rail reports are its own
+/// coordinates, a level above it, and the keyboard on demand without activating the app.
+fn composer_options(left: bool) -> OverlayOptions {
+    OverlayOptions { keys: KeyPolicy::OnDemand, level: OverlayLevel::AboveStatus, ..rail_options(left) }
+}
+
+/// `WARD_TIMING=1`: one stderr line when the overlay's first frame reaches the screen.
+/// `main_ms` runs from the start of `main()`; `epoch_ms` is the wall clock at that frame, so a
+/// launcher that notes the time before it starts the process gets the whole cold start.
+/// `clock=scanout` is the display's own timestamp; `clock=callback` is when Rune reported it.
+fn report_first_frame(rail: &OverlayHandle<Rail>, start: Instant) {
+    rail.after_presented(move |_, outcome, _| {
+        let (at, clock) = match outcome {
+            PresentedOutcome::Presented(Some(at)) => (at, "scanout"),
+            PresentedOutcome::Presented(None) => (Instant::now(), "callback"),
+            PresentedOutcome::Discarded => {
+                eprintln!("ward timing: first_frame=discarded");
+                return;
+            }
+        };
+        let since_main = at.saturating_duration_since(start);
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().saturating_sub(Instant::now().saturating_duration_since(at));
+        eprintln!(
+            "ward timing: first_frame main_ms={:.1} epoch_ms={} clock={clock}",
+            since_main.as_secs_f64() * 1000.0,
+            epoch.as_millis()
+        );
+    });
+}
+
+/// A small template ring with a dot, drawn in code.
+fn tray_icon() -> TrayIcon {
+    const SIZE: u32 = 36;
+    let c = (SIZE as f32 - 1.0) / 2.0;
+    let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
+            let ring = (1.6 - (d - 13.0).abs()).clamp(0.0, 1.0);
+            let dot = (5.0 - d).clamp(0.0, 1.0);
+            let a = (ring.max(dot) * 255.0) as u8;
+            let i = ((y * SIZE + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[0, 0, 0, a]);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, px).template(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{composer_options, feeds_arg, rail_options};
+    use ward_core::Tool;
+    use rune::{KeyPolicy, OverlayInput, OverlayLevel};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn every_feed_runs_without_the_flag() {
+        assert_eq!(feeds_arg(&args(&["ward", "--edge", "left"])), Ok(Tool::ALL.to_vec()));
+    }
+
+    #[test]
+    fn the_flag_keeps_only_the_named_feeds() {
+        assert_eq!(feeds_arg(&args(&["ward", "--feeds", "opencode,rex"])), Ok(vec![Tool::OpenCode, Tool::Rex]));
+        assert_eq!(feeds_arg(&args(&["ward", "--feeds", "claude"])), Ok(vec![Tool::Claude]));
+        assert_eq!(feeds_arg(&args(&["ward", "--feeds", "t3,claude"])), Ok(vec![Tool::Claude, Tool::T3]));
+    }
+
+    #[test]
+    fn an_unknown_or_missing_feed_name_is_an_error() {
+        assert!(feeds_arg(&args(&["ward", "--feeds", "opencode,codex"])).unwrap_err().contains("codex"));
+        assert!(feeds_arg(&args(&["ward", "--feeds"])).is_err());
+        assert!(feeds_arg(&args(&["ward", "--feeds", ""])).is_err());
+    }
+
+    #[test]
+    fn the_menu_checks_exactly_the_rail_s_edge_and_alerts_and_one_click_when_on() {
+        use ward_app::settings::{Edge, Settings};
+        use rune::TrayItem;
+        for left in [false, true] {
+            for alert in [false, true] {
+                for one_click in [false, true] {
+                    let edge = if left { Edge::Left } else { Edge::Right };
+                    let checked: Vec<String> = super::tray_menu(&Settings { edge, alert, one_click })
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            TrayItem::Check { id, checked: true, .. } => Some(id),
+                            _ => None,
+                        })
+                        .collect();
+                    let edge = if left { "edge-left" } else { "edge-right" };
+                    let mut want = Vec::new();
+                    if alert {
+                        want.push("alert");
+                    }
+                    if one_click {
+                        want.push("one-click");
+                    }
+                    want.push(edge);
+                    assert_eq!(checked, want);
+                }
+            }
+        }
+        let names: Vec<String> = super::tray_menu(&Settings::default()).into_iter().filter_map(|i| match i {
+            TrayItem::Check { id, label, .. } if id == "alert" => Some(label),
+            _ => None,
+        }).collect();
+        assert_eq!(names, ["Alert on new ask"]);
+    }
+
+    #[test]
+    fn a_left_click_on_the_tray_icon_toggles_the_panel_and_each_menu_item_does_its_job() {
+        use super::{TrayAction, tray_action};
+        use rune::TrayEvent;
+        // macOS sends a primary click as Activate; Rune opens the menu itself on a right-click.
+        assert_eq!(tray_action(&TrayEvent::Activate { token: None }), Some(TrayAction::TogglePanel));
+        let menu = |id: &str| tray_action(&TrayEvent::Menu(id.into()));
+        assert_eq!(menu("next"), Some(TrayAction::Next));
+        assert_eq!(menu("answer"), Some(TrayAction::Answer));
+        assert_eq!(menu("one-click"), Some(TrayAction::ToggleOneClick));
+        assert_eq!(menu("quit"), Some(TrayAction::Quit));
+        assert_eq!(menu("edge-left"), Some(TrayAction::Edge { left: true }));
+        assert_eq!(menu("edge-right"), Some(TrayAction::Edge { left: false }));
+        assert_eq!(menu("alert"), Some(TrayAction::ToggleAlert));
+        assert_eq!(menu("other"), None);
+    }
+
+    #[test]
+    fn both_shortcuts_parse() {
+        for chord in [super::ANSWER_SHORTCUT, "alt+shift+space"] {
+            assert!(chord.parse::<rune::Chord>().is_ok(), "{chord}");
+        }
+    }
+
+    #[test]
+    fn the_tray_tooltip_says_where_the_menu_is() {
+        assert!(super::TRAY_TOOLTIP.contains("Right-click"), "{}", super::TRAY_TOOLTIP);
+    }
+
+    #[test]
+    fn the_rail_never_takes_the_keyboard_and_only_the_composer_does() {
+        for left in [false, true] {
+            let (rail, composer) = (rail_options(left), composer_options(left));
+            assert_eq!(rail.keys, KeyPolicy::None, "a click on Allow must leave the keys with the editor");
+            assert_eq!(composer.keys, KeyPolicy::OnDemand);
+            assert_eq!(composer.input, OverlayInput::Regions, "clicks beside the box reach the rail");
+            assert_eq!(composer.placement, rail.placement, "one origin, so the box lands on its slot");
+            assert_eq!(composer.display, rail.display);
+            assert_eq!((rail.level, composer.level), (OverlayLevel::Status, OverlayLevel::AboveStatus), "the composer draws above the rail");
+        }
+    }
+}

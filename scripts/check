@@ -1,0 +1,6 @@
+#!/bin/sh
+# The checks CI runs. Run before every PR.
+set -eu
+cargo check --locked --all-targets
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings

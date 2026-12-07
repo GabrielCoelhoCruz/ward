@@ -1,0 +1,1 @@
+{"records":[{"state":"blocked","kind":"permission","app":"probe","effective_app":"probe","msg":"shell: pnpm build","updated_at":"2026-12-04T17:45:00.814922-03:00","owner":{"pid":8256,"name":"bash"}}]}

@@ -1,0 +1,29 @@
+[package]
+name = "ward-app"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "ward"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+ward-core.workspace = true
+rune.workspace = true
+rune-fx.workspace = true
+rune-kit.workspace = true
+rune-notify.workspace = true
+rune-theme-opencode.workspace = true
+# preserve_order: `claude-hook install` keeps the keys of Claude's settings in their order.
+serde_json = { workspace = true, features = ["preserve_order"] }
+ureq = "3"
+# T3 Code's server is on loopback only, so no TLS.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+# The new-ask alert's sound when the rail cannot post a notification (it runs unbundled).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSSound"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }

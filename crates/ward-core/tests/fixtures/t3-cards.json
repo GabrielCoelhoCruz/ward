@@ -1,0 +1,40 @@
+{
+ "command": {
+  "item": {
+   "id": "turn-item:runtime-request:runtime-request%3Aprovider%3AclaudeAgent%3Aprovider-turn%3Aprovider-turn%253Aprovider%253AclaudeAgent%253Anative-turn%253Aturn%25253Arun-attempt%25253Arun%25253Arun%2525253Athread%2525253Award-probe-t1%2525253Aordinal%2525253A2%25253Aattempt%25253A1%3Anative-request%3Atoolu_01SVfjnbev1ScLoxxLkDq46i%3Ac5fab0ec-202e-4adb-9b1b-0739ac308df5",
+   "threadId": "ward-probe-t1",
+   "status": "cancelled",
+   "type": "approval_request",
+   "requestId": "runtime-request:provider:claudeAgent:provider-turn:provider-turn%3Aprovider%3AclaudeAgent%3Anative-turn%3Aturn%253Arun-attempt%253Arun%253Arun%25253Athread%25253Award-probe-t1%25253Aordinal%25253A2%253Aattempt%253A1:native-request:toolu_01SVfjnbev1ScLoxxLkDq46i:c5fab0ec-202e-4adb-9b1b-0739ac308df5",
+   "requestKind": "command",
+   "prompt": "touch rail-a.txt"
+  }
+ },
+ "question": {
+  "item": {
+   "id": "turn-item:runtime-request:runtime-request%3Aprovider%3AclaudeAgent%3Aprovider-turn%3Aprovider-turn%253Aprovider%253AclaudeAgent%253Anative-turn%253Aturn%25253Arun-attempt%25253Arun%25253Arun%2525253Athread%2525253Award-probe-t1%2525253Aordinal%2525253A3%25253Aattempt%25253A1%3Anative-request%3Atoolu_01TTE6Xc2eZKtN1GdQzf4BNv%3Aa2d440ba-17b0-4b56-b38c-6b2013f9a3ea",
+   "threadId": "ward-probe-t1",
+   "status": "waiting",
+   "type": "user_input_request",
+   "requestId": "runtime-request:provider:claudeAgent:provider-turn:provider-turn%3Aprovider%3AclaudeAgent%3Anative-turn%3Aturn%253Arun-attempt%253Arun%253Arun%25253Athread%25253Award-probe-t1%25253Aordinal%25253A3%253Aattempt%253A1:native-request:toolu_01TTE6Xc2eZKtN1GdQzf4BNv:a2d440ba-17b0-4b56-b38c-6b2013f9a3ea",
+   "questions": [
+    {
+     "id": "Which edge?",
+     "header": "Edge",
+     "question": "Which edge?",
+     "options": [
+      {
+       "label": "Left",
+       "description": "Choose the left edge."
+      },
+      {
+       "label": "Right",
+       "description": "Choose the right edge."
+      }
+     ],
+     "multiSelect": false
+    }
+   ]
+  }
+ }
+}

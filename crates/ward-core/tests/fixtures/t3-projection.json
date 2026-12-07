@@ -1,0 +1,74 @@
+{
+ "thread": {
+  "id": "ward-w10-probe-48633",
+  "title": "w10 probe"
+ },
+ "messages": [
+  {
+   "id": "ward-w10-probe-48633-m",
+   "role": "user",
+   "text": "First write one short sentence saying you will greet the reader. Then use the Edit tool on README.md to replace 'hello world' with 'hi world'."
+  },
+  {
+   "id": "message:provider:claudeAgent:native-item:msg_011ChmPXCjKMVCTAARvyipsj%3Atext%3A0",
+   "role": "assistant",
+   "text": "I will greet the reader."
+  }
+ ],
+ "turnItems": [
+  {
+   "id": "turn-item:message:ward-w10-probe-48633-m",
+   "parentItemId": null,
+   "ordinal": 1000001,
+   "status": "completed",
+   "type": "user_message",
+   "messageId": "ward-w10-probe-48633-m",
+   "text": "First write one short sentence saying you will greet the reader. Then use the Edit tool on README.md to replace 'hello world' with 'hi world'."
+  },
+  {
+   "id": "turn-item:provider:claudeAgent:native-item:msg_011ChmPXCjKMVCTAARvyipsj%3Athinking%3A0",
+   "parentItemId": null,
+   "ordinal": 1000002,
+   "status": "completed",
+   "type": "reasoning",
+   "text": "I'm going to greet the reader with one short sentence, then update the README, swapping \"hello world\" for \"hi world.\" The edit tool needs the file read first, so I'll open README.md at its path before making the change.\n\nI'm verifying the Edit tool needs a Read of README.md first, so I'll read it before making the change.\n\n",
+   "streaming": false
+  },
+  {
+   "id": "turn-item:provider:claudeAgent:native-item:msg_011ChmPXCjKMVCTAARvyipsj%3Atext%3A0",
+   "parentItemId": null,
+   "ordinal": 1000003,
+   "status": "completed",
+   "type": "assistant_message",
+   "messageId": "message:provider:claudeAgent:native-item:msg_011ChmPXCjKMVCTAARvyipsj%3Atext%3A0",
+   "text": "I will greet the reader.",
+   "streaming": false
+  },
+  {
+   "id": "turn-item:provider:claudeAgent:native-item:toolu_01V2E2qpTVQgTbQxjvDuvm6P",
+   "parentItemId": null,
+   "ordinal": 1000004,
+   "status": "completed",
+   "type": "dynamic_tool",
+   "toolName": "Read"
+  },
+  {
+   "id": "turn-item:provider:claudeAgent:native-item:toolu_01HR33NpCHSaTLVe3RRS6uad",
+   "parentItemId": null,
+   "ordinal": 1000005,
+   "status": "running",
+   "type": "file_change",
+   "fileName": "/private/tmp/w10-t3-probe-48633/README.md"
+  },
+  {
+   "id": "turn-item:runtime-request:runtime-request%3Aprovider%3AclaudeAgent%3Aprovider-turn%3Aprovider-turn%253Aprovider%253AclaudeAgent%253Anative-turn%253Aturn%25253Arun-attempt%25253Arun%25253Arun%2525253Athread%2525253Award-w10-probe-48633%2525253Aordinal%2525253A1%25253Aattempt%25253A1%3Anative-request%3Atoolu_01HR33NpCHSaTLVe3RRS6uad%3A503c0e39-3a87-44f7-9559-398811da55f0",
+   "parentItemId": null,
+   "ordinal": 1000006,
+   "status": "waiting",
+   "type": "approval_request",
+   "requestId": "runtime-request:provider:claudeAgent:provider-turn:provider-turn%3Aprovider%3AclaudeAgent%3Anative-turn%3Aturn%253Arun-attempt%253Arun%253Arun%25253Athread%25253Award-w10-probe-48633%25253Aordinal%25253A1%253Aattempt%253A1:native-request:toolu_01HR33NpCHSaTLVe3RRS6uad:503c0e39-3a87-44f7-9559-398811da55f0",
+   "requestKind": "file-change",
+   "prompt": "README.md"
+  }
+ ]
+}
