@@ -212,6 +212,15 @@ fn preview() {
                 *r = demo::launch_rail(true);
                 demo::armed(r);
             }),
+            // `confirm`, then a feed's reconnect gives oc1 another command under the same
+            // request: the arm and what showed were for the old one, so Allow starts over.
+            ("confirm-new-command", |r| {
+                *r = demo::launch_rail(true);
+                demo::armed(r);
+                if let Some(ask) = r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")).and_then(|s| s.asks.last_mut()) {
+                    ask.summary = "shell: cargo publish -p ward-core".into();
+                }
+            }),
             ("signal-loss", |r| {
                 *r = demo::launch_rail(false);
                 demo::feed_loss(r, demo::NOW);
