@@ -8,7 +8,7 @@ For Claude Code, the Codex CLI, OpenCode and T3 Code, on macOS. Free and open so
 curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts/install.sh | sh
 ```
 
-Then run `ward try`.
+Then run `ward try`: a demo ask shows on the rail. It runs nothing.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="media/hero-light.png">
