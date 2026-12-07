@@ -121,6 +121,27 @@ fn a_command_the_rail_cannot_show_as_it_is_passes() {
 }
 
 #[test]
+fn a_command_with_a_character_that_draws_nothing_passes() {
+    // recheck-r2 #9: a Hangul filler, a tag character or a variation selector draws nothing, so
+    // `rm\u{3164}-rf` reads as `rm -rf` and a tag run can hide text. Every default-ignorable
+    // code point passes to the tool's own dialog.
+    let invisible = [
+        '\u{034F}', '\u{115F}', '\u{1160}', '\u{17B4}', '\u{17B5}', '\u{180B}', '\u{180F}', '\u{2065}', '\u{3164}', '\u{FE00}', '\u{FE0E}', '\u{FE0F}', '\u{FFA0}', '\u{FFF0}', '\u{1BCA0}',
+        '\u{1D173}', '\u{E0000}', '\u{E0001}', '\u{E0041}', '\u{E007F}', '\u{E0100}', '\u{E0FFF}',
+    ];
+    let mut b = Board::default();
+    for c in invisible {
+        let command = format!("ls x{c}y");
+        assert_eq!(claude_hook::arrive(&mut b, &bash("s1", &command), "cc-1", 1_000), Arrival::Pass, "U+{:04X}", c as u32);
+    }
+    assert!(b.get(&key("s1")).is_none());
+    // Text that draws as itself still shows.
+    for command in ["echo 'café 日本 ✓'", "printf '한국어'"] {
+        assert_eq!(claude_hook::arrive(&mut b, &bash("s2", command), "cc-2", 1_000), Arrival::Shown, "{command}");
+    }
+}
+
+#[test]
 fn an_ask_before_the_session_is_listed_makes_its_row_and_the_listing_keeps_one_ask() {
     let mut b = Board::default();
     assert_eq!(claude_hook::arrive(&mut b, &bash("s9", "ls"), "cc-1", 1_000), Arrival::Shown);

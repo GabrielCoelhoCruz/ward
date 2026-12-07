@@ -252,13 +252,36 @@ pub fn summary(tool: &str, input: &Value) -> String {
 }
 
 /// `command` reads on the rail exactly as it runs. A control character other than a newline (a
-/// carriage return, a tab, an escape) and an invisible or direction-changing character can make
-/// the text on screen read as another command, so an ask holding one passes to the tool's own
-/// dialog.
+/// carriage return, a tab, an escape), a line or paragraph separator, and a character that draws
+/// nothing (Unicode's default-ignorable code points: joiners, fillers, direction marks,
+/// variation selectors, tags) can make the text on screen read as another command, so an ask
+/// holding one passes to the tool's own dialog.
 pub fn shows_as_is(command: &str) -> bool {
-    !command.chars().any(|c| {
-        (c.is_control() && c != '\n') || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-    })
+    !command.chars().any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{2028}' | '\u{2029}') || ignorable(c))
+}
+
+/// Unicode 16's `Default_Ignorable_Code_Point`, which a font draws as nothing.
+fn ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// The hook reply for `answer` to `reply`, or why it does not fit.
