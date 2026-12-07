@@ -90,11 +90,34 @@ fn a_permission_shows_live_on_its_session_with_allow_and_deny_and_no_always() {
 #[test]
 fn summaries_name_the_command_or_the_file() {
     let summary = |tool: &str, input: Value| claude_hook::summary(tool, &input);
-    assert_eq!(summary("Bash", json!({ "command": "cd x\nrm -rf y" })), "shell: cd x; rm -rf y", "one line, steps kept apart");
+    assert_eq!(summary("Bash", json!({ "command": "cd x\nrm -rf y" })), "shell: cd x\nrm -rf y", "the command as it will run");
     assert_eq!(summary("Edit", json!({ "file_path": "/w/src/main.rs", "old_string": "a" })), "Edit: /w/src/main.rs");
     assert_eq!(summary("Write", json!({ "file_path": "/w/notes.txt", "content": "hi" })), "Write: /w/notes.txt");
     assert_eq!(summary("WebFetch", json!({ "url": "https://example.com", "prompt": "read" })), "WebFetch: https://example.com");
     assert_eq!(summary("mcp__x__y", json!({ "n": 3 })), "mcp__x__y");
+}
+
+#[test]
+fn a_command_shows_and_is_judged_exactly_as_it_will_run() {
+    // verify-v2 #1: a newline inside quotes became "; " and the next line lost its indent, so
+    // Allow approved a command other than the one on the rail.
+    let mut b = Board::default();
+    let quoted = "printf 'a\n  b' > out.txt";
+    claude_hook::arrive(&mut b, &bash("s1", quoted), "cc-1", 1_000);
+    assert_eq!(b.get(&key("s1")).unwrap().top_ask().unwrap().summary, format!("shell: {quoted}"));
+    // A line continuation joins the two lines into one word, as the shell does.
+    claude_hook::arrive(&mut b, &bash("s2", "r\\\nm -rf target"), "cc-2", 1_000);
+    assert!(b.get(&key("s2")).unwrap().top_ask().unwrap().destructive(), "the shell runs rm -rf target");
+}
+
+#[test]
+fn a_command_the_rail_cannot_show_as_it_is_passes() {
+    // A carriage return or a bidi control can make the text on screen read as another command.
+    let mut b = Board::default();
+    for command in ["echo safe\rrm -rf target", "ls \u{202e}fr- mr", "ls\u{0}x", "ls \u{2066}x"] {
+        assert_eq!(claude_hook::arrive(&mut b, &bash("s1", command), "cc-1", 1_000), Arrival::Pass, "{command:?}");
+    }
+    assert!(b.get(&key("s1")).is_none());
 }
 
 #[test]

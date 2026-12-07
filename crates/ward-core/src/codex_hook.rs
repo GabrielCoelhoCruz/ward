@@ -57,13 +57,14 @@ pub fn thread_name(index: &str, session: &str) -> Option<String> {
     })
 }
 
-/// The ask's one-line summary and, for a patch, its change. `None` for what the rail cannot show.
+/// The ask's summary and, for a patch, its change. `None` for what the rail cannot show, and for
+/// a command it cannot show as it will run ([`claude_hook::shows_as_is`]).
 fn shape_of(req: &HookRequest) -> Option<(String, Option<Change>)> {
     let command = req.tool_input.get("command")?.as_str().filter(|c| !c.trim().is_empty())?;
     match req.tool_name.as_str() {
-        "Bash" => Some((claude_hook::summary("Bash", &req.tool_input), None)),
+        "Bash" => claude_hook::shows_as_is(command).then(|| (claude_hook::summary("Bash", &req.tool_input), None)),
         "apply_patch" => {
-            let change = patch_change(command)?;
+            let change = patch_change(command, &req.cwd)?;
             Some((format!("apply_patch: {}", change.path), Some(change)))
         }
         _ => None,
@@ -71,9 +72,11 @@ fn shape_of(req: &HookRequest) -> Option<(String, Option<Change>)> {
 }
 
 /// The change a Codex patch (`*** Begin Patch` … `*** End Patch`) makes, when it updates or adds
-/// exactly one file in place. `None` for anything else: several files, a move, a delete, or a
-/// line the format does not allow. Lines past [`DIFF_LINES`] are left out; the counts stay true.
-pub fn patch_change(patch: &str) -> Option<Change> {
+/// exactly one file in place. Its path is from `cwd`, the request's own folder, unless it is
+/// absolute; each hunk keeps its `@@` header. `None` for anything else: several files, a move, a
+/// delete, or a line the format does not allow. Lines past [`DIFF_LINES`] are left out; the
+/// counts stay true.
+pub fn patch_change(patch: &str, cwd: &str) -> Option<Change> {
     let mut lines = patch.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).skip_while(|l| l.trim().is_empty());
     if lines.next()? != "*** Begin Patch" {
         return None;
@@ -99,12 +102,15 @@ pub fn patch_change(patch: &str) -> Option<Change> {
             (path, new_file) = (Some(p), add);
         } else if line.starts_with("***") || path.is_none() {
             return None;
-        } else if line.starts_with("@@") {
+        } else if let Some(header) = line.strip_prefix("@@") {
             if new_file {
                 return None;
             }
-            if !diff.is_empty() && diff.last() != Some(&DiffLine::Gap) {
-                diff.push(DiffLine::Gap);
+            // `@@ fn alpha` says where the hunk goes, so it shows; a bare `@@` is only a gap.
+            match header.trim() {
+                "" if diff.is_empty() || diff.last() == Some(&DiffLine::Gap) => {}
+                "" => diff.push(DiffLine::Gap),
+                header => diff.push(DiffLine::Hunk(header.to_owned())),
             }
         } else if let Some(text) = line.strip_prefix('+') {
             added += 1;
@@ -129,5 +135,7 @@ pub fn patch_change(patch: &str) -> Option<Change> {
         diff.pop();
     }
     diff.truncate(DIFF_LINES);
-    Some(Change { path: path?, lines: diff, added, removed })
+    let path = path?;
+    let path = if path.starts_with('/') || cwd.is_empty() { path } else { format!("{}/{}", cwd.trim_end_matches('/'), path.trim_start_matches("./")) };
+    Some(Change { path, lines: diff, added, removed })
 }

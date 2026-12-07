@@ -40,6 +40,8 @@ pub enum DiffLine {
     Del(String),
     /// Unchanged lines left out between two edits.
     Gap,
+    /// A hunk's header (`fn alpha` from a Codex patch's `@@ fn alpha`): where the next lines go.
+    Hunk(String),
 }
 
 pub const ASKED_CHARS: usize = 160;

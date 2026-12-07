@@ -209,9 +209,13 @@ pub(crate) fn is_hook(ask: &Ask) -> bool {
     matches!(&ask.reply, Some(Reply { route: Route::Claude { .. }, .. }))
 }
 
-/// The ask's kind, its one-line summary and what answers it. `None` for a question that needs
-/// the terminal: more than one question, several picks, or no options.
+/// The ask's kind, its summary and what answers it. `None` for a question that needs the
+/// terminal (more than one question, several picks, or no options) and for a command the rail
+/// cannot show as it will run.
 fn shape_of(req: &HookRequest) -> Option<(AskKind, String, Shape)> {
+    if req.tool_name == "Bash" && !shows_as_is(req.tool_input.get("command").and_then(Value::as_str).unwrap_or_default()) {
+        return None;
+    }
     if req.tool_name != "AskUserQuestion" {
         return Some((AskKind::Approval, summary(&req.tool_name, &req.tool_input), Shape::Permission { always: vec![] }));
     }
@@ -233,17 +237,28 @@ fn shape_of(req: &HookRequest) -> Option<(AskKind, String, Shape)> {
     Some((AskKind::Input, question.clone(), Shape::Question { field: question.clone(), question, choices, custom: false }))
 }
 
-/// `shell: <command>` for Bash, else `<tool>: <its file, path, URL or pattern>`, else the tool.
+/// `shell: <command>` for Bash, with the command exactly as it will run (newlines and indents
+/// kept: the risk check and the rail read this text), else `<tool>: <its file, path, URL or
+/// pattern>`, else the tool.
 pub fn summary(tool: &str, input: &Value) -> String {
     let arg = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
     if tool == "Bash" {
-        let command: Vec<&str> = arg("command").unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        return format!("shell: {}", command.join("; "));
+        return format!("shell: {}", input.get("command").and_then(Value::as_str).unwrap_or_default());
     }
     match ["file_path", "notebook_path", "path", "url", "pattern", "query"].into_iter().find_map(arg) {
         Some(main) => format!("{tool}: {main}"),
         None => tool.to_owned(),
     }
+}
+
+/// `command` reads on the rail exactly as it runs. A control character other than a newline (a
+/// carriage return, a tab, an escape) and an invisible or direction-changing character can make
+/// the text on screen read as another command, so an ask holding one passes to the tool's own
+/// dialog.
+pub fn shows_as_is(command: &str) -> bool {
+    !command.chars().any(|c| {
+        (c.is_control() && c != '\n') || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    })
 }
 
 /// The hook reply for `answer` to `reply`, or why it does not fit.

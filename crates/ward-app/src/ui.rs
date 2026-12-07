@@ -1081,6 +1081,7 @@ pub(crate) fn shows_whole(change: &Change) -> bool {
     changed == change.added + change.removed
         && shown.iter().all(|l| match l {
             DiffLine::Add(t) | DiffLine::Del(t) | DiffLine::Same(t) => diff_line_fits(t),
+            DiffLine::Hunk(t) => diff_line_fits(&format!("@@ {t}")),
             DiffLine::Gap => true,
         })
 }
@@ -1994,14 +1995,16 @@ fn diff_view(p: Palette, id: &str, change: &ward_core::context::Change) -> El {
     let mut lines = col().w_full().py(4.0).radius(4.0).fill(p.raised);
     for (i, line) in change.lines.iter().take(DIFF_ROWS).enumerate() {
         let (mark, body, ink, tint) = match line {
-            DiffLine::Add(t) => ("+", t.as_str(), p.ink, Some(p.success.alpha(0.14))),
-            DiffLine::Del(t) => ("−", t.as_str(), p.ink, Some(p.danger.alpha(0.14))),
-            DiffLine::Same(t) => (" ", t.as_str(), p.muted, None),
-            DiffLine::Gap => ("⋯", "", p.faint, None),
+            DiffLine::Add(t) => ("+", t.clone(), p.ink, Some(p.success.alpha(0.14))),
+            DiffLine::Del(t) => ("−", t.clone(), p.ink, Some(p.danger.alpha(0.14))),
+            DiffLine::Same(t) => (" ", t.clone(), p.muted, None),
+            // Where the hunk goes (`@@ fn alpha`): two patches with the same lines differ here.
+            DiffLine::Hunk(t) => (" ", format!("@@ {t}"), p.faint, None),
+            DiffLine::Gap => ("⋯", String::new(), p.faint, None),
         };
         // A long line wraps, so its tail shows; past DIFF_WRAP lines it is cut, and the ask
         // opens the session instead of Allow (`shows_whole`).
-        let body = text(body.to_owned()).key(format!("diff-line-{id}-{i}")).font(DIFF).color(ink).wrap_anywhere().max_lines(DIFF_WRAP).grow(1.0).min_w(0.0);
+        let body = text(body).key(format!("diff-line-{id}-{i}")).font(DIFF).color(ink).wrap_anywhere().max_lines(DIFF_WRAP).grow(1.0).min_w(0.0);
         let mut l = row().w_full().px(6.0).gap(6.0).child(text(mark).font(DIFF).color(p.faint).w(8.0)).child(body);
         if let Some(tint) = tint {
             l = l.fill(tint);
@@ -4970,6 +4973,29 @@ mod tests {
         click(&mut rt, "allow-cx4");
         click(&mut rt, "allow-cx4");
         assert_eq!(replied(), [codex_reply("cx4", Answer::Allow)]);
+    }
+
+    #[test]
+    fn a_multi_line_command_shows_as_it_will_run_and_unfolds_before_allow() {
+        // verify-v2 #1: a newline inside quotes showed as "; " with the next line's indent gone.
+        let command = "printf 'a\n  b' > out.txt";
+        let mut rt = only(|r| codex_ask(r, "cx6", "Bash", serde_json::json!({ "command": command })));
+        assert_eq!(shown_text(&rt, "ask-cx6").as_deref(), Some(format!("$ {command}").as_str()));
+        assert_eq!(label(&rt, "allow-cx6").as_deref(), Some("Allow once"), "two lines show whole at rest");
+        let three = "cd api\ncargo build\n  && cargo test";
+        rt = only(|r| codex_ask(r, "cx7", "Bash", serde_json::json!({ "command": three })));
+        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some("Review"), "a third line is cut at rest, so it unfolds first");
+    }
+
+    #[test]
+    fn a_codex_patch_shows_its_hunk_header_and_the_file_from_its_folder() {
+        // verify-v2 #3: two patches that differ only in `@@ fn alpha` / `@@ fn beta` looked the same.
+        let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn alpha\n-    x();\n+    y();\n*** End Patch";
+        let mut rt = only(|r| codex_ask(r, "cx8", "apply_patch", serde_json::json!({ "command": patch })));
+        assert_eq!(shown_text(&rt, "ask-cx8").as_deref(), Some("apply_patch: src/lib.rs"), "inside the row's folder, from there");
+        click(&mut rt, "allow-cx8");
+        assert_eq!(shown_text(&rt, "diff-line-cx8-0").as_deref(), Some("@@ fn alpha"));
+        assert_eq!(shown_text(&rt, "diff-line-cx8-1").as_deref(), Some("    x();"));
     }
 
     #[test]

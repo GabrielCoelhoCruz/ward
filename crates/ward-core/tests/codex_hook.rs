@@ -75,6 +75,17 @@ fn a_command_shows_on_a_codex_row_with_allow_and_deny_and_no_always() {
 }
 
 #[test]
+fn a_command_shows_exactly_as_it_will_run_or_passes() {
+    // verify-v2 #1: Codex runs the command it sent, so the rail must show that text.
+    let mut b = Board::default();
+    let quoted = "printf 'a\n  b' > out.txt";
+    assert_eq!(arrive(&mut b, &bash("s1", quoted), "a1"), Arrival::Shown);
+    assert_eq!(b.get(&key("s1")).unwrap().top_ask().unwrap().summary, format!("shell: {quoted}"));
+    assert_eq!(arrive(&mut b, &bash("s2", "echo safe\rrm -rf target"), "a2"), Arrival::Pass, "Codex's own prompt shows it");
+    assert!(b.get(&key("s2")).is_none());
+}
+
+#[test]
 fn a_destructive_command_is_marked_so_it_needs_confirm() {
     let mut b = Board::default();
     arrive(&mut b, &bash("s1", "rm -rf target"), "a1");
@@ -95,14 +106,15 @@ fn a_patch_shows_its_own_diff_and_counts() {
     let mut b = Board::default();
     assert_eq!(arrive(&mut b, &patch("s1", UPDATE), "a1"), Arrival::Shown);
     let ask = b.get(&key("s1")).unwrap().top_ask().unwrap().clone();
-    assert_eq!(ask.summary, "apply_patch: src/a.rs");
+    assert_eq!(ask.summary, "apply_patch: /work/app/src/a.rs", "the file from the request's own folder");
     assert!(ask.edits_file());
     let change = claude_hook::change(&b, "a1").expect("the patch's diff");
-    assert_eq!(change.path, "src/a.rs");
+    assert_eq!(change.path, "/work/app/src/a.rs");
     assert_eq!((change.added, change.removed), (3, 2));
     assert_eq!(
         change.lines,
         [
+            DiffLine::Hunk("fn main".into()),
             DiffLine::Same("fn main() {".into()),
             DiffLine::Del("    old();".into()),
             DiffLine::Add("    new();".into()),
@@ -116,11 +128,48 @@ fn a_patch_shows_its_own_diff_and_counts() {
 }
 
 #[test]
+fn two_patches_that_differ_only_in_their_hunk_header_show_apart() {
+    // verify-v2 #3: `@@ fn alpha` and `@@ fn beta` gave the same diff, so the rail could not tell
+    // which function a patch edits.
+    let edit = |selector: &str| format!("*** Begin Patch\n*** Update File: src/a.rs\n@@ {selector}\n-    x();\n+    y();\n*** End Patch");
+    let mut b = Board::default();
+    arrive(&mut b, &patch("s1", &edit("fn alpha")), "a1");
+    arrive(&mut b, &patch("s2", &edit("fn beta")), "a2");
+    let (alpha, beta) = (claude_hook::change(&b, "a1").unwrap(), claude_hook::change(&b, "a2").unwrap());
+    assert_eq!(alpha.lines, [DiffLine::Hunk("fn alpha".into()), DiffLine::Del("    x();".into()), DiffLine::Add("    y();".into())]);
+    assert_eq!(beta.lines[0], DiffLine::Hunk("fn beta".into()));
+    // A bare `@@` between hunks is still a gap.
+    let two = "*** Begin Patch\n*** Update File: a.rs\n@@\n-a\n+b\n@@\n-c\n+d\n@@ fn gamma\n-e\n+f\n*** End Patch";
+    arrive(&mut b, &patch("s3", two), "a3");
+    let lines = &claude_hook::change(&b, "a3").unwrap().lines;
+    assert_eq!(lines[2], DiffLine::Gap);
+    assert_eq!(lines[5], DiffLine::Hunk("fn gamma".into()));
+}
+
+#[test]
+fn a_patch_names_its_file_from_its_own_request_s_folder() {
+    // verify-v2 #3: two asks on one row from different folders read the same, and the row kept
+    // the first ask's folder.
+    let mut b = Board::default();
+    let edit = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-a\n+b\n*** End Patch";
+    let mut other = patch("s1", edit);
+    other.cwd = "/work/other".into();
+    arrive(&mut b, &patch("s1", edit), "a1");
+    arrive(&mut b, &other, "a2");
+    let s = b.get(&key("s1")).unwrap();
+    let summaries: Vec<&str> = s.asks.iter().map(|a| a.summary.as_str()).collect();
+    assert_eq!(summaries, ["apply_patch: /work/app/src/a.rs", "apply_patch: /work/other/src/a.rs"]);
+    assert_eq!(claude_hook::change(&b, "a2").unwrap().path, "/work/other/src/a.rs");
+    arrive(&mut b, &patch("s4", "*** Begin Patch\n*** Add File: /etc/x.conf\n+y\n*** End Patch"), "a4");
+    assert_eq!(b.get(&key("s4")).unwrap().top_ask().unwrap().summary, "apply_patch: /etc/x.conf", "an absolute path stays as it is");
+}
+
+#[test]
 fn a_new_file_shows_every_line_added() {
     let mut b = Board::default();
     arrive(&mut b, &patch("s1", "*** Begin Patch\n*** Add File: notes.md\n+# Notes\n+\n+done\n*** End Patch\n"), "a1");
     let change = claude_hook::change(&b, "a1").unwrap();
-    assert_eq!((change.path.as_str(), change.added, change.removed), ("notes.md", 3, 0));
+    assert_eq!((change.path.as_str(), change.added, change.removed), ("/work/app/notes.md", 3, 0));
     assert_eq!(change.lines, [DiffLine::Add("# Notes".into()), DiffLine::Add(String::new()), DiffLine::Add("done".into())]);
 }
 
