@@ -62,8 +62,13 @@ fi
 if [ -n "${WARD_VERSION:-}" ]; then
   tag="v${WARD_VERSION#v}"
 else
-  tag=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-  [ -n "$tag" ] || die "cannot find the latest release of $repo (set WARD_VERSION to pick one)"
+  # github.com/<repo>/releases/latest redirects to the latest tag's page. The API would do the
+  # same, but allows 60 calls an hour per IP without a token.
+  latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") || latest=
+  case $latest in
+    */releases/tag/?*) tag=${latest##*/} ;;
+    *) die "cannot find the latest release of $repo (set WARD_VERSION to pick one)" ;;
+  esac
 fi
 version=${tag#v}
 case $version in

@@ -52,13 +52,18 @@ stubs=$work/stubs
 mkdir -p "$stubs"
 cat >"$stubs/curl" <<'EOF'
 #!/bin/sh
-# Serves release files from $STUB_RELEASE by URL basename; logs each call.
+# Serves release files from $STUB_RELEASE by URL basename; logs each call. With -w it prints
+# where the URL redirects: $STUB_LATEST, else the tag page of $STUB_VERSION.
 printf '%s\n' "$*" >>"$STUB_LOG"
-out= url=
+out= url= write=
 while [ $# -gt 0 ]; do
-  case $1 in -o) out=$2; shift ;; -*) ;; *) url=$1 ;; esac
+  case $1 in -o) out=$2; shift ;; -w) write=$2; shift ;; -*) ;; *) url=$1 ;; esac
   shift
 done
+if [ -n "$write" ]; then
+  printf '%s' "${STUB_LATEST:-https://github.com/GabrielCoelhoCruz/ward/releases/tag/v$STUB_VERSION}"
+  exit 0
+fi
 src=$STUB_RELEASE/${url##*/}
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cat "$src" >"$out"; else cat "$src"; fi
@@ -118,7 +123,7 @@ run() {
   set +e
   cd "$home"
   env -i PATH="$stubs:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" STUB_LOG="$home/curl.log" \
-    STUB_RELEASE="$release" WARD_VERSION=$version WARD_NO_OPEN=1 WARD_YES=1 \
+    STUB_VERSION=$version STUB_RELEASE="$release" WARD_VERSION=$version WARD_NO_OPEN=1 WARD_YES=1 \
     WARD_APP_DIR="$apps" "$@" "$shell" -c "cat '$installer' | $shell" >"$out" 2>&1
   status=$?
   cd "$root"
@@ -143,6 +148,16 @@ for shell in ${SHELLS:-sh dash}; do
   check "the command link is absolute" [ "$(readlink "$home/.local/bin/ward")" = "$apps/Ward.app/Contents/MacOS/ward" ]
   check "doctor runs after install" grep -qx doctor "$home/ward-calls.log"
   check "no staging folder is left" no_leftovers "$apps"
+
+  # The latest release comes from the releases/latest redirect: the GitHub API allows 60
+  # calls an hour per IP without a token, which a shared network uses up on launch day.
+  fresh; run WARD_VERSION=
+  check "with no WARD_VERSION, the latest release installs" has_version "$apps/Ward.app" $version
+  check "the latest release is found without the GitHub API" sh -c "! grep -q api.github.com '$home/curl.log'"
+
+  fresh; run WARD_VERSION= STUB_LATEST=https://github.com/GabrielCoelhoCruz/ward/releases
+  check "a repo with no release installs nothing" absent "$apps/Ward.app"
+  check "a repo with no release says so" says "cannot find the latest release"
 
   fresh; old_app; run
   check "upgrade replaces the old bundle" has_version "$apps/Ward.app" $version
