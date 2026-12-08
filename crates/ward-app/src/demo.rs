@@ -95,12 +95,12 @@ pub fn launch() -> Board {
     b
 }
 
-/// The launch board's feeds with no sessions: OpenCode and Rex live, Claude Code off.
+/// The launch board's feeds with no sessions: OpenCode and Claude Code live, Rex off.
 pub fn launch_health() -> Board {
     let mut b = Board::default();
     b.set_health(Tool::OpenCode, Health::Live { since: 0 });
-    b.set_health(Tool::Rex, Health::Live { since: 0 });
-    b.set_health(Tool::Claude, Health::Off { reason: "turned off with --feeds".into() });
+    b.set_health(Tool::Claude, Health::Live { since: 0 });
+    b.set_health(Tool::Rex, Health::Off { reason: "turned off with --feeds".into() });
     b.set_health(Tool::T3, t3_off());
     b
 }
