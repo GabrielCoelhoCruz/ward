@@ -1,0 +1,53 @@
+name: Early tester feedback
+description: Tell me how your first day with ward went
+title: "feedback: "
+labels: [feedback]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying ward. Five questions, all short. Do not include private session text, project names or paths.
+  - type: dropdown
+    id: setup
+    attributes:
+      label: 1. Which agents did you use with ward?
+      multiple: true
+      options:
+        - Claude Code
+        - Codex CLI
+        - OpenCode
+        - T3 Code
+        - Only `ward try`
+    validations:
+      required: true
+  - type: textarea
+    id: install
+    attributes:
+      label: 2. Where did the install or the first ask stop you, if anywhere?
+      description: The step, and what you saw. "Nowhere" is a useful answer.
+    validations:
+      required: true
+  - type: textarea
+    id: wrong
+    attributes:
+      label: 3. What did ward get wrong?
+      description: An ask it showed wrong, cut, or did not show. A command that burned and should not have, or did not burn and should have.
+    validations:
+      required: true
+  - type: textarea
+    id: kept
+    attributes:
+      label: 4. Did you keep it open after the first hour? Why or why not?
+    validations:
+      required: true
+  - type: textarea
+    id: next
+    attributes:
+      label: 5. What one change would make you use it every day?
+    validations:
+      required: true
+  - type: textarea
+    id: audit
+    attributes:
+      label: Optional. Your `ward audit` summary line
+      description: Only the counts, for example "761 destructive, 735 with no ask". Do not paste `--examples` output.
