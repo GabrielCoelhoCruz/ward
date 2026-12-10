@@ -446,3 +446,36 @@ fn a_projection_with_no_words_or_an_odd_shape_has_no_context() {
     let p = json!({ "turnItems": [item(1, "user_message", json!({ "text": "go" })), item(2, "assistant_message", json!({ "text": "Going." }))] });
     assert_eq!(t3::context(&p, "r-unknown").and_then(|c| c.said), Some("Going.".into()));
 }
+
+#[test]
+fn a_card_that_comes_before_its_ask_fills_the_ask_when_the_ask_shows() {
+    // The card reply can beat the thread update that adds the ask; the card was dropped and the
+    // ask showed "command" with no Allow until ward restarted.
+    let cards: Value = serde_json::from_str(CARDS).unwrap();
+    let request = cards.pointer("/command/item/requestId").and_then(Value::as_str).unwrap().to_owned();
+    let mut b = Board::default();
+    t3::apply(&mut b, vec![snapshot(vec![thread("t1", "running")])], NOW);
+    t3::apply_detail(&mut b, "t1", &request, &cards["command"]);
+    t3::apply(&mut b, vec![Item::Thread { sequence: 2, thread: Box::new(pending(thread("t1", "running"), &request, "command")) }], NOW);
+    let ask = b.get(&key("t1")).and_then(|s| s.top_ask()).unwrap();
+    assert_eq!(ask.summary, "command: touch rail-a.txt");
+    assert!(ask.reply.is_some(), "the ask has Allow and Deny");
+}
+
+#[test]
+fn an_ask_that_leaves_and_comes_back_keeps_its_card() {
+    // An update without the request drops the ask; the feed reads each card once, so the ask
+    // that comes back must get its command and buttons from what the rail already read.
+    let cards: Value = serde_json::from_str(CARDS).unwrap();
+    let request = cards.pointer("/command/item/requestId").and_then(Value::as_str).unwrap().to_owned();
+    let mut b = Board::default();
+    let asking = || Item::Thread { sequence: 2, thread: Box::new(pending(thread("t1", "running"), &request, "command")) };
+    t3::apply(&mut b, vec![asking()], NOW);
+    t3::apply_detail(&mut b, "t1", &request, &cards["command"]);
+    t3::apply(&mut b, vec![Item::Thread { sequence: 3, thread: Box::new(thread("t1", "running")) }], NOW);
+    assert!(b.get(&key("t1")).and_then(|s| s.top_ask()).is_none());
+    t3::apply(&mut b, vec![asking()], NOW);
+    let ask = b.get(&key("t1")).and_then(|s| s.top_ask()).unwrap();
+    assert_eq!(ask.summary, "command: touch rail-a.txt");
+    assert!(ask.reply.is_some(), "the ask has Allow and Deny");
+}

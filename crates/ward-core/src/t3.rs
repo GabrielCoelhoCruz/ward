@@ -440,6 +440,7 @@ fn upsert(board: &mut Board, t: Thread, live: bool, now: Millis) -> Option<Strin
     let (base, since) = row_state(&t, now)?;
     let dir = t.worktree_path.clone().or_else(|| board.t3.get(&t.project_id).cloned()).unwrap_or_default();
     let key = Key::new(Tool::T3, t.id.clone());
+    let read = t.pending_runtime_request.as_ref().and_then(|p| board.t3_cards.iter().find(|(r, _)| *r == p.id)).map(|(_, card)| card.clone());
     let s = board.entry(key.clone(), |k| Session::new(k.clone(), "", "", base, since, Jump::None))?;
     s.title = Some(t.title.trim()).filter(|t| !t.is_empty()).unwrap_or("T3 Code thread").to_owned();
     s.dir = dir;
@@ -461,7 +462,11 @@ fn upsert(board: &mut Board, t: Thread, live: bool, now: Millis) -> Option<Strin
     {
         let (kind, summary) = ask_kind(&p.kind);
         let since = p.created_at.as_deref().and_then(crate::rex::parse_time).unwrap_or(now);
-        s.asks.push(Ask { id: p.id.clone(), kind, summary, since, live, reply: None });
+        let mut ask = Ask { id: p.id.clone(), kind, summary, since, live, reply: None };
+        if let Some(card) = &read {
+            card.fill(&mut ask);
+        }
+        s.asks.push(ask);
         s.denied = None;
     }
     for id in gone {
@@ -475,27 +480,61 @@ fn upsert(board: &mut Board, t: Thread, live: bool, now: Millis) -> Option<Strin
 /// command gets Allow and Deny; a question with one single-pick question gets its options; any
 /// other kind only shows.
 pub fn apply_detail(board: &mut Board, thread: &str, request: &str, value: &Value) {
-    let Some(card) = value.get("item").filter(|c| c.is_object()) else { return };
-    let Some(ask) = board.get_mut(&Key::new(Tool::T3, thread)).and_then(|s| s.asks.iter_mut().find(|a| a.id == request)) else { return };
+    let Some(card) = card(thread, request, value) else { return };
+    // Kept by request: the card can come before the ask shows, or the ask can leave and come back,
+    // and the feed reads each card only once.
+    board.t3_cards.retain(|(r, _)| r != request);
+    if board.t3_cards.len() >= CARDS_KEPT {
+        board.t3_cards.pop_front();
+    }
+    board.t3_cards.push_back((request.to_owned(), card.clone()));
+    if let Some(ask) = board.get_mut(&Key::new(Tool::T3, thread)).and_then(|s| s.asks.iter_mut().find(|a| a.id == request)) {
+        card.fill(ask);
+    }
+}
+
+/// How many read cards the board keeps for asks that are not on it yet or that come back.
+const CARDS_KEPT: usize = 64;
+
+/// What a runtime request's card adds to its ask: the summary when the card has one, and the answer
+/// the rail can send.
+#[derive(Clone, Debug)]
+pub struct Card {
+    summary: Option<String>,
+    reply: Option<Reply>,
+}
+
+impl Card {
+    fn fill(&self, ask: &mut Ask) {
+        if let Some(summary) = &self.summary {
+            ask.summary = summary.clone();
+        }
+        ask.reply = self.reply.clone();
+    }
+}
+
+/// Read cards, oldest first, by request id.
+pub type Cards = std::collections::VecDeque<(String, Card)>;
+
+/// The card in `value` (`orchestration.getTurnItem`'s value) for request `request` of `thread`.
+fn card(thread: &str, request: &str, value: &Value) -> Option<Card> {
+    let card = value.get("item").filter(|c| c.is_object())?;
     let route = Route::T3 { thread: thread.to_owned(), request: request.to_owned() };
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     match card.get("type").and_then(Value::as_str) {
         Some("approval_request") => {
             let kind = str_of(card, "requestKind").unwrap_or_else(|| "permission".into());
             let name = ask_kind(&kind).1;
-            if let Some(prompt) = str_of(card, "prompt") {
-                ask.summary = format!("{name}: {prompt}");
-            }
-            ask.reply = (kind == "command").then(|| Reply { route, shape: Shape::Permission { always: vec![] } });
+            let summary = str_of(card, "prompt").map(|prompt| format!("{name}: {prompt}"));
+            let reply = (kind == "command").then(|| Reply { route, shape: Shape::Permission { always: vec![] } });
+            Some(Card { summary, reply })
         }
         Some("user_input_request") => {
             let questions = card.get("questions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let Some(q) = questions.first() else { return };
-            if let Some(text) = str_of(q, "question") {
-                ask.summary = text;
-            }
+            let q = questions.first()?;
+            let summary = str_of(q, "question");
             let single = questions.len() == 1 && q.get("multiSelect").and_then(Value::as_bool) != Some(true);
-            let Some(field) = str_of(q, "id").filter(|_| single) else { return };
+            let Some(field) = str_of(q, "id").filter(|_| single) else { return Some(Card { summary, reply: None }) };
             let choices = q
                 .get("options")
                 .and_then(Value::as_array)
@@ -506,9 +545,10 @@ pub fn apply_detail(board: &mut Board, thread: &str, request: &str, value: &Valu
                 .map(|label| Choice { value: label.clone(), label })
                 .collect();
             let custom = q.get("allowCustomAnswer").and_then(Value::as_bool).unwrap_or(false);
-            ask.reply = Some(Reply { route, shape: Shape::Question { question: ask.summary.clone(), field, choices, custom } });
+            let question = summary.clone().unwrap_or_else(|| "question".into());
+            Some(Card { summary, reply: Some(Reply { route, shape: Shape::Question { question, field, choices, custom } }) })
         }
-        _ => {}
+        _ => None,
     }
 }
 
