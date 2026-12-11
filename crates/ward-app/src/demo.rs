@@ -498,6 +498,18 @@ pub fn full_panel() -> Rail {
     r
 }
 
+/// The launch board with Rex live too: three feeds in the header.
+pub fn feeds_three() -> Rail {
+    let mut r = launch_rail(true);
+    r.board.set_health(Tool::Rex, Health::Live { since: 0 });
+    r
+}
+
+/// The answer to `request` failed to send, as a feed reports it.
+pub fn not_sent(r: &mut Rail, request: &str) {
+    r.replies.insert(request.into(), crate::ui::ReplyStep::Failed("POST /permission/oc1-a/reply: connection refused".into()));
+}
+
 /// The demo board grown to `n` rows with more OpenCode permissions.
 pub fn rows(n: usize) -> Rail {
     let mut r = rail(true);

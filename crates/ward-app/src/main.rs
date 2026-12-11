@@ -205,7 +205,8 @@ fn preview() {
             ("wait-30s", |r| *r = demo::wait_strip(30)),
             ("wait-7m", |r| *r = demo::wait_strip(7 * 60)),
             ("full-panel", |r| *r = demo::full_panel()),
-            // Twelve rows; `--script proof/scripts/scroll-full-panel.json` scrolls to the last one.
+            // Twelve rows; `--script scripts/proof/scroll-next-out.json --at 1.2` scrolls to the last
+            // one, so the next decision is out of view.
             ("twelve", |r| *r = demo::rows(12)),
             // The first click on Allow armed it: the button asks to confirm.
             ("confirm", |r| {
@@ -262,6 +263,50 @@ fn preview() {
             }),
             ("no-claude", |r| *r = demo::broken(true, Tool::Claude, Health::Down { since: demo::NOW, reason: problem::claude_missing() })),
             ("no-rex", |r| *r = demo::broken(true, Tool::Rex, Health::Off { reason: problem::rex_missing() })),
+            // The S-pack's header states: no feed listed, one, three, three with one offline,
+            // and two feeds still connecting.
+            ("feeds-none", |r| {
+                *r = demo::first_run();
+                for tool in Tool::ALL {
+                    r.board.set_health(tool, Health::Off { reason: "turned off with --feeds".into() });
+                }
+            }),
+            ("feeds-one", |r| {
+                *r = demo::launch_rail(true);
+                r.board.set_health(Tool::Claude, Health::Off { reason: "turned off with --feeds".into() });
+            }),
+            ("feeds-three", |r| *r = demo::feeds_three()),
+            ("feeds-three-offline", |r| {
+                *r = demo::feeds_three();
+                demo::stale(r);
+            }),
+            ("connecting", |r| {
+                *r = demo::first_run();
+                r.board.set_health(Tool::OpenCode, Health::Unknown);
+                r.board.set_health(Tool::Claude, Health::Unknown);
+            }),
+            // OpenCode refused the token and it is the only feed: its problem card alone.
+            ("opencode-only-401", |r| {
+                let reason = problem::opencode_unreachable("http://127.0.0.1:4096", problem::Unreachable::Unauthorized);
+                *r = demo::broken(true, Tool::OpenCode, Health::Down { since: demo::NOW, reason });
+                r.board.set_health(Tool::Claude, Health::Off { reason: "turned off with --feeds".into() });
+            }),
+            // A send that failed, on the row and on the card.
+            ("not-sent", |r| {
+                *r = demo::launch_rail(true);
+                demo::not_sent(r, "oc1-a");
+            }),
+            ("answer-not-sent", |r| {
+                *r = demo::stakes_rail();
+                r.open = false;
+                r.answer_oldest();
+                demo::not_sent(r, "oc1-a");
+            }),
+            // The destructive row armed: Deny beside the armed Allow, in each theme.
+            ("armed-rm", |r| {
+                *r = demo::stakes_rail();
+                r.arm("rm1-a", ward_core::Answer::Allow, f64::MAX);
+            }),
             // Real data from this Mac's OpenCode service and Claude Code, read once.
             ("live", |r| {
                 *r = demo::rail(true);
