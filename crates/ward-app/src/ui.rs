@@ -1920,8 +1920,10 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     for (tool, problem) in r.board.problems() {
         list = list.child(problem_card(p, tool, problem));
     }
-    if rows.is_empty() {
-        list = list.child(empty_state(p, k));
+    if rows.is_empty()
+        && let Some(empty) = empty_state(p, k, &say::Empty::of(&r.board, r.now))
+    {
+        list = list.child(empty);
     }
 
     // Only a live wait is the next decision; one on an offline feed may have moved on.
@@ -2034,40 +2036,53 @@ fn problem_card(p: Palette, tool: Tool, problem: &ward_core::Problem) -> El {
     card
 }
 
-/// The only place the panel shows the dot grid: the empty field when nothing is on the board. It
-/// says how to connect a tool, and offers the demo ask.
-fn empty_state(p: Palette, k: &Kit) -> El {
-    col()
-        .key("empty")
-        .w_full()
-        .mt(8.0)
-        .gap(10.0)
-        .pb(14.0)
-        .child(
-            row()
-                .key("empty-dots")
-                .w_full()
-                .h(84.0)
-                .center()
-                .radius(6.0)
-                .fill(p.surface)
-                .shader(fx::dots(p.faint, 0.5))
-                .child(row().size(23.0, 23.0).center().fill(p.surface).child(pixel_glyph(&IDLE, 3.0, p.muted))),
-        )
-        .child(
-            row()
-                .key("empty-hint")
-                .label("To connect a tool, run ward doctor in a terminal.")
-                .w_full()
-                .gap(5.0)
-                .center()
-                .child(text("To connect a tool, run").font(META).color(p.muted))
-                .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text("ward doctor").font(MONO).color(p.ink))),
-        )
-        .child(row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, ButtonVariant::Neutral).on_press(|r: &mut Rail| {
+/// The panel with no rows. With a feed live: what is live and what will show here. With none:
+/// the dot grid and how to connect a tool. Both offer the demo ask. With a problem card or a feed
+/// still connecting, nothing: those already say why the panel is empty.
+fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
+    let demo = |variant| {
+        row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, variant).on_press(|r: &mut Rail| {
             let now = r.now;
             r.show_demo(now);
-        })))
+        }))
+    };
+    let out = col().key("empty").w_full();
+    Some(match empty {
+        say::Empty::Live(tools) => out
+            .mt(18.0)
+            .gap(4.0)
+            .pb(14.0)
+            .child(row().w_full().center().child(text(say::Empty::live_line(tools)).key("empty-live").font(META).color(p.ink)))
+            .child(row().w_full().center().child(text(say::ASKS_SHOW_HERE).key("empty-asks").font(META).color(p.muted)))
+            .child(demo(ButtonVariant::GhostMuted).mt(8.0)),
+        say::Empty::Setup => out
+            .mt(8.0)
+            .gap(10.0)
+            .pb(14.0)
+            .child(
+                row()
+                    .key("empty-dots")
+                    .w_full()
+                    .h(84.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(p.surface)
+                    .shader(fx::dots(p.faint, 0.5))
+                    .child(row().size(23.0, 23.0).center().fill(p.surface).child(pixel_glyph(&IDLE, 3.0, p.muted))),
+            )
+            .child(
+                row()
+                    .key("empty-hint")
+                    .label(format!("{} {}", say::SETUP_HINT, say::DOCTOR))
+                    .w_full()
+                    .gap(5.0)
+                    .center()
+                    .child(text(say::SETUP_HINT).font(META).color(p.muted))
+                    .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::DOCTOR).font(MONO).color(p.ink))),
+            )
+            .child(demo(ButtonVariant::Neutral)),
+        say::Empty::Quiet => return None,
+    })
 }
 
 /// Line 1: the count of what needs you, or the board's state in words; today's stats are its
@@ -6181,12 +6196,42 @@ mod tests {
         runtime_of(r)
     }
 
+    /// With a feed live there is nothing to set up: the empty panel names what is live and says
+    /// what will show here, and keeps the demo.
     #[test]
-    fn the_empty_panel_says_how_to_connect_a_tool_and_offers_the_demo() {
+    fn with_a_feed_live_the_empty_panel_names_it_and_drops_the_setup_hint() {
         let rt = empty();
-        let hint = label(&rt, "empty-hint").expect("a line on how to connect a tool");
-        assert!(hint.contains("ward doctor"), "{hint}");
+        assert_eq!(shown_text(&rt, "empty-live").as_deref(), Some("OpenCode and Claude Code are live."));
+        assert_eq!(shown_text(&rt, "empty-asks").as_deref(), Some(say::ASKS_SHOW_HERE));
+        assert!(!keyed(&rt, "empty-hint") && !keyed(&rt, "empty-dots"), "no ward doctor hint, no dotted box");
         assert_eq!(label(&rt, "demo-button").as_deref(), Some(say::DEMO));
+    }
+
+    #[test]
+    fn with_no_feed_the_empty_panel_says_how_to_connect_a_tool_and_offers_the_demo() {
+        let mut r = demo::first_run();
+        for tool in Tool::ALL {
+            r.board.set_health(tool, Health::Off { reason: "turned off with --feeds".into() });
+        }
+        let rt = runtime_of(r);
+        assert_eq!(label(&rt, "empty-hint").as_deref(), Some("To connect a tool, run ward doctor"), "the label says what shows");
+        assert!(keyed(&rt, "empty-dots"));
+        assert!(!keyed(&rt, "empty-live"));
+        assert_eq!(label(&rt, "demo-button").as_deref(), Some(say::DEMO));
+    }
+
+    /// A problem card or a feed that is still connecting already says why the panel is empty.
+    #[test]
+    fn under_a_feed_error_or_while_connecting_the_empty_panel_adds_nothing() {
+        let mut r = demo::broken(true, Tool::OpenCode, Health::Down { since: demo::NOW, reason: ward_core::problem::opencode_unreachable("http://127.0.0.1:4096", ward_core::problem::Unreachable::Unauthorized) });
+        r.board.set_health(Tool::Claude, Health::Off { reason: "turned off with --feeds".into() });
+        let rt = runtime_of(r);
+        assert!(keyed(&rt, "problem-card-OpenCode"));
+        assert!(!keyed(&rt, "empty"), "no hint and no demo under the problem card");
+        let mut r = demo::first_run();
+        r.board.set_health(Tool::OpenCode, Health::Unknown);
+        r.board.set_health(Tool::Claude, Health::Unknown);
+        assert!(!keyed(&runtime_of(r), "empty"), "connecting: the chips say it");
     }
 
     #[test]

@@ -157,6 +157,47 @@ impl Header {
     }
 }
 
+// ---- Empty panel ------------------------------------------------------------------------
+
+pub const SETUP_HINT: &str = "To connect a tool, run";
+pub const DOCTOR: &str = "ward doctor";
+pub const ASKS_SHOW_HERE: &str = "An ask shows here when an agent needs you.";
+
+/// What the panel shows in place of rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Empty {
+    /// A feed is live: name the live tools and say what shows here. Nothing to set up.
+    Live(Vec<Tool>),
+    /// No feed is live, none is connecting and no problem card shows: how to connect a tool.
+    Setup,
+    /// No feed is live, and a problem card or a connecting feed's chip already says why.
+    Quiet,
+}
+
+impl Empty {
+    pub fn of(board: &Board, now: Millis) -> Empty {
+        let listed = listed(board, now);
+        let live: Vec<Tool> = listed.iter().filter(|n| matches!(n.feed, Feed::Live | Feed::PartlyOffline)).map(|n| n.tool).collect();
+        if !live.is_empty() {
+            Empty::Live(live)
+        } else if !board.problems().is_empty() || listed.iter().any(|n| n.feed == Feed::Connecting) {
+            Empty::Quiet
+        } else {
+            Empty::Setup
+        }
+    }
+
+    /// `OpenCode is live.`, `OpenCode and Claude Code are live.`, `A, B and C are live.`
+    pub fn live_line(tools: &[Tool]) -> String {
+        let names: Vec<&str> = tools.iter().map(|t| t.label()).collect();
+        match names.as_slice() {
+            [] => String::new(),
+            [one] => format!("{one} is live."),
+            [rest @ .., last] => format!("{} and {last} are live.", rest.join(", ")),
+        }
+    }
+}
+
 /// The feeds that are part of the setup, in [`Tool::ALL`] order: the one place that reads
 /// `Health` into the rail's feed words. A feed that is off is not part of the setup, and Rex and
 /// T3 Code are optional, so each counts only once it has connected.
@@ -241,6 +282,9 @@ mod tests {
     fn the_phrases_read_right() {
         assert_eq!(not_sent(ANSWER_NOT_SENT, "already answered"), "Answer not sent: already answered");
         assert_eq!(always_rule(&["cargo test *".into(), "git status".into()]), "Always allow cargo test *, git status");
+        assert_eq!(Empty::live_line(&[Tool::OpenCode]), "OpenCode is live.");
+        assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude]), "OpenCode and Claude Code are live.");
+        assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude, Tool::Rex]), "OpenCode, Claude Code and Rex are live.");
         assert_eq!(open_next(None), "Open next");
         assert_eq!(open_next(Some("Fix the hook")), "Open next · Fix the hook");
         let note = |feed| FeedNote { tool: Tool::OpenCode, feed, why: String::new() };
