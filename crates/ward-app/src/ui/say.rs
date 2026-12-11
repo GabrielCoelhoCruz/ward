@@ -42,6 +42,19 @@ pub const ANSWER: &str = "Answer…";
 /// The empty panel's button and the tray's item.
 pub const DEMO: &str = "Show a demo ask";
 
+// ---- Sent and not sent ---------------------------------------------------------------
+
+/// The heading over a reply that failed to send, on the row and on the card.
+pub const ANSWER_NOT_SENT: &str = "Answer not sent";
+/// The heading over a message to a session that failed to send.
+pub const MESSAGE_NOT_SENT: &str = "Message not sent";
+
+/// `Answer not sent: already answered`: a failure's accessibility label, the heading and the
+/// message it shows, as one.
+pub fn not_sent(heading: &str, message: &str) -> String {
+    format!("{heading}: {message}")
+}
+
 /// `Always allow cargo test *`: what an armed Always saves, and the Always button's help.
 pub fn always_rule(patterns: &[String]) -> String {
     format!("Always allow {}", patterns.join(", "))
@@ -99,5 +112,12 @@ mod tests {
         distinct(&[ALLOW_ONCE, REVIEW, OPEN_SESSION, CONFIRM_ONCE, SENDING]);
         distinct(&[ALWAYS, CONFIRM_ALWAYS, SENDING]);
         distinct(&[DENY, DENY_REASON, SENDING]);
+    }
+
+    /// Phrases built from parts keep their spelling in this one test; other tests call them.
+    #[test]
+    fn the_phrases_read_right() {
+        assert_eq!(not_sent(ANSWER_NOT_SENT, "already answered"), "Answer not sent: already answered");
+        assert_eq!(always_rule(&["cargo test *".into(), "git status".into()]), "Always allow cargo test *, git status");
     }
 }

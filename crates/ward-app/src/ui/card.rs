@@ -485,7 +485,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         content = content.child(text(note.clone()).key("card-note").font(META).color(p.muted).truncate().help(note.clone()).w_full());
     }
     if let Some(message) = &card.failed {
-        content = content.child(text(message.clone()).key("card-error").font(CODE).color(p.danger).max_lines(3).w_full());
+        content = content.child(send_failure(p, ("card-failure".into(), "card-error".into()), say::ANSWER_NOT_SENT, message, 3));
     }
     content = content.child(text("Tab moves · Return presses · Esc closes").key("card-keys").font(SMALL).color(p.faint).a11y_hidden());
 
@@ -676,6 +676,23 @@ mod tests {
         assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::SENDING));
         key(&mut rt, K::Enter);
         assert_eq!(sent().len(), 1, "an answer on its way ignores presses");
+    }
+
+    #[test]
+    fn a_failed_answer_heads_its_reason_on_the_card_and_allow_works_again() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        enter_on(&mut rt, "card-allow");
+        key(&mut rt, K::Enter);
+        assert_eq!(sent(), [allow("oc1")]);
+        rt.state.reply_failed("oc1-a", "already answered".into());
+        rt.invalidate();
+        settle(&mut rt);
+        let shown = |key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text);
+        assert_eq!(shown("card-error-head").as_deref(), Some(say::ANSWER_NOT_SENT));
+        assert_eq!(shown("card-error").as_deref(), Some("already answered"));
+        assert_eq!(label(&rt, "card-failure").as_deref(), Some("Answer not sent: already answered"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE));
     }
 
     #[test]
