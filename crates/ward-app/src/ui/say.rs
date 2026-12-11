@@ -6,9 +6,9 @@
 //! This file has no `El`, no `Palette` and no `Rail`: it turns model state into words. It reads
 //! `ReplyStep` and `AllowGate` and writes no state, so no arming condition lives here.
 
-use ward_core::Answer;
+use ward_core::{Answer, Board, Health, Millis, Tool};
 
-use super::{AllowGate, ReplyStep};
+use super::{AllowGate, ReplyStep, age};
 
 // ---- Owner switches: each is one line ------------------------------------------------
 
@@ -18,6 +18,8 @@ pub const REVIEW: &str = "Review";
 pub const CONFIRM_ONCE: &str = "Confirm?";
 /// OWNER DECIDES. An armed Always: "Confirm?" or "Yes, always".
 pub const CONFIRM_ALWAYS: &str = "Confirm?";
+/// OWNER DECIDES. `true`: today's stats are the header count's tooltip. `false`: not shown.
+pub const WAIT_STAT_TOOLTIP: bool = true;
 
 /// The Allow button's width: it fits the longest of its faces, so the buttons after it stay put
 /// when it arms. Raise it with a longer label above;
@@ -53,6 +55,112 @@ pub const MESSAGE_NOT_SENT: &str = "Message not sent";
 /// message it shows, as one.
 pub fn not_sent(heading: &str, message: &str) -> String {
     format!("{heading}: {message}")
+}
+
+// ---- Feeds and the header ---------------------------------------------------------------
+
+pub const CONNECTING: &str = "connecting";
+pub const OFFLINE: &str = "offline";
+pub const PARTLY_OFFLINE: &str = "partly offline";
+/// Nothing needs you and every feed of the setup is live.
+pub const ALL_CLEAR: &str = "All clear";
+/// Nothing live needs you, and a feed is not live: the rail cannot claim more.
+pub const NO_LIVE_ASKS: &str = "No live asks";
+/// No feed is part of the setup.
+pub const NO_TOOL_LIVE: &str = "No tool is live";
+
+/// A feed that is part of the setup, in the rail's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Feed {
+    Live,
+    Connecting,
+    /// Down for `age` (`30s`): its rows are old and have no buttons.
+    Offline { age: String },
+    /// Live, and it could not read part of its sources: rows from that part are offline.
+    PartlyOffline,
+}
+
+/// A feed that is not live: the header's second line draws one chip for each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedNote {
+    pub tool: Tool,
+    pub feed: Feed,
+    /// Why, for the chip's tooltip.
+    pub why: String,
+}
+
+impl FeedNote {
+    /// `offline 30s`, `partly offline`, `connecting`: drawn after the tool's name.
+    pub fn words(&self) -> String {
+        match &self.feed {
+            Feed::Live => String::new(),
+            Feed::Connecting => CONNECTING.to_owned(),
+            Feed::Offline { age } => format!("{OFFLINE} {age}"),
+            Feed::PartlyOffline => PARTLY_OFFLINE.to_owned(),
+        }
+    }
+
+    /// `OpenCode offline 30s`: the chip's accessibility label, the words it shows.
+    pub fn label(&self) -> String {
+        format!("{} {}", self.tool.label(), self.words())
+    }
+}
+
+/// The header, built once from the board. The view draws `count` and `words`; its accessibility
+/// label is [`Header::label`], made of the same parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// Live sessions that need you ([`Board::attention`]). Drawn only when above 0.
+    pub count: usize,
+    /// After the count, `needs you` or `need you`; with no count, the whole line.
+    pub words: &'static str,
+    /// The feeds of the setup that are not live, in [`Tool::ALL`] order. Empty: one line.
+    pub feeds: Vec<FeedNote>,
+}
+
+impl Header {
+    pub fn of(board: &Board, now: Millis) -> Header {
+        let listed = listed(board, now);
+        let count = board.attention();
+        let words = match count {
+            1 => "needs you",
+            2.. => "need you",
+            0 if listed.is_empty() => NO_TOOL_LIVE,
+            0 if listed.iter().all(|n| n.feed == Feed::Live) => ALL_CLEAR,
+            0 => NO_LIVE_ASKS,
+        };
+        Header { count, words, feeds: listed.into_iter().filter(|n| n.feed != Feed::Live).collect() }
+    }
+
+    /// `3 need you`, `All clear`.
+    pub fn label(&self) -> String {
+        if self.count > 0 { format!("{} {}", self.count, self.words) } else { self.words.to_owned() }
+    }
+
+    /// Nothing needs you, and the rail cannot say all is clear.
+    pub fn muted(&self) -> bool {
+        self.count == 0 && self.words != ALL_CLEAR
+    }
+}
+
+/// The feeds that are part of the setup, in [`Tool::ALL`] order: the one place that reads
+/// `Health` into the rail's feed words. A feed that is off is not part of the setup, and Rex and
+/// T3 Code are optional, so each counts only once it has connected.
+fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
+    Tool::ALL
+        .into_iter()
+        .filter_map(|tool| {
+            let (feed, why) = match (board.health(tool), board.partial(tool)) {
+                (Health::Off { .. }, _) => return None,
+                (Health::Unknown, _) if matches!(tool, Tool::Rex | Tool::T3) => return None,
+                (Health::Unknown, _) => (Feed::Connecting, CONNECTING.to_owned()),
+                (Health::Down { since, reason }, _) => (Feed::Offline { age: age(now, since) }, reason.what),
+                (Health::Live { .. }, Some(why)) => (Feed::PartlyOffline, why.what.clone()),
+                (Health::Live { .. }, None) => (Feed::Live, String::new()),
+            };
+            Some(FeedNote { tool, feed, why })
+        })
+        .collect()
 }
 
 /// `Always allow cargo test *`: what an armed Always saves, and the Always button's help.
@@ -119,5 +227,37 @@ mod tests {
     fn the_phrases_read_right() {
         assert_eq!(not_sent(ANSWER_NOT_SENT, "already answered"), "Answer not sent: already answered");
         assert_eq!(always_rule(&["cargo test *".into(), "git status".into()]), "Always allow cargo test *, git status");
+        let note = |feed| FeedNote { tool: Tool::OpenCode, feed, why: String::new() };
+        assert_eq!(note(Feed::Offline { age: "30s".into() }).label(), "OpenCode offline 30s");
+        assert_eq!(note(Feed::PartlyOffline).label(), "OpenCode partly offline");
+        assert_eq!(note(Feed::Connecting).label(), "OpenCode connecting");
+    }
+
+    /// The header's first line for each board, and the feeds its second line names.
+    #[test]
+    fn the_header_reads_for_each_board_state() {
+        let now = crate::demo::NOW;
+        let read = |board: &Board| {
+            let h = Header::of(board, now);
+            (h.label(), h.feeds.iter().map(FeedNote::label).collect::<Vec<_>>())
+        };
+        let mut b = crate::demo::board();
+        assert_eq!(read(&b), ("3 need you".to_owned(), vec![]));
+        b.set_health(Tool::OpenCode, Health::Down { since: now - 30_000, reason: "service not running".into() });
+        assert_eq!(read(&b), ("1 needs you".to_owned(), vec!["OpenCode offline 30s".to_owned()]), "an offline feed's waits are not counted");
+
+        let mut b = crate::demo::launch_health();
+        assert_eq!(read(&b), (ALL_CLEAR.to_owned(), vec![]));
+        b.set_health(Tool::Rex, Health::Unknown);
+        assert_eq!(read(&b), (ALL_CLEAR.to_owned(), vec![]), "Rex is optional: not part of the setup until it connects");
+        b.set_health(Tool::OpenCode, Health::Unknown);
+        assert_eq!(read(&b), (NO_LIVE_ASKS.to_owned(), vec!["OpenCode connecting".to_owned()]));
+        b.set_health(Tool::OpenCode, Health::Live { since: 0 });
+        b.set_partial(Tool::Claude, Some("could not read ~/.claude-t3".into()));
+        assert_eq!(read(&b), (NO_LIVE_ASKS.to_owned(), vec!["Claude Code partly offline".to_owned()]));
+        for tool in Tool::ALL {
+            b.set_health(tool, Health::Off { reason: "turned off with --feeds".into() });
+        }
+        assert_eq!(read(&b), (NO_TOOL_LIVE.to_owned(), vec![]));
     }
 }

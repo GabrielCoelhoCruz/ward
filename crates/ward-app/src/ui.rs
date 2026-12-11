@@ -119,7 +119,7 @@ pub struct Rail {
     list_view: Option<[f32; 4]>,
     /// The box's text when no composer is attached (headless previews).
     pub preview: TextEdit,
-    /// Today's cleared asks and how long they waited, for the footer.
+    /// Today's cleared asks and how long they waited, for the header's stats.
     pub waits: WaitLog,
     /// The row, glyph and ask of each answer on its way, by request or form id.
     sent: BTreeMap<String, (Key, &'static Glyph, Option<ward_core::Ask>)>,
@@ -1508,20 +1508,6 @@ pub fn wait_stat(log: &WaitLog, day: Day) -> Option<String> {
     Some(format!("today · {n} ask{} · {} median", if n == 1 { "" } else { "s" }, age(median, 0)))
 }
 
-/// The header line: live asks first, then waits whose feed is down.
-pub fn headline(attention: usize, stale_waits: usize, feed_down: bool, connecting: bool) -> String {
-    let stale = if stale_waits > 0 { format!(" · {stale_waits} stale") } else { String::new() };
-    match attention {
-        0 if stale_waits == 1 => "1 stale request".to_owned(),
-        0 if stale_waits > 0 => format!("{stale_waits} stale requests"),
-        0 if feed_down => "Feed offline".to_owned(),
-        0 if connecting => "Connecting".to_owned(),
-        0 => "All clear".to_owned(),
-        1 => format!("1 needs you{stale}"),
-        n => format!("{n} need you{stale}"),
-    }
-}
-
 /// The rail's colours, all from the OpenCode theme's tokens (`rune_theme_opencode::kit`).
 /// Neutrals carry the layout; `accent` marks only what needs you and the Allow button, and
 /// `danger` only a failure's mark and message.
@@ -1703,16 +1689,6 @@ fn provider(tool: Tool) -> &'static Icon {
         Tool::Demo => return &icons::TERMINAL,
     };
     provider_icons::named(id).expect("the OpenCode theme has this provider mark")
-}
-
-/// Whether the feed line names `tool`. A feed that is off is not part of the setup, and Rex and
-/// T3 Code are optional, so each shows only once it has connected.
-fn listed(tool: Tool, health: &Health) -> bool {
-    match health {
-        Health::Off { .. } => false,
-        Health::Unknown => !matches!(tool, Tool::Rex | Tool::T3),
-        Health::Live { .. } | Health::Down { .. } => true,
-    }
 }
 
 /// `Rex · cargo` for a row from a program inside Rex, else the tool's name.
@@ -2091,75 +2067,53 @@ fn empty_state(p: Palette, k: &Kit) -> El {
         })))
 }
 
+/// Line 1: the count of what needs you, or the board's state in words; today's stats are its
+/// tooltip when the owner's switch says so. Line 2, only for a feed that is not live: its chip.
 fn header(r: &Rail, p: Palette, k: &Kit, reduced: bool) -> El {
-    let attention = r.board.attention();
-    let stale_waits = r.board.stale_waits();
-    let feed_down = down_feeds(&r.board).next().is_some();
-    let connecting = Tool::ALL.into_iter().any(|tool| matches!(r.board.health(tool), Health::Unknown));
-    let line = headline(attention, stale_waits, feed_down, connecting);
-
-    let mut readout = row().key("header-status").role("status").label(line.clone()).gap(7.0).center_y();
-    if attention > 0 {
+    let h = say::Header::of(&r.board, r.now);
+    let mut readout = row().key("header-status").role("status").label(h.label()).gap(7.0).center_y();
+    if say::WAIT_STAT_TOOLTIP
+        && let Some(stat) = wait_stat(&r.waits, local_day(r.now))
+    {
+        readout = readout.help(stat);
+    }
+    if h.count > 0 {
         readout = readout
             .child(
-                RollingText::new("header-count", attention.to_string())
+                RollingText::new("header-count", h.count.to_string())
                     .font(TextStyle::new(16.0, 600.0).mono().lh(20.0).features("'tnum' 1"))
                     .color(p.accent_ink)
                     .duration(0.24)
                     .reduced_motion(reduced)
                     .build(k),
             )
-            .child(text(if attention == 1 { "needs you" } else { "need you" }).font(HEAD).color(p.ink));
-        if stale_waits > 0 {
-            readout = readout.child(text(format!("· {stale_waits} stale")).font(META).color(p.muted));
-        }
+            .child(text(h.words).font(HEAD).color(p.ink));
     } else {
-        let calm = if stale_waits > 0 || feed_down { p.muted } else { p.ink };
-        readout = readout.child(text(line).font(HEAD).color(calm));
+        readout = readout.child(text(h.words).font(HEAD).color(if h.muted() { p.muted } else { p.ink }));
     }
-
-    let mut top = row().key("header").w_full().h(42.0).px(16.0).gap(12.0).center_y().child(readout);
-    // Today's cleared asks, beside the count of what waits now. The footer has no room for it:
-    // beside "⌥⇧Space Next · …" it left the title 47 pt.
-    if let Some(stat) = wait_stat(&r.waits, local_day(r.now)) {
-        let rolling = RollingText::new("header-waits-text", stat.clone()).font(AGE).color(p.faint).duration(0.24).reduced_motion(reduced).build(k);
-        top = top.child(el().grow(1.0)).child(row().key("header-waits").label(stat).child(rolling));
+    let mut out = col().w_full().border_sides([0.0, 0.0, 1.0, 0.0], p.line).child(row().key("header").w_full().h(42.0).px(16.0).center_y().child(readout));
+    if !h.feeds.is_empty() {
+        let feeds = row().key("header-feeds").w_full().px(16.0).pb(10.0).gap(12.0).flex_wrap().center_y().children(h.feeds.iter().map(|note| feed_chip(p, note)));
+        out = out.child(feeds);
     }
-    let mut feeds = row().w_full().px(16.0).pb(10.0).gap(12.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], p.line);
-    let shown: Vec<(Tool, Health)> = Tool::ALL.into_iter().map(|t| (t, r.board.health(t))).filter(|(t, h)| listed(*t, h)).collect();
-    // Three names do not fit with every "live" spelled out; a live feed then keeps only its dot.
-    let compact = shown.len() > 2;
-    for (tool, health) in &shown {
-        feeds = feeds.child(feed_status(p, *tool, health, r.board.partial(*tool), compact));
-    }
-    col().w_full().child(top).child(feeds)
+    out
 }
 
-/// `partial`: the feed is live but could not read part of its sources, so some rows are stale.
-fn feed_status(p: Palette, tool: Tool, health: &Health, partial: Option<&ward_core::Problem>, compact: bool) -> El {
-    let (status, help) = match (health, partial) {
-        (Health::Live { .. }, Some(why)) => ("partial", why.what.clone()),
-        (Health::Live { .. }, None) => ("live", "live".to_owned()),
-        (Health::Down { reason, .. }, _) => ("stale", reason.what.clone()),
-        (Health::Unknown, _) => ("syncing", "connecting".to_owned()),
-        (Health::Off { reason }, _) => ("off", reason.what.clone()),
-    };
-    let down = matches!(health, Health::Down { .. }) || partial.is_some();
-    let feed = row()
+/// A feed that is not live: its mark and name, then what it is doing. An offline feed is the one
+/// feed state worth reading: its glyph and words in full ink.
+fn feed_chip(p: Palette, note: &say::FeedNote) -> El {
+    let tool = note.tool;
+    let chip = row()
         .key(format!("feed-{tool:?}"))
         .center_y()
         .gap(5.0)
-        .label(format!("{} · {status}", tool.label()))
-        .help(format!("{} · {help}", tool.label()))
+        .label(note.label())
+        .help(format!("{} · {}", tool.label(), note.why))
         .child(icon(provider(tool), 11.0).color(p.faint))
         .child(text(tool.label()).font(SMALL).color(p.muted));
-    if compact && matches!(health, Health::Live { .. }) && partial.is_none() {
-        feed.child(el().key(format!("feed-light-{tool:?}")).size(5.0, 5.0).radius(2.5).fill(p.faint))
-    } else if down {
-        // A down feed is the one feed state worth reading: its glyph and the word in full ink.
-        feed.child(pixel_glyph(&STALE, 2.0, p.muted)).child(text(status).font(SMALL).color(p.ink))
-    } else {
-        feed.child(text(status).font(SMALL).color(p.faint))
+    match note.feed {
+        say::Feed::Connecting | say::Feed::Live => chip.child(text(note.words()).font(SMALL).color(p.faint)),
+        say::Feed::Offline { .. } | say::Feed::PartlyOffline => chip.child(pixel_glyph(&STALE, 2.0, p.muted)).child(text(note.words()).font(SMALL).color(p.ink)),
     }
 }
 
@@ -3274,7 +3228,7 @@ mod tests {
         let s = r.board.get_mut(&ward_core::Key::new(Tool::Claude, "cc2")).unwrap();
         s.dir = "/Users/me/.t3/worktrees/Ritua/t3-b7179871-c457bb226a949b27".into();
         let rt = runtime_of(r);
-        assert_eq!(label(&rt, "feed-Claude").as_deref(), Some("Claude Code · partial"));
+        assert_eq!(label(&rt, "feed-Claude").as_deref(), Some("Claude Code partly offline"));
         assert!(shown_text(&rt, "meta-cc2").is_some_and(|m| m.ends_with("Ritua")), "{:?}", shown_text(&rt, "meta-cc2"));
     }
 
@@ -3663,22 +3617,37 @@ mod tests {
     }
 
     #[test]
-    fn the_header_counts_live_asks_and_names_stale_waits_apart() {
+    fn the_header_counts_live_asks_and_names_an_offline_feed_on_its_own_line() {
         let rt = runtime(true);
         assert_eq!(label(&rt, "header-status").as_deref(), Some("3 need you"));
+        assert!(!keyed(&rt, "header-feeds"), "every feed is live: the header is one line");
         let rt = stale_runtime();
-        assert_eq!(label(&rt, "header-status").as_deref(), Some("1 needs you · 1 stale"));
+        assert_eq!(label(&rt, "header-status").as_deref(), Some("1 needs you"));
+        assert_eq!(label(&rt, "feed-OpenCode").as_deref(), Some("OpenCode offline 30s"));
+        assert!(!keyed(&rt, "feed-Claude"), "a live feed has no chip");
     }
 
+    /// "All clear" claims every feed is live, so it never shows beside a feed chip.
     #[test]
-    fn headline_reads_for_each_board_state() {
-        assert_eq!(headline(2, 1, true, false), "2 need you · 1 stale");
-        assert_eq!(headline(1, 0, false, false), "1 needs you");
-        assert_eq!(headline(0, 2, true, false), "2 stale requests");
-        assert_eq!(headline(0, 1, true, false), "1 stale request");
-        assert_eq!(headline(0, 0, true, false), "Feed offline");
-        assert_eq!(headline(0, 0, false, true), "Connecting");
-        assert_eq!(headline(0, 0, false, false), "All clear");
+    fn all_clear_never_shows_with_a_feed_line() {
+        let boards: [fn(&mut Board); 4] = [
+            |_| {},
+            |b| b.set_health(Tool::OpenCode, Health::Down { since: demo::NOW, reason: "service not running".into() }),
+            |b| b.set_health(Tool::OpenCode, Health::Unknown),
+            |b| {
+                for tool in Tool::ALL {
+                    b.set_health(tool, Health::Off { reason: "turned off with --feeds".into() });
+                }
+            },
+        ];
+        for (i, change) in boards.into_iter().enumerate() {
+            let mut r = demo::first_run();
+            change(&mut r.board);
+            let rt = runtime_of(r);
+            let clear = label(&rt, "header-status").as_deref() == Some(say::ALL_CLEAR);
+            assert_eq!(clear, i == 0, "board {i}: {:?}", label(&rt, "header-status"));
+            assert!(!(clear && keyed(&rt, "header-feeds")), "board {i}");
+        }
     }
 
     #[test]
@@ -3745,7 +3714,7 @@ mod tests {
         assert!(rt.find("section-needs-you").is_none(), "the header already counts these rows");
         // oc1 waits and oc2 failed on the down OpenCode feed; cc1 waits live.
         let rt = stale_runtime();
-        assert_eq!(label(&rt, "header-status").as_deref(), Some("1 needs you · 1 stale"));
+        assert_eq!(label(&rt, "header-status").as_deref(), Some("1 needs you"));
         assert!(rt.find("section-needs-you").is_none());
     }
 
@@ -3812,14 +3781,14 @@ mod tests {
     }
 
     #[test]
-    fn the_feed_line_names_rex_only_once_it_has_connected() {
+    fn a_feed_chip_shows_only_for_a_feed_that_is_not_live() {
         let mut rt = runtime(true);
         assert!(rt.find("feed-Rex").is_none(), "unknown: not shown");
-        assert!(rt.find("feed-OpenCode").is_some());
+        assert!(rt.find("feed-OpenCode").is_none(), "live: not shown");
         for (health, shown) in [
             (Health::Off { reason: "Rex server is not running".into() }, None),
-            (Health::Live { since: 0 }, Some("Rex · live")),
-            (Health::Down { since: 0, reason: "event stream closed".into() }, Some("Rex · stale")),
+            (Health::Live { since: 0 }, None),
+            (Health::Down { since: demo::NOW - 5_000, reason: "event stream closed".into() }, Some("Rex offline 5s")),
         ] {
             rt.state.board.set_health(Tool::Rex, health);
             rt.invalidate();
@@ -3872,16 +3841,19 @@ mod tests {
     }
 
     #[test]
-    fn three_live_feeds_fit_on_the_feed_line() {
+    fn three_offline_feeds_wrap_inside_the_panel() {
         let mut rt = runtime(true);
-        rt.state.board.set_health(Tool::Rex, Health::Live { since: 0 });
+        for tool in [Tool::OpenCode, Tool::Claude, Tool::Rex] {
+            rt.state.board.set_health(tool, Health::Down { since: demo::NOW - 125_000, reason: "event stream closed".into() });
+        }
         rt.invalidate();
         settle(&mut rt);
-        let rect = |key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect).expect(key);
-        let panel = rect("panel");
-        let rex = rect("feed-Rex");
-        assert!(rex[0] + rex[2] <= panel[0] + panel[2] - 8.0, "Rex {rex:?} inside the panel {panel:?}");
-        assert_eq!(label(&rt, "feed-Rex").as_deref(), Some("Rex · live"), "the label still says live");
+        let panel = rect(&rt, "panel");
+        for key in ["feed-OpenCode", "feed-Claude", "feed-Rex"] {
+            let chip = rect(&rt, key);
+            assert!(chip[0] >= panel[0] && chip[0] + chip[2] <= panel[0] + panel[2] - 8.0, "{key} {chip:?} inside the panel {panel:?}");
+        }
+        assert_eq!(label(&rt, "feed-Rex").as_deref(), Some("Rex offline 2m"));
     }
 
     // ------------------------------------------------------------ control: answer, message, deny
@@ -4543,11 +4515,16 @@ mod tests {
         assert!(!keyed(&rt, "summary-oc3"));
     }
 
+    /// The owner's switch: today's stats are the count's tooltip, or not shown. Either way the
+    /// header has no stats text of its own.
     #[test]
     fn the_header_shows_todays_waits_only_once_an_ask_was_cleared() {
+        let help = |rt: &Runtime<Rail>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("header-status")).and_then(|e| e.help);
         let rt = runtime_of(demo::launch_rail(true));
-        assert_eq!(label(&rt, "header-waits").as_deref(), Some("today · 14 asks · 38s median"));
-        assert!(!keyed(&runtime(true), "header-waits"));
+        let want = say::WAIT_STAT_TOOLTIP.then(|| "today · 14 asks · 38s median".to_owned());
+        assert_eq!(help(&rt), want);
+        assert!(!keyed(&rt, "header-waits"));
+        assert_eq!(help(&runtime(true)), None);
     }
 
     #[test]
