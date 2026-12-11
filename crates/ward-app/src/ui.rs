@@ -117,6 +117,8 @@ pub struct Rail {
     slot_scroll: f32,
     /// The list's scroll view, in window points.
     list_view: Option<[f32; 4]>,
+    /// The next decision's title line is outside the list's view, so the footer names it.
+    next_out: bool,
     /// The box's text when no composer is attached (headless previews).
     pub preview: TextEdit,
     /// Today's cleared asks and how long they waited, for the header's stats.
@@ -522,6 +524,7 @@ impl Rail {
             slot_in_list: 0.0,
             slot_scroll: 0.0,
             list_view: None,
+            next_out: false,
             preview: TextEdit::default(),
             waits: WaitLog::default(),
             sent: BTreeMap::new(),
@@ -1957,6 +1960,9 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
             };
             let is_next = next.as_ref() == Some(&s.key);
             let mut item = session_row(r, p, k, s, (is_next, one_tool), reduced, i, rows.len());
+            if is_next {
+                item = watch_next(item);
+            }
             if let Some(h) = held.filter(|h| h.id == s.key.id && h.section == section) {
                 item = item.min_h(h.h);
             }
@@ -1979,7 +1985,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
             .child(list),
     );
     if let Some(next) = next_live {
-        content = content.child(footer(p, next));
+        content = content.child(footer(p, &next.title, r.next_out));
     }
     // Quench: Deny on a destructive command sends a shockwave across the panel from the click.
     if let Some(data) = r.flares.iter().filter(|_| !reduced).rev().find_map(|f| match f.kind {
@@ -2282,7 +2288,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     // Title line: the title, then the next marker and the age at the end.
     let age_text = RollingText::new(format!("age-{id}"), age(r.now, when))
         .font(AGE)
-        .color(if is_next { p.accent_ink } else { p.muted })
+        .color(p.muted)
         .duration(0.24)
         .trailing()
         .reduced_motion(reduced)
@@ -2925,19 +2931,37 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
     root
 }
 
-fn footer(p: Palette, next: &Session) -> El {
-    let line = format!("Next · {}", next.title);
+/// What ⌥⇧Space does, and the next decision's `title` when the list scrolled it out of view
+/// (`out`). The tooltip always names it.
+fn footer(p: Palette, title: &str, out: bool) -> El {
+    let line = say::open_next(out.then_some(title));
     row()
         .key("footer")
-        .label(line.clone())
+        .label(format!("{} {line}", say::NEXT_KEYS))
+        .help(say::open_next(Some(title)))
         .w_full()
         .px(16.0)
         .h(36.0)
         .gap(9.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text("⌥⇧Space").font(MONO).color(p.muted)))
+        .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::NEXT_KEYS).font(MONO).color(p.muted)))
         .child(text(line).font(META).color(p.muted).truncate().shrink())
+}
+
+/// The row of the next decision, which notes whether its title line has left the list's view.
+/// It writes, and so redraws the footer, only when that changes.
+fn watch_next(row: El) -> El {
+    row.on_layout_tx(|r: &mut Rail, [_, y, _, _], tx| {
+        // The row's padding sits above its 18 pt title line.
+        let (top, bottom) = (y + 9.0, y + 27.0);
+        let out = r.list_view.is_some_and(|[_, view_y, _, view_h]| bottom <= view_y || top >= view_y + view_h);
+        if r.next_out == out {
+            tx.live_only();
+        } else {
+            r.next_out = out;
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3635,16 +3659,45 @@ mod tests {
         let rt = runtime(true);
         assert!(is_next(&rt, "oc1"), "oc1 has waited longest");
         assert!(!is_next(&rt, "cc1"));
-        assert!(rt.find("next-oc1").is_none(), "no visible chip: the footer and the age's color say it");
+        assert!(rt.find("next-oc1").is_none(), "no visible chip: the footer says it");
+        // A rolling age draws its characters in `age-{id}.N.t…` children, which carry the colour.
+        let age_ink = |id: &str| rt.elements().into_iter().find(|e| e.key.as_deref().is_some_and(|k| k.starts_with(&format!("age-{id}.")) && k.contains(".t")) && e.text_color.is_some()).and_then(|e| e.text_color);
+        assert!(age_ink("oc1").is_some());
+        assert_eq!(age_ink("oc1"), age_ink("cc1"), "the next row's age is as quiet as the others");
         let rt = stale_runtime();
         assert!(!is_next(&rt, "oc1"), "a stale wait is never next");
         assert!(is_next(&rt, "cc1"));
     }
 
+    /// ⌥⇧Space opens the next decision's session: the footer says so, and names the row only when
+    /// the list has scrolled it out of view. Its tooltip always names it.
+    #[test]
+    fn the_footer_says_what_the_shortcut_does_and_names_the_row_only_out_of_view() {
+        let help = |rt: &Runtime<Rail>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("footer")).and_then(|e| e.help);
+        let mut rt = runtime_of(demo::rows(12));
+        let title = rt.state.board.next_decision().expect("a next decision").title.clone();
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
+        assert_eq!(help(&rt), Some(format!("Open next · {title}")));
+        let (x, y) = rt.find("session-scroll").expect("scroll view");
+        rt.pointer_move(x, y);
+        for _ in 0..30 {
+            rt.wheel(x, y, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        assert_eq!(label(&rt, "footer"), Some(format!("⌥⇧Space Open next · {title}")));
+        for _ in 0..30 {
+            rt.wheel(x, y, 120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"), "back in view, the title goes");
+    }
+
     #[test]
     fn the_footer_names_only_a_live_next_decision() {
         let mut rt = stale_runtime();
-        assert_eq!(label(&rt, "footer").as_deref(), Some("Next · Overlay keeps focus after wake"));
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
         rt.state.board.set_health(Tool::Claude, ward_core::Health::Down { since: demo::NOW, reason: "x".into() });
         rt.invalidate();
         settle(&mut rt);
