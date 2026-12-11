@@ -36,7 +36,7 @@ see, or ask for Accessibility or Input Monitoring access. Details in
 1. Install with the line above. The installer opens the app.
 2. Run `ward try`. A demo ask, labelled DEMO, shows on the rail.
 3. Point at the strip on the right screen edge. The panel opens.
-4. Click **Review** to unfold the ask, then **Allow once** and **Confirm?** while the row burns. Or click **Deny**, or the speech bubble to deny with a reason.
+4. Click **Review** to unfold the ask, then **Allow once** and **Yes, allow** while the row burns. Or click **Deny**, or the speech bubble to deny with a reason.
 
 The demo's answer goes to no tool and runs nothing. The menu bar icon's **Show a demo ask** and
 the empty panel's button do the same.
@@ -210,13 +210,13 @@ To open the rail at login: `ward login-item on`.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="media/review-flow-light.png">
-  <img src="media/review-flow-dark.png" alt="Three frames: a Claude Code edit with Review, then its diff unfolded with Allow once, then Allow once turned into Confirm?">
+  <img src="media/review-flow-dark.png" alt="Three frames: a Claude Code edit with Review, then its diff unfolded with Allow once, then Allow once turned into Yes, allow">
 </picture>
 
 - **Open the panel.** Rest the pointer on the strip, or click the menu bar icon.
 - **Open a session.** Click its row. The rail focuses its terminal tab in Ghostty 1.4+, Rex,
   iTerm2 or Terminal.app, or opens the thread in T3 Code. `⌥⇧Space` opens the oldest wait.
-- **Allow a command.** Click **Allow once**. It turns into **Confirm?** for 3 s. Click again.
+- **Allow a command.** Click **Allow once**. It turns into **Yes, allow** for 3 s. Click again.
 - **Review first.** When the rail cuts a long command or hides a diff, the button says
   **Review**. The first click unfolds the full text. When the ask is taller than the panel, the
   button stays **Review**: each click scrolls to the part you have not seen, and Allow once
@@ -252,13 +252,13 @@ fire out. See [What burns](#what-burns).
 
 <table><tr>
 <td><img src="media/strip-dark.png" width="48" alt="The closed strip: a count of 4, the oldest waited 1m, one pixel glyph per session"></td>
-<td><img src="media/empty-light.png" width="364" alt="The empty panel: All clear, a dot grid, To connect a tool, run ward doctor, and Show a demo ask"></td>
-<td><img src="media/stale-light.png" width="364" alt="A stale feed: rows dimmed, last seen 30s, no buttons"></td>
+<td><img src="media/empty-light.png" width="364" alt="The empty panel: All clear, the live tools named, and Show a demo ask"></td>
+<td><img src="media/stale-light.png" width="364" alt="An offline feed: No live asks, the chip OpenCode offline 30s, rows dimmed with no buttons"></td>
 </tr></table>
 
 The closed strip shows one glyph per session. Under the count, it shows how long the oldest
 ask has waited (`45s`, `7m`, `2h`). After 5 min the count, the age and that glyph turn amber.
-A feed that goes down dims its rows to `last seen 30s` and removes their buttons. Light and dark follow macOS. Each image in
+A feed that goes down shows one chip, `OpenCode offline 30s`, dims its rows and removes their buttons. Light and dark follow macOS. Each image in
 [`media/`](media/) has a light and a dark copy.
 
 ## Safety and privacy
@@ -331,7 +331,7 @@ rail can see.
 
 Run `ward doctor` first. Each gap has its fix on the next line.
 
-- **`OpenCode stale`.** Run `opencode service start`. The rail reconnects by itself.
+- **`OpenCode offline`.** Run `opencode service start`. The rail reconnects by itself.
 - **A row click opens nothing.** Allow Ward under System Settings, Privacy & Security,
   Automation, for your terminal. macOS asks once on the first jump.
 - **No notification.** Turn on notifications for Ward in System Settings, Notifications.
