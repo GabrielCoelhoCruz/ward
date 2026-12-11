@@ -44,6 +44,20 @@ pub const ANSWER: &str = "Answer…";
 /// The empty panel's button and the tray's item.
 pub const DEMO: &str = "Show a demo ask";
 
+// ---- Footer and tray ---------------------------------------------------------------------
+
+/// What Option-Shift-Space does (`Rail::jump_next`): it opens the next decision's session.
+pub const OPEN_NEXT: &str = "Open next";
+pub const NEXT_KEYS: &str = "⌥⇧Space";
+
+/// `Open next`, or `Open next · {title}`: the footer names the row when it cannot be seen.
+pub fn open_next(title: Option<&str>) -> String {
+    match title {
+        Some(title) => format!("{OPEN_NEXT} · {title}"),
+        None => OPEN_NEXT.to_owned(),
+    }
+}
+
 // ---- Sent and not sent ---------------------------------------------------------------
 
 /// The heading over a reply that failed to send, on the row and on the card.
@@ -227,6 +241,8 @@ mod tests {
     fn the_phrases_read_right() {
         assert_eq!(not_sent(ANSWER_NOT_SENT, "already answered"), "Answer not sent: already answered");
         assert_eq!(always_rule(&["cargo test *".into(), "git status".into()]), "Always allow cargo test *, git status");
+        assert_eq!(open_next(None), "Open next");
+        assert_eq!(open_next(Some("Fix the hook")), "Open next · Fix the hook");
         let note = |feed| FeedNote { tool: Tool::OpenCode, feed, why: String::new() };
         assert_eq!(note(Feed::Offline { age: "30s".into() }).label(), "OpenCode offline 30s");
         assert_eq!(note(Feed::PartlyOffline).label(), "OpenCode partly offline");

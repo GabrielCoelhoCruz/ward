@@ -886,7 +886,7 @@ fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
     let left = chosen.edge == Edge::Left;
     vec![
         TrayItem::action("answer", "Answer oldest request  ⌥⇧↩"),
-        TrayItem::action("next", "Open next decision  ⌥⇧Space"),
+        TrayItem::action("next", format!("{}  {}", ui::say::OPEN_NEXT, ui::say::NEXT_KEYS)),
         TrayItem::check("alert", "Alert on new ask or finished run", chosen.alert),
         TrayItem::check("one-click", "Allow routine commands in one click", chosen.one_click),
         TrayItem::action("demo", ui::say::DEMO),
@@ -1075,6 +1075,16 @@ mod tests {
             _ => None,
         });
         assert_eq!(demo.as_deref(), Some(ward_app::ui::say::DEMO));
+    }
+
+    #[test]
+    fn the_menu_says_what_the_next_shortcut_does_as_the_footer_does() {
+        use rune::TrayItem;
+        let next = super::tray_menu(&ward_app::settings::Settings::default()).into_iter().find_map(|i| match i {
+            TrayItem::Action { id, label, .. } if id == "next" => Some(label),
+            _ => None,
+        });
+        assert_eq!(next.as_deref(), Some("Open next  ⌥⇧Space"));
     }
 
     #[test]
