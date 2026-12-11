@@ -2702,8 +2702,10 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
             })
     });
     // While a destructive command burns, Deny, the way out, keeps a solid face over the flames.
+    // In light mode the armed Submit is already near-black, so a Contrast Deny would read as a
+    // second armed button: Deny stays Neutral (white) there.
     let burning = allow_armed && s.top_ask().is_some_and(ward_core::Ask::destructive);
-    let deny_variant = if burning { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+    let deny_variant = if burning && k.dark { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
     let mut deny = kit_button(k, format!("deny-{id}"), deny_text, deny_variant);
     let mut reason = draft_button(k, &icons::SPEECH_BUBBLE, "Deny and tell it what to do instead", DraftTarget::Reason { to: reply.clone() })
         .key(format!("reason-{id}"));
@@ -3051,7 +3053,12 @@ mod tests {
         runtime_of(demo::rail(open))
     }
 
-    fn runtime_of(mut r: Rail) -> Runtime<Rail> {
+    fn runtime_of(r: Rail) -> Runtime<Rail> {
+        runtime_in(r, true)
+    }
+
+    /// The rail in the dark or the light theme.
+    fn runtime_in(mut r: Rail, dark: bool) -> Runtime<Rail> {
         r.opener = record;
         r.replier = Arc::new(|out| REPLIED.with(|o| o.borrow_mut().push(out.clone())));
         // Jumps carry the session id, so a test can tell which row opened.
@@ -3068,7 +3075,7 @@ mod tests {
             view,
             SIZE,
             Env {
-                system_dark: true,
+                system_dark: dark,
                 scale: 2.0,
             },
         );
@@ -4584,6 +4591,20 @@ mod tests {
         assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
         assert!(effects(&rt).is_empty(), "{:?}", effects(&rt));
         assert!(rt.state.flares.is_empty());
+    }
+
+    /// On a burning row Deny, the way out, must read apart from the armed Allow beside it. In
+    /// light mode the armed Submit and the Contrast button are the same near-black.
+    #[test]
+    fn in_light_mode_deny_reads_apart_from_an_armed_allow_on_a_burning_row() {
+        for dark in [true, false] {
+            let mut rt = runtime_in(demo::stakes_rail(), dark);
+            click(&mut rt, "allow-rm1");
+            assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
+            let fill = |key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.fill).unwrap();
+            let ratio = contrast(fill("allow-rm1"), fill("deny-rm1"));
+            assert!(ratio >= 4.5, "armed Allow and Deny differ {ratio:.2}:1 in {}", if dark { "dark" } else { "light" });
+        }
     }
 
     #[test]
