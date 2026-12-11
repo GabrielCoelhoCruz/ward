@@ -1921,8 +1921,9 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         list = list.child(empty_state(p, k));
     }
 
-    // Only a live wait is the next decision on its row; a stale one may have moved on.
-    let next = r.board.next_decision().filter(|s| !s.stale).map(|s| s.key.clone());
+    // Only a live wait is the next decision; one on an offline feed may have moved on.
+    let next_live = r.board.next_decision().filter(|s| !s.stale);
+    let next = next_live.map(|s| s.key.clone());
     // With one agent tool on screen, its name on every row is noise. A Rex row keeps it: it
     // names the program that reported.
     let one_tool = rows.first().is_some_and(|first| !matches!(first.key.tool, Tool::Rex | Tool::Demo) && rows.iter().all(|s| s.key.tool == first.key.tool));
@@ -1932,10 +1933,6 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     let mut i = 0;
     for section in Section::ALL {
         let of_section = || rows.iter().filter(|s| Section::of(s.state()) == Some(section));
-        // Counted the way the header counts: live rows, then stale waits apart. A stale failure
-        // is not counted, as in the header.
-        let live = of_section().filter(|s| !s.stale).count();
-        let stale = of_section().filter(|s| s.stale && (section != Section::NeedsYou || s.state().needs_you())).count();
         // `None` is the held row's blank.
         let mut items: Vec<Option<&Session>> = of_section().copied().map(Some).collect();
         if let Some(h) = blank.filter(|h| h.section == section) {
@@ -1947,7 +1944,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         }
         // The header counts the rows that need you; they sit first, under it, with no title.
         if section != Section::NeedsYou && of_section().next().is_some() {
-            list = list.child(section_header(p, k, section, (live, stale), reduced, i, rows.len()));
+            list = list.child(section_header(p, k, section, of_section().count(), reduced, i, rows.len()));
         }
         for (n, s) in items.into_iter().enumerate() {
             if n > 0 {
@@ -1981,7 +1978,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
             .scroll_edge_fade(14.0)
             .child(list),
     );
-    if let Some(next) = r.board.next_decision() {
+    if let Some(next) = next_live {
         content = content.child(footer(p, next));
     }
     // Quench: Deny on a destructive command sends a shockwave across the panel from the click.
@@ -2118,8 +2115,9 @@ fn feed_chip(p: Palette, note: &say::FeedNote) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn section_header(p: Palette, k: &Kit, section: Section, (live, stale): (usize, usize), reduced: bool, i: usize, n: usize) -> El {
-    let mut header = row()
+/// A section's title and how many rows it shows, from live feeds or offline ones.
+fn section_header(p: Palette, k: &Kit, section: Section, count: usize, reduced: bool, i: usize, n: usize) -> El {
+    let header = row()
         .key(format!("section-{}", section.id()))
         .w_full()
         .px(10.0)
@@ -2127,21 +2125,8 @@ fn section_header(p: Palette, k: &Kit, section: Section, (live, stale): (usize, 
         .pb(4.0)
         .gap(6.0)
         .center_y()
-        .child(text(section.title()).font(SECTION).color(p.muted));
-    // A section of stale rows only reads "· 1 stale", not "0 · 1 stale".
-    if live > 0 || stale == 0 {
-        header = header.child(
-            RollingText::new(format!("section-count-{}", section.id()), live.to_string())
-                .font(AGE)
-                .color(p.faint)
-                .duration(0.24)
-                .reduced_motion(reduced)
-                .build(k),
-        );
-    }
-    if stale > 0 {
-        header = header.child(text(format!("· {stale} stale")).key(format!("section-stale-{}", section.id())).font(MONO).color(p.faint));
-    }
+        .child(text(section.title()).font(SECTION).color(p.muted))
+        .child(RollingText::new(format!("section-count-{}", section.id()), count.to_string()).font(AGE).color(p.faint).duration(0.24).reduced_motion(reduced).build(k));
     text_entrance(header, i, n)
 }
 
@@ -2344,16 +2329,10 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     title_line = title_line.child(text(s.title.clone()).font(TITLE).color(title_ink).truncate().help(s.title.clone()).grow(1.0).min_w(0.0));
     title_line = title_line.child(age_slot);
 
-    // Meta line: tool and folder, "last seen" for a down feed, and the state's word at the end.
+    // Meta line: tool and folder, and the state's word at the end. A row from an offline feed
+    // says nothing more: it is muted, and the header's chip says the feed is offline.
     let folder = r.place(s);
-    let mut meta = if one_tool { folder.to_owned() } else { format!("{} · {folder}", source(s)) };
-    let last_seen = match r.board.health(s.key.tool) {
-        Health::Down { since, .. } if s.stale => Some(age(r.now, since)),
-        _ => None,
-    };
-    if let Some(seen) = &last_seen {
-        meta.push_str(&format!(" · last seen {seen}"));
-    }
+    let meta = if one_tool { folder.to_owned() } else { format!("{} · {folder}", source(s)) };
     let mut meta_line = row()
         .w_full()
         .center_y()
@@ -2527,7 +2506,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     let key = s.key.clone();
     let left = s.key.clone();
     let held = s.key.clone();
-    let mut freshness = last_seen.map(|seen| format!(", stale, last seen {seen}")).unwrap_or_default();
+    let mut freshness = if s.stale { format!(", {}", say::OFFLINE) } else { String::new() };
     if is_next {
         freshness.push_str(", next decision");
     }
@@ -2947,7 +2926,7 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
 }
 
 fn footer(p: Palette, next: &Session) -> El {
-    let line = format!("Next · {}{}", next.title, if next.stale { " (stale)" } else { "" });
+    let line = format!("Next · {}", next.title);
     row()
         .key("footer")
         .label(line.clone())
@@ -3663,20 +3642,30 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_names_a_live_session_and_marks_a_stale_one() {
+    fn the_footer_names_only_a_live_next_decision() {
         let mut rt = stale_runtime();
         assert_eq!(label(&rt, "footer").as_deref(), Some("Next · Overlay keeps focus after wake"));
         rt.state.board.set_health(Tool::Claude, ward_core::Health::Down { since: demo::NOW, reason: "x".into() });
         rt.invalidate();
         settle(&mut rt);
         assert!(!label(&rt, "row-cc1").expect("row").ends_with(", next decision"), "no live wait, no next decision");
-        assert_eq!(label(&rt, "footer").as_deref(), Some("Next · TUI scrollback jumps on resize (stale)"));
+        assert!(!keyed(&rt, "footer"), "only offline waits: no footer");
     }
 
+    /// One word for a feed that is down, said once where it shows: the header's chip. A row from
+    /// it is muted and says so only to VoiceOver.
     #[test]
-    fn a_stale_row_says_when_it_was_last_seen() {
+    fn offline_shows_once_on_a_board_with_an_offline_feed() {
         let rt = stale_runtime();
-        assert_eq!(shown_text(&rt, "meta-oc1").as_deref(), Some("OpenCode · opencode · last seen 30s"));
+        for e in rt.elements() {
+            for said in [&e.text, &e.label].into_iter().flatten() {
+                assert!(!said.contains("stale") && !said.contains("last seen"), "{:?} says {said:?}", e.key);
+            }
+        }
+        let shown: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).filter(|t| t.contains(say::OFFLINE)).collect();
+        assert_eq!(shown, ["offline 30s"], "the chip alone shows it");
+        assert_eq!(shown_text(&rt, "meta-oc1").as_deref(), Some("OpenCode · opencode"));
+        assert!(label(&rt, "row-oc1").expect("row").ends_with(", offline"), "{:?}", label(&rt, "row-oc1"));
         assert_eq!(shown_text(&rt, "meta-cc1").as_deref(), Some("Claude Code · rune"));
     }
 
@@ -3737,12 +3726,12 @@ mod tests {
     }
 
     #[test]
-    fn a_section_with_only_stale_rows_shows_no_zero_count() {
+    fn a_section_counts_the_rows_it_shows_live_or_offline() {
         let mut r = demo::launch_rail(true);
         demo::stale(&mut r);
         let rt = runtime_of(r);
-        assert_eq!(shown_text(&rt, "section-stale-working").as_deref(), Some("· 1 stale"));
-        assert!(rt.find("section-count-working").is_none(), "no `0` before the stale count");
+        assert_eq!(shown_text(&rt, "section-count-working").as_deref(), Some("1"), "the offline row is still a row");
+        assert!(!keyed(&rt, "section-stale-working"));
     }
 
     #[test]
