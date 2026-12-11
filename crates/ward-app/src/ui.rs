@@ -2512,12 +2512,14 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         detail = detail.child(text(line.clone()).key(format!("jump-error-{id}")).font(SMALL).color(p.danger).truncate().help(line).mt(4.0));
     }
     if let Some(step) = r.prompts.get(id) {
-        let (line, color) = match step {
-            PromptStep::Sending => (say::SENDING.to_owned(), p.muted),
-            PromptStep::Sent { .. } => ("Sent".to_owned(), p.muted),
-            PromptStep::Failed(message) => (message.clone(), p.danger),
+        let key = format!("prompt-status-{id}");
+        let quiet = |line: &'static str| text(line).key(key.clone()).font(SMALL).color(p.muted).truncate().help(line);
+        let status = match step {
+            PromptStep::Sending => quiet(say::SENDING),
+            PromptStep::Sent { .. } => quiet("Sent"),
+            PromptStep::Failed(message) => send_failure(p, (format!("prompt-failure-{id}"), key.clone()), say::MESSAGE_NOT_SENT, message, 1),
         };
-        detail = detail.child(text(line.clone()).key(format!("prompt-status-{id}")).font(SMALL).color(color).truncate().help(line).mt(4.0));
+        detail = detail.child(status.mt(4.0));
     }
     if let Some(to) = prompt {
         detail = with_draft(detail, r, p, k, &DraftTarget::Prompt { to: to.clone() });
@@ -2818,9 +2820,23 @@ fn question_row(p: Palette, k: &Kit, s: &Session, (reply, choices, custom): (&Re
 /// `line`, then why the last send failed, if it did.
 fn with_failure(line: El, p: Palette, id: &str, step: Option<&ReplyStep>) -> El {
     let Some(ReplyStep::Failed(message)) = step else { return line };
-    col().w_full().gap(4.0).child(line).child(
-        text(message.clone()).key(format!("reply-error-{id}")).font(CODE).color(p.danger).truncate().help(message.clone()).w_full(),
-    )
+    col().w_full().gap(4.0).child(line).child(send_failure(p, (format!("reply-failure-{id}"), format!("reply-error-{id}")), say::ANSWER_NOT_SENT, message, 1))
+}
+
+/// A send that failed: `heading` (key `{message_key}-head`) over the feed's `message` in up to
+/// `lines` lines, on a row or on the card. One status for VoiceOver, keyed `failure_key`, that
+/// reads both as one.
+fn send_failure(p: Palette, (failure_key, message_key): (String, String), heading: &'static str, message: &str, lines: usize) -> El {
+    let shown = text(message.to_owned()).key(message_key.clone()).font(CODE).color(p.danger).w_full();
+    let shown = if lines == 1 { shown.truncate().help(message.to_owned()) } else { shown.max_lines(lines) };
+    col()
+        .key(failure_key)
+        .w_full()
+        .gap(2.0)
+        .role("status")
+        .label(say::not_sent(heading, message))
+        .child(text(heading).key(format!("{message_key}-head")).font(SMALL).color(p.danger))
+        .child(shown)
 }
 
 /// `label`, cut to [`CHOICE_CHARS`] with an ellipsis.
@@ -3435,7 +3451,9 @@ mod tests {
         rt.state.reply_failed("oc1-a", "already answered".into());
         rt.invalidate();
         settle(&mut rt);
+        assert_eq!(shown_text(&rt, "reply-error-oc1-head").as_deref(), Some(say::ANSWER_NOT_SENT));
         assert_eq!(shown_text(&rt, "reply-error-oc1").as_deref(), Some("already answered"));
+        assert_eq!(label(&rt, "reply-failure-oc1").as_deref(), Some("Answer not sent: already answered"));
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
     }
 
@@ -4024,6 +4042,7 @@ mod tests {
         rt.state.sent(&replied()[0], Err("failed: no such session".into()), 0.0);
         rt.invalidate();
         settle(&mut rt);
+        assert_eq!(shown_text(&rt, "prompt-status-oc3-head").as_deref(), Some(say::MESSAGE_NOT_SENT));
         assert_eq!(shown_text(&rt, "prompt-status-oc3").as_deref(), Some("failed: no such session"));
     }
 
