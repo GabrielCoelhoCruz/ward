@@ -2709,7 +2709,7 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     let burning = allow_armed && s.top_ask().is_some_and(ward_core::Ask::destructive);
     let deny_variant = if burning && k.dark { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
     let mut deny = kit_button(k, format!("deny-{id}"), deny_text, deny_variant);
-    let mut reason = draft_button(k, &icons::SPEECH_BUBBLE, "Deny and tell it what to do instead", DraftTarget::Reason { to: reply.clone() })
+    let mut reason = draft_button(k, &icons::SPEECH_BUBBLE, say::DENY_REASON, DraftTarget::Reason { to: reply.clone() })
         .key(format!("reason-{id}"));
     if sending {
         allow = allow.opacity(0.55);
@@ -3455,6 +3455,17 @@ mod tests {
         assert_eq!(shown_text(&rt, "reply-error-oc1").as_deref(), Some("already answered"));
         assert_eq!(label(&rt, "reply-failure-oc1").as_deref(), Some("Answer not sent: already answered"));
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
+    }
+
+    /// The row's speech bubble and the card's text button do the same thing: one name for both.
+    #[test]
+    fn deny_with_reason_reads_the_same_on_the_row_and_the_card() {
+        let mut rt = runtime(true);
+        assert_eq!(label(&rt, "reason-oc1").as_deref(), Some(say::DENY_REASON));
+        rt.update(|r, _| r.answer_oldest());
+        settle(&mut rt);
+        assert_eq!(rt.state.card().and_then(|c| c.request).as_deref(), Some("oc1-a"));
+        assert_eq!(label(&rt, "card-reason").as_deref(), Some(say::DENY_REASON));
     }
 
     #[test]
