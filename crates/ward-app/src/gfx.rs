@@ -3,7 +3,7 @@
 //! carries the times (on the Rune clock) and the point it starts from, and its presented rect
 //! is the shape.
 //!
-//! - Ignition: an armed `Confirm?` on a destructive command burns its row (fire, a warm glow,
+//! - Ignition: an armed `Yes, allow` on a destructive command burns its row (fire, a warm glow,
 //!   heat haze over the command) and cools in [`COOL_S`] once it is no longer armed.
 //! - Quench: Deny on a destructive command sends a shockwave across the panel from the click.
 //! - Discharge: a routine answer that goes out sweeps an accent ripple across its row.

@@ -1,6 +1,6 @@
 //! The demo ask (`ward try`, the tray's "Show a demo ask", the empty panel's button): one row,
 //! labelled `ward demo`, with a destructive command, so a new user sees Review, Allow once,
-//! `Confirm?`, the fire, Deny and Deny with a reason before any agent asks. Its answer goes to no
+//! `Yes, allow`, the fire, Deny and Deny with a reason before any agent asks. Its answer goes to no
 //! tool and runs nothing: the rail answers it here, on the board, and the row says what a real
 //! agent would have done.
 

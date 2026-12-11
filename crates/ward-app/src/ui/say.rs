@@ -12,13 +12,14 @@ use super::{AllowGate, ReplyStep, age};
 
 // ---- Owner switches: each is one line ------------------------------------------------
 
-/// OWNER DECIDES. Allow while part of the ask has not shown: "Review" or "Show all".
+/// Allow while part of the ask has not shown. A tall ask takes several presses, so it says
+/// "Review", not "Show all".
 pub const REVIEW: &str = "Review";
-/// OWNER DECIDES. An armed Allow once: "Confirm?" or "Yes, allow".
-pub const CONFIRM_ONCE: &str = "Confirm?";
-/// OWNER DECIDES. An armed Always: "Confirm?" or "Yes, always".
-pub const CONFIRM_ALWAYS: &str = "Confirm?";
-/// OWNER DECIDES. `true`: today's stats are the header count's tooltip. `false`: not shown.
+/// An armed Allow once: says what the second press does.
+pub const CONFIRM_ONCE: &str = "Yes, allow";
+/// An armed Always.
+pub const CONFIRM_ALWAYS: &str = "Yes, always";
+/// `true`: today's stats are the header count's tooltip. `false`: not shown.
 pub const WAIT_STAT_TOOLTIP: bool = true;
 
 /// The Allow button's width: it fits the longest of its faces, so the buttons after it stay put
@@ -26,7 +27,7 @@ pub const WAIT_STAT_TOOLTIP: bool = true;
 /// `the_buttons_after_allow_stay_put_for_every_face` fails until it fits.
 pub const ALLOW_W: f32 = 84.0;
 /// The Always button's width: it fits the longest of its faces.
-pub const ALWAYS_W: f32 = 75.0;
+pub const ALWAYS_W: f32 = 86.0;
 
 // ---- Buttons --------------------------------------------------------------------------
 

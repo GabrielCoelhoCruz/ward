@@ -133,7 +133,7 @@ pub struct Rail {
     /// that is gone from here cools.
     burning: BTreeMap<String, (String, f64)>,
     /// Requests denied while an allow was armed, with the armed answer: until the deny clears,
-    /// that button keeps its `Confirm?` face, dimmed, so it never flips back over the fire.
+    /// that button keeps its armed face, dimmed, so it never flips back over the fire.
     held: BTreeMap<String, Answer>,
     /// While the pointer is in the open panel, what keeps the panel still under it.
     hold: Option<Hold>,
@@ -2637,7 +2637,7 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     let deny_text = say::deny(step);
 
     // Rune kit's own buttons, all Neutral. The first click on an allow button arms it: it turns
-    // into the light Submit button and says "Confirm?", and the second click commits.
+    // into the light Submit button and says "Yes, allow", and the second click commits.
     let variant = |armed: bool| if armed { ButtonVariant::Submit } else { ButtonVariant::Neutral };
     // As wide as its longest label, so the buttons after it stay put when it arms.
     let mut allow = kit_button(k, format!("allow-{id}"), allow_text, variant(allow_armed)).min_w(say::ALLOW_W);
