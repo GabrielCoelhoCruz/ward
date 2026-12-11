@@ -21,10 +21,10 @@ pub const CONFIRM_ALWAYS: &str = "Confirm?";
 
 /// The Allow button's width: it fits the longest of its faces, so the buttons after it stay put
 /// when it arms. Raise it with a longer label above;
-/// a test fails until it fits.
+/// `the_buttons_after_allow_stay_put_for_every_face` fails until it fits.
 pub const ALLOW_W: f32 = 84.0;
 /// The Always button's width: it fits the longest of its faces.
-pub const ALWAYS_W: f32 = 74.0;
+pub const ALWAYS_W: f32 = 75.0;
 
 // ---- Buttons --------------------------------------------------------------------------
 

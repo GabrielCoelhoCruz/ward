@@ -4961,6 +4961,26 @@ mod tests {
         assert_eq!(panel[2], PANEL_W);
     }
 
+    /// A button that grows when it arms moves Deny under the pointer: `say::ALLOW_W` and
+    /// `say::ALWAYS_W` must fit every face their labels give.
+    #[test]
+    fn the_buttons_after_allow_stay_put_for_every_face() {
+        let at_rest = rect(&always_rt(), "deny-oc1");
+        for (presses, face) in [
+            (&["allow-oc1"][..], ("allow-oc1", say::CONFIRM_ONCE)),
+            (&["allow-oc1", "allow-oc1"][..], ("allow-oc1", say::SENDING)),
+            (&["always-oc1"][..], ("always-oc1", say::CONFIRM_ALWAYS)),
+            (&["always-oc1", "always-oc1"][..], ("always-oc1", say::SENDING)),
+        ] {
+            let mut rt = always_rt();
+            for key in presses {
+                click(&mut rt, key);
+            }
+            assert_eq!(label(&rt, face.0).as_deref(), Some(face.1));
+            assert_eq!(rect(&rt, "deny-oc1")[..3], at_rest[..3], "Deny moved when {} said {}", face.0, face.1);
+        }
+    }
+
     #[test]
     fn a_tool_the_rail_cannot_reach_shows_no_reply_buttons_and_no_message_bubble() {
         let claude_ask = |r: &mut Rail| {
