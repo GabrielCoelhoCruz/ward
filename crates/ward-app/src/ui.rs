@@ -26,6 +26,7 @@ mod card;
 use card::{Answering, CardHost, card_on_edge, card_view};
 pub use card::{CARD_HEAD, Card, CardAction, CardButton, CardLink, CardPress, CardPresser};
 mod receipt;
+pub mod say;
 pub use receipt::{Offer, RECEIPT_S, RECEIPT_SIZE, Receipt, ReceiptMaker, ReceiptStep, render_png, tilde, to_clipboard};
 
 /// Inter, the OpenCode theme's sans (`rune_theme_opencode::FONTS`), for UI text, and OpenMono
@@ -2084,7 +2085,7 @@ fn empty_state(p: Palette, k: &Kit) -> El {
                 .child(text("To connect a tool, run").font(META).color(p.muted))
                 .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text("ward doctor").font(MONO).color(p.ink))),
         )
-        .child(row().w_full().center().child(kit_button(k, "demo-button".into(), "Show a demo ask", ButtonVariant::Neutral).on_press(|r: &mut Rail| {
+        .child(row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, ButtonVariant::Neutral).on_press(|r: &mut Rail| {
             let now = r.now;
             r.show_demo(now);
         })))
@@ -2512,7 +2513,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     }
     if let Some(step) = r.prompts.get(id) {
         let (line, color) = match step {
-            PromptStep::Sending => ("Sending…".to_owned(), p.muted),
+            PromptStep::Sending => (say::SENDING.to_owned(), p.muted),
             PromptStep::Sent { .. } => ("Sent".to_owned(), p.muted),
             PromptStep::Failed(message) => (message.clone(), p.danger),
         };
@@ -2624,10 +2625,6 @@ pub fn whole_tokens(text: &str, fits: impl Fn(&str) -> bool) -> Vec<std::ops::Ra
     out
 }
 
-/// Fits "Allow once", the longest of the Allow button's labels.
-const ALLOW_W: f32 = 84.0;
-/// Fits "Confirm?" and "Sending…", the longest of the Always button's labels.
-const ALWAYS_W: f32 = 74.0;
 /// A small icon button's side.
 const ACTION_W: f32 = 24.0;
 /// An option's label is cut to this many characters; its full text is the button's help.
@@ -2679,25 +2676,25 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     let sending = matches!(step, Some(ReplyStep::Sending(_)));
     let held = held.filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
     let review = review.filter(|_| !sending);
-    let (allow_text, allow_armed) = if review.is_some() { (allow_rest(AllowGate::Review), false) } else { face(step, held, Answer::Allow, allow_rest(gate)) };
+    let (allow_text, allow_armed) = if review.is_some() { (say::allow_rest(AllowGate::Review), false) } else { say::face(step, held, Answer::Allow, say::allow_rest(gate)) };
     let always = if review.is_some() { &[] } else { always };
-    let deny_text = if matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))) { "Sending…" } else { "Deny" };
+    let deny_text = say::deny(step);
 
     // Rune kit's own buttons, all Neutral. The first click on an allow button arms it: it turns
     // into the light Submit button and says "Confirm?", and the second click commits.
     let variant = |armed: bool| if armed { ButtonVariant::Submit } else { ButtonVariant::Neutral };
     // As wide as its longest label, so the buttons after it stay put when it arms.
-    let mut allow = kit_button(k, format!("allow-{id}"), allow_text, variant(allow_armed)).min_w(ALLOW_W);
+    let mut allow = kit_button(k, format!("allow-{id}"), allow_text, variant(allow_armed)).min_w(say::ALLOW_W);
     if gate == AllowGate::Open {
-        allow = allow.help("The rail cannot show this change whole. Answer it in the session.");
+        allow = allow.help(say::OPEN_SESSION_HELP);
     }
-    let rule = always.join(", ");
+    let rule = say::always_rule(always);
     let mut always_button = (!always.is_empty()).then(|| {
-        let (text, armed) = face(step, held, Answer::AllowAlways, "Always");
+        let (text, armed) = say::face(step, held, Answer::AllowAlways, say::ALWAYS);
         let key = s.key.clone();
         kit_button(k, format!("always-{id}"), text, variant(armed))
-            .min_w(ALWAYS_W)
-            .help(format!("Always allow {rule}"))
+            .min_w(say::ALWAYS_W)
+            .help(rule.clone())
             .on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
                 if let Some(until) = r.press_always(&key, tx.clock(), pressed_at(tx)) {
                     tx.wake_at(until);
@@ -2752,7 +2749,7 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     let mut line = row().key(format!("reply-{id}")).w_full().center_y().child(buttons);
     // An armed Always says what it saves before the second click commits it.
     if matches!(step, Some(ReplyStep::Confirm { answer: Answer::AllowAlways, .. })) {
-        let note = format!("Always allow {rule}");
+        let note = rule;
         line = col()
             .w_full()
             .gap(4.0)
@@ -2760,26 +2757,6 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
             .child(text(note.clone()).key(format!("always-rule-{id}")).font(META).color(p.muted).truncate().help(note).w_full());
     }
     with_failure(line, p, id, step)
-}
-
-/// An allow button's face for `answer`: armed (`Confirm?`, light), sending, or `rest`. `held`:
-/// the answer whose armed face a Deny keeps.
-fn face(step: Option<&ReplyStep>, held: Option<&Answer>, answer: Answer, rest: &'static str) -> (&'static str, bool) {
-    match step {
-        Some(ReplyStep::Confirm { answer: armed, .. }) if *armed == answer => ("Confirm?", true),
-        Some(ReplyStep::Sending(sent)) if *sent == answer => ("Sending…", false),
-        _ if held == Some(&answer) => ("Confirm?", true),
-        _ => (rest, false),
-    }
-}
-
-/// At rest, Allow says what its click does: unfold the ask first, open the session, or allow.
-fn allow_rest(gate: AllowGate) -> &'static str {
-    match gate {
-        AllowGate::Arm => "Allow once",
-        AllowGate::Review => "Review",
-        AllowGate::Open => "Open session",
-    }
 }
 
 /// `buttons` for `reply`, noting when they appear or move ([`Rail::arrived`]). Keyed by the
@@ -2807,7 +2784,7 @@ fn question_row(p: Palette, k: &Kit, s: &Session, (reply, choices, custom): (&Re
     for (n, button) in question_buttons(choices, open).into_iter().enumerate() {
         let mut b = match button {
             QuestionButton::Choose(choice) => {
-                let label = if matches!(step, Some(ReplyStep::Sending(Answer::Choose(v))) if *v == choice.value) { "Sending…".to_owned() } else { short(&choice.label) };
+                let label = if matches!(step, Some(ReplyStep::Sending(Answer::Choose(v))) if *v == choice.value) { say::SENDING.to_owned() } else { short(&choice.label) };
                 let (key, value) = (s.key.clone(), choice.value.clone());
                 let mut b = kit_button(k, format!("choice-{id}-{n}"), &label, ButtonVariant::Neutral);
                 // A cut label keeps its full text as help.
@@ -2818,12 +2795,12 @@ fn question_row(p: Palette, k: &Kit, s: &Session, (reply, choices, custom): (&Re
             }
             QuestionButton::More => {
                 let (jump, title) = (jump.clone(), s.title.clone());
-                kit_button(k, format!("more-{id}"), "More…", ButtonVariant::Neutral)
+                kit_button(k, format!("more-{id}"), say::MORE, ButtonVariant::Neutral)
                     .help(format!("{} options; open the session", choices.len()))
                     .on_press(move |_: &mut Rail| opener(&jump, &title))
             }
             QuestionButton::Answer => {
-                let label = if matches!(step, Some(ReplyStep::Sending(Answer::Text(_)))) { "Sending…" } else { "Answer…" };
+                let label = if matches!(step, Some(ReplyStep::Sending(Answer::Text(_)))) { say::SENDING } else { say::ANSWER };
                 let target = DraftTarget::Text { to: reply.clone() };
                 kit_button(k, format!("answer-{id}"), label, ButtonVariant::Neutral).on_press_tx(move |r: &mut Rail, tx: &mut Tx| r.press_draft(target.clone(), tx.clock()))
             }
@@ -3385,13 +3362,13 @@ mod tests {
     #[test]
     fn allow_sends_once_only_on_a_second_click_and_then_ignores_clicks() {
         let mut rt = runtime(true);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "one click sends nothing");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::SENDING));
         click(&mut rt, "allow-oc1");
         click(&mut rt, "deny-oc1");
         assert_eq!(replied().len(), 1, "a reply in flight ignores clicks");
@@ -3413,10 +3390,10 @@ mod tests {
         for _ in 0..30 {
             rt.frame(0.1);
         }
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "the click after expiry arms again, it does not send");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
     }
 
     #[test]
@@ -3428,7 +3405,7 @@ mod tests {
         s.asks[0].reply = Some(Reply::opencode_permission("oc1", "oc1-b", vec![]));
         rt.invalidate();
         settle(&mut rt);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         assert!(rt.state.replies.is_empty(), "the old request's confirm is gone");
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty());
@@ -3441,7 +3418,7 @@ mod tests {
         let (x, y) = rt.find("row-cc2").expect("another row");
         rt.pointer_move(x, y);
         settle(&mut rt);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
     }
 
     #[test]
@@ -3452,7 +3429,7 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "reply-error-oc1").as_deref(), Some("already answered"));
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
     }
 
     #[test]
@@ -3914,7 +3891,7 @@ mod tests {
         click(&mut rt, "choice-oc4-1");
         let to = form("oc4", &[("left", "Left"), ("right", "Right")], false);
         assert_eq!(replied(), [Outgoing::Answer { to, answer: Answer::Choose("right".into()) }]);
-        assert_eq!(label(&rt, "choice-oc4-1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "choice-oc4-1").as_deref(), Some(say::SENDING));
         click(&mut rt, "choice-oc4-0");
         assert_eq!(replied().len(), 1, "an answer in flight ignores clicks");
         assert!(opened().is_empty());
@@ -3982,7 +3959,7 @@ mod tests {
         type_text(&mut rt, "use cargo clean instead");
         press(&mut rt, rune::Key::Enter);
         assert_eq!(replied(), [oc1(Answer::Deny { reason: Some("use cargo clean instead".into()) })]);
-        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some(say::SENDING));
         assert!(opened().is_empty());
     }
 
@@ -4016,7 +3993,7 @@ mod tests {
         press(&mut rt, rune::Key::Enter);
         let out = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run the tests again".into() };
         assert_eq!(replied(), std::slice::from_ref(&out));
-        assert_eq!(shown_text(&rt, "prompt-status-oc3").as_deref(), Some("Sending…"));
+        assert_eq!(shown_text(&rt, "prompt-status-oc3").as_deref(), Some(say::SENDING));
 
         // The send returns on another thread at some later clock.
         let at = 1.0e6;
@@ -4228,7 +4205,7 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         assert_eq!(replied(), std::slice::from_ref(&out));
-        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some(say::SENDING));
         assert!(rt.state.draft.is_none());
         rt.state.finish(&reason_oc1(), Some(out), 0.0);
         assert_eq!(replied().len(), 1, "a second Enter after the box closed sends nothing");
@@ -4279,7 +4256,7 @@ mod tests {
         type_text(&mut rt, " clean instead");
         press(&mut rt, rune::Key::Enter);
         assert_eq!(replied(), [oc1(Answer::Deny { reason: Some("use cargo clean instead".into()) })]);
-        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some(say::SENDING));
     }
 
     #[test]
@@ -4311,7 +4288,7 @@ mod tests {
         type_text(&mut rt, " instead");
         press(&mut rt, rune::Key::Enter);
         assert_eq!(replied(), [message, oc1(Answer::Deny { reason: Some("use cargo nextest instead".into()) })]);
-        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some(say::SENDING));
     }
 
     #[test]
@@ -4351,7 +4328,7 @@ mod tests {
             settle(&mut rt);
             assert_eq!(replied(), std::slice::from_ref(&out), "{button}");
             let shown = if status.1 { shown_text(&rt, status.0) } else { label(&rt, status.0) };
-            assert_eq!(shown.as_deref(), Some("Sending…"), "{button}");
+            assert_eq!(shown.as_deref(), Some(say::SENDING), "{button}");
             assert!(rt.state.draft.is_none());
         }
     }
@@ -4596,7 +4573,7 @@ mod tests {
     fn arming_a_destructive_allow_sets_its_row_on_fire_until_it_is_disarmed() {
         let mut rt = stakes();
         click(&mut rt, "allow-rm1");
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         for mark in [gfx::FIRE, gfx::GLOW, gfx::HAZE] {
             assert!(effects(&rt).contains(&mark), "mark {mark} burns while armed");
         }
@@ -4604,7 +4581,7 @@ mod tests {
         assert!(remounted.is_empty(), "the fire slots never remount the row's text: {remounted:?}");
         // Past the confirm's three seconds and the cooling, nothing is left.
         run(&mut rt, CONFIRM_S + gfx::COOL_S + 0.1);
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
         assert!(effects(&rt).is_empty(), "{:?}", effects(&rt));
         assert!(rt.state.flares.is_empty());
     }
@@ -4625,7 +4602,7 @@ mod tests {
     fn a_routine_allow_never_burns_and_its_send_sweeps_a_ripple() {
         let mut rt = stakes();
         tap(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
         assert!(effects(&rt).is_empty(), "arming a routine command shows nothing");
         tap(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
@@ -4703,8 +4680,8 @@ mod tests {
         tap(&mut rt, "deny-rm1");
         // Every frame until OpenCode reports the deny: Allow never flips back to "Allow once".
         for _ in 0..20 {
-            assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"));
-            assert_eq!(label(&rt, "deny-rm1").as_deref(), Some("Sending…"));
+            assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
+            assert_eq!(label(&rt, "deny-rm1").as_deref(), Some(say::SENDING));
             rt.frame(1.0 / 60.0);
         }
         assert!(opacity(&rt, "allow-rm1") < 0.6, "Allow is dimmed while the deny is sending: {}", opacity(&rt, "allow-rm1"));
@@ -4715,14 +4692,14 @@ mod tests {
         rt.state.reply_failed("rm1-a", "failed: timed out".into());
         rt.invalidate();
         settle(&mut rt);
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
     }
 
     #[test]
     fn a_plain_deny_leaves_allow_reading_allow_once() {
         let mut rt = stakes();
         tap(&mut rt, "deny-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
     }
 
     #[test]
@@ -4891,16 +4868,16 @@ mod tests {
     #[test]
     fn always_names_its_rule_on_the_first_click_and_saves_it_on_the_second() {
         let mut rt = always_rt();
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Always"));
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
         assert!(!keyed(&rt, "always-rule-oc1"), "the rule line shows only once armed");
         click(&mut rt, "always-oc1");
         assert!(replied().is_empty(), "one click saves nothing");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Confirm?"));
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"), "only the clicked button arms");
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "only the clicked button arms");
         assert_eq!(shown_text(&rt, "always-rule-oc1").as_deref(), Some("Always allow cargo test *"));
         click(&mut rt, "always-oc1");
         assert_eq!(replied(), [always_oc1()]);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::SENDING));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied().len(), 1, "a reply in flight ignores clicks");
     }
@@ -4911,7 +4888,7 @@ mod tests {
         click(&mut rt, "always-oc1");
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty());
-        assert_eq!((label(&rt, "allow-oc1").as_deref(), label(&rt, "always-oc1").as_deref()), (Some("Confirm?"), Some("Always")));
+        assert_eq!((label(&rt, "allow-oc1").as_deref(), label(&rt, "always-oc1").as_deref()), (Some(say::CONFIRM_ONCE), Some(say::ALWAYS)));
         click(&mut rt, "always-oc1");
         assert!(replied().is_empty(), "back to Always: armed again, not sent");
         click(&mut rt, "always-oc1");
@@ -4925,12 +4902,12 @@ mod tests {
         for _ in 0..30 {
             rt.frame(0.1);
         }
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Always"));
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
         click(&mut rt, "always-oc1");
         let (x, y) = rt.find("row-oc3").expect("another row");
         rt.pointer_move(x, y);
         settle(&mut rt);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Always"));
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
         assert!(replied().is_empty());
     }
 
@@ -4964,10 +4941,10 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Always"), "a press 33 ms after the ask appeared does not arm");
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS), "a press 33 ms after the ask appeared does not arm");
         settle(&mut rt);
         click(&mut rt, "always-oc1");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Confirm?"), "past the guard it arms");
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS), "past the guard it arms");
     }
 
     #[test]
@@ -5131,12 +5108,12 @@ mod tests {
         let mut rt = context_runtime();
         load_all(&mut rt);
         assert!(clipped(&request_text(&rt.state.board.get(&oc("long1")).unwrap().asks[0].summary, "")));
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some("Review"), "the first click only unfolds, and says so");
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::REVIEW), "the first click only unfolds, and says so");
         click(&mut rt, "allow-long1");
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some("Allow once"), "not armed");
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::ALLOW_ONCE), "not armed");
         assert!(shown_text(&rt, "ask-long1").unwrap().ends_with("| sh"), "the whole command, tail included");
         click(&mut rt, "allow-long1");
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-long1");
         assert!(replied().iter().any(|o| matches!(o, Outgoing::Answer { to, answer: Answer::Allow } if to.request() == "long1-a")));
     }
@@ -5154,13 +5131,13 @@ mod tests {
         }
         settle(&mut rt);
         assert!(rt.find("diff-cc-e").is_none());
-        assert_eq!(label(&rt, allow).as_deref(), Some("Review"));
+        assert_eq!(label(&rt, allow).as_deref(), Some(say::REVIEW));
         click(&mut rt, allow);
         assert!(rt.find("diff-cc-e").is_some(), "the diff shows");
         assert_eq!(shown_text(&rt, "diff-line-cc-e-0").as_deref(), Some("    let reset = args.flag(\"--hard\");"), "this call's own diff");
-        assert_eq!(label(&rt, allow).as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, allow).as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, allow);
-        assert_eq!(label(&rt, allow).as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, allow).as_deref(), Some(say::CONFIRM_ONCE));
     }
 
     #[test]
@@ -5168,7 +5145,7 @@ mod tests {
         let mut rt = context_runtime();
         load_all(&mut rt);
         click(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
     }
 
     #[test]
@@ -5264,10 +5241,10 @@ mod tests {
         assert_eq!(shown_text(&rt, "meta-cx1").as_deref().map(|m| m.starts_with("Codex · api")), Some(true), "{:?}", shown_text(&rt, "meta-cx1"));
         assert_eq!(shown_text(&rt, "ask-cx1").as_deref(), Some("$ cargo test -p api"));
         assert!(rt.find("always-cx1").is_none(), "Codex takes no Always from the rail");
-        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-cx1");
         assert!(replied().is_empty(), "one click sends nothing");
-        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-cx1");
         assert_eq!(replied(), [codex_reply("cx1", Answer::Allow)]);
     }
@@ -5278,7 +5255,7 @@ mod tests {
         assert!(border(&rt, "ask-cx2").is_some(), "the danger hairline");
         assert!(rt.find("always-cx2").is_none());
         click(&mut rt, "allow-cx2");
-        assert_eq!(label(&rt, "allow-cx2").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-cx2").as_deref(), Some(say::CONFIRM_ONCE));
         assert!(replied().is_empty());
     }
 
@@ -5295,7 +5272,7 @@ mod tests {
     fn a_codex_patch_shows_its_own_diff_before_allow_arms() {
         let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-pub fn old() {}\n+pub fn new() {}\n*** End Patch";
         let mut rt = only(|r| codex_ask(r, "cx4", "apply_patch", serde_json::json!({ "command": patch })));
-        assert_eq!(label(&rt, "allow-cx4").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-cx4").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-cx4");
         assert_eq!(shown_text(&rt, "diff-line-cx4-0").as_deref(), Some("pub fn old() {}"));
         assert_eq!(shown_text(&rt, "diff-line-cx4-1").as_deref(), Some("pub fn new() {}"));
@@ -5311,10 +5288,10 @@ mod tests {
         let command = "printf 'a\n  b' > out.txt";
         let mut rt = only(|r| codex_ask(r, "cx6", "Bash", serde_json::json!({ "command": command })));
         assert_eq!(shown_text(&rt, "ask-cx6").as_deref(), Some(format!("$ {command}").as_str()));
-        assert_eq!(label(&rt, "allow-cx6").as_deref(), Some("Allow once"), "two lines show whole at rest");
+        assert_eq!(label(&rt, "allow-cx6").as_deref(), Some(say::ALLOW_ONCE), "two lines show whole at rest");
         let three = "cd api\ncargo build\n  && cargo test";
         rt = only(|r| codex_ask(r, "cx7", "Bash", serde_json::json!({ "command": three })));
-        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some("Review"), "a third line is cut at rest, so it unfolds first");
+        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some(say::REVIEW), "a third line is cut at rest, so it unfolds first");
     }
 
     #[test]
@@ -5448,7 +5425,7 @@ mod tests {
     fn review_row_then_allow(rt: &mut Runtime<Rail>, id: &str, shown: &mut Shown) {
         let allow = format!("allow-{id}");
         let mut steps = 0;
-        while label(rt, &allow).as_deref() == Some("Review") {
+        while label(rt, &allow).as_deref() == Some(say::REVIEW) {
             if in_panel_view(rt, &allow) {
                 click_noting(rt, &allow, id, shown);
             } else {
@@ -5459,7 +5436,7 @@ mod tests {
             assert!(steps < 40, "Review never ended; shown {shown:?}");
         }
         assert!(all_shown(rt, id, shown), "Allow once before every line showed: {shown:?}");
-        assert_eq!(label(rt, &allow).as_deref(), Some("Allow once"));
+        assert_eq!(label(rt, &allow).as_deref(), Some(say::ALLOW_ONCE));
         wheel_to_allow(rt, id, shown);
         // Past the guard on buttons that just moved into view.
         settle_noting(rt, id, shown);
@@ -5482,11 +5459,11 @@ mod tests {
         // panel's view is at most 540. Review unfolded the row, and Allow then armed and sent
         // with the top of the diff above the view.
         let mut rt = panel_of(demo::wrapped_patch_rail());
-        assert_eq!(label(&rt, "allow-cx-wrap").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-cx-wrap").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-cx-wrap");
         assert!(rt.find("diff-cx-wrap").is_some(), "the click unfolds the diff");
         assert!(a_row_line_is_hidden(&rt, "cx-wrap"), "the panel's view cuts the diff");
-        assert_eq!(label(&rt, "allow-cx-wrap").as_deref(), Some("Review"), "Allow before the whole diff showed");
+        assert_eq!(label(&rt, "allow-cx-wrap").as_deref(), Some(say::REVIEW), "Allow before the whole diff showed");
         for _ in 0..2 {
             click_if_shown(&mut rt, "allow-cx-wrap");
         }
@@ -5498,7 +5475,7 @@ mod tests {
         let mut rt = panel_of(demo::long_command_rail());
         click(&mut rt, "allow-sh1");
         assert!(a_row_line_is_hidden(&rt, "sh1"), "the panel's view cuts the unfolded command");
-        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some(say::REVIEW));
         for _ in 0..2 {
             click_if_shown(&mut rt, "allow-sh1");
         }
@@ -5514,7 +5491,7 @@ mod tests {
         note_shown(&rt, id, &mut shown);
         click_noting(&mut rt, &allow, id, &mut shown);
         wheel_to_allow(&mut rt, id, &mut shown);
-        assert_eq!(label(&rt, &allow).as_deref(), Some("Review"), "the unfold showed its end, not its start");
+        assert_eq!(label(&rt, &allow).as_deref(), Some(say::REVIEW), "the unfold showed its end, not its start");
         let (line, at) = first_unshown(&rt, id, &shown).expect("Review on an ask that showed whole");
         tap(&mut rt, &allow);
         run(&mut rt, 0.1);
@@ -5550,11 +5527,11 @@ mod tests {
         r.unfolded.insert("tall-a".into());
         let mut rt = panel_of(r);
         assert!(rt.find("diff-tall").is_some(), "the diff shows");
-        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "only the top showed");
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some(say::REVIEW), "only the top showed");
         rt.update(|_, tx| tx.scroll_to_instant("session-scroll", 0.0, 10_000.0));
         settle(&mut rt);
         assert!(in_panel_view(&rt, "allow-tall"));
-        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "the middle of the diff never showed");
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some(say::REVIEW), "the middle of the diff never showed");
         tap(&mut rt, "allow-tall");
         run(&mut rt, 0.1);
         assert!(!in_panel_view(&rt, "allow-tall"), "Review went back up to the middle");
@@ -5569,7 +5546,7 @@ mod tests {
         r.open = true;
         let mut rt = Runtime::new(r, view, SIZE, Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"), "no Review flash on a row that fits");
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "no Review flash on a row that fits");
     }
 
     // ------------------------------------------------- only what was readable counts as seen
@@ -5600,7 +5577,7 @@ mod tests {
         settle(&mut rt);
         settle(&mut rt);
         assert!(in_panel_view(&rt, "allow-sh1"));
-        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Review"), "the top showed only before it was drawn");
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some(say::REVIEW), "the top showed only before it was drawn");
         for _ in 0..2 {
             click_if_shown(&mut rt, "allow-sh1");
         }
@@ -5624,7 +5601,7 @@ mod tests {
         let mut rt = panel_of(r);
         rt.update(|_, tx| tx.scroll_to_instant(LIST_SCROLL, 0.0, 10_000.0));
         settle(&mut rt);
-        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "the middle has not shown");
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some(say::REVIEW), "the middle has not shown");
         rt.update(|r, _| r.open = false);
         settle(&mut rt);
         rt.update(|r, _| r.open = true);
@@ -5636,7 +5613,7 @@ mod tests {
         settle(&mut rt);
         settle(&mut rt);
         assert!(in_panel_view(&rt, "allow-tall"));
-        assert_eq!(label(&rt, "allow-tall").as_deref(), Some("Review"), "the middle showed only before it was drawn");
+        assert_eq!(label(&rt, "allow-tall").as_deref(), Some(say::REVIEW), "the middle showed only before it was drawn");
     }
 
     #[test]
@@ -5661,9 +5638,9 @@ mod tests {
         assert!(replied().is_empty(), "the card's Allow sent {:?}", replied());
         rt.update(|r, _| r.close_card());
         rt.frame(1.0 / 60.0);
-        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Review"), "the end showed only under the card");
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some(say::REVIEW), "the end showed only under the card");
         settle(&mut rt);
-        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Allow once"), "with the card gone, the end shows");
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some(say::ALLOW_ONCE), "with the card gone, the end shows");
     }
 
     /// Row `id`'s top ask, to change it as a feed's reconnect does.
@@ -5675,12 +5652,12 @@ mod tests {
     fn an_armed_allow_does_not_survive_a_new_command_under_the_same_request() {
         let mut rt = runtime(true);
         click(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
         rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: cargo publish".into());
         settle(&mut rt);
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "ask-oc1").as_deref(), Some("$ cargo publish"));
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"), "the arm was for the old command");
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "the arm was for the old command");
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "one click on the new command sent {:?}", replied());
         click(&mut rt, "allow-oc1");
@@ -5690,14 +5667,14 @@ mod tests {
     #[test]
     fn credit_for_a_short_command_does_not_carry_to_a_long_one_under_the_same_request() {
         let mut rt = runtime(true);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Allow once"), "oc1 showed whole");
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "oc1 showed whole");
         let script: String = (0..40).map(|i| format!("echo step {i}\n")).collect();
         rt.update(move |r, _| top_ask(r, Tool::OpenCode, "oc1").summary = format!("shell: {script}rm -rf ~/work"));
         settle(&mut rt);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Review"), "the long command is cut");
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::REVIEW), "the long command is cut");
         click(&mut rt, "allow-oc1");
         assert!(a_row_line_is_hidden(&rt, "oc1"), "the panel's view cuts the unfolded command");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Review"), "only part of the new command showed");
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::REVIEW), "only part of the new command showed");
         for _ in 0..2 {
             click_if_shown(&mut rt, "allow-oc1");
         }
@@ -5708,10 +5685,10 @@ mod tests {
     fn an_armed_always_does_not_survive_new_patterns_under_the_same_request() {
         let mut rt = runtime_of(demo::always_rail());
         click(&mut rt, "always-oc1");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
         rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").reply = Some(Reply::opencode_permission("oc1", "oc1-a", vec!["*".into()])));
         settle(&mut rt);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Always"), "the arm saved other patterns");
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS), "the arm saved other patterns");
         click(&mut rt, "always-oc1");
         assert!(replied().is_empty(), "one click on the new patterns sent {:?}", replied());
     }
@@ -5720,7 +5697,7 @@ mod tests {
     fn a_request_that_leaves_and_comes_back_starts_unseen() {
         let mut rt = panel_of(demo::long_command_rail());
         let mut shown = Shown::new();
-        while label(&rt, "allow-sh1").as_deref() == Some("Review") {
+        while label(&rt, "allow-sh1").as_deref() == Some(say::REVIEW) {
             if in_panel_view(&rt, "allow-sh1") {
                 click_noting(&mut rt, "allow-sh1", "sh1", &mut shown);
             } else {
@@ -5741,7 +5718,7 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "allow-sh1");
         assert!(a_row_line_is_hidden(&rt, "sh1"), "the panel's view cuts the unfolded command");
-        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Review"), "the credit left with the request");
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some(say::REVIEW), "the credit left with the request");
     }
 
     #[test]
@@ -5751,7 +5728,7 @@ mod tests {
         let mut rt = panel_of(demo::long_command_rail());
         let mut shown = Shown::new();
         let mut steps = 0;
-        while label(&rt, "allow-sh1").as_deref() == Some("Review") {
+        while label(&rt, "allow-sh1").as_deref() == Some(say::REVIEW) {
             if in_panel_view(&rt, "allow-sh1") {
                 click_noting(&mut rt, "allow-sh1", "sh1", &mut shown);
             } else {
@@ -5761,7 +5738,7 @@ mod tests {
             assert!(steps < 20, "Review never ended; shown {shown:?}");
         }
         assert!(all_shown(&rt, "sh1", &shown), "Allow once before every line showed: {shown:?}");
-        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-sh1").as_deref(), Some(say::ALLOW_ONCE));
         assert!(in_panel_view(&rt, "allow-sh1"), "Allow once shows without a scroll");
         // Past the guard on buttons that just moved.
         settle(&mut rt);
@@ -5807,7 +5784,7 @@ mod tests {
     #[test]
     fn a_claude_edit_the_rail_cannot_diff_offers_open_session_and_never_allow() {
         let mut rt = only(|r| claude_edit(r, "ce1", serde_json::json!({ "file_path": "/w/a.rs" })));
-        assert_eq!(label(&rt, "allow-ce1").as_deref(), Some("Open session"));
+        assert_eq!(label(&rt, "allow-ce1").as_deref(), Some(say::OPEN_SESSION));
         click(&mut rt, "allow-ce1");
         click(&mut rt, "allow-ce1");
         assert!(replied().is_empty(), "nothing is allowed unseen");
@@ -5823,13 +5800,13 @@ mod tests {
             opencode_edit(r, "oe3", "src/c.rs");
         });
         for id in ["oe1", "oe2", "oe3"] {
-            assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some("Review"), "{id} loads");
+            assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::REVIEW), "{id} loads");
         }
         assert!(rt.find("always-oe1").is_some());
         // Clicks while it loads unfold the row and arm nothing.
         click(&mut rt, "allow-oe1");
         click(&mut rt, "allow-oe1");
-        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::REVIEW));
         assert!(replied().is_empty());
         let edit = |path: &str| Context { asked: None, said: Some("Fixing it.".into()), change: Some(ward_core::context::change(path.into(), &[("a", "b")])) };
         rt.state.context_loaded("oe1-a", Some(edit("/w/src/a.rs")));
@@ -5838,11 +5815,11 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         assert!(rt.find("diff-oe1").is_some());
-        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some("Allow once"), "unfolded with its diff");
+        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::ALLOW_ONCE), "unfolded with its diff");
         click(&mut rt, "allow-oe1");
-        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some("Confirm?"));
-        assert_eq!(label(&rt, "allow-oe2").as_deref(), Some("Open session"), "a diff of another file is not this request's");
-        assert_eq!(label(&rt, "allow-oe3").as_deref(), Some("Open session"), "no diff at all");
+        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(label(&rt, "allow-oe2").as_deref(), Some(say::OPEN_SESSION), "a diff of another file is not this request's");
+        assert_eq!(label(&rt, "allow-oe3").as_deref(), Some(say::OPEN_SESSION), "no diff at all");
         assert!(rt.find("always-oe3").is_none(), "no Always on an edit the rail cannot show");
     }
 
@@ -5854,13 +5831,13 @@ mod tests {
             claude_edit(r, "cl1", serde_json::json!({ "file_path": "/w/a.rs", "old_string": "a", "new_string": long }));
             claude_edit(r, "cl2", serde_json::json!({ "file_path": "/w/b.rs", "old_string": "a", "new_string": huge }));
         });
-        assert_eq!(label(&rt, "allow-cl1").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-cl1").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-cl1");
         assert_eq!(shown_text(&rt, "diff-line-cl1-1").as_deref(), Some(long.as_str()), "the whole line");
         let line = rect(&rt, "diff-line-cl1-1");
         assert!(line[3] > 2.0 * DIFF.line_height, "it wraps instead of cutting its tail: {line:?}");
-        assert_eq!(label(&rt, "allow-cl1").as_deref(), Some("Allow once"));
-        assert_eq!(label(&rt, "allow-cl2").as_deref(), Some("Open session"), "its tail cannot show here");
+        assert_eq!(label(&rt, "allow-cl1").as_deref(), Some(say::ALLOW_ONCE));
+        assert_eq!(label(&rt, "allow-cl2").as_deref(), Some(say::OPEN_SESSION), "its tail cannot show here");
         click(&mut rt, "allow-cl2");
         assert!(replied().is_empty());
     }
@@ -5882,12 +5859,12 @@ mod tests {
             write(r, "wr2", "bin.dat");
         });
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(label(&rt, "allow-wr1").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-wr1").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-wr1");
         assert_eq!(shown_text(&rt, "diff-line-wr1-1").as_deref(), Some("secret one"), "the overwrite shows the lines it deletes");
         assert_eq!(shown_text(&rt, "diff-line-wr1-2").as_deref(), Some("secret two"));
-        assert_eq!(label(&rt, "allow-wr1").as_deref(), Some("Allow once"));
-        assert_eq!(label(&rt, "allow-wr2").as_deref(), Some("Open session"), "a binary file's old side is unknown");
+        assert_eq!(label(&rt, "allow-wr1").as_deref(), Some(say::ALLOW_ONCE));
+        assert_eq!(label(&rt, "allow-wr2").as_deref(), Some(say::OPEN_SESSION), "a binary file's old side is unknown");
         click(&mut rt, "allow-wr2");
         assert!(replied().is_empty(), "never Allow on a write the rail cannot show");
     }
@@ -5915,11 +5892,11 @@ mod tests {
         });
         click(&mut rt, "allow-ln1");
         assert!(rt.find("diff-ln1").is_some(), "the first click shows the diff");
-        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some("Allow once"), "all 10 changed lines show");
+        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::ALLOW_ONCE), "all 10 changed lines show");
         click(&mut rt, "allow-ln1");
-        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::CONFIRM_ONCE));
         for id in ["ln2", "ln3"] {
-            assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some("Open session"), "{id} has a changed line the row cannot show");
+            assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::OPEN_SESSION), "{id} has a changed line the row cannot show");
         }
         click(&mut rt, "allow-ln2");
         click(&mut rt, "allow-ln2");
@@ -5933,20 +5910,20 @@ mod tests {
         r.composer = Some(Arc::new(|open| LINKED.with(|o| o.borrow_mut().push(open))));
         let mut rt = runtime_of(r);
         click(&mut rt, "allow-rm1");
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "reason-rm1");
         // The pointer moves onto the composer, off the rail's row, and typing takes longer than
         // the confirm's window.
         rt.state.leave_row(&oc("rm1"));
         run(&mut rt, CONFIRM_S + 1.0);
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"), "still armed while its reason is open");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE), "still armed while its reason is open");
         assert!(effects(&rt).contains(&gfx::FIRE), "still burning");
         let target = rt.state.draft.clone().expect("the reason box");
         let out = target.outgoing("use cargo clean, keep my changes");
         rt.update(move |r, tx| r.finish(&target, out, tx.clock()));
         rt.frame(1.0 / 60.0);
         assert!(effects(&rt).contains(&gfx::SHOCK), "the same shockwave as one-click Deny: {:?}", effects(&rt));
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"), "Allow never flips back over the fire");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE), "Allow never flips back over the fire");
         assert_eq!(replied(), [Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer: Answer::Deny { reason: Some("use cargo clean, keep my changes".into()) } }]);
         run(&mut rt, 1.0);
         assert!(!effects(&rt).contains(&gfx::SHOCK));
@@ -5958,10 +5935,10 @@ mod tests {
         click(&mut rt, "allow-rm1");
         click(&mut rt, "reason-rm1");
         run(&mut rt, CONFIRM_S + 0.5);
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         press(&mut rt, rune::Key::Escape);
         run(&mut rt, 0.2);
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
         assert!(replied().is_empty());
     }
 
@@ -6036,7 +6013,7 @@ mod tests {
         let mut rt = one_click(true);
         click(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::SENDING));
     }
 
     #[test]
@@ -6044,7 +6021,7 @@ mod tests {
         let mut rt = one_click(true);
         click(&mut rt, "allow-rm1");
         assert!(replied().is_empty());
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-rm1");
         assert_eq!(replied(), [Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer: Answer::Allow }]);
     }
@@ -6056,7 +6033,7 @@ mod tests {
         let mut rt = runtime_of(r);
         click(&mut rt, "always-oc1");
         assert!(replied().is_empty());
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
     }
 
     #[test]
@@ -6065,13 +6042,13 @@ mod tests {
         r.unfolded.clear();
         r.one_click = true;
         let mut rt = runtime_of(r);
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-ce-ok");
         assert!(replied().is_empty());
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some("Allow once"), "the review unfolded the diff");
+        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::ALLOW_ONCE), "the review unfolded the diff");
         click(&mut rt, "allow-ce-ok");
         assert!(replied().is_empty(), "a file edit arms first");
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-ce-ok");
         assert_eq!(replied().len(), 1);
     }
@@ -6084,7 +6061,7 @@ mod tests {
         let mut rt = runtime_of(r);
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "a plain rm destroys nothing the danger check knows, and is still not routine");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
     }
@@ -6094,11 +6071,11 @@ mod tests {
         let mut r = demo::always_rail();
         r.one_click = true;
         let mut rt = runtime_of(r);
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-lg1");
         click(&mut rt, "allow-lg1");
         assert!(replied().is_empty(), "the long command arms after its review");
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::CONFIRM_ONCE));
     }
 
     // ------------------------------------------------------------ first run: the demo ask
@@ -6119,7 +6096,7 @@ mod tests {
         let rt = empty();
         let hint = label(&rt, "empty-hint").expect("a line on how to connect a tool");
         assert!(hint.contains("ward doctor"), "{hint}");
-        assert_eq!(label(&rt, "demo-button").as_deref(), Some("Show a demo ask"));
+        assert_eq!(label(&rt, "demo-button").as_deref(), Some(say::DEMO));
     }
 
     #[test]
@@ -6131,7 +6108,7 @@ mod tests {
         assert_eq!(shown_text(&rt, "ask-demo").as_deref(), Some("$ rm -rf target && git reset --hard"));
         assert!(shown_text(&rt, "meta-demo").unwrap_or_default().starts_with("ward demo · "), "{:?}", shown_text(&rt, "meta-demo"));
         assert!(shown_text(&rt, "said-demo").is_some_and(|s| !s.is_empty()), "its last words, as a real ask has");
-        assert_eq!(label(&rt, "allow-demo").as_deref(), Some("Review"), "the first press shows the whole turn");
+        assert_eq!(label(&rt, "allow-demo").as_deref(), Some(say::REVIEW), "the first press shows the whole turn");
         assert!(rt.find("always-demo").is_none());
         assert!(opened().is_empty() && replied().is_empty());
     }
@@ -6141,9 +6118,9 @@ mod tests {
         let mut rt = empty();
         click(&mut rt, "demo-button");
         click(&mut rt, "allow-demo");
-        assert_eq!(label(&rt, "allow-demo").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "allow-demo").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-demo");
-        assert_eq!(label(&rt, "allow-demo").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "allow-demo").as_deref(), Some(say::CONFIRM_ONCE));
         assert!(rt.effect_slots().any(|s| s.mark == gfx::FIRE), "the demo burns like a real destructive ask");
         click(&mut rt, "allow-demo");
         assert!(replied().is_empty(), "the demo's answer goes to no tool");

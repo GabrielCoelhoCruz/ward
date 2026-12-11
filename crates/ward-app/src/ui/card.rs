@@ -185,38 +185,37 @@ impl Rail {
                 let body = self.body(s)?;
                 seen = (gate == AllowGate::Arm && !self.seen_whole(&ask.id, body)).then(|| self.seen_in(Pane::Card, &ask.id, body));
                 let held = self.held.get(reply.request()).filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
-                let (label, armed) = face(step, held, Answer::Allow, allow_rest(gate));
+                let (label, armed) = say::face(step, held, Answer::Allow, say::allow_rest(gate));
                 let mut allow = CardButton { armed, ..button("card-allow", label, CardPress::Allow) };
                 if gate == AllowGate::Open {
-                    allow.help = Some("The rail cannot show this change whole. Answer it in the session.".into());
+                    allow.help = Some(say::OPEN_SESSION_HELP.into());
                 }
                 buttons.push(allow);
                 let always = self.always(&s.key);
                 if !always.is_empty() {
-                    let rule = format!("Always allow {}", always.join(", "));
-                    let (label, armed) = face(step, held, Answer::AllowAlways, "Always");
+                    let rule = say::always_rule(always);
+                    let (label, armed) = say::face(step, held, Answer::AllowAlways, say::ALWAYS);
                     buttons.push(CardButton { armed, help: Some(rule.clone()), ..button("card-always", label, CardPress::Always) });
                     if matches!(step, Some(ReplyStep::Confirm { answer: Answer::AllowAlways, .. })) {
                         note = Some(rule);
                     }
                 }
-                let deny = if matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))) { "Sending…" } else { "Deny" };
-                buttons.push(button("card-deny", deny, CardPress::Deny));
-                buttons.push(button("card-reason", "Deny with reason…", CardPress::Type));
+                buttons.push(button("card-deny", say::deny(step), CardPress::Deny));
+                buttons.push(button("card-reason", say::DENY_REASON, CardPress::Type));
                 DraftTarget::Reason { to: reply.clone() }
             }
             Shape::Question { choices, custom, .. } => {
                 for (n, b) in question_buttons(choices, *custom || choices.is_empty()).into_iter().enumerate() {
                     buttons.push(match b {
                         QuestionButton::Choose(c) => {
-                            let label = if matches!(step, Some(ReplyStep::Sending(Answer::Choose(v))) if *v == c.value) { "Sending…".to_owned() } else { short(&c.label) };
+                            let label = if matches!(step, Some(ReplyStep::Sending(Answer::Choose(v))) if *v == c.value) { say::SENDING.to_owned() } else { short(&c.label) };
                             let mut b = button(&format!("card-choice-{n}"), &label, CardPress::Choose(c.value.clone()));
                             b.help = (label != c.label).then(|| c.label.clone());
                             b
                         }
-                        QuestionButton::More => CardButton { help: Some(format!("{} options; open the session", choices.len())), ..button("card-more", "More…", CardPress::Open) },
+                        QuestionButton::More => CardButton { help: Some(format!("{} options; open the session", choices.len())), ..button("card-more", say::MORE, CardPress::Open) },
                         QuestionButton::Answer => {
-                            let label = if matches!(step, Some(ReplyStep::Sending(Answer::Text(_)))) { "Sending…" } else { "Answer…" };
+                            let label = if matches!(step, Some(ReplyStep::Sending(Answer::Text(_)))) { say::SENDING } else { say::ANSWER };
                             button("card-answer", label, CardPress::Type)
                         }
                     });
@@ -444,7 +443,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
             (Some(_), CardPress::Always) => continue,
             (Some(from), CardPress::Allow) => {
                 let help = "Shows the rest of the request. Allow comes once all of it has shown.".to_owned();
-                review_face = CardButton { label: allow_rest(AllowGate::Review).into(), press: CardPress::Review { from }, armed: false, help: Some(help), ..b.clone() };
+                review_face = CardButton { label: say::allow_rest(AllowGate::Review).into(), press: CardPress::Review { from }, armed: false, help: Some(help), ..b.clone() };
                 &review_face
             }
             _ => b,
@@ -671,10 +670,10 @@ mod tests {
         open_card(&mut rt);
         enter_on(&mut rt, "card-allow");
         assert!(sent().is_empty(), "one Return arms, it sends nothing");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
         key(&mut rt, K::Enter);
         assert_eq!(sent(), [allow("oc1")]);
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Sending…"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::SENDING));
         key(&mut rt, K::Enter);
         assert_eq!(sent().len(), 1, "an answer on its way ignores presses");
     }
@@ -720,7 +719,7 @@ mod tests {
         assert_eq!(card.request.as_deref(), Some("rm1-a"));
         assert!(!card.meta.contains("more"), "{}", card.meta);
         assert_eq!(focus(&rt).as_deref(), Some(CARD_HEAD), "focus starts on the new ask, not on a button");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "the next ask is not armed");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE), "the next ask is not armed");
         key(&mut rt, K::Enter);
         assert_eq!(sent().len(), 1, "Return on the head sends nothing");
         enter_on(&mut rt, "card-allow");
@@ -789,7 +788,7 @@ mod tests {
             open_card(&mut rt);
             enter_on(&mut rt, "card-allow");
             assert!(sent().is_empty(), "one_click={one_click}: the first Return arms");
-            assert_eq!(label(&rt, "card-allow").as_deref(), Some("Confirm?"));
+            assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
             key(&mut rt, K::Enter);
             assert_eq!(sent(), [allow("rm1")]);
         }
@@ -834,7 +833,7 @@ mod tests {
         let mut rt = rail(r);
         open_card(&mut rt);
         assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("ce-none-a"));
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Open session"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::OPEN_SESSION));
         enter_on(&mut rt, "card-allow");
         assert!(sent().is_empty());
         assert_eq!(OPENED.with(|o| o.borrow().len()), 1, "Allow on a change the rail cannot show opens the session");
@@ -860,7 +859,7 @@ mod tests {
         open_card(&mut rt);
         assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("oe1-a"));
         assert!(rt.find("card-loading").is_some());
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Review"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::REVIEW));
         enter_on(&mut rt, "card-allow");
         key(&mut rt, K::Enter);
         assert!(sent().is_empty(), "no Allow before the diff arrives");
@@ -922,10 +921,10 @@ mod tests {
     /// until the view has shown the whole ask; then Allow takes its two Returns.
     fn review_then_allow(rt: &mut Runtime<Rail>) {
         tab_to(rt, "card-allow");
-        assert_eq!(label(rt, "card-allow").as_deref(), Some("Review"));
+        assert_eq!(label(rt, "card-allow").as_deref(), Some(say::REVIEW));
         assert!(rt.find("card-always").is_none(), "no Always before the ask has shown");
         let mut pages = 0;
-        while label(rt, "card-allow").as_deref() == Some("Review") {
+        while label(rt, "card-allow").as_deref() == Some(say::REVIEW) {
             assert!(!at_the_end(rt), "Review at the end of the ask");
             key(rt, K::Enter);
             pages += 1;
@@ -934,7 +933,7 @@ mod tests {
         }
         assert!(at_the_end(rt), "Allow before the end of the ask showed");
         assert_eq!(focus(rt).as_deref(), Some("card-allow"), "focus stays on the button");
-        assert_eq!(label(rt, "card-allow").as_deref(), Some("Allow once"));
+        assert_eq!(label(rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE));
         key(rt, K::Enter);
         assert!(sent().is_empty(), "one Return arms");
         key(rt, K::Enter);
@@ -984,7 +983,7 @@ mod tests {
         r.answer_oldest();
         let mut rt = Runtime::new(r, view, SIZE, Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "no Review flash on a card that fits");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE), "no Review flash on a card that fits");
     }
 
     #[test]
@@ -994,10 +993,10 @@ mod tests {
         rt.update(|_, tx| tx.scroll_to_instant(CARD_SCROLL, 0.0, 10_000.0));
         settle(&mut rt);
         assert!(at_the_end(&rt));
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Review"), "the middle of the diff never showed");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::REVIEW), "the middle of the diff never showed");
         enter_on(&mut rt, "card-allow");
         assert!(!at_the_end(&rt), "Review goes back to the part that never showed");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "that was the last part");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE), "that was the last part");
         assert!(sent().is_empty());
 
         let mut rt = rail(demo::wrapped_patch_rail());
@@ -1008,7 +1007,7 @@ mod tests {
             settle(&mut rt);
         }
         assert!(at_the_end(&rt), "the wheel scrolled to the end");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE));
         enter_on(&mut rt, "card-allow");
         key(&mut rt, K::Enter);
         assert_eq!(sent().len(), 1);
@@ -1259,12 +1258,12 @@ mod tests {
             let card = r.card().unwrap();
             rt.update(move |c, tx| c.set_card(Some(card), tx));
             settle(&mut rt);
-            if label(&rt, "card-allow").as_deref() != Some("Review") {
+            if label(&rt, "card-allow").as_deref() != Some(say::REVIEW) {
                 break;
             }
             enter_on(&mut rt, "card-allow");
         }
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE));
         r.press_card(on("cx-wrap-a", CardPress::Allow), clock);
         assert!(r.replies.get("cx-wrap-a").is_some_and(|s| matches!(s, ReplyStep::Confirm { .. })), "the rail arms it");
         let [_, top, _, h] = rect(&rt, CARD_SCROLL);
@@ -1304,10 +1303,10 @@ mod tests {
         open_card(&mut rt);
         settle(&mut rt);
         enter_on(&mut rt, "card-allow");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Confirm?"));
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
         rt.update(|r, _| replace_oc1(r, "shell: cargo publish".into()));
         settle(&mut rt);
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some("Allow once"), "the arm was for the old command");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE), "the arm was for the old command");
         key(&mut rt, K::Enter);
         assert!(sent().is_empty(), "one press on the new command sent {:?}", sent());
     }

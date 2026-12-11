@@ -844,7 +844,7 @@ fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
         TrayItem::action("next", "Open next decision  ⌥⇧Space"),
         TrayItem::check("alert", "Alert on new ask or finished run", chosen.alert),
         TrayItem::check("one-click", "Allow routine commands in one click", chosen.one_click),
-        TrayItem::action("demo", "Show a demo ask"),
+        TrayItem::action("demo", ui::say::DEMO),
         TrayItem::Separator,
         TrayItem::check("edge-right", "Right edge", !left),
         TrayItem::check("edge-left", "Left edge", left),
@@ -1029,7 +1029,7 @@ mod tests {
             TrayItem::Action { id, label, .. } if id == "demo" => Some(label),
             _ => None,
         });
-        assert_eq!(demo.as_deref(), Some("Show a demo ask"));
+        assert_eq!(demo.as_deref(), Some(ward_app::ui::say::DEMO));
     }
 
     #[test]
