@@ -110,7 +110,7 @@ fn t3_off() -> Health {
     Health::Off { reason: "T3 Code is not running".into() }
 }
 
-/// The launch board in a rail, open or closed, with a morning's cleared asks in the footer.
+/// The launch board in a rail, open or closed, with a morning's cleared asks in the stats.
 pub fn launch_rail(open: bool) -> Rail {
     let mut r = rail(open);
     r.board = launch();
