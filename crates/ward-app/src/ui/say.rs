@@ -34,7 +34,7 @@ pub const OPEN_SESSION: &str = "Open session";
 pub const OPEN_SESSION_HELP: &str = "The rail cannot show this change whole. Answer it in the session.";
 pub const ALWAYS: &str = "Always";
 pub const DENY: &str = "Deny";
-/// The card's button for a deny with a reason.
+/// Deny with a reason: the card's button text, and the row's speech-bubble label and tooltip.
 pub const DENY_REASON: &str = "Deny with reason…";
 pub const SENDING: &str = "Sending…";
 pub const MORE: &str = "More…";
