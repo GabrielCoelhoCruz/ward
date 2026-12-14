@@ -459,6 +459,8 @@ pub struct Board {
     pub(crate) hooks: claude_hook::Hooks,
     /// T3 Code's project folders, by project id.
     pub(crate) t3: t3::Projects,
+    /// T3 Code cards already read, for asks that show after their card or come back.
+    pub(crate) t3_cards: t3::Cards,
 }
 
 impl Board {
