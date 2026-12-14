@@ -417,7 +417,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     }
 
     let request = if card.prose {
-        text(card.text.clone()).key("card-text").font(PROSE).color(p.ink).w_full().pl(10.0).border_sides([0.0, 0.0, 0.0, 1.0], p.line)
+        text(card.text.clone()).key("card-text").font(PROSE).color(p.ink).wrap().w_full().pl(10.0).border_sides([0.0, 0.0, 0.0, 1.0], p.line)
     } else {
         let t = text(card.text.clone()).key("card-text").font(CODE).color(p.ink).w_full().wrap_anywhere().no_wrap_ranges(whole_tokens(&card.text, code_fits)).px(8.0).py(5.0).radius(4.0).fill(p.raised);
         if card.destructive.is_some() { t.border(1.0, p.danger.alpha(0.6)) } else { t }
@@ -666,6 +666,20 @@ mod tests {
         let mut rt = rail(demo::stakes_rail());
         open_card(&mut rt);
         assert!(rt.find("card-danger").is_none(), "cargo test has no such label");
+    }
+
+    /// A question longer than the card wraps inside it, as the row's does, so it reads whole.
+    #[test]
+    fn a_long_question_wraps_inside_the_card() {
+        let mut r = demo::control_rail();
+        r.board.remove(&oc("oc1"));
+        let mut rt = rail(r);
+        open_card(&mut rt);
+        assert!(rt.state.card().is_some_and(|c| c.prose), "the card shows a question");
+        let rect = |key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect).unwrap_or_else(|| panic!("{key}"));
+        let ([tx, _, tw, th], [cx, _, cw, _]) = (rect("card-text"), rect(CARD_HEAD));
+        assert!(tx + tw <= cx + cw + 0.5, "the question ends inside the card: {tx}+{tw} past {cx}+{cw}");
+        assert!(th > 17.0 * 1.5, "and takes a second line: {th}");
     }
 
     #[test]
