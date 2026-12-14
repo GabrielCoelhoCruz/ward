@@ -59,6 +59,11 @@ pub fn open_next(title: Option<&str>) -> String {
     }
 }
 
+/// `+3 below`: rows under the list's view, at the footer's end.
+pub fn below(n: usize) -> String {
+    format!("+{n} below")
+}
+
 // ---- Sent and not sent ---------------------------------------------------------------
 
 /// The heading over a reply that failed to send, on the row and on the card.
@@ -288,6 +293,7 @@ mod tests {
         assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude, Tool::Rex]), "OpenCode, Claude Code and Rex are live.");
         assert_eq!(open_next(None), "Open next");
         assert_eq!(open_next(Some("Fix the hook")), "Open next · Fix the hook");
+        assert_eq!(below(3), "+3 below");
         let note = |feed| FeedNote { tool: Tool::OpenCode, feed, why: String::new() };
         assert_eq!(note(Feed::Offline { age: "30s".into() }).label(), "OpenCode offline 30s");
         assert_eq!(note(Feed::PartlyOffline).label(), "OpenCode partly offline");

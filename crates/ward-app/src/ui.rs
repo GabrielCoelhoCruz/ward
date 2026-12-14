@@ -119,6 +119,9 @@ pub struct Rail {
     list_view: Option<[f32; 4]>,
     /// The next decision's title line is outside the list's view, so the footer names it.
     next_out: bool,
+    /// Each row's top in window points, as layout last placed it, so the footer can count the
+    /// rows below the list's view.
+    row_tops: BTreeMap<String, f32>,
     /// The box's text when no composer is attached (headless previews).
     pub preview: TextEdit,
     /// Today's cleared asks and how long they waited, for the header's stats.
@@ -541,6 +544,7 @@ impl Rail {
             slot_scroll: 0.0,
             list_view: None,
             next_out: false,
+            row_tops: BTreeMap::new(),
             preview: TextEdit::default(),
             waits: WaitLog::default(),
             sent: BTreeMap::new(),
@@ -932,6 +936,13 @@ impl Rail {
             }
             self.open = self.hovered;
         }
+    }
+
+    /// Rows on the board whose title line sits under the list's view, as layout last placed
+    /// them.
+    fn below_fold(&self) -> usize {
+        let Some([_, view_y, _, view_h]) = self.list_view else { return 0 };
+        self.board.rows(self.now).iter().filter(|s| self.row_tops.get(&s.key.id).is_some_and(|y| y + ROW_TITLE.1 > view_y + view_h)).count()
     }
 
     /// The composer is done with `target`'s box at `clock`: sends what Enter built, then closes
@@ -1764,7 +1775,7 @@ pub fn view(r: &Rail, cx: &mut Cx<Rail>) -> El {
     }
     let rows = r.board.rows(r.now);
     let body = if r.open {
-        panel(r, p, k, &rows, reduced)
+        panel(r, p, k, &rows, reduced, list_max_h(cx.window_size().1))
     } else {
         strip(r, p, k, &rows[..rows.len().min(STRIP_MAX_ROWS)], reduced)
     };
@@ -1935,7 +1946,15 @@ fn text_entrance(content: El, i: usize, n: usize) -> El {
         .enter_delay(TEXT_DELAY_S + Stagger::new(TEXT_STAGGER_S).delay(i, n.max(1)))
 }
 
-fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El {
+/// The panel's chrome around its list: header, footer and the room to the window's edges.
+const PANEL_CHROME: f32 = 140.0;
+
+/// The list's tallest view in a window `window_h` points tall: all of it but the panel's chrome.
+fn list_max_h(window_h: f32) -> f32 {
+    (window_h - PANEL_CHROME).max(160.0)
+}
+
+fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool, list_h: f32) -> El {
     // The content's top against the view's is the scroll: how a draft's slot tells a scroll
     // from a row or the whole panel moving.
     let mut list = col().key("rows").w_full().px(6.0).pb(8.0).on_layout_tx(|r: &mut Rail, rect, tx| {
@@ -1986,10 +2005,8 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
                 continue;
             };
             let is_next = next.as_ref() == Some(&s.key);
-            let mut item = session_row(r, p, k, s, (is_next, one_tool), reduced, i, rows.len());
-            if is_next {
-                item = watch_next(item);
-            }
+            let item = session_row(r, p, k, s, (is_next, one_tool), reduced, i, rows.len());
+            let mut item = watch_row(item, &s.key.id, is_next);
             if let Some(h) = held.filter(|h| h.id == s.key.id && h.section == section) {
                 item = item.min_h(h.h);
             }
@@ -2002,17 +2019,20 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         col()
             .key(LIST_SCROLL)
             .w_full()
-            .max_h(540.0)
+            .max_h(list_h)
             .on_layout_tx(|r: &mut Rail, rect, tx| {
+                let below = r.below_fold();
                 r.list_view = Some(rect);
-                tx.live_only();
+                if r.below_fold() == below {
+                    tx.live_only();
+                }
             })
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(14.0)
             .child(list),
     );
     if let Some(next) = next_live {
-        content = content.child(footer(p, &next.title, r.next_out));
+        content = content.child(footer(p, &next.title, r.next_out, r.below_fold()));
     }
     // Quench: Deny on a destructive command sends a shockwave across the panel from the click.
     if let Some(data) = r.flares.iter().filter(|_| !reduced).rev().find_map(|f| match f.kind {
@@ -2448,7 +2468,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         if let Some(change) = r.change_of(s).filter(|_| all) {
             body = body.child(diff_view(p, id, change));
         }
-        // Nothing is allowed unseen: the panel's view is at most 540 points tall, so until every
+        // Nothing is allowed unseen: the panel's view is shorter than a tall ask, so until every
         // point of an ask that would arm has shown in it, Allow says Review.
         let unseen = match (r.answerable(&s.key), r.body(s)) {
             (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.allow_gate(s) == AllowGate::Arm && !r.seen_whole(reply.request(), content) => {
@@ -2972,12 +2992,17 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
 }
 
 /// What ⌥⇧Space does, and the next decision's `title` when the list scrolled it out of view
-/// (`out`). The tooltip always names it.
-fn footer(p: Palette, title: &str, out: bool) -> El {
+/// (`out`). The tooltip always names it. `below`: rows under the list's view.
+fn footer(p: Palette, title: &str, out: bool, below: usize) -> El {
     let line = say::open_next(out.then_some(title));
-    row()
+    let more = (below > 0).then(|| say::below(below));
+    let mut label = format!("{} {line}", say::NEXT_KEYS);
+    if let Some(more) = &more {
+        label = format!("{label} · {more}");
+    }
+    let footer = row()
         .key("footer")
-        .label(format!("{} {line}", say::NEXT_KEYS))
+        .label(label)
         .help(say::open_next(Some(title)))
         .w_full()
         .px(16.0)
@@ -2986,23 +3011,37 @@ fn footer(p: Palette, title: &str, out: bool) -> El {
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::NEXT_KEYS).font(MONO).color(p.muted)))
-        .child(text(line).font(META).color(p.muted).truncate().shrink())
+        .child(text(line).font(META).color(p.muted).truncate().shrink());
+    match more {
+        Some(more) => footer.child(el().grow(1.0)).child(text(more).key("footer-below").font(META).color(p.muted)),
+        None => footer,
+    }
 }
 
-/// The row of the next decision, which notes whether its title line has left the list's view.
-/// It writes, and so redraws the footer, only when that changes.
-fn watch_next(row: El) -> El {
-    row.on_layout_tx(|r: &mut Rail, [_, y, _, _], tx| {
-        // The row's padding sits above its 18 pt title line.
-        let (top, bottom) = (y + 9.0, y + 27.0);
-        let out = r.list_view.is_some_and(|[_, view_y, _, view_h]| bottom <= view_y || top >= view_y + view_h);
-        if r.next_out == out {
-            tx.live_only();
-        } else {
+/// A row, which notes where layout put it, so the footer can count the rows below the list's
+/// view, and for the next decision (`is_next`) whether its title line has left the view. It
+/// writes, and so redraws the footer, only when what the footer says changes.
+fn watch_row(row: El, id: &str, is_next: bool) -> El {
+    let id = id.to_owned();
+    row.on_layout_tx(move |r: &mut Rail, [_, y, _, _], tx| {
+        let below = r.below_fold();
+        r.row_tops.insert(id.clone(), y);
+        let mut changed = r.below_fold() != below;
+        if is_next {
+            // The row's padding sits above its 18 pt title line.
+            let (top, bottom) = (y + ROW_TITLE.0, y + ROW_TITLE.1);
+            let out = r.list_view.is_some_and(|[_, view_y, _, view_h]| bottom <= view_y || top >= view_y + view_h);
+            changed |= r.next_out != out;
             r.next_out = out;
+        }
+        if !changed {
+            tx.live_only();
         }
     })
 }
+
+/// A row's title line, from the row's top: its padding, then 18 points of text.
+const ROW_TITLE: (f32, f32) = (9.0, 27.0);
 
 #[cfg(test)]
 mod tests {
@@ -3714,6 +3753,8 @@ mod tests {
     #[test]
     fn the_footer_says_what_the_shortcut_does_and_names_the_row_only_out_of_view() {
         let help = |rt: &Runtime<Rail>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("footer")).and_then(|e| e.help);
+        // The shortcut's part of the footer, without the count of rows below.
+        let label = |rt: &Runtime<Rail>, key: &str| label(rt, key).map(|l| l.split(" · +").next().unwrap_or_default().to_owned());
         let mut rt = runtime_of(demo::rows(12));
         let title = rt.state.board.next_decision().expect("a next decision").title.clone();
         assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
@@ -3732,6 +3773,47 @@ mod tests {
         }
         settle(&mut rt);
         assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"), "back in view, the title goes");
+    }
+
+    /// Rows below the list's view are not lost: the footer counts the ones whose title line
+    /// does not show, and the count goes once they scroll in.
+    #[test]
+    fn the_footer_counts_the_rows_below_the_fold() {
+        let below = |rt: &Runtime<Rail>| {
+            let [_, y, _, h] = rect(rt, "session-scroll");
+            rt.state.board.rows(rt.state.now).iter().filter(|s| rect(rt, &format!("row-{}", s.key.id))[1] + 27.0 > y + h).count()
+        };
+        let mut rt = runtime_of(demo::rows(9));
+        let n = below(&rt);
+        assert!(n > 0, "nine asks do not fit the view");
+        assert_eq!(shown_text(&rt, "footer-below"), Some(format!("+{n} below")));
+        assert!(label(&rt, "footer").expect("footer").ends_with(&format!("+{n} below")));
+        let (x, y) = rt.find("session-scroll").expect("scroll view");
+        rt.pointer_move(x, y);
+        for _ in 0..40 {
+            rt.wheel(x, y, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        assert_eq!(below(&rt), 0);
+        assert!(!keyed(&rt, "footer-below"), "scrolled to the end, nothing is below");
+    }
+
+    /// The list takes the window's height: a tall window shows more rows than 540 points hold.
+    #[test]
+    fn the_list_grows_with_a_tall_window() {
+        let mut r = demo::rows(9);
+        r.opener = record;
+        let mut rt = Runtime::new(r, view, (SIZE.0, 1400.0), Env { system_dark: true, scale: 2.0 });
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        settle(&mut rt);
+        settle(&mut rt);
+        let [_, _, _, h] = rect(&rt, "session-scroll");
+        assert!(h > 540.0, "the list is {h} points tall in a 1400-point window");
+        assert!(!keyed(&rt, "footer-below"), "all nine asks show");
+        let [_, y, _, ph] = rect(&rt, "panel");
+        assert!(y >= 0.0 && y + ph <= 1400.0, "the panel stays in the window");
     }
 
     #[test]
