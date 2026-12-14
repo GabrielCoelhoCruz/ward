@@ -132,8 +132,14 @@ impl Ask {
     /// A permission whose command destroys work (`shell: rm -rf target`). The text before the
     /// first `: ` names the tool, not the command.
     pub fn destructive(&self) -> bool {
+        !self.destructive_kinds().is_empty()
+    }
+
+    /// The kinds of destructive command in a permission's command (`rm -r`), as
+    /// [`risk::kinds`] names them. Empty for a routine command or anything but a permission.
+    pub fn destructive_kinds(&self) -> Vec<&'static str> {
         let command = self.summary.split_once(": ").map_or(self.summary.as_str(), |(_, c)| c);
-        self.kind == AskKind::Approval && risk::destructive(command)
+        if self.kind == AskKind::Approval { risk::kinds(command) } else { Vec::new() }
     }
 
     /// A permission to run a shell command on [`risk::routine`]'s table (`shell: cargo test`),
@@ -661,10 +667,7 @@ pub fn place_name(path: &str) -> String {
         Some(i) if i + 1 < parts.len() => parts[i + 1],
         _ => parts.last().copied().unwrap_or_default(),
     };
-    let name = match name.rsplit_once('-') {
-        Some((head, hash)) if !head.is_empty() && hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) => head,
-        _ => name,
-    };
+    let name = unhashed(name);
     if name.chars().count() <= PLACE_CHARS {
         return name.to_owned();
     }
@@ -676,7 +679,8 @@ pub fn place_name(path: &str) -> String {
 
 /// [`place_name`] of `path`, unless another of `paths` has the same name: then the fewest last
 /// folders of `path`, two or more, that end no other one (`a/api` and `b/api` for two `api`
-/// projects), else the whole path.
+/// projects), else the whole path. Those folders drop a trailing hash
+/// (`t3-2ac4ebb2-fdfe75e683e492cc` reads `t3-2ac4ebb2`) unless the hash is what tells two apart.
 pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> String {
     let name = place_name(path);
     let folders = |p: &'a str| p.split('/').filter(|f| !f.is_empty()).collect::<Vec<_>>();
@@ -685,5 +689,31 @@ pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>
     if same.is_empty() {
         return name;
     }
-    (2..=own.len()).map(|k| &own[own.len() - k..]).find(|tail| same.iter().all(|p| !p.ends_with(tail))).map_or_else(|| path.to_owned(), |tail| tail.join("/"))
+    // The last `k` folders of `p`, each as written and with its hash dropped.
+    let tails = |p: &[&str], k: usize| {
+        let tail = &p[p.len().saturating_sub(k)..];
+        (tail.join("/"), tail.iter().map(|f| unhashed(f)).collect::<Vec<_>>().join("/"))
+    };
+    for k in 2..=own.len() {
+        let (raw, short) = tails(&own, k);
+        // A label that no other path's last `k` folders read as, either way: then the labels of
+        // two paths differ whichever form each takes.
+        let taken: Vec<(String, String)> = same.iter().filter(|p| p.len() >= k).map(|p| tails(p, k)).collect();
+        let free = |label: &str| taken.iter().all(|(r, s)| r != label && s != label);
+        if free(&short) {
+            return short;
+        }
+        if free(&raw) {
+            return raw;
+        }
+    }
+    path.to_owned()
+}
+
+/// `folder` without a trailing `-` and 8 or more hex digits.
+fn unhashed(folder: &str) -> &str {
+    match folder.rsplit_once('-') {
+        Some((head, hash)) if !head.is_empty() && hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) => head,
+        _ => folder,
+    }
 }

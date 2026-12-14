@@ -119,6 +119,9 @@ pub struct Rail {
     list_view: Option<[f32; 4]>,
     /// The next decision's title line is outside the list's view, so the footer names it.
     next_out: bool,
+    /// Each row's top in window points, as layout last placed it, so the footer can count the
+    /// rows below the list's view.
+    row_tops: BTreeMap<String, f32>,
     /// The box's text when no composer is attached (headless previews).
     pub preview: TextEdit,
     /// Today's cleared asks and how long they waited, for the header's stats.
@@ -541,6 +544,7 @@ impl Rail {
             slot_scroll: 0.0,
             list_view: None,
             next_out: false,
+            row_tops: BTreeMap::new(),
             preview: TextEdit::default(),
             waits: WaitLog::default(),
             sent: BTreeMap::new(),
@@ -934,6 +938,13 @@ impl Rail {
         }
     }
 
+    /// Rows on the board whose title line sits under the list's view, as layout last placed
+    /// them.
+    fn below_fold(&self) -> usize {
+        let Some([_, view_y, _, view_h]) = self.list_view else { return 0 };
+        self.board.rows(self.now).iter().filter(|s| self.row_tops.get(&s.key.id).is_some_and(|y| y + ROW_TITLE.1 > view_y + view_h)).count()
+    }
+
     /// The composer is done with `target`'s box at `clock`: sends what Enter built, then closes
     /// the box. A deny reason goes out as a Deny click does, shockwave included, from the box.
     /// A late word about a box that is no longer open changes nothing.
@@ -1241,9 +1252,12 @@ impl Rail {
         !held_by_hook(ask) && matches!(self.contexts.get(&ask.id), None | Some(Loaded::Loading))
     }
 
-    /// Where `s` works, told apart from every other row's folder of the same name.
+    /// Where `s` works, told apart from every other row's folder of the same name. A folder
+    /// under `~` is the same folder written from `/`, so it gets the same name.
     fn place(&self, s: &Session) -> String {
-        ward_core::place_name_among(&s.dir, self.board.rows(self.now).into_iter().map(|o| o.dir.as_str()))
+        let rows = self.board.rows(self.now);
+        let dirs: Vec<String> = rows.iter().map(|o| untilde(&o.dir, &self.home)).collect();
+        ward_core::place_name_among(&untilde(&s.dir, &self.home), dirs.iter().map(String::as_str))
     }
 
     /// The row whose top ask is `request`.
@@ -1637,6 +1651,19 @@ const RUNNING: Glyph = [".#...", "..#..", "...#.", "..#..", ".#..."];
 const DONE: Glyph = ["....#", "...#.", "#.#..", ".#...", "....."];
 const STALE: Glyph = ["###..", ".....", ".####", ".....", "##..."];
 const IDLE: Glyph = [".....", ".....", "..#..", ".....", "....."];
+/// A permission to run a destructive command: a cross, in the danger colour.
+const DESTRUCTIVE: Glyph = ["#...#", "##.##", ".###.", "##.##", "#...#"];
+
+/// `s`'s glyph and its colour: a destructive permission's own cross in the danger colour, or
+/// its state's.
+fn session_mark(p: Palette, s: &Session) -> (&'static Glyph, Color) {
+    let state = s.state();
+    if state == State::NeedsApproval && s.top_ask().is_some_and(ward_core::Ask::destructive) {
+        let ink = if s.stale { p.danger.mix(p.surface, 0.5) } else { p.danger };
+        return (&DESTRUCTIVE, ink);
+    }
+    (state_glyph(state), p.mark(state, s.stale))
+}
 
 fn state_glyph(state: State) -> &'static Glyph {
     match state {
@@ -1764,7 +1791,7 @@ pub fn view(r: &Rail, cx: &mut Cx<Rail>) -> El {
     }
     let rows = r.board.rows(r.now);
     let body = if r.open {
-        panel(r, p, k, &rows, reduced)
+        panel(r, p, k, &rows, reduced, list_max_h(cx.window_size().1))
     } else {
         strip(r, p, k, &rows[..rows.len().min(STRIP_MAX_ROWS)], reduced)
     };
@@ -1899,11 +1926,13 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         cells = cells.child(row().key("strip-empty").size(14.0, SLOT).center().child(pixel_glyph(&IDLE, STRIP_PITCH, p.faint)));
     }
     for s in rows {
-        let state = s.state();
         let id = &s.key.id;
         let late = !s.stale && s.waiting_since().is_some_and(|since| r.now.saturating_sub(since) >= LATE_MS);
-        let ink = if late { p.warning } else { p.mark(state, s.stale) };
-        let glyph = flying(pixel_glyph(state_glyph(state), STRIP_PITCH, ink), format!("glyph-{id}"), id);
+        let (pattern, ink) = match session_mark(p, s) {
+            (pattern, _) if late && pattern != &DESTRUCTIVE => (pattern, p.warning),
+            mark => mark,
+        };
+        let glyph = flying(pixel_glyph(pattern, STRIP_PITCH, ink), format!("glyph-{id}"), id);
         let cell = row().size(STRIP_W, SLOT).center();
         cells = cells.child(match dissolving(r, id, reduced) {
             Some(d) => cell.instant_changes().child(hidden(glyph)).child(dissolve(d, p, (STRIP_W, SLOT), STRIP_PITCH, STRIP_PITCH - 1.0)),
@@ -1935,7 +1964,24 @@ fn text_entrance(content: El, i: usize, n: usize) -> El {
         .enter_delay(TEXT_DELAY_S + Stagger::new(TEXT_STAGGER_S).delay(i, n.max(1)))
 }
 
-fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El {
+/// `path` with a leading `~` written as `home`. Without a home it stays.
+fn untilde(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix('~') {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("{home}{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// The panel's chrome around its list: header, footer and the room to the window's edges.
+const PANEL_CHROME: f32 = 140.0;
+
+/// The list's tallest view in a window `window_h` points tall: all of it but the panel's chrome.
+fn list_max_h(window_h: f32) -> f32 {
+    (window_h - PANEL_CHROME).max(160.0)
+}
+
+fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool, list_h: f32) -> El {
     // The content's top against the view's is the scroll: how a draft's slot tells a scroll
     // from a row or the whole panel moving.
     let mut list = col().key("rows").w_full().px(6.0).pb(8.0).on_layout_tx(|r: &mut Rail, rect, tx| {
@@ -1986,10 +2032,8 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
                 continue;
             };
             let is_next = next.as_ref() == Some(&s.key);
-            let mut item = session_row(r, p, k, s, (is_next, one_tool), reduced, i, rows.len());
-            if is_next {
-                item = watch_next(item);
-            }
+            let item = session_row(r, p, k, s, (is_next, one_tool), reduced, i, rows.len());
+            let mut item = watch_row(item, &s.key.id, is_next);
             if let Some(h) = held.filter(|h| h.id == s.key.id && h.section == section) {
                 item = item.min_h(h.h);
             }
@@ -2002,17 +2046,20 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         col()
             .key(LIST_SCROLL)
             .w_full()
-            .max_h(540.0)
+            .max_h(list_h)
             .on_layout_tx(|r: &mut Rail, rect, tx| {
+                let below = r.below_fold();
                 r.list_view = Some(rect);
-                tx.live_only();
+                if r.below_fold() == below {
+                    tx.live_only();
+                }
             })
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(14.0)
             .child(list),
     );
     if let Some(next) = next_live {
-        content = content.child(footer(p, &next.title, r.next_out));
+        content = content.child(footer(p, &next.title, r.next_out, r.below_fold()));
     }
     // Quench: Deny on a destructive command sends a shockwave across the panel from the click.
     if let Some(data) = r.flares.iter().filter(|_| !reduced).rev().find_map(|f| match f.kind {
@@ -2065,8 +2112,9 @@ fn problem_card(p: Palette, tool: Tool, problem: &ward_core::Problem) -> El {
 /// the dot grid and how to connect a tool. Both offer the demo ask. With a problem card or a feed
 /// still connecting, nothing: those already say why the panel is empty.
 fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
-    let demo = |variant| {
-        row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, variant).on_press(|r: &mut Rail| {
+    // One control in both states, so the demo reads as the same offer.
+    let demo = || {
+        row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, ButtonVariant::Neutral).on_press(|r: &mut Rail| {
             let now = r.now;
             r.show_demo(now);
         }))
@@ -2079,7 +2127,7 @@ fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
             .pb(14.0)
             .child(row().w_full().center().child(text(say::Empty::live_line(tools)).key("empty-live").font(META).color(p.ink)))
             .child(row().w_full().center().child(text(say::ASKS_SHOW_HERE).key("empty-asks").font(META).color(p.muted)))
-            .child(demo(ButtonVariant::GhostMuted).mt(8.0)),
+            .child(demo().mt(8.0)),
         say::Empty::Setup => out
             .mt(8.0)
             .gap(10.0)
@@ -2105,7 +2153,7 @@ fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
                     .child(text(say::SETUP_HINT).font(META).color(p.muted))
                     .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::DOCTOR).font(MONO).color(p.ink))),
             )
-            .child(demo(ButtonVariant::Neutral)),
+            .child(demo()),
         say::Empty::Quiet => return None,
     })
 }
@@ -2156,7 +2204,7 @@ fn feed_chip(p: Palette, note: &say::FeedNote) -> El {
         .child(text(tool.label()).font(SMALL).color(p.muted));
     match note.feed {
         say::Feed::Connecting | say::Feed::Live => chip.child(text(note.words()).font(SMALL).color(p.faint)),
-        say::Feed::Offline { .. } | say::Feed::PartlyOffline => chip.child(pixel_glyph(&STALE, 2.0, p.muted)).child(text(note.words()).font(SMALL).color(p.ink)),
+        say::Feed::Offline { .. } | say::Feed::PartlyOffline | say::Feed::Stopped(_) => chip.child(pixel_glyph(&STALE, 2.0, p.muted)).child(text(note.words()).font(SMALL).color(p.ink)),
     }
 }
 
@@ -2315,7 +2363,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     let mark = if state == State::Running && !s.stale && !reduced {
         Spinner::new().size(10.0).color(color).build(k)
     } else {
-        mark_glyph(state_glyph(state), color)
+        let (pattern, color) = session_mark(p, s);
+        mark_glyph(pattern, color)
     };
     // An answered ask's glyph dissolves in the lane; the new mark takes the lane after it.
     let lane = col().key(format!("lane-{id}")).w(MARK_W).h(18.0).center();
@@ -2430,7 +2479,13 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         // A destructive command keeps a quiet danger hairline at rest, and heat haze over it
         // while it burns.
         let request = if ask.destructive() {
-            let mut inset = col().key(format!("inset-{id}")).w_full().child(request.border(1.0, p.danger.alpha(0.4)));
+            let kinds = say::destructive(&ask.destructive_kinds());
+            let mut inset = col()
+                .key(format!("inset-{id}"))
+                .w_full()
+                .gap(4.0)
+                .child(text(kinds).key(format!("danger-{id}")).font(SMALL).color(p.danger).truncate().w_full())
+                .child(request.border(1.0, p.danger.alpha(0.4)));
             if let Some(burn) = burn {
                 inset = inset.child(fill(gfx::slot(gfx::HAZE, burn)).key(format!("haze-{id}")).effect_backdrop(true).effect_bleed(4.0));
             }
@@ -2448,7 +2503,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         if let Some(change) = r.change_of(s).filter(|_| all) {
             body = body.child(diff_view(p, id, change));
         }
-        // Nothing is allowed unseen: the panel's view is at most 540 points tall, so until every
+        // Nothing is allowed unseen: the panel's view is shorter than a tall ask, so until every
         // point of an ask that would arm has shown in it, Allow says Review.
         let unseen = match (r.answerable(&s.key), r.body(s)) {
             (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.allow_gate(s) == AllowGate::Arm && !r.seen_whole(reply.request(), content) => {
@@ -2972,37 +3027,59 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
 }
 
 /// What ⌥⇧Space does, and the next decision's `title` when the list scrolled it out of view
-/// (`out`). The tooltip always names it.
-fn footer(p: Palette, title: &str, out: bool) -> El {
+/// (`out`). The tooltip always names it. Then what ⌥⇧↩ does. `below`: rows under the list's view.
+fn footer(p: Palette, title: &str, out: bool, below: usize) -> El {
     let line = say::open_next(out.then_some(title));
-    row()
+    let more = (below > 0).then(|| say::below(below));
+    let keycap = |keys: &'static str| row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(keys).font(MONO).color(p.muted));
+    let mut label = format!("{} {line} · {} {}", say::NEXT_KEYS, say::ANSWER_KEYS, say::ANSWER_OLDEST);
+    if let Some(more) = &more {
+        label = format!("{label} · {more}");
+    }
+    let footer = row()
         .key("footer")
-        .label(format!("{} {line}", say::NEXT_KEYS))
+        .label(label)
         .help(say::open_next(Some(title)))
         .w_full()
         .px(16.0)
         .h(36.0)
-        .gap(9.0)
+        .gap(6.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::NEXT_KEYS).font(MONO).color(p.muted)))
+        .child(keycap(say::NEXT_KEYS))
         .child(text(line).font(META).color(p.muted).truncate().shrink())
+        .child(keycap(say::ANSWER_KEYS).ml(6.0))
+        .child(text(say::ANSWER_OLDEST).font(META).color(p.muted));
+    match more {
+        Some(more) => footer.child(el().grow(1.0)).child(text(more).key("footer-below").font(META).color(p.muted)),
+        None => footer,
+    }
 }
 
-/// The row of the next decision, which notes whether its title line has left the list's view.
-/// It writes, and so redraws the footer, only when that changes.
-fn watch_next(row: El) -> El {
-    row.on_layout_tx(|r: &mut Rail, [_, y, _, _], tx| {
-        // The row's padding sits above its 18 pt title line.
-        let (top, bottom) = (y + 9.0, y + 27.0);
-        let out = r.list_view.is_some_and(|[_, view_y, _, view_h]| bottom <= view_y || top >= view_y + view_h);
-        if r.next_out == out {
-            tx.live_only();
-        } else {
+/// A row, which notes where layout put it, so the footer can count the rows below the list's
+/// view, and for the next decision (`is_next`) whether its title line has left the view. It
+/// writes, and so redraws the footer, only when what the footer says changes.
+fn watch_row(row: El, id: &str, is_next: bool) -> El {
+    let id = id.to_owned();
+    row.on_layout_tx(move |r: &mut Rail, [_, y, _, _], tx| {
+        let below = r.below_fold();
+        r.row_tops.insert(id.clone(), y);
+        let mut changed = r.below_fold() != below;
+        if is_next {
+            // The row's padding sits above its 18 pt title line.
+            let (top, bottom) = (y + ROW_TITLE.0, y + ROW_TITLE.1);
+            let out = r.list_view.is_some_and(|[_, view_y, _, view_h]| bottom <= view_y || top >= view_y + view_h);
+            changed |= r.next_out != out;
             r.next_out = out;
+        }
+        if !changed {
+            tx.live_only();
         }
     })
 }
+
+/// A row's title line, from the row's top: its padding, then 18 points of text.
+const ROW_TITLE: (f32, f32) = (9.0, 27.0);
 
 #[cfg(test)]
 mod tests {
@@ -3710,14 +3787,21 @@ mod tests {
     }
 
     /// ⌥⇧Space opens the next decision's session: the footer says so, and names the row only when
-    /// the list has scrolled it out of view. Its tooltip always names it.
+    /// the list has scrolled it out of view. Its tooltip always names it. ⌥⇧↩, which answers the
+    /// oldest ask from the editor, shows beside it.
     #[test]
     fn the_footer_says_what_the_shortcut_does_and_names_the_row_only_out_of_view() {
         let help = |rt: &Runtime<Rail>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("footer")).and_then(|e| e.help);
+        // The shortcut's part of the footer, without the count of rows below.
+        let label = |rt: &Runtime<Rail>, key: &str| label(rt, key).map(|l| l.split(" · +").next().unwrap_or_default().to_owned());
         let mut rt = runtime_of(demo::rows(12));
         let title = rt.state.board.next_decision().expect("a next decision").title.clone();
-        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"));
         assert_eq!(help(&rt), Some(format!("Open next · {title}")));
+        let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for said in ["⌥⇧Space", "Open next", "⌥⇧↩", "Answer"] {
+            assert!(shown.iter().any(|t| t == said), "the footer shows {said}: {shown:?}");
+        }
         let (x, y) = rt.find("session-scroll").expect("scroll view");
         rt.pointer_move(x, y);
         for _ in 0..30 {
@@ -3725,19 +3809,72 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         settle(&mut rt);
-        assert_eq!(label(&rt, "footer"), Some(format!("⌥⇧Space Open next · {title}")));
+        assert_eq!(label(&rt, "footer"), Some(format!("⌥⇧Space Open next · {title} · ⌥⇧↩ Answer")));
         for _ in 0..30 {
             rt.wheel(x, y, 120.0);
             rt.frame(1.0 / 60.0);
         }
         settle(&mut rt);
-        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"), "back in view, the title goes");
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"), "back in view, the title goes");
+    }
+
+    /// One folder has one name: `~/code/ward` and the same folder written from `/` read alike.
+    #[test]
+    fn a_folder_written_with_a_tilde_reads_as_the_same_folder() {
+        let mut r = demo::claude_rail();
+        r.home = "/Users/me".into();
+        let rt = runtime_of(r);
+        assert_eq!(rt.state.board.get(&Key::new(Tool::Claude, "cc-d")).map(|s| s.dir.as_str()), Some("~/code/ward"));
+        assert_eq!(shown_text(&rt, "meta-cc-a").as_deref(), Some("ward"));
+        assert_eq!(shown_text(&rt, "meta-cc-d").as_deref(), Some("ward"));
+        assert_eq!(shown_text(&rt, "meta-cc-b").as_deref(), Some("api"));
+    }
+
+    /// Rows below the list's view are not lost: the footer counts the ones whose title line
+    /// does not show, and the count goes once they scroll in.
+    #[test]
+    fn the_footer_counts_the_rows_below_the_fold() {
+        let below = |rt: &Runtime<Rail>| {
+            let [_, y, _, h] = rect(rt, "session-scroll");
+            rt.state.board.rows(rt.state.now).iter().filter(|s| rect(rt, &format!("row-{}", s.key.id))[1] + 27.0 > y + h).count()
+        };
+        let mut rt = runtime_of(demo::rows(9));
+        let n = below(&rt);
+        assert!(n > 0, "nine asks do not fit the view");
+        assert_eq!(shown_text(&rt, "footer-below"), Some(format!("+{n} below")));
+        assert!(label(&rt, "footer").expect("footer").ends_with(&format!("+{n} below")));
+        let (x, y) = rt.find("session-scroll").expect("scroll view");
+        rt.pointer_move(x, y);
+        for _ in 0..40 {
+            rt.wheel(x, y, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        assert_eq!(below(&rt), 0);
+        assert!(!keyed(&rt, "footer-below"), "scrolled to the end, nothing is below");
+    }
+
+    /// The list takes the window's height: a tall window shows more rows than 540 points hold.
+    #[test]
+    fn the_list_grows_with_a_tall_window() {
+        let mut r = demo::rows(9);
+        r.opener = record;
+        let mut rt = Runtime::new(r, view, (SIZE.0, 1400.0), Env { system_dark: true, scale: 2.0 });
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        settle(&mut rt);
+        settle(&mut rt);
+        let [_, _, _, h] = rect(&rt, "session-scroll");
+        assert!(h > 540.0, "the list is {h} points tall in a 1400-point window");
+        assert!(!keyed(&rt, "footer-below"), "all nine asks show");
+        let [_, y, _, ph] = rect(&rt, "panel");
+        assert!(y >= 0.0 && y + ph <= 1400.0, "the panel stays in the window");
     }
 
     #[test]
     fn the_footer_names_only_a_live_next_decision() {
         let mut rt = stale_runtime();
-        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"));
         rt.state.board.set_health(Tool::Claude, ward_core::Health::Down { since: demo::NOW, reason: "x".into() });
         rt.invalidate();
         settle(&mut rt);
@@ -4663,6 +4800,28 @@ mod tests {
         assert!((hairline.r - danger.r).abs() < 1e-3 && (hairline.g - danger.g).abs() < 1e-3, "in the danger colour");
         assert_eq!(border(&rt, "ask-oc1"), None);
         assert!(effects(&rt).is_empty(), "nothing moves at rest");
+    }
+
+    /// A destructive ask reads apart at a glance: a red glyph of its own on the closed strip,
+    /// not the lock `cargo test` draws, and its kind named over the command on the row.
+    #[test]
+    fn a_destructive_ask_has_its_own_red_glyph_on_the_strip_and_names_its_kind_on_the_row() {
+        let fills = |rt: &Runtime<Rail>, key: &str| {
+            let root = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).path;
+            rt.elements().into_iter().filter(|e| e.path.starts_with(&root) && e.fill.a > 0.0).map(|e| e.fill).collect::<Vec<_>>()
+        };
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        let rt = runtime_of(r);
+        let p = Palette::new(rune_theme_opencode::kit(true));
+        let (rm, test) = (fills(&rt, "glyph-rm1"), fills(&rt, "glyph-oc1"));
+        assert!(!rm.is_empty() && rm.iter().all(|&f| f == p.danger), "rm -rf draws in the danger colour: {rm:?}");
+        assert!(test.iter().all(|&f| f != p.danger), "cargo test does not");
+        assert_ne!(rm.len(), test.len(), "and the two glyphs differ in shape, not only colour");
+
+        let rt = stakes();
+        assert_eq!(shown_text(&rt, "danger-rm1").as_deref(), Some("Destructive · rm -r, git reset --hard"));
+        assert!(!keyed(&rt, "danger-oc1"), "a routine command has no such label");
     }
 
     #[test]
@@ -6243,6 +6402,25 @@ mod tests {
         assert!(keyed(&rt, "empty-dots"));
         assert!(!keyed(&rt, "empty-live"));
         assert_eq!(label(&rt, "demo-button").as_deref(), Some(say::DEMO));
+    }
+
+    /// The demo is one control, whether a feed is live or none is: the same face, fill and
+    /// border.
+    #[test]
+    fn the_demo_button_looks_the_same_with_a_feed_live_and_with_none() {
+        let face = |rt: &Runtime<Rail>| {
+            let els = rt.elements();
+            let button = els.iter().find(|e| e.key.as_deref() == Some("demo-button")).expect("demo button");
+            let ink = els.iter().filter(|e| e.path.starts_with(&button.path)).find_map(|e| e.text.as_ref().and(e.text_color));
+            (button.fill, button.border_color, button.rect[2], button.rect[3], ink)
+        };
+        let live = empty();
+        let mut r = demo::first_run();
+        for tool in Tool::ALL {
+            r.board.set_health(tool, Health::Off { reason: "turned off with --feeds".into() });
+        }
+        let none = runtime_of(r);
+        assert_eq!(face(&live), face(&none));
     }
 
     /// A problem card or a feed that is still connecting already says why the panel is empty.

@@ -30,7 +30,8 @@ pub struct Card {
     pub text: String,
     /// A question, read as prose rather than a command.
     pub prose: bool,
-    pub destructive: bool,
+    /// `Destructive · rm -r` over a destructive command; `None` for any other ask.
+    pub destructive: Option<String>,
     /// The file change, shown whole, as the row's unfolded ask shows it.
     pub change: Option<Change>,
     /// A file change that may still come.
@@ -159,7 +160,7 @@ impl Rail {
                 meta: String::new(),
                 text: "No request waits for an answer the rail can send.".into(),
                 prose: true,
-                destructive: false,
+                destructive: None,
                 change: None,
                 loading: false,
                 seen: None,
@@ -235,7 +236,7 @@ impl Rail {
             },
             text: if prose { ask.summary.clone() } else { request_text(&ask.summary, &s.dir) },
             prose,
-            destructive: ask.destructive(),
+            destructive: ask.destructive().then(|| say::destructive(&ask.destructive_kinds())),
             loading: change.is_none() && ask.edits_file() && self.loading(ask),
             change,
             seen,
@@ -391,6 +392,9 @@ fn card_submit<S: CardHost>(s: &mut S, request: Option<String>, tx: &mut Tx) {
     card_press(s, request, CardPress::Send(text), tx);
 }
 
+/// Room between the card head's focus ring and its text: sides, then top and bottom.
+const HEAD_INSET: (f32, f32) = (6.0, 4.0);
+
 /// The card, as wide as the open panel. Tab moves through the ask and its buttons and stays in
 /// the card; Return presses; Escape closes it.
 pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &TextEdit) -> El {
@@ -399,13 +403,18 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         (Some(_), true) => "Question",
         (Some(_), false) => "Permission",
     };
-    let danger = if card.destructive { " Destructive command." } else { "" };
+    let danger = if card.destructive.is_some() { " Destructive command." } else { "" };
     let announce = if kind.is_empty() { format!("{}. {}", card.title, card.text) } else { format!("{kind}: {}.{danger} {}", card.title, card.text) };
+    // The head pads its text so the focus ring clears the title, and gives the padding back in
+    // its margins so the title lines up with the ask.
     let mut head = tab_stop(col())
         .key(CARD_HEAD)
-        .w_full()
         .gap(2.0)
-        .radius(4.0)
+        .px(HEAD_INSET.0)
+        .py(HEAD_INSET.1)
+        .mx(-HEAD_INSET.0)
+        .my(-HEAD_INSET.1)
+        .radius(6.0)
         .focusable(true)
         .autofocus()
         .role("group")
@@ -416,12 +425,16 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     }
 
     let request = if card.prose {
-        text(card.text.clone()).key("card-text").font(PROSE).color(p.ink).w_full().pl(10.0).border_sides([0.0, 0.0, 0.0, 1.0], p.line)
+        text(card.text.clone()).key("card-text").font(PROSE).color(p.ink).wrap().w_full().pl(10.0).border_sides([0.0, 0.0, 0.0, 1.0], p.line)
     } else {
         let t = text(card.text.clone()).key("card-text").font(CODE).color(p.ink).w_full().wrap_anywhere().no_wrap_ranges(whole_tokens(&card.text, code_fits)).px(8.0).py(5.0).radius(4.0).fill(p.raised);
-        if card.destructive { t.border(1.0, p.danger.alpha(0.6)) } else { t }
+        if card.destructive.is_some() { t.border(1.0, p.danger.alpha(0.6)) } else { t }
     };
-    let mut body = col().key("card-body").w_full().gap(8.0).child(request);
+    let mut body = col().key("card-body").w_full().gap(8.0);
+    if let Some(kinds) = &card.destructive {
+        body = body.child(text(kinds.clone()).key("card-danger").font(SMALL).color(p.danger).w_full().mb(-4.0));
+    }
+    let mut body = body.child(request);
     if let Some(change) = &card.change {
         body = body.child(diff_view(p, "card", change));
     } else if card.loading {
@@ -487,7 +500,9 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     if let Some(message) = &card.failed {
         content = content.child(send_failure(p, ("card-failure".into(), "card-error".into()), say::ANSWER_NOT_SENT, message, 3));
     }
-    content = content.child(text("Tab moves · Return presses · Esc closes").key("card-keys").font(SMALL).color(p.faint).a11y_hidden());
+    // A card with nothing to move to or press says only how to close it.
+    let keys = if card.buttons.is_empty() && card.typing.is_none() { say::CARD_KEYS_CLOSE } else { say::CARD_KEYS };
+    content = content.child(text(keys).key("card-keys").font(SMALL).color(p.faint).a11y_hidden());
 
     shell(p.surface, p.edge, &format!("card-{}", card.request.as_deref().unwrap_or("none")), 10.0, content)
         .w(PANEL_W)
@@ -593,6 +608,10 @@ mod tests {
         rt.presented_focus_key().map(str::to_owned)
     }
 
+    fn shown_text<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text)
+    }
+
     fn label<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label)
     }
@@ -650,6 +669,52 @@ mod tests {
     }
 
     #[test]
+    fn a_card_with_buttons_says_how_the_keys_move_through_them() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        assert_eq!(shown_text(&rt, "card-keys").as_deref(), Some("Tab moves · Return presses · Esc closes"));
+    }
+
+    #[test]
+    fn the_card_names_a_destructive_commands_kind_over_it() {
+        let mut rt = rail(rm1_only());
+        open_card(&mut rt);
+        assert_eq!(shown_text(&rt, "card-danger").as_deref(), Some("Destructive · rm -r, git reset --hard"));
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        assert!(rt.find("card-danger").is_none(), "cargo test has no such label");
+    }
+
+    /// A question longer than the card wraps inside it, as the row's does, so it reads whole.
+    #[test]
+    fn a_long_question_wraps_inside_the_card() {
+        let mut r = demo::control_rail();
+        r.board.remove(&oc("oc1"));
+        let mut rt = rail(r);
+        open_card(&mut rt);
+        assert!(rt.state.card().is_some_and(|c| c.prose), "the card shows a question");
+        let rect = |key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect).unwrap_or_else(|| panic!("{key}"));
+        let ([tx, _, tw, th], [cx, _, cw, _]) = (rect("card-text"), rect(CARD_HEAD));
+        assert!(tx + tw <= cx + cw + 0.5, "the question ends inside the card: {tx}+{tw} past {cx}+{cw}");
+        assert!(th > 17.0 * 1.5, "and takes a second line: {th}");
+    }
+
+    /// The focus ring on the card's head clears its title: the head pads its text, and the title
+    /// still lines up with the ask under it.
+    #[test]
+    fn the_focus_ring_on_the_head_clears_the_title() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        let title = rt.state.card().expect("a card").title;
+        let els = rt.elements();
+        let head = els.iter().find(|e| e.key.as_deref() == Some(CARD_HEAD)).expect("head");
+        let text = els.iter().find(|e| e.path.starts_with(&head.path) && e.text.as_deref() == Some(title.as_str())).expect("title");
+        let ask = els.iter().find(|e| e.key.as_deref() == Some("card-text")).expect("ask");
+        assert!(text.rect[0] - head.rect[0] >= 4.0 && text.rect[1] - head.rect[1] >= 3.0, "title {:?} in head {:?}", text.rect, head.rect);
+        assert!((text.rect[0] - ask.rect[0]).abs() < 0.5, "the title lines up with the ask: {} vs {}", text.rect[0], ask.rect[0]);
+    }
+
+    #[test]
     fn with_nothing_to_answer_the_card_says_so() {
         let mut r = demo::stakes_rail();
         r.board.remove(&oc("oc1"));
@@ -660,6 +725,7 @@ mod tests {
         assert_eq!(card.request, None);
         assert!(card.buttons.is_empty());
         assert!(label(&rt, CARD_HEAD).unwrap().contains("No request waits"));
+        assert_eq!(shown_text(&rt, "card-keys").as_deref(), Some("Esc closes"), "nothing to move to or press");
         key(&mut rt, K::Escape);
         assert!(rt.state.card().is_none());
     }

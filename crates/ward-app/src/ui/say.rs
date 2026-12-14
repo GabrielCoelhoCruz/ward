@@ -45,11 +45,24 @@ pub const ANSWER: &str = "Answer…";
 /// The empty panel's button and the tray's item.
 pub const DEMO: &str = "Show a demo ask";
 
+/// `Destructive · rm -r, git reset --hard`: over a destructive command, on the row and the card.
+pub fn destructive(kinds: &[&str]) -> String {
+    format!("Destructive · {}", kinds.join(", "))
+}
+
+/// The answer card's last line: how its keys work.
+pub const CARD_KEYS: &str = "Tab moves · Return presses · Esc closes";
+/// The last line of a card with nothing to press.
+pub const CARD_KEYS_CLOSE: &str = "Esc closes";
+
 // ---- Footer and tray ---------------------------------------------------------------------
 
 /// What Option-Shift-Space does (`Rail::jump_next`): it opens the next decision's session.
 pub const OPEN_NEXT: &str = "Open next";
 pub const NEXT_KEYS: &str = "⌥⇧Space";
+/// What Option-Shift-Return does: it opens the answer card on the oldest ask, from any app.
+pub const ANSWER_OLDEST: &str = "Answer";
+pub const ANSWER_KEYS: &str = "⌥⇧↩";
 
 /// `Open next`, or `Open next · {title}`: the footer names the row when it cannot be seen.
 pub fn open_next(title: Option<&str>) -> String {
@@ -57,6 +70,11 @@ pub fn open_next(title: Option<&str>) -> String {
         Some(title) => format!("{OPEN_NEXT} · {title}"),
         None => OPEN_NEXT.to_owned(),
     }
+}
+
+/// `+3 below`: rows under the list's view, at the footer's end.
+pub fn below(n: usize) -> String {
+    format!("+{n} below")
 }
 
 // ---- Sent and not sent ---------------------------------------------------------------
@@ -93,6 +111,8 @@ pub enum Feed {
     Offline { age: String },
     /// Live, and it could not read part of its sources: rows from that part are offline.
     PartlyOffline,
+    /// Down for a reason that waiting will not fix, in its words (`password rejected`).
+    Stopped(&'static str),
 }
 
 /// A feed that is not live: the header's second line draws one chip for each.
@@ -112,6 +132,7 @@ impl FeedNote {
             Feed::Connecting => CONNECTING.to_owned(),
             Feed::Offline { age } => format!("{OFFLINE} {age}"),
             Feed::PartlyOffline => PARTLY_OFFLINE.to_owned(),
+            Feed::Stopped(state) => (*state).to_owned(),
         }
     }
 
@@ -210,7 +231,10 @@ fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
                 (Health::Off { .. }, _) => return None,
                 (Health::Unknown, _) if matches!(tool, Tool::Rex | Tool::T3) => return None,
                 (Health::Unknown, _) => (Feed::Connecting, CONNECTING.to_owned()),
-                (Health::Down { since, reason }, _) => (Feed::Offline { age: age(now, since) }, reason.what),
+                (Health::Down { since, reason }, _) => match reason.state {
+                    Some(state) => (Feed::Stopped(state), reason.what),
+                    None => (Feed::Offline { age: age(now, since) }, reason.what),
+                },
                 (Health::Live { .. }, Some(why)) => (Feed::PartlyOffline, why.what.clone()),
                 (Health::Live { .. }, None) => (Feed::Live, String::new()),
             };
@@ -288,6 +312,8 @@ mod tests {
         assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude, Tool::Rex]), "OpenCode, Claude Code and Rex are live.");
         assert_eq!(open_next(None), "Open next");
         assert_eq!(open_next(Some("Fix the hook")), "Open next · Fix the hook");
+        assert_eq!(below(3), "+3 below");
+        assert_eq!(destructive(&["rm -r", "git reset --hard"]), "Destructive · rm -r, git reset --hard");
         let note = |feed| FeedNote { tool: Tool::OpenCode, feed, why: String::new() };
         assert_eq!(note(Feed::Offline { age: "30s".into() }).label(), "OpenCode offline 30s");
         assert_eq!(note(Feed::PartlyOffline).label(), "OpenCode partly offline");
@@ -306,6 +332,9 @@ mod tests {
         assert_eq!(read(&b), ("3 need you".to_owned(), vec![]));
         b.set_health(Tool::OpenCode, Health::Down { since: now - 30_000, reason: "service not running".into() });
         assert_eq!(read(&b), ("1 needs you".to_owned(), vec!["OpenCode offline 30s".to_owned()]), "an offline feed's waits are not counted");
+        let rejected = ward_core::problem::opencode_unreachable("http://127.0.0.1:4096", ward_core::problem::Unreachable::Unauthorized);
+        b.set_health(Tool::OpenCode, Health::Down { since: now, reason: rejected });
+        assert_eq!(read(&b).1, vec!["OpenCode password rejected".to_owned()], "a rejected password is no wait away from working");
 
         let mut b = crate::demo::launch_health();
         assert_eq!(read(&b), (ALL_CLEAR.to_owned(), vec![]));

@@ -643,6 +643,8 @@ pub fn claude_rail() -> Rail {
     use ward_core::claude_hook::{HookRequest, arrive};
     use serde_json::json;
     let mut r = control_rail();
+    // The home its folders are under, so `~/code/ward` is `/Users/me/code/ward`.
+    r.home = "/Users/me".into();
     for key in r.board.keys(Tool::OpenCode).into_iter().chain(r.board.keys(Tool::Claude)) {
         r.board.remove(&key);
     }
