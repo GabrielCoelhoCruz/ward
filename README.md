@@ -151,12 +151,12 @@ upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
 1. Download the zip and unpack the app into `/Applications`:
 
    ```sh
-   curl -fL -o /tmp/ward.zip https://github.com/GabrielCoelhoCruz/ward/releases/download/v0.2.0/ward-0.2.0-macos-arm64.zip
+   curl -fL -o /tmp/ward.zip https://github.com/GabrielCoelhoCruz/ward/releases/download/v0.2.1/ward-0.2.1-macos-arm64.zip
    ditto -x -k /tmp/ward.zip /Applications
    ```
 
    Or download the zip from the Releases page in a browser, then run
-   `ditto -x -k ~/Downloads/ward-0.2.0-macos-arm64.zip /Applications`. If Safari already
+   `ditto -x -k ~/Downloads/ward-0.2.1-macos-arm64.zip /Applications`. If Safari already
    unzipped it, move `~/Downloads/Ward.app` to `/Applications`.
 
 2. Only if you downloaded in a browser, clear the quarantine flag. The app is signed ad hoc,
@@ -315,7 +315,7 @@ rail can see.
 
 ## Limits
 
-- macOS only, Apple silicon zip. Intel can build from source, untested.
+- macOS 14 or later, Apple silicon zip. Intel can build from source, untested.
 - Signed ad hoc, not notarized.
 - **Always** is OpenCode only. T3 Code reads an "always" answer as a deny, and the rail saves
   no Claude Code or Codex rules.
@@ -355,8 +355,8 @@ Run `ward doctor` first. Each gap has its fix on the next line.
    rm -rf "/Applications/Ward.app" ~/.local/bin/ward "$HOME/Library/Application Support/ward"
    ```
 
-Step 2 keeps `~/.claude/settings.json.ward-backup`, your settings from before the first
-install. Delete it when you no longer need it.
+Step 2 keeps `~/.claude/settings.json.ward-backup` and `~/.codex/hooks.json.ward-backup`, your
+settings from before the first install. Delete them when you no longer need them.
 
 ## Build from source
 
@@ -370,7 +370,7 @@ scripts/bundle.sh      # dist/Ward.app and dist/ward-<version>-macos-<arch>.zip
 ditto "dist/Ward.app" "/Applications/Ward.app"
 ```
 
-Then follow install steps 3 to 6. A debug build renders demo scenes headless, with no screen:
+Then follow install steps 3 to 7. A debug build renders demo scenes headless, with no screen:
 `cargo build -p ward-app && ./target/debug/ward --list-scenes`, then
 `./target/debug/ward --scene stakes --snap out.png`. `scripts/media/render.sh` renders every
 still in `media/` this way.
