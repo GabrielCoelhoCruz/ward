@@ -158,6 +158,35 @@ fn an_opencode_permission_offers_allow_only_on_what_it_shows() {
     .check();
 }
 
+/// A T3 Code command card offers Allow only once the command it runs shows, as T3 Code sent it.
+#[tear_pbt::test(runs = 1000)]
+fn a_t3_command_offers_allow_only_on_the_command_it_shows() {
+    let prompt = gens::option(gens::one_of([text().map(Value::from), number(), gens::constant(json!("  ls -la\t")), gens::constant(json!("rm -rf build\u{2028}"))]));
+    property(prompt, |_cx, prompt| {
+        let thread = json!({ "id": "t1", "projectId": "p1", "status": "running", "pendingRuntimeRequest": { "id": "r1", "kind": "command" } });
+        let frame = json!({ "_tag": "Chunk", "requestId": "1", "values": [{ "kind": "thread.updated", "sequence": 1, "thread": thread }] });
+        let Ok(frames) = t3::parse_message(&frame.to_string()) else { panic!("the frame reads") };
+        let mut board = Board::default();
+        for f in frames {
+            if let t3::Frame::Chunk { items, .. } = f {
+                t3::apply(&mut board, items, 1_000);
+            }
+        }
+        let mut card = json!({ "type": "approval_request", "requestKind": "command" });
+        if let Some(p) = &prompt {
+            card["prompt"] = p.clone();
+        }
+        t3::apply_detail(&mut board, "t1", "r1", &json!({ "item": card }));
+        let ask = board.get(&Key::new(Tool::T3, "t1")).and_then(|s| s.asks.first()).expect("the request shows").clone();
+        let Some(reply) = ask.reply else { return };
+        prop_assert_eq!(reply.route.clone(), Route::T3 { thread: "t1".into(), request: "r1".into() });
+        let command = prompt.as_ref().and_then(Value::as_str);
+        prop_assert!(command.is_some_and(|c| !c.trim().is_empty()), "Allow offered on {:?}, with no command ({prompt:?})", ask.summary);
+        prop_assert_eq!(ask.summary, format!("command: {}", command.unwrap_or_default()));
+    })
+    .check();
+}
+
 /// A built answer goes to the thread and request it was built for, never another.
 #[tear_pbt::test(runs = 500)]
 fn an_answer_names_the_request_it_was_built_for() {
