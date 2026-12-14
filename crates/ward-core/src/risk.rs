@@ -2,7 +2,7 @@
 //! and which are routine, so one-click Allow may send them on the first press.
 
 /// True when `command` would delete files or history that a plain undo cannot bring back:
-/// `rm -r`, any `sudo rm`, `find -delete`, `git push --force` or a `+` refspec, `git reset
+/// `rm -r`, any `sudo rm` or `doas rm`, `find -delete`, `git push --force` or a `+` refspec, `git reset
 /// --hard`, `git clean -f`, an SQL client running `DROP TABLE` or `DROP DATABASE`, `chmod -R
 /// 777`, `mkfs` and `dd of=`. The command is
 /// split into words as a shell would, so quoted text (an `echo`, a `grep` pattern) stays an
@@ -20,11 +20,63 @@ pub fn kinds(command: &str) -> Vec<&'static str> {
     out
 }
 
-/// Adds the kinds in `command` to `out`, each once, reading into `sh -c` strings and SQL.
+/// Adds the kinds in `command` to `out`, each once, reading into `sh -c` strings, `$(…)` and
+/// backticks, and SQL.
 fn collect(command: &str, out: &mut Vec<&'static str>) {
     for words in commands(command) {
         judge(&words, out);
     }
+    for inner in substitutions(command) {
+        collect(&inner, out);
+    }
+}
+
+/// The commands a shell runs to fill in `line`: each `$(…)` and `` `…` `` outside single
+/// quotes, which run inside double quotes too. An unclosed one runs to the end.
+fn substitutions(line: &str) -> Vec<String> {
+    let (mut out, mut single, mut double) = (Vec::new(), false, false);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            _ if single => {}
+            '"' => double = !double,
+            '\\' => {
+                chars.next();
+            }
+            '$' if chars.next_if_eq(&'(').is_some() => {
+                let (mut depth, mut inner) = (1, String::new());
+                for c in chars.by_ref() {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    if depth == 0 {
+                        break;
+                    }
+                    inner.push(c);
+                }
+                out.push(inner);
+            }
+            // Inside backticks `\`` is a nested backtick and `\\` a backslash.
+            '`' => {
+                let mut inner = String::new();
+                while let Some(c) = chars.next().filter(|&c| c != '`') {
+                    match (c, chars.peek()) {
+                        ('\\', Some(&n @ ('`' | '\\'))) => {
+                            inner.push(n);
+                            chars.next();
+                        }
+                        _ => inner.push(c),
+                    }
+                }
+                out.push(inner);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn add(out: &mut Vec<&'static str>, kind: &'static str) {
@@ -144,8 +196,9 @@ pub fn routine(command: &str) -> bool {
 }
 
 /// The simple commands in `line`, each as its words with quotes removed. `;`, `&&`, `||`, `|`,
-/// `&` and newlines outside quotes end a command; a backslash before a newline outside single
-/// quotes joins the lines. An unclosed quote runs to the end.
+/// `&`, `(`, `)` and newlines outside quotes end a command, so a subshell's commands count; a
+/// backslash before a newline outside single quotes joins the lines. An unclosed quote runs to
+/// the end.
 fn commands(line: &str) -> Vec<Vec<String>> {
     let (mut out, mut words, mut word) = (Vec::new(), Vec::new(), None::<String>);
     let mut quote = None;
@@ -161,7 +214,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 word.get_or_insert_default();
             }
             (None, '\\') => word.get_or_insert_default().extend(chars.next()),
-            (None, ';' | '&' | '|' | '\n') => {
+            (None, ';' | '&' | '|' | '\n' | '(' | ')') => {
                 words.extend(word.take());
                 out.push(std::mem::take(&mut words));
             }
@@ -180,22 +233,48 @@ fn short(word: &str, flag: char) -> bool {
     word.starts_with('-') && !word.starts_with("--") && word.contains(flag)
 }
 
+/// Programs that run the command after them, with their options that take the next word as a
+/// value. `timeout` also takes a duration before the command.
+const WRAPPERS: &[(&str, &[&str])] = &[
+    ("sudo", &["-u", "-g", "-C", "-p", "-h", "-U", "-r", "-t", "-D", "-R", "-T"]),
+    ("doas", &["-u", "-C"]),
+    ("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+    ("nohup", &[]),
+    ("time", &["-o", "-f"]),
+    ("nice", &["-n", "--adjustment"]),
+    ("exec", &["-a"]),
+    ("command", &[]),
+    ("xargs", &["-I", "-J", "-n", "-L", "-P", "-R", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--max-lines", "--max-chars"]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+];
+
+/// Shell words that come before a command and are not its program.
+const KEYWORDS: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"];
+
 /// Adds the kinds of one simple command to `out`.
 fn judge(words: &[String], out: &mut Vec<&'static str>) {
     let mut words = words.iter().map(String::as_str).peekable();
     let mut sudo = false;
-    // Wrappers and `NAME=value` before the program, with their options.
+    // Shell keywords, wrappers and `NAME=value` before the program, with their options.
     while let Some(&w) = words.peek() {
         let name = w.rsplit('/').next().unwrap_or(w);
-        if w.contains('=') && !w.starts_with('-') {
+        if KEYWORDS.contains(&w) || (w.contains('=') && !w.starts_with('-')) {
             words.next();
-        } else if matches!(name, "sudo" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "xargs") {
-            sudo |= name == "sudo";
+        } else if let Some((_, valued)) = WRAPPERS.iter().find(|(n, _)| *n == name) {
+            sudo |= matches!(name, "sudo" | "doas");
             words.next();
             while let Some(opt) = words.next_if(|o| o.starts_with('-')) {
-                if name == "sudo" && matches!(opt, "-u" | "-g" | "-C") {
-                    words.next();
+                if valued.contains(&opt) {
+                    // `env -S` splits its value into the command it runs.
+                    if let Some(value) = words.next()
+                        && matches!(opt, "-S" | "--split-string")
+                    {
+                        collect(value, out);
+                    }
                 }
+            }
+            if name == "timeout" {
+                words.next();
             }
         } else {
             break;
@@ -209,11 +288,23 @@ fn judge(words: &[String], out: &mut Vec<&'static str>) {
         "rm" if has("--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R')) => Some("rm -r"),
         "rm" => kind(sudo, "sudo rm"),
         "git" => git(&args),
-        "find" => kind(has("-delete"), "find -delete"),
+        "find" => {
+            // `-exec rm -rf {} ;` runs its words up to `;` or `+` for each file.
+            let mut rest = args.iter();
+            while rest.any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir")) {
+                let run: Vec<String> = rest.by_ref().take_while(|a| !matches!(**a, ";" | "+")).map(|a| (*a).to_owned()).collect();
+                judge(&run, out);
+            }
+            kind(has("-delete"), "find -delete")
+        }
         "sh" | "bash" | "zsh" | "dash" => {
-            if let Some(c) = args.iter().position(|a| short(a, 'c')).and_then(|i| args.get(i + 1)) {
+            if let Some(c) = args.iter().position(|a| short(a, 'c')).and_then(|i| args[i + 1..].iter().find(|a| **a != "--")) {
                 collect(c, out);
             }
+            None
+        }
+        "eval" => {
+            collect(&args.join(" "), out);
             None
         }
         "chmod" => kind((has("--recursive") || args.iter().any(|a| short(a, 'R'))) && args.iter().any(|a| matches!(*a, "777" | "0777")), "chmod -R 777"),
@@ -234,11 +325,11 @@ fn judge(words: &[String], out: &mut Vec<&'static str>) {
     }
 }
 
-/// `git` after its own options (`-C path`, `-c key=value`).
+/// `git` after its own options (`-C path`, `-c key=value`, `--git-dir path`).
 fn git(args: &[&str]) -> Option<&'static str> {
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-        i += if matches!(*a, "-C" | "-c") { 2 } else { 1 };
+        i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") { 2 } else { 1 };
     }
     let (sub, rest) = args.get(i..).and_then(<[&str]>::split_first)?;
     let has = |w: &str| rest.contains(&w);
