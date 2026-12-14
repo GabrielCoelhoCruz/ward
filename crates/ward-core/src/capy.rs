@@ -1,10 +1,11 @@
 //! Capy feed: cloud coding threads read through Capy's REST API (`https://api.capy.ai/api/v1`,
 //! docs.capy.ai/api-reference), turned into rows; and the reply the rail sends to an idle thread.
 //!
-//! A thread needs you when its `status` is `idle` (the agent stopped and waits for your next
-//! message) or `failed`, and Capy marks it unread for you (`hasUnreads`). A thread you already
-//! read in Capy stays quiet, so the rail does not fill with every idle thread the key can see.
-//! `working` and `waiting` threads you are a member of show as working; `archived` never shows.
+//! A thread needs you when Capy says so (`needsYou`, with its `ask`), or when its last run failed
+//! and you have not read it (`hasUnreads`), and it moved in the last [`WINDOW_MS`]: older asks
+//! stay in Capy. An idle thread Capy does not flag stays quiet, so the rail does not fill with
+//! every idle thread the key can see. `working` and `waiting` threads you are a member of show as
+//! working; `archived` never shows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,6 +120,9 @@ pub struct Thread {
     /// The key's user is in the thread, not only able to see it.
     #[serde(default)]
     pub member: bool,
+    /// Capy says the thread waits on the key's user: its `ask` says for what.
+    #[serde(default, deserialize_with = "null_is_false")]
+    pub needs_you: bool,
     #[serde(default)]
     pub ask: Option<ThreadAsk>,
 }
@@ -126,8 +130,34 @@ pub struct Thread {
 /// `ThreadAsk`: what the thread waits on, when Capy says.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ThreadAsk {
+    /// Stable while the thread waits on this ask.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// `conversation` takes a typed reply; another kind (`environment`: a secret or a setting)
+    /// is settled in Capy.
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+}
+
+impl ThreadAsk {
+    /// A typed reply from the rail settles it.
+    fn takes_text(&self) -> bool {
+        self.kind.as_deref().is_none_or(|k| k == "conversation")
+    }
+}
+
+fn null_is_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
+/// How far back the rail looks: an ask older than a week stays in Capy.
+pub const WINDOW_MS: Millis = 7 * 24 * 3600 * 1000;
+
+/// `at` (RFC 3339) is older than [`WINDOW_MS`] before `now`. An unreadable time is not.
+pub fn older_than_window(at: &str, now: Millis) -> bool {
+    crate::rex::parse_time(at).is_some_and(|t| now.saturating_sub(t) > WINDOW_MS)
 }
 
 /// One transcript entry (`Message`).
@@ -234,20 +264,25 @@ pub fn message(out: &Outgoing, client_key: &str) -> Result<Request, Refused> {
 // ---------------------------------------------------------------- onto the board
 
 /// What a thread's row is, or `None` for no row.
-fn row_base(t: &Thread) -> Option<Base> {
-    if t.archived {
+fn row_base(t: &Thread, now: Millis) -> Option<Base> {
+    if t.archived || t.last_activity_at.as_deref().is_some_and(|at| older_than_window(at, now)) {
         return None;
     }
     match t.status {
-        Status::Idle if t.has_unreads => Some(Base::Idle),
-        Status::Failed if t.has_unreads => Some(Base::Error),
+        Status::Archived => None,
+        Status::Failed if t.has_unreads || t.needs_you => Some(Base::Error),
+        _ if t.needs_you => Some(Base::Idle),
         Status::Working | Status::Waiting if t.member => Some(Base::Running),
         _ => None,
     }
 }
 
-/// The id a reply answers: the assistant message it follows, else the thread's last activity.
+/// The id a reply answers: Capy's ask, else the assistant message it follows, else the thread's
+/// last activity.
 pub fn ask_id(f: &Fetched) -> String {
+    if let Some(key) = f.thread.ask.as_ref().and_then(|a| a.key.clone()).filter(|k| !k.is_empty()) {
+        return key;
+    }
     match &f.reply {
         Some(m) => m.id.clone(),
         None => format!("{}@{}", f.thread.id, f.thread.last_activity_at.as_deref().unwrap_or_default()),
@@ -260,7 +295,7 @@ pub fn ask_id(f: &Fetched) -> String {
 pub fn apply(board: &mut Board, threads: Vec<Fetched>, projects: &BTreeMap<String, String>, answered: &BTreeSet<String>, live: bool, now: Millis) {
     let mut keep = BTreeSet::new();
     for f in threads {
-        let Some(base) = row_base(&f.thread) else { continue };
+        let Some(base) = row_base(&f.thread, now) else { continue };
         let id = ask_id(&f);
         if base == Base::Idle && answered.contains(&id) {
             continue;
@@ -282,11 +317,11 @@ pub fn apply(board: &mut Board, threads: Vec<Fetched>, projects: &BTreeMap<Strin
         if s.asks.iter().any(|a| a.id == id) {
             continue;
         }
-        let text = f.reply.as_ref().map(|m| last_paragraph(&m.text)).or(t.ask.as_ref().and_then(|a| a.text.as_deref()).map(str::trim)).filter(|t| !t.is_empty());
+        let text = t.ask.as_ref().and_then(|a| a.text.as_deref()).map(str::trim).filter(|t| !t.is_empty()).or(f.reply.as_ref().map(|m| last_paragraph(&m.text))).filter(|t| !t.is_empty());
         let summary = text.map_or_else(|| "Waiting for your reply".to_owned(), |t| t.chars().take(REPLY_CHARS).collect());
         let shape = Shape::Question { question: summary.clone(), field: String::new(), choices: vec![], custom: true };
-        let reply = Reply { route: Route::Capy { thread: t.id.clone(), ask: id.clone() }, shape };
-        s.asks = vec![Ask { id, kind: AskKind::Input, summary, since: at, live, reply: Some(reply) }];
+        let reply = t.ask.as_ref().is_none_or(ThreadAsk::takes_text).then(|| Reply { route: Route::Capy { thread: t.id.clone(), ask: id.clone() }, shape });
+        s.asks = vec![Ask { id, kind: AskKind::Input, summary, since: at, live, reply }];
     }
     for key in board.keys(Tool::Capy) {
         if !keep.contains(&key.id) {
@@ -300,12 +335,12 @@ fn last_paragraph(text: &str) -> &str {
     text.rsplit("\n\n").map(str::trim).find(|p| !p.is_empty()).unwrap_or_default()
 }
 
-/// The thread is idle and unread, so the rail reads its last reply.
-pub fn wants_reply(t: &Thread) -> bool {
-    row_base(t) == Some(Base::Idle)
+/// The thread needs you and Capy's ask has no text, so the rail reads its last reply instead.
+pub fn wants_reply(t: &Thread, now: Millis) -> bool {
+    row_base(t, now) == Some(Base::Idle) && t.ask.as_ref().and_then(|a| a.text.as_deref()).is_none_or(|x| x.trim().is_empty())
 }
 
-/// The thread waits for a reply or failed, and is unread.
-pub fn needs_you(t: &Thread) -> bool {
-    matches!(row_base(t), Some(Base::Idle | Base::Error))
+/// The thread waits on you or failed unread, within [`WINDOW_MS`].
+pub fn needs_you(t: &Thread, now: Millis) -> bool {
+    matches!(row_base(t, now), Some(Base::Idle | Base::Error))
 }

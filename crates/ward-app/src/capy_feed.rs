@@ -1,6 +1,7 @@
 //! The Capy feed, its sender, and `ward capy login|logout`. Off until the user stores an API key
 //! with `ward capy login`. The feed polls `GET /threads` every 15 s over HTTPS to api.capy.ai
-//! only, reads the last reply of each idle unread thread, and backs off on 429 and errors.
+//! only, newest first and back to [`capy::WINDOW_MS`], reads a thread's last reply only when
+//! Capy's ask has no text, and backs off on 429 and errors.
 //!
 //! The key lives in the macOS login Keychain and, while the rail runs, in this process's memory.
 //! It never goes in argv, a log, an error's text, a Debug print or a file.
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use ward_core::capy::{self, ApiError, ApiKey, Fetched, Message, Thread};
 use ward_core::problem::Problem;
-use ward_core::{Outgoing, Tool};
+use ward_core::{Millis, Outgoing, Tool};
 
 use crate::doctor::{Check, Status};
 use crate::feeds::{ReplyError, Sink, apply_health, apply_off};
@@ -23,8 +24,9 @@ const POLL: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const OFF_POLL: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// Thread pages read per poll, of [`PAGE_SIZE`] each.
-const MAX_PAGES: usize = 4;
+/// Thread pages read per poll at most, of [`PAGE_SIZE`] each. Capy lists the newest activity
+/// first, so the feed stops at the first page that reaches past [`capy::WINDOW_MS`].
+const MAX_PAGES: usize = 10;
 const PAGE_SIZE: usize = 50;
 /// Transcript pages read for one thread's last reply.
 const MAX_MESSAGE_PAGES: usize = 10;
@@ -137,22 +139,22 @@ struct Tail {
 
 impl Feed {
     /// Reads every thread the key sees and each needed last reply.
-    pub fn poll(&mut self, api: &Api) -> Result<Vec<Fetched>, CallError> {
-        let threads = self.threads(api)?;
+    pub fn poll(&mut self, api: &Api, now: Millis) -> Result<Vec<Fetched>, CallError> {
+        let threads = self.threads(api, now)?;
         if threads.iter().any(|t| t.project_id.as_ref().is_some_and(|p| !self.projects.contains_key(p))) {
             self.projects = capy::parse_projects(&api.get("/projects")?).map_err(CallError::Unreadable)?;
         }
         let mut out = Vec::with_capacity(threads.len());
         for t in threads {
             // A thread gone between the two calls, or an odd transcript, costs only its reply text.
-            let reply = match capy::wants_reply(&t).then(|| self.reply(api, &t)) {
+            let reply = match capy::wants_reply(&t, now).then(|| self.reply(api, &t)) {
                 Some(Err(e @ (CallError::Unauthorized | CallError::RateLimited { .. } | CallError::Offline(_)))) => return Err(e),
                 Some(Ok(reply)) => reply,
                 Some(Err(_)) | None => None,
             };
             out.push(Fetched { thread: t, reply });
         }
-        let live: BTreeSet<&str> = out.iter().filter(|f| capy::wants_reply(&f.thread)).map(|f| f.thread.id.as_str()).collect();
+        let live: BTreeSet<&str> = out.iter().filter(|f| capy::wants_reply(&f.thread, now)).map(|f| f.thread.id.as_str()).collect();
         self.tails.retain(|id, _| live.contains(id.as_str()));
         Ok(out)
     }
@@ -163,13 +165,13 @@ impl Feed {
 
     /// `GET /threads` without a project lists every thread the key sees. The page's summary
     /// also calls the project "required"; if Capy refuses the call, list each project's.
-    fn threads(&mut self, api: &Api) -> Result<Vec<Thread>, CallError> {
-        match pages(api, "") {
+    fn threads(&mut self, api: &Api, now: Millis) -> Result<Vec<Thread>, CallError> {
+        match pages(api, "", now) {
             Err(CallError::Status(400 | 404, _)) => {
                 self.projects = capy::parse_projects(&api.get("/projects")?).map_err(CallError::Unreadable)?;
                 let mut all = Vec::new();
                 for id in self.projects.keys() {
-                    all.extend(pages(api, &format!("&projectId={}", encode(id)))?);
+                    all.extend(pages(api, &format!("&projectId={}", encode(id)), now)?);
                 }
                 Ok(all)
             }
@@ -203,13 +205,17 @@ impl Feed {
     }
 }
 
-fn pages(api: &Api, filter: &str) -> Result<Vec<Thread>, CallError> {
+fn pages(api: &Api, filter: &str, now: Millis) -> Result<Vec<Thread>, CallError> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let at = cursor.as_deref().map(|c| format!("&cursor={}", encode(c))).unwrap_or_default();
         let (threads, next) = capy::parse_threads(&api.get(&format!("/threads?limit={PAGE_SIZE}{filter}{at}"))?).map_err(CallError::Unreadable)?;
+        let past_window = threads.last().and_then(|t| t.last_activity_at.as_deref()).is_some_and(|at| capy::older_than_window(at, now));
         all.extend(threads);
+        if past_window {
+            break;
+        }
         match next {
             Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
             _ => break,
@@ -241,7 +247,7 @@ pub fn run(sink: Sink) {
         };
         *lock(&KEY) = Some(key.clone());
         let api = Api::live(key.clone());
-        let wait_for = match feed.poll(&api) {
+        let wait_for = match feed.poll(&api, crate::feeds::now_ms()) {
             Ok(threads) => {
                 backoff = POLL;
                 let live = !first;
@@ -249,7 +255,9 @@ pub fn run(sink: Sink) {
                 let projects = feed.projects().clone();
                 let answered = {
                     let mut answered = lock(&ANSWERED);
-                    let current: BTreeSet<String> = threads.iter().filter(|f| capy::wants_reply(&f.thread)).map(capy::ask_id).collect();
+                    // An ask the rail answered stays off while Capy still says it needs you.
+                    let now = crate::feeds::now_ms();
+                    let current: BTreeSet<String> = threads.iter().filter(|f| capy::needs_you(&f.thread, now)).map(capy::ask_id).collect();
                     answered.retain(|id| current.contains(id));
                     answered.clone()
                 };
@@ -409,8 +417,9 @@ impl Drop for NoEcho {
 /// count of threads it sees and of those that need you.
 pub fn doctor() -> Check {
     doctor_with(keychain::load(), |key| {
-        let threads = Feed::default().threads(&Api::live(key))?;
-        Ok((threads.len(), threads.iter().filter(|t| capy::needs_you(t)).count()))
+        let now = crate::feeds::now_ms();
+        let threads = Feed::default().threads(&Api::live(key), now)?;
+        Ok((threads.len(), threads.iter().filter(|t| capy::needs_you(t, now)).count()))
     })
 }
 
@@ -481,6 +490,9 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
     use ward_core::{Answer, Reply, Route, Shape};
+
+    /// 2026-12-14T10:10:00Z, a few minutes after the fixtures' last activity.
+    const NOW: Millis = 1_797_243_000_000;
 
     const SECRET: &str = "capy_t3stsecretkey42";
     const PAGE1: &str = include_str!("../../ward-core/tests/fixtures/capy-threads-page1.json");
@@ -571,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_reads_every_page_and_the_last_reply_of_each_idle_unread_thread() {
+    fn a_poll_reads_every_page_and_no_transcript_when_capy_says_what_it_asks() {
         // The first page's cursor leads to the second.
         let (url, seen) = mock(vec![
             ("/threads?limit=50&cursor=", 200, PAGE2),
@@ -580,17 +592,38 @@ mod tests {
             ("/threads/jam_01idleunread/messages", 200, MESSAGES),
         ]);
         let mut feed = Feed::default();
-        let threads = feed.poll(&api(&url)).unwrap();
+        let threads = feed.poll(&api(&url), NOW).unwrap();
         assert_eq!(threads.len(), 8);
         let idle = threads.iter().find(|f| f.thread.id == "jam_01idleunread").unwrap();
-        assert_eq!(idle.reply.as_ref().map(|m| m.id.as_str()), Some("evt_0000000000003"));
+        assert_eq!(idle.reply, None, "Capy's ask carries the text: no transcript read");
         let paths: Vec<String> = lock(&seen).iter().map(|r| r.split_whitespace().nth(1).unwrap_or_default().to_owned()).collect();
-        assert_eq!(paths.iter().filter(|p| p.contains("/messages")).count(), 1, "only the idle unread thread's transcript: {paths:?}");
+        assert_eq!(paths.iter().filter(|p| p.contains("/messages")).count(), 0, "{paths:?}");
         assert!(paths.iter().any(|p| p.contains("cursor=1765706400000%3Ajam_05archived")), "{paths:?}");
         assert_eq!(feed.projects().get("project_ward").map(String::as_str), Some("ward"));
 
+    }
+
+    /// Page 1 with Capy's ask carrying no text, so the rail falls back to the last reply.
+    fn page1_no_ask_text() -> &'static str {
+        let page = PAGE1.replace(r#""text": "Should I also bump the timeout?","#, r#""text": null,"#);
+        assert_ne!(page, PAGE1);
+        Box::leak(page.into_boxed_str())
+    }
+
+    #[test]
+    fn an_ask_with_no_text_shows_the_last_reply_read_once() {
+        let (url, seen) = mock(vec![
+            ("/threads?limit=50&cursor=", 200, PAGE2),
+            ("/threads?limit=50", 200, page1_no_ask_text()),
+            ("/projects", 200, PROJECTS),
+            ("/threads/jam_01idleunread/messages", 200, MESSAGES),
+        ]);
+        let mut feed = Feed::default();
+        let threads = feed.poll(&api(&url), NOW).unwrap();
+        let idle = threads.iter().find(|f| f.thread.id == "jam_01idleunread").unwrap();
+        assert_eq!(idle.reply.as_ref().map(|m| m.id.as_str()), Some("evt_0000000000003"));
         // Nothing changed: the transcript is not read again.
-        feed.poll(&api(&url)).unwrap();
+        feed.poll(&api(&url), NOW).unwrap();
         assert_eq!(lock(&seen).iter().filter(|r| r.contains("/messages")).count(), 1);
     }
 
@@ -598,22 +631,22 @@ mod tests {
     fn a_transcript_that_fails_costs_only_that_rows_reply_text() {
         let (url, _) = mock(vec![
             ("/threads?limit=50&cursor=", 200, PAGE2),
-            ("/threads?limit=50", 200, PAGE1),
+            ("/threads?limit=50", 200, page1_no_ask_text()),
             ("/projects", 200, PROJECTS),
             ("/threads/jam_01idleunread/messages", 404, r#"{"_tag":"capy/ThreadNotFound","threadId":"jam_01idleunread"}"#),
         ]);
-        let threads = Feed::default().poll(&api(&url)).expect("the poll still works");
+        let threads = Feed::default().poll(&api(&url), NOW).expect("the poll still works");
         assert_eq!(threads.iter().find(|f| f.thread.id == "jam_01idleunread").map(|f| f.reply.is_none()), Some(true));
         let (url, _) = mock(vec![("/threads", 200, "<html>")]);
-        assert!(matches!(Feed::default().poll(&api(&url)), Err(CallError::Unreadable(_))));
+        assert!(matches!(Feed::default().poll(&api(&url), NOW), Err(CallError::Unreadable(_))));
     }
 
     #[test]
     fn a_rejected_key_and_a_rate_limit_read_as_the_feed_acts_on_them() {
         let (url, _) = mock(vec![("/threads", 401, r#"{"_tag":"capy/Unauthorized"}"#)]);
-        assert_eq!(Feed::default().poll(&api(&url)).unwrap_err(), CallError::Unauthorized);
+        assert_eq!(Feed::default().poll(&api(&url), NOW).unwrap_err(), CallError::Unauthorized);
         let (url, _) = mock(vec![("/threads", 429, r#"{"_tag":"capy/RateLimited","retryAfterSeconds":45}"#)]);
-        assert_eq!(Feed::default().poll(&api(&url)).unwrap_err(), CallError::RateLimited { retry_after_s: Some(45) });
+        assert_eq!(Feed::default().poll(&api(&url), NOW).unwrap_err(), CallError::RateLimited { retry_after_s: Some(45) });
         assert_eq!(problem(&CallError::Unauthorized).fix.as_deref(), Some("Run ward capy login with a new key from capy.ai/settings/api"));
     }
 
@@ -633,8 +666,8 @@ mod tests {
     #[test]
     fn errors_never_hold_the_key() {
         let (url, _) = mock(vec![("/threads", 500, r#"{"_tag":"capy/Internal"}"#)]);
-        let e = Feed::default().poll(&api(&url)).unwrap_err();
-        let unreachable = Feed::default().poll(&Api::at("http://127.0.0.1:1/api/v1", ApiKey::parse(SECRET).unwrap(), false)).unwrap_err();
+        let e = Feed::default().poll(&api(&url), NOW).unwrap_err();
+        let unreachable = Feed::default().poll(&Api::at("http://127.0.0.1:1/api/v1", ApiKey::parse(SECRET).unwrap(), false), NOW).unwrap_err();
         for text in [e.to_string(), format!("{e:?}"), unreachable.to_string(), format!("{unreachable:?}")] {
             assert!(!text.contains("t3stsecret"), "{text}");
         }

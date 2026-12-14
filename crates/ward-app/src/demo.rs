@@ -781,6 +781,7 @@ pub fn capy_rail() -> Rail {
         last_activity_at: Some(at(ago_s)),
         has_unreads: true,
         member: true,
+        needs_you: status == Status::Idle,
         ..Thread::default()
     };
     let reply = |id: &str, text: &str| Some(Message { id: id.into(), source: "assistant".into(), text: text.into() });

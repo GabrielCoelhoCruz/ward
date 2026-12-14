@@ -81,7 +81,7 @@ fn the_last_reply_is_the_newest_assistant_message() {
 }
 
 #[test]
-fn an_idle_unread_thread_needs_you_with_its_last_reply() {
+fn a_thread_capy_says_needs_you_shows_its_ask() {
     let b = board();
     let s = b.get(&key("jam_01idleunread")).expect("a row");
     assert_eq!(s.state(), State::NeedsInput);
@@ -90,11 +90,11 @@ fn an_idle_unread_thread_needs_you_with_its_last_reply() {
     assert_eq!(s.jump, Jump::Capy { thread: "jam_01idleunread".into() });
     let ask = s.top_ask().unwrap();
     assert_eq!(ask.kind, AskKind::Input);
-    // The row shows two lines; a reply ends with what it asks, so that is what shows.
-    assert_eq!(ask.summary, "Should I also bump the timeout to 5 s?");
+    // Capy's own ask says what the thread waits on; the reply is only its fallback.
+    assert_eq!(ask.summary, "Should I also bump the timeout?");
     assert!(!ask.live, "a thread seen on the first poll did not just arrive");
     let reply = ask.reply.as_ref().expect("the rail can reply");
-    assert_eq!(reply.route, Route::Capy { thread: "jam_01idleunread".into(), ask: "evt_0000000000003".into() });
+    assert_eq!(reply.route, Route::Capy { thread: "jam_01idleunread".into(), ask: "ask_1".into() });
     assert!(matches!(&reply.shape, Shape::Question { choices, custom: true, .. } if choices.is_empty()), "a typed reply, no options");
 }
 
@@ -125,7 +125,7 @@ fn a_thread_that_leaves_the_list_or_is_read_loses_its_row() {
     next.retain(|f| f.thread.id != "jam_04working");
     for f in &mut next {
         if f.thread.id == "jam_01idleunread" {
-            f.thread.has_unreads = false;
+            f.thread.needs_you = false;
         }
         if f.thread.id == "jam_03failed" {
             f.thread.status = Status::Archived;
@@ -144,7 +144,7 @@ fn a_thread_that_goes_idle_while_the_rail_runs_is_a_live_ask() {
     for f in &mut next {
         if f.thread.id == "jam_04working" {
             f.thread.status = Status::Idle;
-            f.thread.has_unreads = true;
+            f.thread.needs_you = true;
         }
     }
     capy::apply(&mut b, next, &projects(), &BTreeSet::new(), true, NOW);
@@ -156,7 +156,7 @@ fn a_thread_that_goes_idle_while_the_rail_runs_is_a_live_ask() {
 #[test]
 fn a_replied_ask_stays_gone_while_the_thread_still_reads_idle() {
     let mut b = board();
-    let answered: BTreeSet<String> = ["evt_0000000000003".to_owned()].into();
+    let answered: BTreeSet<String> = ["ask_1".to_owned()].into();
     capy::apply(&mut b, fetched(), &projects(), &answered, true, NOW);
     assert!(b.get(&key("jam_01idleunread")).is_none(), "the reply went; the next poll shows it working");
 }
@@ -215,4 +215,50 @@ fn only_a_capy_key_is_taken() {
 #[test]
 fn a_row_click_opens_capy_threads_in_the_browser() {
     assert!(capy::link("jam_01").starts_with("https://capy.ai/"));
+}
+
+#[test]
+fn an_unread_idle_thread_capy_does_not_flag_stays_quiet() {
+    // Seen on a real account: 43 idle unread threads, 12 that Capy says need you.
+    let mut next = fetched();
+    for f in &mut next {
+        if f.thread.id == "jam_01idleunread" {
+            f.thread.needs_you = false;
+            f.thread.has_unreads = true;
+        }
+    }
+    let mut b = Board::default();
+    capy::apply(&mut b, next, &projects(), &BTreeSet::new(), false, NOW);
+    assert!(b.get(&key("jam_01idleunread")).is_none());
+}
+
+#[test]
+fn an_ask_a_typed_reply_cannot_settle_opens_capy() {
+    // `environment`: Capy waits for a secret or a setting in its own UI.
+    let mut next = fetched();
+    for f in &mut next {
+        if let Some(ask) = f.thread.ask.as_mut() {
+            ask.kind = Some("environment".into());
+            ask.text = Some("Add POSTHOG_API_KEY".into());
+        }
+    }
+    let mut b = Board::default();
+    capy::apply(&mut b, next, &projects(), &BTreeSet::new(), false, NOW);
+    let ask = b.get(&key("jam_01idleunread")).and_then(|s| s.top_ask()).expect("it still needs you");
+    assert_eq!(ask.summary, "Add POSTHOG_API_KEY");
+    assert!(ask.reply.is_none(), "no Answer button: the row opens Capy");
+}
+
+#[test]
+fn an_ask_older_than_a_week_stays_in_capy() {
+    let mut next = fetched();
+    for f in &mut next {
+        if f.thread.id == "jam_01idleunread" {
+            f.thread.last_activity_at = Some("2026-12-06T10:00:00.000Z".into());
+        }
+    }
+    let mut b = Board::default();
+    capy::apply(&mut b, next, &projects(), &BTreeSet::new(), false, NOW);
+    assert!(b.get(&key("jam_01idleunread")).is_none());
+    assert!(capy::older_than_window("2026-12-06T10:00:00.000Z", NOW) && !capy::older_than_window("2026-12-13T10:00:00.000Z", NOW));
 }

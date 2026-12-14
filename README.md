@@ -145,9 +145,10 @@ Capy's cloud threads show on the rail only after you turn them on:
 3. The rail checks the key with Capy, stores it in your login Keychain, and shows Capy threads
    within 30 s. `ward doctor` says `live`, `key rejected` or `off`.
 
-A thread shows when it waits for your reply or failed, and you have not read it in Capy yet. Its
-row shows the last paragraph of the agent's reply. **Answer…** sends your reply to the thread,
-queued after any work that started meanwhile. A row click opens your threads on capy.ai. Threads
+A thread shows when Capy says it needs you, or its last run failed and you have not read it,
+and it moved in the last 7 days. Older asks stay in Capy. Its row shows what Capy says the thread
+waits on. **Answer…** sends your reply to the thread, queued after any work that started
+meanwhile. An ask a reply cannot settle, such as a missing secret, opens Capy instead. A row click opens your threads on capy.ai. Threads
 you are in that are working show under Working. The rail asks Capy every 15 s, and waits longer
 when Capy says to slow down or does not answer. `ward capy logout` removes the key.
 
