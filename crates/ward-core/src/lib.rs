@@ -597,10 +597,14 @@ impl Board {
         s.key.tool == Tool::Rex && s.app.as_deref() == Some("opencode") && matches!(self.health.get(&Tool::OpenCode), Some(Health::Live { .. }))
     }
 
-    /// The native session that a Rex record duplicates.
+    /// The native session that a Rex record duplicates, while that session has a row the record
+    /// can hide behind: not idle and not dismissed. Without one, a waiting record would show
+    /// nowhere.
     fn native_twin(&self, s: &Session) -> Option<&Session> {
         let pid = s.pid.filter(|_| s.key.tool == Tool::Rex)?;
-        self.sessions.values().find(|o| o.key.tool != Tool::Rex && o.pid == Some(pid))
+        self.sessions
+            .values()
+            .find(|o| o.key.tool != Tool::Rex && o.pid == Some(pid) && o.state() != State::Idle && (!o.dismissed || o.state().needs_you()))
     }
 
     /// Where a click on `s` goes. A native session whose process also reports through Rex jumps
