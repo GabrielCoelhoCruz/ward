@@ -55,6 +55,9 @@ pub fn destructive(kinds: &[&str]) -> String {
 /// What Option-Shift-Space does (`Rail::jump_next`): it opens the next decision's session.
 pub const OPEN_NEXT: &str = "Open next";
 pub const NEXT_KEYS: &str = "⌥⇧Space";
+/// What Option-Shift-Return does: it opens the answer card on the oldest ask, from any app.
+pub const ANSWER_OLDEST: &str = "Answer";
+pub const ANSWER_KEYS: &str = "⌥⇧↩";
 
 /// `Open next`, or `Open next · {title}`: the footer names the row when it cannot be seen.
 pub fn open_next(title: Option<&str>) -> String {

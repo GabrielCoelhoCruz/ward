@@ -3014,11 +3014,12 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
 }
 
 /// What ⌥⇧Space does, and the next decision's `title` when the list scrolled it out of view
-/// (`out`). The tooltip always names it. `below`: rows under the list's view.
+/// (`out`). The tooltip always names it. Then what ⌥⇧↩ does. `below`: rows under the list's view.
 fn footer(p: Palette, title: &str, out: bool, below: usize) -> El {
     let line = say::open_next(out.then_some(title));
     let more = (below > 0).then(|| say::below(below));
-    let mut label = format!("{} {line}", say::NEXT_KEYS);
+    let keycap = |keys: &'static str| row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(keys).font(MONO).color(p.muted));
+    let mut label = format!("{} {line} · {} {}", say::NEXT_KEYS, say::ANSWER_KEYS, say::ANSWER_OLDEST);
     if let Some(more) = &more {
         label = format!("{label} · {more}");
     }
@@ -3029,11 +3030,13 @@ fn footer(p: Palette, title: &str, out: bool, below: usize) -> El {
         .w_full()
         .px(16.0)
         .h(36.0)
-        .gap(9.0)
+        .gap(6.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::NEXT_KEYS).font(MONO).color(p.muted)))
-        .child(text(line).font(META).color(p.muted).truncate().shrink());
+        .child(keycap(say::NEXT_KEYS))
+        .child(text(line).font(META).color(p.muted).truncate().shrink())
+        .child(keycap(say::ANSWER_KEYS).ml(6.0))
+        .child(text(say::ANSWER_OLDEST).font(META).color(p.muted));
     match more {
         Some(more) => footer.child(el().grow(1.0)).child(text(more).key("footer-below").font(META).color(p.muted)),
         None => footer,
@@ -3771,7 +3774,8 @@ mod tests {
     }
 
     /// ⌥⇧Space opens the next decision's session: the footer says so, and names the row only when
-    /// the list has scrolled it out of view. Its tooltip always names it.
+    /// the list has scrolled it out of view. Its tooltip always names it. ⌥⇧↩, which answers the
+    /// oldest ask from the editor, shows beside it.
     #[test]
     fn the_footer_says_what_the_shortcut_does_and_names_the_row_only_out_of_view() {
         let help = |rt: &Runtime<Rail>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("footer")).and_then(|e| e.help);
@@ -3779,8 +3783,12 @@ mod tests {
         let label = |rt: &Runtime<Rail>, key: &str| label(rt, key).map(|l| l.split(" · +").next().unwrap_or_default().to_owned());
         let mut rt = runtime_of(demo::rows(12));
         let title = rt.state.board.next_decision().expect("a next decision").title.clone();
-        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"));
         assert_eq!(help(&rt), Some(format!("Open next · {title}")));
+        let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for said in ["⌥⇧Space", "Open next", "⌥⇧↩", "Answer"] {
+            assert!(shown.iter().any(|t| t == said), "the footer shows {said}: {shown:?}");
+        }
         let (x, y) = rt.find("session-scroll").expect("scroll view");
         rt.pointer_move(x, y);
         for _ in 0..30 {
@@ -3788,13 +3796,13 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         settle(&mut rt);
-        assert_eq!(label(&rt, "footer"), Some(format!("⌥⇧Space Open next · {title}")));
+        assert_eq!(label(&rt, "footer"), Some(format!("⌥⇧Space Open next · {title} · ⌥⇧↩ Answer")));
         for _ in 0..30 {
             rt.wheel(x, y, 120.0);
             rt.frame(1.0 / 60.0);
         }
         settle(&mut rt);
-        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"), "back in view, the title goes");
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"), "back in view, the title goes");
     }
 
     /// Rows below the list's view are not lost: the footer counts the ones whose title line
@@ -3841,7 +3849,7 @@ mod tests {
     #[test]
     fn the_footer_names_only_a_live_next_decision() {
         let mut rt = stale_runtime();
-        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next"));
+        assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"));
         rt.state.board.set_health(Tool::Claude, ward_core::Health::Down { since: demo::NOW, reason: "x".into() });
         rt.invalidate();
         settle(&mut rt);
