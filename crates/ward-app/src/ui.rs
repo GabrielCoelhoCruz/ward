@@ -2112,8 +2112,9 @@ fn problem_card(p: Palette, tool: Tool, problem: &ward_core::Problem) -> El {
 /// the dot grid and how to connect a tool. Both offer the demo ask. With a problem card or a feed
 /// still connecting, nothing: those already say why the panel is empty.
 fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
-    let demo = |variant| {
-        row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, variant).on_press(|r: &mut Rail| {
+    // One control in both states, so the demo reads as the same offer.
+    let demo = || {
+        row().w_full().center().child(kit_button(k, "demo-button".into(), say::DEMO, ButtonVariant::Neutral).on_press(|r: &mut Rail| {
             let now = r.now;
             r.show_demo(now);
         }))
@@ -2126,7 +2127,7 @@ fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
             .pb(14.0)
             .child(row().w_full().center().child(text(say::Empty::live_line(tools)).key("empty-live").font(META).color(p.ink)))
             .child(row().w_full().center().child(text(say::ASKS_SHOW_HERE).key("empty-asks").font(META).color(p.muted)))
-            .child(demo(ButtonVariant::GhostMuted).mt(8.0)),
+            .child(demo().mt(8.0)),
         say::Empty::Setup => out
             .mt(8.0)
             .gap(10.0)
@@ -2152,7 +2153,7 @@ fn empty_state(p: Palette, k: &Kit, empty: &say::Empty) -> Option<El> {
                     .child(text(say::SETUP_HINT).font(META).color(p.muted))
                     .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::DOCTOR).font(MONO).color(p.ink))),
             )
-            .child(demo(ButtonVariant::Neutral)),
+            .child(demo()),
         say::Empty::Quiet => return None,
     })
 }
@@ -2203,7 +2204,7 @@ fn feed_chip(p: Palette, note: &say::FeedNote) -> El {
         .child(text(tool.label()).font(SMALL).color(p.muted));
     match note.feed {
         say::Feed::Connecting | say::Feed::Live => chip.child(text(note.words()).font(SMALL).color(p.faint)),
-        say::Feed::Offline { .. } | say::Feed::PartlyOffline => chip.child(pixel_glyph(&STALE, 2.0, p.muted)).child(text(note.words()).font(SMALL).color(p.ink)),
+        say::Feed::Offline { .. } | say::Feed::PartlyOffline | say::Feed::Stopped(_) => chip.child(pixel_glyph(&STALE, 2.0, p.muted)).child(text(note.words()).font(SMALL).color(p.ink)),
     }
 }
 
@@ -6401,6 +6402,25 @@ mod tests {
         assert!(keyed(&rt, "empty-dots"));
         assert!(!keyed(&rt, "empty-live"));
         assert_eq!(label(&rt, "demo-button").as_deref(), Some(say::DEMO));
+    }
+
+    /// The demo is one control, whether a feed is live or none is: the same face, fill and
+    /// border.
+    #[test]
+    fn the_demo_button_looks_the_same_with_a_feed_live_and_with_none() {
+        let face = |rt: &Runtime<Rail>| {
+            let els = rt.elements();
+            let button = els.iter().find(|e| e.key.as_deref() == Some("demo-button")).expect("demo button");
+            let ink = els.iter().filter(|e| e.path.starts_with(&button.path)).find_map(|e| e.text.as_ref().and(e.text_color));
+            (button.fill, button.border_color, button.rect[2], button.rect[3], ink)
+        };
+        let live = empty();
+        let mut r = demo::first_run();
+        for tool in Tool::ALL {
+            r.board.set_health(tool, Health::Off { reason: "turned off with --feeds".into() });
+        }
+        let none = runtime_of(r);
+        assert_eq!(face(&live), face(&none));
     }
 
     /// A problem card or a feed that is still connecting already says why the panel is empty.

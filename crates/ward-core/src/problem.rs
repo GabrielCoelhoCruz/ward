@@ -6,17 +6,20 @@
 pub struct Problem {
     pub what: String,
     pub fix: Option<String>,
+    /// The feed's state in a word or two, for a feed that waiting will not bring back
+    /// (`password rejected`). `None`: the feed is offline and may come back.
+    pub state: Option<&'static str>,
 }
 
 impl Problem {
     fn fixable(what: impl Into<String>, fix: &str) -> Self {
-        Self { what: what.into(), fix: Some(fix.to_owned()) }
+        Self { what: what.into(), fix: Some(fix.to_owned()), state: None }
     }
 }
 
 impl From<String> for Problem {
     fn from(what: String) -> Self {
-        Self { what, fix: None }
+        Self { what, fix: None, state: None }
     }
 }
 
@@ -75,7 +78,8 @@ pub fn opencode_unreachable(url: &str, why: Unreachable) -> Problem {
         Unreachable::Unauthorized => "rejected the rail's password".to_owned(),
         Unreachable::Status(code) => format!("answered HTTP {code}"),
     };
-    Problem::fixable(format!("OpenCode's service at {host} {how}"), RESTART)
+    let state = matches!(why, Unreachable::Unauthorized).then_some("password rejected");
+    Problem { state, ..Problem::fixable(format!("OpenCode's service at {host} {how}"), RESTART) }
 }
 
 /// The Claude Code feed is on and there is no `claude` to run.

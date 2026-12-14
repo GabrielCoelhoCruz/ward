@@ -500,7 +500,9 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     if let Some(message) = &card.failed {
         content = content.child(send_failure(p, ("card-failure".into(), "card-error".into()), say::ANSWER_NOT_SENT, message, 3));
     }
-    content = content.child(text("Tab moves · Return presses · Esc closes").key("card-keys").font(SMALL).color(p.faint).a11y_hidden());
+    // A card with nothing to move to or press says only how to close it.
+    let keys = if card.buttons.is_empty() && card.typing.is_none() { say::CARD_KEYS_CLOSE } else { say::CARD_KEYS };
+    content = content.child(text(keys).key("card-keys").font(SMALL).color(p.faint).a11y_hidden());
 
     shell(p.surface, p.edge, &format!("card-{}", card.request.as_deref().unwrap_or("none")), 10.0, content)
         .w(PANEL_W)
@@ -667,6 +669,13 @@ mod tests {
     }
 
     #[test]
+    fn a_card_with_buttons_says_how_the_keys_move_through_them() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        assert_eq!(shown_text(&rt, "card-keys").as_deref(), Some("Tab moves · Return presses · Esc closes"));
+    }
+
+    #[test]
     fn the_card_names_a_destructive_commands_kind_over_it() {
         let mut rt = rail(rm1_only());
         open_card(&mut rt);
@@ -716,6 +725,7 @@ mod tests {
         assert_eq!(card.request, None);
         assert!(card.buttons.is_empty());
         assert!(label(&rt, CARD_HEAD).unwrap().contains("No request waits"));
+        assert_eq!(shown_text(&rt, "card-keys").as_deref(), Some("Esc closes"), "nothing to move to or press");
         key(&mut rt, K::Escape);
         assert!(rt.state.card().is_none());
     }
