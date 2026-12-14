@@ -285,7 +285,7 @@ fn off() -> Problem {
 
 fn problem(e: &CallError) -> Problem {
     match e {
-        CallError::Unauthorized => Problem { what: "Capy rejected the API key".into(), fix: Some("Run ward capy login with a new key from capy.ai/settings/api".into()) },
+        CallError::Unauthorized => Problem { what: "Capy rejected the API key".into(), fix: Some("Run ward capy login with a new key from capy.ai/settings/api".into()), state: Some("key rejected") },
         other => other.to_string().into(),
     }
 }
