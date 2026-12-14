@@ -272,7 +272,9 @@ A feed that goes down shows one chip, `OpenCode offline 30s`, dims its rows and 
   never prints it. The T3 Code token lasts one hour and is revoked when you quit.
 - **Claude Code hook.** It reaches the rail on a socket with mode 0600, and the rail refuses
   other users. When the rail is not running, the hook does nothing and Claude's own dialog
-  decides. That dialog still shows in the terminal, and the first answer wins.
+  decides. That dialog still shows in the terminal, and the first answer wins. An ask the row
+  cannot show whole (an MCP tool's arguments, a plan, a command outside the sandbox) stays in
+  Claude's dialog only.
 - **Codex hook.** The same socket and checks. Codex shows its own prompt only after the hook
   ends, so the hook passes at once when the rail is not running, when the session is not
   Codex's terminal UI, or when the rail cannot show the request whole (another tool, a patch
