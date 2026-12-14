@@ -215,11 +215,13 @@ pub struct Seen {
 }
 
 /// A span a view shows. It counts `at` (Rune clock) and starts over when the body moves in the
-/// view; `at` is `None` while the card covers the row.
+/// view; `at` is `None` while the card covers the row. It never counts before `drawn`, when its
+/// text has faded in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Showing {
     span: [u32; 2],
     at: Option<f64>,
+    drawn: f64,
 }
 
 /// How long a body takes to come to rest once it moved: the motion's spring
@@ -253,7 +255,21 @@ impl Seen {
             self.showing = None;
             return;
         }
-        self.showing = Some(Showing { span: [top, bottom.min(height)], at: Some((clock + SETTLE_MOTION_S).max(drawn)) });
+        self.showing = Some(Showing { span: [top, bottom.min(height)], at: Some((clock + SETTLE_MOTION_S).max(drawn)), drawn });
+    }
+
+    /// The card covers what the view shows: it waits until the card lifts.
+    fn cover(&mut self) {
+        if let Some(showing) = &mut self.showing {
+            showing.at = None;
+        }
+    }
+
+    /// The card lifted at `clock`: what the view shows waits again, and not less than its fade-in.
+    fn uncover(&mut self, clock: f64) {
+        if let Some(showing) = self.showing.as_mut().filter(|s| s.at.is_none()) {
+            showing.at = Some((clock + SETTLE_MOTION_S).max(showing.drawn));
+        }
     }
 
     /// When what the view shows counts, if it stays uncovered.
@@ -1198,9 +1214,14 @@ impl Rail {
     }
 
     /// What a click on `s`'s Allow does now. A file edit arms only once its own diff shows whole;
-    /// one whose diff is still on its way only unfolds; one with no diff opens the session.
+    /// one whose diff is still on its way only unfolds; one with no diff opens the session. A
+    /// permission whose text draws other than it reads ([`ward_core::claude_hook::shows_as_is`])
+    /// opens the session, from any tool: Claude Code's and Codex's hooks already pass those.
     fn allow_gate(&self, s: &Session) -> AllowGate {
         let Some(ask) = s.top_ask() else { return AllowGate::Arm };
+        if ask.kind == AskKind::Approval && !ward_core::claude_hook::shows_as_is(&ask.summary) {
+            return AllowGate::Open;
+        }
         let shown = self.shows_all(s);
         if ask.edits_file() {
             return match self.change_of(s) {
@@ -1285,12 +1306,12 @@ impl Rail {
         let card = self.answering.as_ref().and_then(|a| a.request.clone());
         let mut reviewed = Vec::new();
         for ((pane, request), seen) in &mut self.seen {
-            match (pane, &mut seen.showing) {
-                (Pane::Row, _) if !self.open => seen.showing = None,
-                (Pane::Card, _) if card.as_ref() != Some(request) => seen.showing = None,
-                (Pane::Row, Some(showing)) if covered => showing.at = None,
-                (Pane::Row, Some(showing)) if showing.at.is_none() => showing.at = Some(clock + SETTLE_MOTION_S),
-                _ => {}
+            match pane {
+                Pane::Row if !self.open => seen.showing = None,
+                Pane::Card if card.as_ref() != Some(request) => seen.showing = None,
+                Pane::Row if covered => seen.cover(),
+                Pane::Row => seen.uncover(clock),
+                Pane::Card => {}
             }
             if seen.count(clock) {
                 changed = true;
@@ -1353,13 +1374,17 @@ fn names_file(summary: &str, path: &str) -> bool {
 
 /// The row shows every added and removed line of `change`: all of them fall in its first
 /// [`DIFF_ROWS`] lines (a diff cut at its cap counts fewer than its totals), and each line shown
-/// fits [`DIFF_WRAP`] lines, so none hides its tail.
+/// fits [`DIFF_WRAP`] lines, so none hides its tail. A change with no changed line, or with a
+/// changed line that draws other than it reads (a `\r`, a direction override, a zero-width
+/// character; a tab is fine), does not show whole.
 pub(crate) fn shows_whole(change: &Change) -> bool {
     let shown = &change.lines[..change.lines.len().min(DIFF_ROWS)];
     let changed = shown.iter().filter(|l| matches!(l, DiffLine::Add(_) | DiffLine::Del(_))).count();
-    changed == change.added + change.removed
+    changed > 0
+        && changed == change.added + change.removed
         && shown.iter().all(|l| match l {
-            DiffLine::Add(t) | DiffLine::Del(t) | DiffLine::Same(t) => diff_line_fits(t),
+            DiffLine::Add(t) | DiffLine::Del(t) => diff_line_fits(t) && ward_core::claude_hook::shows_as_is(&t.replace('\t', " ")),
+            DiffLine::Same(t) => diff_line_fits(t),
             DiffLine::Hunk(t) => diff_line_fits(&format!("@@ {t}")),
             DiffLine::Gap => true,
         })
@@ -6398,5 +6423,121 @@ mod tests {
             let image = rt.copy_request.as_ref().and_then(|c| c.content().image().cloned()).expect("an image on the clipboard");
             assert_eq!(image.size(), (1200, 630));
         }
+    }
+
+    /// One event in a scroll view's life, as [`Rail::count_seen`] drives a [`Seen`].
+    #[derive(Clone, Debug)]
+    enum SeenOp {
+        /// The view shows `span` of a body `height` tall, `dt` seconds on, its text drawn `fade`
+        /// seconds after that.
+        Show { span: [u32; 2], height: u32, dt: f64, fade: f64 },
+        Count { dt: f64 },
+        /// The answer card covers the row, then lifts.
+        Cover,
+        Uncover,
+    }
+
+    fn seen_op() -> tear_pbt::Gen<SeenOp> {
+        use tear_pbt::prelude::*;
+        let dt = || gens::constant_from(vec![0.0, 0.1, 0.3, 1.0]);
+        gens::one_of([
+            gens::tuple((gens::u32_range(0..=24), gens::u32_range(0..=24), gens::constant_from(vec![0, 8, 20]), dt(), gens::constant_from(vec![0.0, 0.5])))
+                .map(|(a, b, height, dt, fade)| SeenOp::Show { span: [a.min(b), a.max(b)], height, dt, fade }),
+            dt().map(|dt| SeenOp::Count { dt }),
+            gens::constant(SeenOp::Cover),
+            gens::constant(SeenOp::Uncover),
+        ])
+    }
+
+    /// Allow arms only once every point of the body has shown, each span rested in view for
+    /// [`SETTLE_MOTION_S`], faded in and uncovered.
+    #[tear_pbt::test(runs = 2000)]
+    fn seen_is_whole_only_when_every_point_rested_in_view() {
+        use tear_pbt::prelude::*;
+        property(gens::vec(seen_op(), 1..=14), |_cx, ops| {
+            let mut seen = Seen::new(7);
+            let mut clock = 0.0;
+            // What the view shows and when it may count: its span, height, start and fade-in.
+            let mut pending: Option<([u32; 2], u32, f64, f64)> = None;
+            let mut counted: Vec<[u32; 2]> = Vec::new();
+            for op in &ops {
+                match *op {
+                    SeenOp::Show { span, height, dt, fade } => {
+                        clock += dt;
+                        if height != seen.height {
+                            counted.clear();
+                        }
+                        seen.show(span, height, clock, clock + fade);
+                        pending = seen.showing.map(|_| (span, height, clock, clock + fade));
+                    }
+                    SeenOp::Count { dt } => {
+                        clock += dt;
+                        if seen.count(clock) {
+                            let (span, height, at, drawn) = pending.take().expect("a count needs a span in view");
+                            prop_assert!(clock >= at + SETTLE_MOTION_S && clock >= drawn, "counted {span:?} at {clock} before it rested");
+                            prop_assert_eq!(height, seen.height);
+                            counted.push([span[0], span[1].min(height)]);
+                        } else if seen.showing.is_none() {
+                            pending = None;
+                        }
+                    }
+                    SeenOp::Cover => seen.cover(),
+                    SeenOp::Uncover => seen.uncover(clock),
+                }
+                if seen.whole() {
+                    // The last point may be lost to rounding.
+                    for p in 0..seen.height.saturating_sub(1) {
+                        prop_assert!(counted.iter().any(|&[a, b]| a <= p && p <= b), "whole, but point {p} of {} never counted: {counted:?}", seen.height);
+                    }
+                }
+            }
+        })
+        .check();
+    }
+
+    /// What a screen shows of `text`: characters that draw nothing are gone.
+    fn drawn(text: &str) -> String {
+        text.chars().filter(|&c| !(c == '\r' || c == '\u{200B}' || c == '\u{202E}' || c == '\u{FEFF}')).collect()
+    }
+
+    #[test]
+    fn an_edit_that_reads_as_another_or_changes_only_line_ends_opens_the_session() {
+        // Trojan Source: a direction override makes `if (!admin)` draw as `if (admin)`.
+        let trojan = ward_core::context::change("a.rs".into(), &[("if (admin) {", "if (\u{202E}!\u{202C}admin) {")]);
+        assert!(!shows_whole(&trojan));
+        let zero_width = ward_core::context::change("a.rs".into(), &[("let ok = 1;", "let o\u{200B}k = 1;")]);
+        assert!(!shows_whole(&zero_width));
+        let line_ends = ward_core::context::change("a.rs".into(), &[("a\r\nb\r\n", "a\nb\n")]);
+        assert!(!shows_whole(&line_ends));
+        let tab = ward_core::context::change("a.go".into(), &[("\tx := 1", "\tx := 2")]);
+        assert!(shows_whole(&tab), "a tab draws as space");
+    }
+
+    #[test]
+    fn a_command_that_draws_as_another_opens_the_session_from_any_tool() {
+        // Claude Code and Codex pass such a command to their own dialog in the hook; OpenCode
+        // and T3 Code asks reach the rail, so the rail must not arm Allow on them.
+        let mut r = demo::control_rail();
+        let key = ward_core::Key::new(Tool::OpenCode, "oc1");
+        for summary in ["bash: rm -rf \u{202E}txt.x", "bash: ls\rrm -rf ~", "shell: echo o\u{200B}k"] {
+            r.board.get_mut(&key).unwrap().asks[0].summary = summary.into();
+            assert_eq!(r.allow_gate(r.board.get(&key).unwrap()), AllowGate::Open, "{summary:?}");
+        }
+        r.board.get_mut(&key).unwrap().asks[0].summary = "bash: ls\n  -la".into();
+        assert_ne!(r.allow_gate(r.board.get(&key).unwrap()), AllowGate::Open, "a newline shows as it is");
+    }
+
+    /// An edit counts as shown whole only when the screen can tell its old text from its new.
+    #[tear_pbt::test(runs = 3000)]
+    fn an_edit_shown_whole_looks_different_on_screen() {
+        use tear_pbt::prelude::*;
+        let text = || gens::vec(gens::constant_from(vec!["a", "b", " ", "\n", "\r", "\r\n", "\u{200B}", "\u{202E}", "\u{FEFF}", "\t"]), 0..=6).map(|p| p.concat());
+        property(gens::tuple((text(), text())), |_cx, (old, new)| {
+            assume!(old != new);
+            let change = ward_core::context::change("a.rs".into(), &[(&old, &new)]);
+            prop_assert!(!shows_whole(&change) || drawn(&old) != drawn(&new), "shown whole, but {old:?} and {new:?} look the same");
+            prop_assert!(!shows_whole(&change) || change.added + change.removed > 0, "{old:?} -> {new:?} is a change with no changed line");
+        })
+        .check();
     }
 }
