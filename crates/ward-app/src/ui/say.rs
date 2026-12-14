@@ -208,7 +208,7 @@ fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
         .filter_map(|tool| {
             let (feed, why) = match (board.health(tool), board.partial(tool)) {
                 (Health::Off { .. }, _) => return None,
-                (Health::Unknown, _) if matches!(tool, Tool::Rex | Tool::T3) => return None,
+                (Health::Unknown, _) if matches!(tool, Tool::Rex | Tool::T3 | Tool::Capy) => return None,
                 (Health::Unknown, _) => (Feed::Connecting, CONNECTING.to_owned()),
                 (Health::Down { since, reason }, _) => (Feed::Offline { age: age(now, since) }, reason.what),
                 (Health::Live { .. }, Some(why)) => (Feed::PartlyOffline, why.what.clone()),

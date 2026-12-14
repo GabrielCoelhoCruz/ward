@@ -31,6 +31,7 @@ pub fn start(sink: Sink, tools: &[Tool], optional: bool) {
             Tool::Claude => ("rail-claude", Box::new(claude_loop)),
             Tool::Rex => ("rail-rex", Box::new(move |sink| rex_loop(sink, optional))),
             Tool::T3 => ("rail-t3", Box::new(move |sink| crate::t3_feed::run(sink, optional))),
+            Tool::Capy => ("rail-capy", Box::new(crate::capy_feed::run)),
             // No feed: Codex rows come only from its hook, through the hook server.
             Tool::Codex => continue,
             Tool::Demo => continue,
@@ -560,6 +561,7 @@ fn sender(tool: Tool) -> Option<Sender> {
         Tool::OpenCode => Some(send_opencode),
         Tool::Claude => Some(send_claude),
         Tool::T3 => Some(crate::t3_feed::send),
+        Tool::Capy => Some(crate::capy_feed::send),
         Tool::Codex => Some(send_codex),
         // The demo's answer never leaves the rail: `Rail::answer` settles it on the board.
         Tool::Rex | Tool::Demo => None,

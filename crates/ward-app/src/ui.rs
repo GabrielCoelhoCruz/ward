@@ -1714,6 +1714,7 @@ fn provider(tool: Tool) -> &'static Icon {
         // Rex is a terminal and T3 Code a desktop app, not model providers.
         Tool::Rex => return &icons::TERMINAL,
         Tool::T3 => return &icons::WINDOW_CURSOR,
+        Tool::Capy => return &icons::GLOBE,
         Tool::Demo => return &icons::TERMINAL,
     };
     provider_icons::named(id).expect("the OpenCode theme has this provider mark")

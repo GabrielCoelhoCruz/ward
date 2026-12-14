@@ -1,0 +1,13 @@
+{
+ "unauthorized": {
+  "_tag": "capy/Unauthorized"
+ },
+ "rateLimited": {
+  "_tag": "capy/RateLimited",
+  "retryAfterSeconds": 30
+ },
+ "threadNotFound": {
+  "_tag": "capy/ThreadNotFound",
+  "threadId": "jam_gone"
+ }
+}

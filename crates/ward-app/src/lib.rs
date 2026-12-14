@@ -6,6 +6,7 @@
 
 pub mod alert;
 pub mod audit;
+pub mod capy_feed;
 pub mod claude_hook;
 pub mod context_feed;
 pub mod demo;

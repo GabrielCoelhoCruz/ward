@@ -145,6 +145,7 @@ fn all() -> Vec<Check> {
     let hooks = std::fs::read_to_string(codex_dir.join("hooks.json")).ok();
     checks.push(codex_hook_check(&codex_dir, hooks.as_deref(), codex_want.as_deref(), &me, codex_in_use));
     checks.push(t3(&t3_home(&home), probe_tcp));
+    checks.push(crate::capy_feed::doctor());
     checks.push(terminals(ghostty_version(&home), rex_cli::bin().is_some(), rex_running(), &other_terminals(&home)));
     checks.push(notifications(bin.as_deref().and_then(app_bundle).is_some(), bin.as_deref().and_then(notification_permission)));
     checks.push(login(&login_item::plist_path(&home), &me));

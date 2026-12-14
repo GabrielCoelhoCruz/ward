@@ -38,6 +38,7 @@ fn main() {
         ["claude-hook", action, rest @ ..] => return claude_hook_settings(action, rest),
         ["codex-hook", action, rest @ ..] => return codex_hook_settings(action, rest),
         ["doctor", rest @ ..] => return ward_app::doctor::run(rest),
+        ["capy", rest @ ..] => return ward_app::capy_feed::cli(rest),
         ["audit", rest @ ..] => return ward_app::audit::run(rest),
         ["try"] => return ward_try(),
         ["login-item", action @ ("on" | "off")] => return login_item(*action == "on"),
@@ -65,12 +66,13 @@ const USAGE: &str = "\
 ward: a screen-edge rail for the coding-agent sessions that need you.
 
 usage:
-  ward [--edge left|right] [--feeds opencode,claude,rex,t3]   run the rail
+  ward [--edge left|right] [--feeds opencode,claude,rex,t3,capy]   run the rail
   ward try                             show a demo ask on the running rail; it runs nothing
   ward doctor                          what the rail sees, and how to fix each gap
   ward audit [--days N] [--json] [--examples]   destructive commands your agents ran or asked for
   ward claude-hook install|uninstall [--config DIR]   answer Claude Code from the rail
   ward codex-hook install|uninstall [--config DIR]    answer the Codex CLI from the rail
+  ward capy login|logout               show Capy threads that need you (key in your Keychain)
   ward login-item on|off               open the rail at login (a LaunchAgent)
   ward hook claude|codex               what Claude Code and Codex run; not for you
   ward --version
@@ -547,7 +549,7 @@ fn nothing(_: &Main, _: &mut Cx<Main>) -> El {
 /// The feeds that `--feeds opencode,claude,rex,t3` names, in that order. All of them without it.
 fn feeds_arg(args: &[String]) -> Result<Vec<Tool>, String> {
     let Some(i) = args.iter().position(|a| a == "--feeds") else { return Ok(Tool::ALL.to_vec()) };
-    let list = args.get(i + 1).filter(|v| !v.is_empty()).ok_or("--feeds needs a list: opencode,claude,rex,t3")?;
+    let list = args.get(i + 1).filter(|v| !v.is_empty()).ok_or("--feeds needs a list: opencode,claude,rex,t3,capy")?;
     let mut tools = Vec::new();
     for name in list.split(',') {
         let tool = match name.trim() {
@@ -555,7 +557,8 @@ fn feeds_arg(args: &[String]) -> Result<Vec<Tool>, String> {
             "claude" => Tool::Claude,
             "rex" => Tool::Rex,
             "t3" => Tool::T3,
-            other => return Err(format!("--feeds: unknown feed `{other}`; use opencode, claude, rex or t3")),
+            "capy" => Tool::Capy,
+            other => return Err(format!("--feeds: unknown feed `{other}`; use opencode, claude, rex, t3 or capy")),
         };
         tools.push(tool);
     }
@@ -1013,6 +1016,7 @@ mod tests {
         assert_eq!(feeds_arg(&args(&["ward", "--feeds", "opencode,rex"])), Ok(vec![Tool::OpenCode, Tool::Rex]));
         assert_eq!(feeds_arg(&args(&["ward", "--feeds", "claude"])), Ok(vec![Tool::Claude]));
         assert_eq!(feeds_arg(&args(&["ward", "--feeds", "t3,claude"])), Ok(vec![Tool::Claude, Tool::T3]));
+        assert_eq!(feeds_arg(&args(&["ward", "--feeds", "capy,claude"])), Ok(vec![Tool::Claude, Tool::Capy]));
     }
 
     #[test]
