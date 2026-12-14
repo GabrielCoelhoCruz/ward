@@ -477,6 +477,18 @@ fn preview() {
             // T3 Code threads: a command to approve, a one-question choice, a file change with no
             // buttons, a working thread and a finished one.
             ("t3", |r| *r = demo::t3_rail()),
+            // Capy threads: two waiting for a reply, a failed run and a working thread.
+            ("capy", |r| *r = demo::capy_rail()),
+            ("capy-closed", |r| {
+                *r = demo::capy_rail();
+                r.open = false;
+            }),
+            // The reply box under the Capy thread's last reply.
+            ("capy-reply", |r| {
+                *r = demo::capy_rail();
+                let to = r.board.get(&ward_core::Key::new(Tool::Capy, "jam_retry")).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the thread's reply");
+                demo::draft(r, ui::DraftTarget::Text { to }, "Yes, raise it to 5 s");
+            }),
             // A deny reason typed under the T3 Code command.
             ("t3-reason", |r| {
                 *r = demo::t3_rail();

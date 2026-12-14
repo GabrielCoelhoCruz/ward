@@ -646,6 +646,31 @@ mod tests {
         assert!(matches!(e, CallError::Offline(_)), "{e:?}");
     }
 
+    #[test]
+    fn a_capy_row_shows_its_question_and_its_answer_box_sends_a_reply_to_capy() {
+        use crate::ui::{self, DraftTarget};
+        let mut rt = rune::Runtime::new(crate::demo::capy_rail(), ui::view, ui::SIZE, rune::Env { system_dark: true, scale: 2.0 });
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t.contains("Should I also raise the timeout")), "the reply's question shows: {texts:?}");
+        let answer = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("answer-jam_retry")).expect("an Answer button");
+        assert_eq!(answer.label.as_deref(), Some("Answer…"));
+        let (x, y) = rt.find("answer-jam_retry").unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let target = rt.state.draft.clone().expect("the answer box opened");
+        assert!(matches!(&target, DraftTarget::Text { to } if to.route == Route::Capy { thread: "jam_retry".into(), ask: "evt_retry".into() }), "{target:?}");
+        let out = target.outgoing("Yes, raise it").expect("Enter sends it");
+        let call = capy::message(&out, "k").unwrap();
+        assert_eq!(call.path, "/threads/jam_retry/message");
+        assert_eq!(call.body["delivery"], "queue");
+        assert!(crate::feeds::can_send(Tool::Capy), "the rail has a sender for Capy");
+    }
+
     /// Writes the login Keychain: `cargo test -p ward-app --lib keychain -- --ignored`. It refuses
     /// to run over a key you stored.
     #[test]

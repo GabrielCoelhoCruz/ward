@@ -755,6 +755,47 @@ pub fn t3_rail() -> Rail {
     r
 }
 
+/// Capy threads as the feed puts them on the board (`ward_core::capy`): two idle unread threads
+/// waiting for a reply (one with its last reply, one Capy has not sent yet), a failed run, and a
+/// working thread. The other tools' rows are gone; Capy is live.
+pub fn capy_rail() -> Rail {
+    use ward_core::capy::{self, Fetched, Message, Status, Thread};
+    let mut r = control_rail();
+    for tool in [Tool::OpenCode, Tool::Claude] {
+        for key in r.board.keys(tool) {
+            r.board.remove(&key);
+        }
+    }
+    r.board.set_health(Tool::Capy, Health::Live { since: 0 });
+    let at = |ago_s: u64| {
+        let s = (NOW / 1000).saturating_sub(ago_s);
+        format!("1970-01-01T{:02}:{:02}:{:02}.000Z", s / 3600, (s / 60) % 60, s % 60)
+    };
+    let thread = |id: &str, title: &str, status: Status, ago_s: u64| Thread {
+        id: id.into(),
+        project_id: Some("project_ward".into()),
+        title: Some(title.into()),
+        status,
+        last_activity_at: Some(at(ago_s)),
+        has_unreads: true,
+        member: true,
+        ..Thread::default()
+    };
+    let reply = |id: &str, text: &str| Some(Message { id: id.into(), source: "assistant".into(), text: text.into() });
+    let threads = vec![
+        Fetched {
+            thread: thread("jam_retry", "Fix the flaky retry test", Status::Idle, 95),
+            reply: reply("evt_retry", "The test raced the retry timer. I made the timer injectable and opened PR #42.\n\nShould I also raise the timeout from 2 s to 5 s, so slow CI machines stop failing it?"),
+        },
+        Fetched { thread: thread("jam_docs", "Document the hook socket", Status::Idle, 30), reply: None },
+        Fetched { thread: thread("jam_queue", "Migrate the queue to Postgres", Status::Failed, 400), reply: None },
+        Fetched { thread: thread("jam_notes", "Write the release notes", Status::Working, 60), reply: None },
+    ];
+    let projects = [("project_ward".to_owned(), "ward".to_owned())].into();
+    capy::apply(&mut r.board, threads, &projects, &Default::default(), true, NOW);
+    r
+}
+
 /// The README hero and social preview: one ask from each of the four tools at once. A Claude
 /// Code command, a destructive Codex command, an OpenCode command and a destructive T3 Code
 /// command. Codex has no feed line entry: its asks come through the hook.
