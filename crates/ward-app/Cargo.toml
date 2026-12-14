@@ -28,6 +28,9 @@ ureq = "3"
 # T3 Code's server is on loopback only, so no TLS.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
+[dev-dependencies]
+tear-pbt.workspace = true
+
 # The new-ask alert's sound when the rail cannot post a notification (it runs unbundled).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSSound"] }
