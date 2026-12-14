@@ -54,6 +54,15 @@ pub fn opencode_bad_service_file() -> Problem {
     Problem::fixable("OpenCode's service file cannot be read", RESTART)
 }
 
+/// OpenCode's service file names a server off this Mac. The rail sends its password only over
+/// loopback, so it does not connect. Only the host shows.
+pub fn opencode_not_local(url: &str) -> Problem {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    Problem::fixable(format!("OpenCode's service at {host} is not on this Mac"), "Run OpenCode on this Mac, or start the rail with --feeds claude,t3,rex")
+}
+
 /// The service at `url` did not answer as it should. Only its host and port show: never a
 /// user, password or path.
 pub fn opencode_unreachable(url: &str, why: Unreachable) -> Problem {

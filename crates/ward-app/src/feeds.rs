@@ -422,9 +422,20 @@ fn read_service_at(path: &std::path::Path) -> Result<Service, Problem> {
     let text = std::fs::read_to_string(path).map_err(|_| problem::opencode_no_service())?;
     let v: Value = serde_json::from_str(&text).map_err(|_| problem::opencode_bad_service_file())?;
     let url = v.get("url").and_then(Value::as_str).ok_or_else(problem::opencode_bad_service_file)?.trim_end_matches('/').to_owned();
+    if !on_this_mac(&url) {
+        return Err(problem::opencode_not_local(&url));
+    }
     let password = v.get("password").and_then(Value::as_str).unwrap_or_default();
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
     Ok(Service { url, auth })
+}
+
+/// `url` is plain HTTP to loopback, the only place the rail sends OpenCode's password.
+fn on_this_mac(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host });
+    ["127.0.0.1", "localhost", "[::1]"].contains(&host)
 }
 
 /// Why a call to the service at `url` failed, for the panel. An error that says nothing the
@@ -1326,6 +1337,18 @@ mod tests {
         for text in ["not json", r#"{"password":"pw"}"#] {
             let broken = temp_file("broken", Some(text));
             assert_eq!(read_service_at(&broken).err(), Some(problem::opencode_bad_service_file()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_service_off_this_mac_never_gets_the_password() {
+        for url in ["http://192.168.1.5:4096", "https://127.0.0.1:4096", "http://evil.com:4096", "http://127.0.0.1.evil.com:80", "http://x@evil.com:1"] {
+            let file = temp_file("remote", Some(&format!(r#"{{"url":"{url}","password":"pw"}}"#)));
+            assert!(matches!(read_service_at(&file), Err(p) if p == problem::opencode_not_local(url)), "{url}");
+        }
+        for url in ["http://127.0.0.1:4096", "http://localhost:4096/", "http://[::1]:4096"] {
+            let file = temp_file("local", Some(&format!(r#"{{"url":"{url}","password":"pw"}}"#)));
+            assert!(read_service_at(&file).is_ok(), "{url}");
         }
     }
 
