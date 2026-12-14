@@ -1747,6 +1747,11 @@ fn provider(tool: Tool) -> &'static Icon {
     provider_icons::named(id).expect("the OpenCode theme has this provider mark")
 }
 
+/// The tool's mark at the head of a row's meta line, so a row reads as its tool at a glance.
+fn tool_mark(p: Palette, tool: Tool) -> El {
+    icon(provider(tool), 12.0).color(p.muted).label(tool.label())
+}
+
 /// `Rex · cargo` for a row from a program inside Rex, else the tool's name.
 fn source(s: &Session) -> String {
     match &s.app {
@@ -2429,11 +2434,11 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     // says nothing more: it is muted, and the header's chip says the feed is offline.
     let folder = r.place(s);
     let meta = if one_tool { folder.to_owned() } else { format!("{} · {folder}", source(s)) };
-    let mut meta_line = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(text(meta).key(format!("meta-{id}")).font(META).color(p.muted).truncate().grow(1.0).min_w(0.0));
+    let mut meta_line = row().w_full().center_y().gap(8.0);
+    if s.key.tool != Tool::Demo {
+        meta_line = meta_line.child(tool_mark(p, s.key.tool).key(format!("tool-mark-{id}")));
+    }
+    meta_line = meta_line.child(text(meta).key(format!("meta-{id}")).font(META).color(p.muted).truncate().grow(1.0).min_w(0.0));
     if let Some(word) = state_word(state) {
         meta_line = meta_line.child(text(word).font(META).color(p.faint));
     }
@@ -3954,6 +3959,16 @@ mod tests {
         // The test board mixes OpenCode and Claude Code rows, so each row names its tool.
         let rt = runtime(true);
         assert_eq!(shown_text(&rt, "meta-cc1").as_deref(), Some("Claude Code · rune"));
+    }
+
+    #[test]
+    fn every_row_shows_its_tools_mark_even_when_the_name_is_dropped() {
+        // One tool: the name goes, the mark stays, so the row still reads as its tool.
+        let rt = runtime_of(demo::launch_rail(true));
+        let label = |rt: &rune::Runtime<Rail>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label);
+        assert_eq!(label(&rt, "tool-mark-oc1").as_deref(), Some("OpenCode"));
+        let rt = runtime(true);
+        assert_eq!(label(&rt, "tool-mark-cc1").as_deref(), Some("Claude Code"));
     }
 
     #[test]
