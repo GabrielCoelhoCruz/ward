@@ -29,6 +29,9 @@ const HEADLESS: &[&str] = &["--snap", "--tree", "--script", "--list-scenes", "--
 fn main() {
     let start = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return print!("{USAGE}");
+    }
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["hook", "claude"] => return hook_claude(),
         ["hook", "codex"] => return hook_codex(),
@@ -39,7 +42,12 @@ fn main() {
         ["try"] => return ward_try(),
         ["login-item", action @ ("on" | "off")] => return login_item(*action == "on"),
         ["--version" | "-V"] => return println!("ward {}", env!("CARGO_PKG_VERSION")),
-        ["--help" | "-h" | "help"] => return print!("{USAGE}"),
+        ["help"] => return print!("{USAGE}"),
+        // The rail takes only options, so a word here is a typo or a command's wrong arguments.
+        [word, ..] if !word.starts_with('-') => {
+            eprint!("ward: unknown command `{}`\n\n{USAGE}", args.join(" "));
+            std::process::exit(2);
+        }
         _ => {}
     }
     if std::env::args().any(|a| HEADLESS.contains(&a.as_str())) {
