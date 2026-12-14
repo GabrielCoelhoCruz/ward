@@ -200,6 +200,19 @@ fn a_poll_taken_before_the_ask_does_not_clear_it_but_one_after_the_grace_does() 
 }
 
 #[test]
+fn an_ask_passed_to_claude_codes_dialog_still_shows_a_row_that_needs_you() {
+    // The rail does not answer an MCP call it cannot show whole, but the session must not go
+    // quiet: the next poll lists it waiting, and its row opens the session.
+    let mut b = Board::default();
+    let mcp = request("s1", "mcp__github__delete_repository", json!({ "repo": "me/app" }));
+    assert_eq!(claude_hook::arrive(&mut b, &mcp, "cc-1", 1_000), Arrival::Pass);
+    snap(&mut b, json!([listed("s1", "waiting")]), 1_500);
+    let s = b.get(&key("s1")).expect("a row");
+    assert_eq!(s.state(), State::NeedsApproval);
+    assert!(s.top_ask().is_some_and(|a| a.reply.is_none()), "answered in the session, not from the rail");
+}
+
+#[test]
 fn an_ask_from_a_config_dir_the_feed_does_not_read_stays_until_its_hook_ends() {
     // `CLAUDE_CONFIG_DIR=~/work/cfg claude`: no poll ever lists the session, so a poll's silence
     // says nothing about the ask. It leaves when its hook does.
