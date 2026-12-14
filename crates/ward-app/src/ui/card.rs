@@ -392,6 +392,9 @@ fn card_submit<S: CardHost>(s: &mut S, request: Option<String>, tx: &mut Tx) {
     card_press(s, request, CardPress::Send(text), tx);
 }
 
+/// Room between the card head's focus ring and its text: sides, then top and bottom.
+const HEAD_INSET: (f32, f32) = (6.0, 4.0);
+
 /// The card, as wide as the open panel. Tab moves through the ask and its buttons and stays in
 /// the card; Return presses; Escape closes it.
 pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &TextEdit) -> El {
@@ -402,11 +405,16 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     };
     let danger = if card.destructive.is_some() { " Destructive command." } else { "" };
     let announce = if kind.is_empty() { format!("{}. {}", card.title, card.text) } else { format!("{kind}: {}.{danger} {}", card.title, card.text) };
+    // The head pads its text so the focus ring clears the title, and gives the padding back in
+    // its margins so the title lines up with the ask.
     let mut head = tab_stop(col())
         .key(CARD_HEAD)
-        .w_full()
         .gap(2.0)
-        .radius(4.0)
+        .px(HEAD_INSET.0)
+        .py(HEAD_INSET.1)
+        .mx(-HEAD_INSET.0)
+        .my(-HEAD_INSET.1)
+        .radius(6.0)
         .focusable(true)
         .autofocus()
         .role("group")
@@ -680,6 +688,21 @@ mod tests {
         let ([tx, _, tw, th], [cx, _, cw, _]) = (rect("card-text"), rect(CARD_HEAD));
         assert!(tx + tw <= cx + cw + 0.5, "the question ends inside the card: {tx}+{tw} past {cx}+{cw}");
         assert!(th > 17.0 * 1.5, "and takes a second line: {th}");
+    }
+
+    /// The focus ring on the card's head clears its title: the head pads its text, and the title
+    /// still lines up with the ask under it.
+    #[test]
+    fn the_focus_ring_on_the_head_clears_the_title() {
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        let title = rt.state.card().expect("a card").title;
+        let els = rt.elements();
+        let head = els.iter().find(|e| e.key.as_deref() == Some(CARD_HEAD)).expect("head");
+        let text = els.iter().find(|e| e.path.starts_with(&head.path) && e.text.as_deref() == Some(title.as_str())).expect("title");
+        let ask = els.iter().find(|e| e.key.as_deref() == Some("card-text")).expect("ask");
+        assert!(text.rect[0] - head.rect[0] >= 4.0 && text.rect[1] - head.rect[1] >= 3.0, "title {:?} in head {:?}", text.rect, head.rect);
+        assert!((text.rect[0] - ask.rect[0]).abs() < 0.5, "the title lines up with the ask: {} vs {}", text.rect[0], ask.rect[0]);
     }
 
     #[test]
