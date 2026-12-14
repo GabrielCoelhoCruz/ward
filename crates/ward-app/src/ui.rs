@@ -1648,6 +1648,19 @@ const RUNNING: Glyph = [".#...", "..#..", "...#.", "..#..", ".#..."];
 const DONE: Glyph = ["....#", "...#.", "#.#..", ".#...", "....."];
 const STALE: Glyph = ["###..", ".....", ".####", ".....", "##..."];
 const IDLE: Glyph = [".....", ".....", "..#..", ".....", "....."];
+/// A permission to run a destructive command: a cross, in the danger colour.
+const DESTRUCTIVE: Glyph = ["#...#", "##.##", ".###.", "##.##", "#...#"];
+
+/// `s`'s glyph and its colour: a destructive permission's own cross in the danger colour, or
+/// its state's.
+fn session_mark(p: Palette, s: &Session) -> (&'static Glyph, Color) {
+    let state = s.state();
+    if state == State::NeedsApproval && s.top_ask().is_some_and(ward_core::Ask::destructive) {
+        let ink = if s.stale { p.danger.mix(p.surface, 0.5) } else { p.danger };
+        return (&DESTRUCTIVE, ink);
+    }
+    (state_glyph(state), p.mark(state, s.stale))
+}
 
 fn state_glyph(state: State) -> &'static Glyph {
     match state {
@@ -1910,11 +1923,13 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
         cells = cells.child(row().key("strip-empty").size(14.0, SLOT).center().child(pixel_glyph(&IDLE, STRIP_PITCH, p.faint)));
     }
     for s in rows {
-        let state = s.state();
         let id = &s.key.id;
         let late = !s.stale && s.waiting_since().is_some_and(|since| r.now.saturating_sub(since) >= LATE_MS);
-        let ink = if late { p.warning } else { p.mark(state, s.stale) };
-        let glyph = flying(pixel_glyph(state_glyph(state), STRIP_PITCH, ink), format!("glyph-{id}"), id);
+        let (pattern, ink) = match session_mark(p, s) {
+            (pattern, _) if late && pattern != &DESTRUCTIVE => (pattern, p.warning),
+            mark => mark,
+        };
+        let glyph = flying(pixel_glyph(pattern, STRIP_PITCH, ink), format!("glyph-{id}"), id);
         let cell = row().size(STRIP_W, SLOT).center();
         cells = cells.child(match dissolving(r, id, reduced) {
             Some(d) => cell.instant_changes().child(hidden(glyph)).child(dissolve(d, p, (STRIP_W, SLOT), STRIP_PITCH, STRIP_PITCH - 1.0)),
@@ -2335,7 +2350,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     let mark = if state == State::Running && !s.stale && !reduced {
         Spinner::new().size(10.0).color(color).build(k)
     } else {
-        mark_glyph(state_glyph(state), color)
+        let (pattern, color) = session_mark(p, s);
+        mark_glyph(pattern, color)
     };
     // An answered ask's glyph dissolves in the lane; the new mark takes the lane after it.
     let lane = col().key(format!("lane-{id}")).w(MARK_W).h(18.0).center();
@@ -2450,7 +2466,13 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         // A destructive command keeps a quiet danger hairline at rest, and heat haze over it
         // while it burns.
         let request = if ask.destructive() {
-            let mut inset = col().key(format!("inset-{id}")).w_full().child(request.border(1.0, p.danger.alpha(0.4)));
+            let kinds = say::destructive(&ask.destructive_kinds());
+            let mut inset = col()
+                .key(format!("inset-{id}"))
+                .w_full()
+                .gap(4.0)
+                .child(text(kinds).key(format!("danger-{id}")).font(SMALL).color(p.danger).truncate().w_full())
+                .child(request.border(1.0, p.danger.alpha(0.4)));
             if let Some(burn) = burn {
                 inset = inset.child(fill(gfx::slot(gfx::HAZE, burn)).key(format!("haze-{id}")).effect_backdrop(true).effect_bleed(4.0));
             }
@@ -4745,6 +4767,28 @@ mod tests {
         assert!((hairline.r - danger.r).abs() < 1e-3 && (hairline.g - danger.g).abs() < 1e-3, "in the danger colour");
         assert_eq!(border(&rt, "ask-oc1"), None);
         assert!(effects(&rt).is_empty(), "nothing moves at rest");
+    }
+
+    /// A destructive ask reads apart at a glance: a red glyph of its own on the closed strip,
+    /// not the lock `cargo test` draws, and its kind named over the command on the row.
+    #[test]
+    fn a_destructive_ask_has_its_own_red_glyph_on_the_strip_and_names_its_kind_on_the_row() {
+        let fills = |rt: &Runtime<Rail>, key: &str| {
+            let root = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).path;
+            rt.elements().into_iter().filter(|e| e.path.starts_with(&root) && e.fill.a > 0.0).map(|e| e.fill).collect::<Vec<_>>()
+        };
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        let rt = runtime_of(r);
+        let p = Palette::new(rune_theme_opencode::kit(true));
+        let (rm, test) = (fills(&rt, "glyph-rm1"), fills(&rt, "glyph-oc1"));
+        assert!(!rm.is_empty() && rm.iter().all(|&f| f == p.danger), "rm -rf draws in the danger colour: {rm:?}");
+        assert!(test.iter().all(|&f| f != p.danger), "cargo test does not");
+        assert_ne!(rm.len(), test.len(), "and the two glyphs differ in shape, not only colour");
+
+        let rt = stakes();
+        assert_eq!(shown_text(&rt, "danger-rm1").as_deref(), Some("Destructive · rm -r, git reset --hard"));
+        assert!(!keyed(&rt, "danger-oc1"), "a routine command has no such label");
     }
 
     #[test]

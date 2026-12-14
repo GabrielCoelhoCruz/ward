@@ -132,8 +132,14 @@ impl Ask {
     /// A permission whose command destroys work (`shell: rm -rf target`). The text before the
     /// first `: ` names the tool, not the command.
     pub fn destructive(&self) -> bool {
+        !self.destructive_kinds().is_empty()
+    }
+
+    /// The kinds of destructive command in a permission's command (`rm -r`), as
+    /// [`risk::kinds`] names them. Empty for a routine command or anything but a permission.
+    pub fn destructive_kinds(&self) -> Vec<&'static str> {
         let command = self.summary.split_once(": ").map_or(self.summary.as_str(), |(_, c)| c);
-        self.kind == AskKind::Approval && risk::destructive(command)
+        if self.kind == AskKind::Approval { risk::kinds(command) } else { Vec::new() }
     }
 
     /// A permission to run a shell command on [`risk::routine`]'s table (`shell: cargo test`),

@@ -30,7 +30,8 @@ pub struct Card {
     pub text: String,
     /// A question, read as prose rather than a command.
     pub prose: bool,
-    pub destructive: bool,
+    /// `Destructive · rm -r` over a destructive command; `None` for any other ask.
+    pub destructive: Option<String>,
     /// The file change, shown whole, as the row's unfolded ask shows it.
     pub change: Option<Change>,
     /// A file change that may still come.
@@ -159,7 +160,7 @@ impl Rail {
                 meta: String::new(),
                 text: "No request waits for an answer the rail can send.".into(),
                 prose: true,
-                destructive: false,
+                destructive: None,
                 change: None,
                 loading: false,
                 seen: None,
@@ -235,7 +236,7 @@ impl Rail {
             },
             text: if prose { ask.summary.clone() } else { request_text(&ask.summary, &s.dir) },
             prose,
-            destructive: ask.destructive(),
+            destructive: ask.destructive().then(|| say::destructive(&ask.destructive_kinds())),
             loading: change.is_none() && ask.edits_file() && self.loading(ask),
             change,
             seen,
@@ -399,7 +400,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         (Some(_), true) => "Question",
         (Some(_), false) => "Permission",
     };
-    let danger = if card.destructive { " Destructive command." } else { "" };
+    let danger = if card.destructive.is_some() { " Destructive command." } else { "" };
     let announce = if kind.is_empty() { format!("{}. {}", card.title, card.text) } else { format!("{kind}: {}.{danger} {}", card.title, card.text) };
     let mut head = tab_stop(col())
         .key(CARD_HEAD)
@@ -419,9 +420,13 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         text(card.text.clone()).key("card-text").font(PROSE).color(p.ink).w_full().pl(10.0).border_sides([0.0, 0.0, 0.0, 1.0], p.line)
     } else {
         let t = text(card.text.clone()).key("card-text").font(CODE).color(p.ink).w_full().wrap_anywhere().no_wrap_ranges(whole_tokens(&card.text, code_fits)).px(8.0).py(5.0).radius(4.0).fill(p.raised);
-        if card.destructive { t.border(1.0, p.danger.alpha(0.6)) } else { t }
+        if card.destructive.is_some() { t.border(1.0, p.danger.alpha(0.6)) } else { t }
     };
-    let mut body = col().key("card-body").w_full().gap(8.0).child(request);
+    let mut body = col().key("card-body").w_full().gap(8.0);
+    if let Some(kinds) = &card.destructive {
+        body = body.child(text(kinds.clone()).key("card-danger").font(SMALL).color(p.danger).w_full().mb(-4.0));
+    }
+    let mut body = body.child(request);
     if let Some(change) = &card.change {
         body = body.child(diff_view(p, "card", change));
     } else if card.loading {
@@ -593,6 +598,10 @@ mod tests {
         rt.presented_focus_key().map(str::to_owned)
     }
 
+    fn shown_text<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text)
+    }
+
     fn label<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label)
     }
@@ -647,6 +656,16 @@ mod tests {
         assert_eq!(rt.state.card().and_then(|c| c.request).as_deref(), Some("rm1-a"));
         let head = label(&rt, CARD_HEAD).unwrap();
         assert!(head.contains("Destructive command."), "{head}");
+    }
+
+    #[test]
+    fn the_card_names_a_destructive_commands_kind_over_it() {
+        let mut rt = rail(rm1_only());
+        open_card(&mut rt);
+        assert_eq!(shown_text(&rt, "card-danger").as_deref(), Some("Destructive · rm -r, git reset --hard"));
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        assert!(rt.find("card-danger").is_none(), "cargo test has no such label");
     }
 
     #[test]

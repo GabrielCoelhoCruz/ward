@@ -45,6 +45,11 @@ pub const ANSWER: &str = "Answer…";
 /// The empty panel's button and the tray's item.
 pub const DEMO: &str = "Show a demo ask";
 
+/// `Destructive · rm -r, git reset --hard`: over a destructive command, on the row and the card.
+pub fn destructive(kinds: &[&str]) -> String {
+    format!("Destructive · {}", kinds.join(", "))
+}
+
 // ---- Footer and tray ---------------------------------------------------------------------
 
 /// What Option-Shift-Space does (`Rail::jump_next`): it opens the next decision's session.
@@ -294,6 +299,7 @@ mod tests {
         assert_eq!(open_next(None), "Open next");
         assert_eq!(open_next(Some("Fix the hook")), "Open next · Fix the hook");
         assert_eq!(below(3), "+3 below");
+        assert_eq!(destructive(&["rm -r", "git reset --hard"]), "Destructive · rm -r, git reset --hard");
         let note = |feed| FeedNote { tool: Tool::OpenCode, feed, why: String::new() };
         assert_eq!(note(Feed::Offline { age: "30s".into() }).label(), "OpenCode offline 30s");
         assert_eq!(note(Feed::PartlyOffline).label(), "OpenCode partly offline");
