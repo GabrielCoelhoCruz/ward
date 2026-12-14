@@ -106,8 +106,15 @@ pub fn apply_snapshots_hiding(board: &mut Board, snapshots: &[(ConfigDir, Result
             apply_entry(board, key, entry, dir, now);
         }
     }
+    let read: Vec<&ConfigDir> = snapshots.iter().map(|(dir, _)| dir).collect();
     for key in board.keys(Tool::Claude) {
         let kept = board.get(&key).is_some_and(|s| failed.contains(&config_of(&s.jump)));
+        // A session from a config dir no poll reads is never listed: only its hook ending
+        // takes its ask away.
+        let unread = board.get(&key).is_some_and(|s| !read.contains(&&config_of(&s.jump)));
+        if unread && claude_hook::holds(board, &key) {
+            continue;
+        }
         // A session with an ask from its hook may not be listed yet.
         if !seen.contains(&key) && !kept && !claude_hook::settle(board, &key, false, now) {
             board.remove(&key);

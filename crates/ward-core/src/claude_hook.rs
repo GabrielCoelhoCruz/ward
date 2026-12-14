@@ -199,6 +199,11 @@ pub(crate) fn settle(board: &mut Board, key: &Key, waiting: bool, now: Millis) -
     left
 }
 
+/// A hook holds an ask of `key`'s.
+pub(crate) fn holds(board: &Board, key: &Key) -> bool {
+    board.hooks.held.values().any(|h| &h.key == key)
+}
+
 /// The rail answered `key` so recently that a poll showing it waiting is behind.
 pub(crate) fn quiet(board: &Board, key: &Key, now: Millis) -> bool {
     board.hooks.quiet.get(key).is_some_and(|until| now < *until)

@@ -200,6 +200,21 @@ fn a_poll_taken_before_the_ask_does_not_clear_it_but_one_after_the_grace_does() 
 }
 
 #[test]
+fn an_ask_from_a_config_dir_the_feed_does_not_read_stays_until_its_hook_ends() {
+    // `CLAUDE_CONFIG_DIR=~/work/cfg claude`: no poll ever lists the session, so a poll's silence
+    // says nothing about the ask. It leaves when its hook does.
+    let mut b = Board::default();
+    let req = HookRequest { config: Some("/Users/me/work/cfg".into()), ..bash("s1", "ls") };
+    assert_eq!(claude_hook::arrive(&mut b, &req, "cc-1", 1_000), Arrival::Shown);
+    snap(&mut b, json!([]), 1_000 + 10 * claude_hook::GRACE_MS);
+    assert!(hook_reply(&b, "s1").is_some(), "still on the rail");
+    assert!(claude_hook::take_dropped(&mut b).is_empty(), "its hook still waits");
+    claude_hook::closed(&mut b, "cc-1");
+    snap(&mut b, json!([]), 2_000 + 10 * claude_hook::GRACE_MS);
+    assert!(b.get(&key("s1")).is_none(), "no ask and no poll: the row goes");
+}
+
+#[test]
 fn an_ask_answered_in_the_terminal_leaves_the_rail_and_its_hook_is_told_to_pass() {
     let mut b = Board::default();
     claude_hook::arrive(&mut b, &bash("s1", "ls"), "cc-1", 1_000);
