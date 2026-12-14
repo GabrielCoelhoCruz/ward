@@ -24,8 +24,8 @@ pub fn load(s: &Session) -> Option<Context> {
         Tool::Claude => context::from_claude_transcript(&tail(&transcript(s)?)?),
         Tool::T3 => crate::t3_feed::context(&s.key.id, &s.top_ask()?.id),
         Tool::Codex => context::from_codex_rollout(&tail(Path::new(s.transcript.as_deref().filter(|p| is_rollout(p))?))?),
-        // Rex reports no turns.
-        Tool::Rex => None,
+        // Rex reports no turns; a Capy row's ask is its last reply already.
+        Tool::Rex | Tool::Capy => None,
         Tool::Demo => Some(ward_core::demo::context()),
     }
 }

@@ -86,6 +86,7 @@ fn run(jump: &Jump, title: &str) -> Result<(), String> {
     match jump {
         Jump::None => Ok(()),
         Jump::Rex { session, block } => focus_rex(session, block),
+        Jump::Capy { thread } => command("open", &[&ward_core::capy::link(thread)]),
         Jump::T3 { thread } => {
             // The desktop app opens `t3code://threads/<environment>/<thread>` at that thread.
             let home = std::env::var_os("T3CODE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".t3"));

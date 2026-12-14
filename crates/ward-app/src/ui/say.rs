@@ -229,7 +229,7 @@ fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
         .filter_map(|tool| {
             let (feed, why) = match (board.health(tool), board.partial(tool)) {
                 (Health::Off { .. }, _) => return None,
-                (Health::Unknown, _) if matches!(tool, Tool::Rex | Tool::T3) => return None,
+                (Health::Unknown, _) if matches!(tool, Tool::Rex | Tool::T3 | Tool::Capy) => return None,
                 (Health::Unknown, _) => (Feed::Connecting, CONNECTING.to_owned()),
                 (Health::Down { since, reason }, _) => match reason.state {
                     Some(state) => (Feed::Stopped(state), reason.what),

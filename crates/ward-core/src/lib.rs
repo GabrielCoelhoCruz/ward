@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod audit;
+pub mod capy;
 pub mod claude;
 pub mod claude_hook;
 pub mod codex_hook;
@@ -39,12 +40,14 @@ pub enum Tool {
     Codex,
     /// The demo ask (`ward try`, [`demo`]): no feed, and its answer goes to no tool.
     Demo,
+    /// Capy's cloud threads, through its REST API ([`capy`]). Off until `ward capy login`.
+    Capy,
 }
 
 impl Tool {
     /// The tools with a feed, which `--feeds` names and the header lists. [`Tool::Codex`] and
     /// [`Tool::Demo`] have none.
-    pub const ALL: [Tool; 4] = [Tool::OpenCode, Tool::Claude, Tool::Rex, Tool::T3];
+    pub const ALL: [Tool; 5] = [Tool::OpenCode, Tool::Claude, Tool::Rex, Tool::T3, Tool::Capy];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -54,6 +57,7 @@ impl Tool {
             Tool::T3 => "T3 Code",
             Tool::Codex => "Codex",
             Tool::Demo => "ward demo",
+            Tool::Capy => "Capy",
         }
     }
 }
@@ -201,6 +205,8 @@ pub enum Route {
     Codex { session: String, ask: String },
     /// The demo ask ([`demo`]). The rail answers it on the board; nothing leaves the rail.
     Demo { ask: String },
+    /// An idle Capy thread's last reply, by the message id it answers ([`capy`]).
+    Capy { thread: String, ask: String },
 }
 
 impl Route {
@@ -211,6 +217,7 @@ impl Route {
             Route::T3 { .. } => Tool::T3,
             Route::Codex { .. } => Tool::Codex,
             Route::Demo { .. } => Tool::Demo,
+            Route::Capy { .. } => Tool::Capy,
         }
     }
 
@@ -218,7 +225,7 @@ impl Route {
     pub fn request(&self) -> &str {
         match self {
             Route::OpenCode { request, .. } | Route::T3 { request, .. } => request,
-            Route::Claude { ask, .. } | Route::Codex { ask, .. } | Route::Demo { ask } => ask,
+            Route::Claude { ask, .. } | Route::Codex { ask, .. } | Route::Demo { ask } | Route::Capy { ask, .. } => ask,
         }
     }
 
@@ -228,6 +235,7 @@ impl Route {
             Route::OpenCode { session, .. } | Route::Claude { session, .. } | Route::Codex { session, .. } => Key::new(self.tool(), session.clone()),
             Route::T3 { thread, .. } => Key::new(Tool::T3, thread.clone()),
             Route::Demo { .. } => demo::key(),
+            Route::Capy { thread, .. } => Key::new(Tool::Capy, thread.clone()),
         }
     }
 }
@@ -317,6 +325,8 @@ pub enum Jump {
     T3 { thread: String },
     /// The terminal that runs a Codex process.
     Codex { pid: Option<u32> },
+    /// A Capy thread, opened in the browser.
+    Capy { thread: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

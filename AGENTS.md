@@ -30,7 +30,8 @@ This file is the engineering contract for ward. `README.md` describes what users
   hook (`ward hook codex`); Codex shows its prompt only after the hook returns, so the hook passes
   at once for an ask the rail cannot show whole and waits at most 10 minutes. OpenCode is SSE plus
   HTTP on loopback. T3 Code is its WebSocket orchestration API
-  with an in-memory token.
+  with an in-memory token. Capy is its REST API at api.capy.ai over HTTPS (`capy_feed`), polled
+  every 15 s, off until `ward capy login` stores a key in the login Keychain.
 
 ## Product Invariants
 
@@ -49,4 +50,6 @@ This file is the engineering contract for ward. `README.md` describes what users
   before Enter.
 - The rail never takes the keyboard from the editor. Only the answer card and the reason box take
   keys, and Escape gives them back.
-- No telemetry and no network beyond loopback and the tools' own CLIs. Tokens stay in memory.
+- No telemetry and no network beyond loopback, the tools' own CLIs, and the tool APIs the user
+  turns on (Capy). Tokens stay in memory; the Capy key also lives in the login Keychain, and never
+  in argv, logs, error text, Debug output or files.
