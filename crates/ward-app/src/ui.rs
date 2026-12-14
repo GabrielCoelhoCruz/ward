@@ -1577,6 +1577,8 @@ struct Palette {
     warning: Color,
     /// Added lines in a diff.
     success: Color,
+    /// The dark theme: a mark with an ink for each theme takes its dark one.
+    dark: bool,
 }
 
 impl Palette {
@@ -1599,6 +1601,7 @@ impl Palette {
             // icon colour, a deep amber, reads at 9 pt. Dark mode keeps the text colour.
             warning: if contrast(c.warning.fg, c.page) >= 4.5 { c.warning.fg } else { c.warning.icon },
             success: c.success.fg,
+            dark: k.dark,
         }
     }
 
@@ -1733,23 +1736,31 @@ fn state_word(s: State) -> Option<&'static str> {
     }
 }
 
-fn provider(tool: Tool) -> &'static Icon {
-    let id = match tool {
-        Tool::OpenCode => "opencode",
-        Tool::Claude => "anthropic",
-        Tool::Codex => "openai",
-        // Rex is a terminal and T3 Code a desktop app, not model providers.
-        Tool::Rex => return &icons::TERMINAL,
-        Tool::T3 => return &icons::WINDOW_CURSOR,
-        Tool::Capy => return &icons::GLOBE,
-        Tool::Demo => return &icons::TERMINAL,
-    };
-    provider_icons::named(id).expect("the OpenCode theme has this provider mark")
+static CLAUDE_MARK: Icon = Icon::svg("claude-code", include_str!("../../../assets/marks/claude.svg"));
+static T3_MARK: Icon = Icon::svg("t3-code", include_str!("../../../assets/marks/t3.svg"));
+static REX_MARK: Icon = Icon::svg("rex", include_str!("../../../assets/marks/rex.svg"));
+static CAPY_MARK_LIGHT: Icon = Icon::svg("capy-light", include_str!("../../../assets/marks/capy-light.svg"));
+static CAPY_MARK_DARK: Icon = Icon::svg("capy-dark", include_str!("../../../assets/marks/capy-dark.svg"));
+
+/// Each tool's own mark (`assets/marks/README.md` says where each comes from). A one-colour mark
+/// draws in the ink it is given; Claude's and Capy's keep their own colours, and Capy's has one
+/// for each theme.
+fn mark(tool: Tool, dark: bool) -> &'static Icon {
+    match tool {
+        Tool::Claude => &CLAUDE_MARK,
+        Tool::Codex => provider_icons::named("openai").expect("the OpenCode theme has OpenAI's mark"),
+        Tool::OpenCode => provider_icons::named("opencode").expect("the OpenCode theme has OpenCode's mark"),
+        Tool::T3 => &T3_MARK,
+        Tool::Rex => &REX_MARK,
+        Tool::Capy if dark => &CAPY_MARK_DARK,
+        Tool::Capy => &CAPY_MARK_LIGHT,
+        Tool::Demo => &icons::TERMINAL,
+    }
 }
 
 /// The tool's mark at the head of a row's meta line, so a row reads as its tool at a glance.
 fn tool_mark(p: Palette, tool: Tool) -> El {
-    icon(provider(tool), 12.0).color(p.muted).label(tool.label())
+    icon(mark(tool, p.dark), 13.0).color(p.ink).label(tool.label())
 }
 
 /// `Rex · cargo` for a row from a program inside Rex, else the tool's name.
@@ -2206,7 +2217,7 @@ fn feed_chip(p: Palette, note: &say::FeedNote) -> El {
         .gap(5.0)
         .label(note.label())
         .help(format!("{} · {}", tool.label(), note.why))
-        .child(icon(provider(tool), 11.0).color(p.faint))
+        .child(icon(mark(tool, p.dark), 11.0).color(p.faint))
         .child(text(tool.label()).font(SMALL).color(p.muted));
     match note.feed {
         say::Feed::Connecting | say::Feed::Live => chip.child(text(note.words()).font(SMALL).color(p.faint)),
@@ -3969,6 +3980,18 @@ mod tests {
         assert_eq!(label(&rt, "tool-mark-oc1").as_deref(), Some("OpenCode"));
         let rt = runtime(true);
         assert_eq!(label(&rt, "tool-mark-cc1").as_deref(), Some("Claude Code"));
+    }
+
+    #[test]
+    fn each_tool_has_its_own_mark_and_capy_follows_the_theme() {
+        let all = [Tool::Claude, Tool::Codex, Tool::OpenCode, Tool::T3, Tool::Capy, Tool::Rex];
+        let names: BTreeSet<&str> = all.iter().map(|t| mark(*t, true).name).collect();
+        assert_eq!(names.len(), all.len(), "no two tools share a mark: {names:?}");
+        for t in all {
+            assert!(mark(t, true).view_box().is_some() && mark(t, false).view_box().is_some(), "{t:?} draws");
+        }
+        assert_ne!(mark(Tool::Capy, true).name, mark(Tool::Capy, false).name, "Capy's mark has a light and a dark ink");
+        assert_eq!(mark(Tool::Claude, true).name, mark(Tool::Claude, false).name);
     }
 
     #[test]
