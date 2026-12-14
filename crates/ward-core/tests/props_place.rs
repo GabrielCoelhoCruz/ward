@@ -6,7 +6,7 @@ use ward_core::{PLACE_CHARS, place_name, place_name_among};
 
 /// A path from a few folder names, so names repeat across paths.
 fn path() -> Gen<String> {
-    let folder = gens::constant_from(vec!["api", "web", "worktrees", "ward", "review-landing-f0a82ae4f9e250dd", "a-very-long-project-name-that-goes-on", "ação", "日本語のフォルダ", "x"]);
+    let folder = gens::constant_from(vec!["api", "web", "worktrees", "ward", "review-landing-f0a82ae4f9e250dd", "a-very-long-project-name-that-goes-on", "ação", "日本語のフォルダ", "x", "t3-2ac4ebb2-fdfe75e683e492cc", "t3-2ac4ebb2-0123456789abcdef", "t3-9f1c0d22-fdfe75e683e492cc", "t3-2ac4ebb2", "t3"]);
     gens::vec(folder, 0..=5).map(|f| format!("/{}", f.join("/")))
 }
 
@@ -28,4 +28,17 @@ fn two_rows_in_different_folders_read_differently() {
         prop_assert_ne!(na, nb, "{a} and {b}");
     })
     .check();
+}
+
+/// Two worktrees of one repo read as the repo and the worktree's short name, without the hash
+/// that follows it.
+#[test]
+fn two_worktrees_of_one_repo_read_short_and_apart() {
+    let a = "/Users/me/.t3/worktrees/ward/t3-2ac4ebb2-fdfe75e683e492cc";
+    let b = "/Users/me/.t3/worktrees/ward/t3-9f1c0d22-0123456789abcdef";
+    assert_eq!(place_name_among(a, [a, b]), "ward/t3-2ac4ebb2");
+    assert_eq!(place_name_among(b, [a, b]), "ward/t3-9f1c0d22");
+    // The short names collide: the hash is all that tells them apart, so it stays.
+    let c = "/Users/me/.t3/worktrees/ward/t3-2ac4ebb2-0123456789abcdef";
+    assert_eq!(place_name_among(a, [a, c]), "ward/t3-2ac4ebb2-fdfe75e683e492cc");
 }

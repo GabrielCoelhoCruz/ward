@@ -1252,9 +1252,12 @@ impl Rail {
         !held_by_hook(ask) && matches!(self.contexts.get(&ask.id), None | Some(Loaded::Loading))
     }
 
-    /// Where `s` works, told apart from every other row's folder of the same name.
+    /// Where `s` works, told apart from every other row's folder of the same name. A folder
+    /// under `~` is the same folder written from `/`, so it gets the same name.
     fn place(&self, s: &Session) -> String {
-        ward_core::place_name_among(&s.dir, self.board.rows(self.now).into_iter().map(|o| o.dir.as_str()))
+        let rows = self.board.rows(self.now);
+        let dirs: Vec<String> = rows.iter().map(|o| untilde(&o.dir, &self.home)).collect();
+        ward_core::place_name_among(&untilde(&s.dir, &self.home), dirs.iter().map(String::as_str))
     }
 
     /// The row whose top ask is `request`.
@@ -1959,6 +1962,15 @@ fn text_entrance(content: El, i: usize, n: usize) -> El {
     content
         .transition(Transition::opacity())
         .enter_delay(TEXT_DELAY_S + Stagger::new(TEXT_STAGGER_S).delay(i, n.max(1)))
+}
+
+/// `path` with a leading `~` written as `home`. Without a home it stays.
+fn untilde(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix('~') {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("{home}{rest}"),
+        _ => path.to_owned(),
+    }
 }
 
 /// The panel's chrome around its list: header, footer and the room to the window's edges.
@@ -3803,6 +3815,18 @@ mod tests {
         }
         settle(&mut rt);
         assert_eq!(label(&rt, "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"), "back in view, the title goes");
+    }
+
+    /// One folder has one name: `~/code/ward` and the same folder written from `/` read alike.
+    #[test]
+    fn a_folder_written_with_a_tilde_reads_as_the_same_folder() {
+        let mut r = demo::claude_rail();
+        r.home = "/Users/me".into();
+        let rt = runtime_of(r);
+        assert_eq!(rt.state.board.get(&Key::new(Tool::Claude, "cc-d")).map(|s| s.dir.as_str()), Some("~/code/ward"));
+        assert_eq!(shown_text(&rt, "meta-cc-a").as_deref(), Some("ward"));
+        assert_eq!(shown_text(&rt, "meta-cc-d").as_deref(), Some("ward"));
+        assert_eq!(shown_text(&rt, "meta-cc-b").as_deref(), Some("api"));
     }
 
     /// Rows below the list's view are not lost: the footer counts the ones whose title line
