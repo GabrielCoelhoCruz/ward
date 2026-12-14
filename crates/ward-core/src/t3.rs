@@ -483,10 +483,13 @@ pub fn apply_detail(board: &mut Board, thread: &str, request: &str, value: &Valu
         Some("approval_request") => {
             let kind = str_of(card, "requestKind").unwrap_or_else(|| "permission".into());
             let name = ask_kind(&kind).1;
-            if let Some(prompt) = str_of(card, "prompt") {
+            // The prompt is the command as it runs: kept whole, so the rail checks every character
+            // it draws. T3 Code may send none, and then there is nothing to allow from the rail.
+            let prompt = card.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty());
+            if let Some(prompt) = prompt {
                 ask.summary = format!("{name}: {prompt}");
             }
-            ask.reply = (kind == "command").then(|| Reply { route, shape: Shape::Permission { always: vec![] } });
+            ask.reply = (kind == "command" && prompt.is_some()).then(|| Reply { route, shape: Shape::Permission { always: vec![] } });
         }
         Some("user_input_request") => {
             let questions = card.get("questions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
