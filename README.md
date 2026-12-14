@@ -27,8 +27,8 @@ goes on.
 </td>
 </tr></table>
 
-**What ward never does:** send data off your Mac, collect telemetry, allow a request you did not
-see, or ask for Accessibility or Input Monitoring access. Details in
+**What ward never does:** send data off your Mac (except to a tool API you turn on, like Capy),
+collect telemetry, allow a request you did not see, or ask for Accessibility or Input Monitoring access. Details in
 [Safety and privacy](#safety-and-privacy).
 
 ## Try it in 30 seconds
@@ -115,6 +115,7 @@ This receipt comes from the demo ask (`cargo run -p ward-app --example receipt -
 | Codex CLI | Allow once, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install`, then trust the hook in Codex |
 | OpenCode 2.4+ | Allow once, Always, Deny (with a reason), a question, a message | `opencode service start` |
 | T3 Code | Allow once, Deny (with a reason), a one-question choice, a message | Open T3 Code |
+| Capy (cloud) | A typed reply to a thread that waits for you | `ward capy login` ([below](#capy-setup)) |
 
 Each ask shows the agent's last words before it asked. A file edit also shows its diff.
 Sessions in Rex, a terminal that reports each program's status
@@ -133,6 +134,22 @@ request whole, the hook passes at once and Codex's own prompt decides. Otherwise
 to 10 minutes for your answer. The model itself may end its turn after about a minute with
 "pending your approval". A later Allow still runs the command; the model sees the result on its
 next turn.
+
+### Capy setup
+
+Capy's cloud threads show on the rail only after you turn them on:
+
+1. Create an API key at [capy.ai/settings/api](https://capy.ai/settings/api).
+2. Run `ward capy login` and paste the key. It does not show as you type. You can also pipe it:
+   `pbpaste | ward capy login`.
+3. The rail checks the key with Capy, stores it in your login Keychain, and shows Capy threads
+   within 30 s. `ward doctor` says `live`, `key rejected` or `off`.
+
+A thread shows when it waits for your reply or failed, and you have not read it in Capy yet. Its
+row shows the last paragraph of the agent's reply. **Answer…** sends your reply to the thread,
+queued after any work that started meanwhile. A row click opens your threads on capy.ai. Threads
+you are in that are working show under Working. The rail asks Capy every 15 s, and waits longer
+when Capy says to slow down or does not answer. `ward capy logout` removes the key.
 
 ## Install (about 1 minute)
 
@@ -263,13 +280,16 @@ A feed that goes down shows one chip, `OpenCode offline 30s`, dims its rows and 
 
 ## Safety and privacy
 
-- **Local only.** The rail talks to OpenCode and T3 Code over loopback, and to Claude Code, Rex
-  and T3 Code through their own commands. It sends nothing off your Mac and has no telemetry.
+- **Local unless you turn a tool API on.** The rail talks to OpenCode and T3 Code over loopback,
+  and to Claude Code, Rex and T3 Code through their own commands. The only tool API it can reach
+  is Capy's, at api.capy.ai over HTTPS, and only after `ward capy login`. It has no telemetry.
 - **Nothing allowed unseen.** Allow needs two clicks, pinned to one request, so it never allows
   a newer one. A cut command must unfold first. A file edit allows only when every changed line
   of its own diff is on screen. Allow comes only after every line of the ask has been in view.
 - **Secrets stay in memory.** The rail reads OpenCode's password from its `service.json` and
-  never prints it. The T3 Code token lasts one hour and is revoked when you quit.
+  never prints it. The T3 Code token lasts one hour and is revoked when you quit. The Capy key
+  is in your login Keychain; the rail holds it in memory only while it runs, and never prints it,
+  logs it or passes it on a command line.
 - **Claude Code hook.** It reaches the rail on a socket with mode 0600, and the rail refuses
   other users. When the rail is not running, the hook does nothing and Claude's own dialog
   decides. That dialog still shows in the terminal, and the first answer wins. An ask the row
@@ -309,6 +329,10 @@ covers file edits, **Always**, `sudo`, redirects, `$` expansion or a program pat
 **Does ward change my Claude Code settings?** Only when you run `ward claude-hook install` or
 `uninstall`. Install adds one `PermissionRequest` hook and first saves
 `~/.claude/settings.json.ward-backup`.
+
+**Does ward send anything off my Mac?** Only to a tool API you turn on. Today that is Capy:
+after `ward capy login`, the rail reads your threads from api.capy.ai and sends the replies you
+type there. Without it, nothing leaves your Mac.
 
 **Do I need all these tools?** No. Each tool is optional. `ward doctor` shows which ones the
 rail can see.
