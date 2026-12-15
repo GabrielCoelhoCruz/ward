@@ -13,11 +13,11 @@ trap 'rm -rf "$tmp"' EXIT
 media=scripts/media
 
 for theme in dark light; do
-  # The hero: the rail open on the right edge of a whole desktop.
-  $media/backdrop.py $theme 2880 1800 "$tmp/backdrop-$theme.png"
-  $hero --scene open --desktop "$tmp/backdrop-$theme.png" --theme $theme --snap media/hero-$theme.png
+  # The hero: the HUD open under ward's menu bar item, on a whole desktop.
+  $media/backdrop.py $theme 2880 1800 "$tmp/backdrop-$theme.png" --tray 4
+  $hero --scene hud --desktop "$tmp/backdrop-$theme.png" --theme $theme --snap media/hero-$theme.png
 
-  # Review flow: Review unfolds the diff, Allow once, then Confirm?.
+  # Review flow: Review unfolds the diff, Allow once, then Yes, allow.
   for at in 0.2 1.4 2.2; do
     $ward --scene review --theme $theme --size 386x860 --script $media/review-flow.json --at $at --snap "$tmp/review-$at.png"
   done

@@ -4,7 +4,7 @@
 # dependencies = ["pillow>=10"]
 # ///
 """The GitHub social preview, 1280x640: the name, the pitch and the four tools on the left, and
-the right part of the dark hero (the rail open on the desktop edge) on the right.
+the right part of the dark hero (the HUD open under the menu bar) on the right.
 
 usage: social.py HERO-DARK.png OUT.png
 """
@@ -25,8 +25,9 @@ def font(weight, size):
 
 def main():
     hero, out = Image.open(sys.argv[1]).convert("RGB"), sys.argv[2]
-    # The hero is a 1440x900 pt desktop at 2x; keep the rail and the desktop just left of it.
-    crop = hero.crop((hero.width - 1300, 200, hero.width, 1600))
+    # The hero is a 1440x900 pt desktop at 2x; keep the menu bar, the HUD under it and the
+    # desktop just left of it.
+    crop = hero.crop((hero.width - 1300, 0, hero.width, 1400))
     crop = crop.resize((round(crop.width * H / crop.height), H), Image.LANCZOS)
     img = Image.new("RGB", (W, H), BG)
     img.paste(crop, (W - crop.width, 0))
@@ -38,11 +39,11 @@ def main():
     x, y = 64, 150
     d.text((x, y), "ward", font=font("Bold", 64), fill=TEXT)
     y += 110
-    for line in ["Answer your coding agents", "from one rail.", "Nothing gets allowed unseen."]:
-        d.text((x, y), line, font=font("Medium", 30), fill=TEXT if "unseen" not in line else ACCENT)
+    for line in ["A firewall and undo", "for your coding agents.", "YOLO with a seatbelt."]:
+        d.text((x, y), line, font=font("Medium", 30), fill=TEXT if "YOLO" not in line else ACCENT)
         y += 44
     y += 30
-    for line in ["Claude Code · Codex CLI", "OpenCode · T3 Code", "macOS · free · MIT"]:
+    for line in ["Claude Code · Codex CLI", "OpenCode · T3 Code · Capy", "macOS · free · MIT"]:
         d.text((x, y), line, font=font("Regular", 22), fill=MUTED)
         y += 32
     img.save(out)

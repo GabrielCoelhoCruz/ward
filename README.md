@@ -14,7 +14,7 @@ ask that runs nothing.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="media/hero-light.png">
-  <img src="media/hero-dark.png" alt="A Mac desktop with two blurred windows. On the right screen edge, the ward panel is open: 4 need you, with one waiting ask each from OpenCode (bun test), T3 Code (rm -rf target/debug/incremental), Claude Code (cargo test) and Codex (rm -rf target && git reset --hard), each with Allow once and Deny.">
+  <img src="media/hero-dark.png" alt="A Mac desktop with two blurred windows. In the menu bar, ward's ring shows 4. Under it the ward HUD is open: 4 need you, with one waiting ask each from OpenCode (bun test), T3 Code (rm -rf target/debug/incremental, marked Destructive), Claude Code (cargo test) and Codex (rm -rf target && git reset --hard, marked Destructive), each with Allow once and Deny.">
 </picture>
 
 Coding agents force a bad tradeoff: leave permission prompts on and waste half an hour a day clicking Allow on `cargo test` and in-repo edits, or turn on `--dangerously-skip-permissions` and hope an agent never runs `git reset --hard`, reads `.env`, or wipes files outside your repo.
