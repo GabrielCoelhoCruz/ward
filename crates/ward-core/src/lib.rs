@@ -20,6 +20,7 @@ pub mod pre_tool;
 pub mod problem;
 pub mod rex;
 pub mod risk;
+pub mod runner;
 pub mod t3;
 mod waits;
 
