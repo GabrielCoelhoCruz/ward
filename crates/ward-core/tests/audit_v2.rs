@@ -578,3 +578,170 @@ fn an_empty_history_says_so_and_still_offers_the_next_step() {
     assert!(out.contains("no agent actions in the last 7 days"), "{out}");
     assert!(out.trim_end().ends_with("Try ward on one session with zero config edits: ward run claude"), "{out}");
 }
+
+// ---------------------------------------------------------------- streaming and merging
+
+/// What a reader sees from a tally: every count, label, kind and example, and both reports.
+fn seen(t: &AuditTally) -> (String, String, String) {
+    let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![] };
+    (format!("{t:?}"), report.render_text(true, Some("/Users/me")), report.render_json(true, Some("/Users/me")))
+}
+
+/// Streams `text` the way the app reads a file: one reused buffer, `read_until` each newline,
+/// the newline (and any `\r`) left on the line.
+fn stream(text: &str, mut line: impl FnMut(&str)) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::with_capacity(64, text.as_bytes());
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf).expect("read") > 0 {
+        line(std::str::from_utf8(&buf).expect("utf-8"));
+        buf.clear();
+    }
+}
+
+fn stream_claude(session: &str, text: &str, tally: &mut AuditTally) {
+    let mut scanner = ClaudeScanner::new(session, SINCE);
+    stream(text, |line| scanner.line(line, tally));
+    scanner.finish(tally);
+}
+
+fn stream_codex(session: &str, text: &str, tally: &mut AuditTally) {
+    let mut scanner = CodexScanner::new(session, SINCE);
+    stream(text, |line| scanner.line(line, tally));
+    scanner.finish(tally);
+}
+
+#[test]
+fn streaming_a_file_line_by_line_reports_exactly_what_the_whole_text_does() {
+    for text in [claude_fixture(), claude_fixture().replace('\n', "\r\n")] {
+        let mut streamed = AuditTally::new(AuditSource::ClaudeCode);
+        stream_claude("s-claude-1", &text, &mut streamed);
+        assert_eq!(seen(&streamed), seen(&claude_tally()));
+    }
+    for text in [codex_fixture(), codex_fixture().replace('\n', "\r\n")] {
+        let mut streamed = AuditTally::new(AuditSource::Codex);
+        stream_codex("019fd57f", &text, &mut streamed);
+        assert_eq!(seen(&streamed), seen(&codex_tally()));
+    }
+}
+
+/// A Claude transcript of `n` silent risky calls, each command naming its session and index.
+fn claude_session(session: &str, n: usize) -> String {
+    let mut lines = Vec::new();
+    for i in 0..n {
+        let id = format!("{session}-{i}");
+        let mut call: Value = serde_json::from_str(&claude_call(&id, "Bash", bash(&format!("rm -rf build-{session}-{i}")), AT)).expect("json");
+        call["sessionId"] = json!(session);
+        lines.push(call.to_string());
+        lines.push(claude_result(&id, if i % 3 == 0 { user_ok() } else { mode() }));
+        lines.push(claude_call(&format!("{id}-read"), "Read", file("/Users/me/code/api/src/main.rs"), AT));
+        lines.push(claude_result(&format!("{id}-read"), user_ok()));
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn tallies_scanned_in_parallel_and_merged_in_file_order_match_one_sequential_scan() {
+    // 700 + 700 risky calls pass the 1,000 examples kept, so the cap falls inside the second file.
+    let claude_files: Vec<(String, String)> = vec![
+        ("s-claude-1".into(), claude_fixture()),
+        ("a".into(), claude_session("a", 700)),
+        ("b".into(), claude_session("b", 700)),
+        ("c".into(), claude_session("c", 5)),
+    ];
+    let mut sequential = AuditTally::new(AuditSource::ClaudeCode);
+    for (sid, text) in &claude_files {
+        scan_claude_jsonl(sid, text, SINCE, &mut sequential);
+    }
+    let workers: Vec<AuditTally> = std::thread::scope(|scope| {
+        let handles: Vec<_> = claude_files
+            .chunks(2)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut local = AuditTally::new(AuditSource::ClaudeCode);
+                    for (sid, text) in chunk {
+                        stream_claude(sid, text, &mut local);
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("worker")).collect()
+    });
+    let mut merged = AuditTally::new(AuditSource::ClaudeCode);
+    for worker in workers {
+        merged.merge(worker);
+    }
+    assert_eq!(seen(&merged), seen(&sequential));
+    assert_eq!(merged.sessions.len(), 4);
+    assert_eq!(merged.examples.len(), 1000, "the examples cap holds across a merge");
+    assert!(merged.examples.last().is_some_and(|e| e.text.starts_with("rm -rf build-b-")), "{:?}", merged.examples.last());
+    assert!(!merged.examples.iter().any(|e| e.text.contains("build-c-")), "a file past the cap adds no examples");
+    assert_eq!(merged.silent_labels.get("rm -r"), Some(&(1 + 466 + 466 + 3)), "silent rm -r: one in the fixture, two of every three calls in a, b and c");
+
+    // One file per tally, merged in order, for Codex too; merging an empty tally changes nothing.
+    let mut sequential = AuditTally::new(AuditSource::Codex);
+    let mut merged = AuditTally::new(AuditSource::Codex);
+    for sid in ["x", "y"] {
+        scan_codex_jsonl(sid, &codex_fixture(), SINCE, &mut sequential);
+        let mut one = AuditTally::new(AuditSource::Codex);
+        stream_codex(sid, &codex_fixture(), &mut one);
+        merged.merge(one);
+    }
+    merged.merge(AuditTally::new(AuditSource::Codex));
+    assert_eq!(seen(&merged), seen(&sequential));
+    assert_eq!((merged.actions, merged.sessions.len(), merged.silent_dangers), (22, 2, 10));
+}
+
+#[test]
+fn lines_skipped_unparsed_never_include_a_call_an_answer_a_cell_or_session_metadata() {
+    let noise = "A".repeat(1 << 20);
+    // Claude: spaced JSON still counts; a subagent's progress line, a result quoting a tool call,
+    // a huge image result and an untracked tool's result do not.
+    let spaced_call = claude_call("sp", "Bash", bash("git reset --hard"), AT).replace("\":", "\": ").replace(",\"", ", \"");
+    let spaced_result = claude_result("sp", mode()).replace("\":", "\": ");
+    let progress = json!({ "type": "progress", "timestamp": AT, "sessionId": "s-claude-1", "data": { "message": serde_json::from_str::<Value>(&claude_call("nested", "Bash", bash("rm -rf /"), AT)).expect("json") } }).to_string();
+    let quoting = json!({ "type": "user", "timestamp": AT, "message": { "role": "user", "content": [ { "type": "tool_result", "tool_use_id": "img", "content": format!("{{\"type\":\"tool_use\",\"id\":\"q\",\"name\":\"Bash\",\"input\":{{\"command\":\"rm -rf /\"}}}} {noise}") } ] }, "permissionDecision": { "decision": "accept", "source": "user_temporary" } }).to_string();
+    let lines = [
+        claude_call("img", "Read", file("/Users/me/code/api/shot.png"), AT),
+        quoting,
+        progress,
+        claude_call("task", "Task", json!({ "prompt": "go" }), AT),
+        json!({ "type": "user", "timestamp": AT, "message": { "role": "user", "content": [ { "type": "tool_result", "tool_use_id": "task", "content": noise } ] } }).to_string(),
+        json!({ "type": "user", "timestamp": AT, "message": { "role": "user", "content": format!("please look at this {noise}") } }).to_string(),
+        spaced_call,
+        spaced_result,
+    ];
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    stream_claude("s-claude-1", &lines.join("\n"), &mut t);
+    assert_eq!(t.actions, 2, "{t:?}");
+    assert_eq!(at(t.harmless, Decision::Allowed), 1, "the image read, answered by hand");
+    assert_eq!(t.silent_labels.get("git reset --hard"), Some(&1), "the spaced call and its answer");
+    assert_eq!(t.silent_labels.get("rm -r"), None, "a quoted or nested call is not a call");
+
+    // Codex: spaced JSON, every recorded shape, and session metadata count; huge outputs,
+    // reasoning and messages quoting call shapes do not.
+    let quoting = format!("{{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{{\\\"command\\\":\\\"rm -rf /\\\"}}\"}} \"session_meta\" turn_context patch_apply_end {noise}");
+    let spaced = |at: &str, kind: &str, payload: Value| codex(at, kind, payload).replace("\":", "\": ").replace(",\"", ", \"");
+    let lines = [
+        spaced(AT, "session_meta", json!({ "id": "s", "cwd": REPO })),
+        spaced(AT, "turn_context", turn(json!("never"), "danger-full-access")),
+        codex(AT, "response_item", json!({ "type": "reasoning", "encrypted_content": noise })),
+        codex(AT, "response_item", json!({ "type": "function_call_output", "call_id": "o1", "output": quoting })),
+        codex(AT, "response_item", json!({ "type": "custom_tool_call_output", "call_id": "o2", "output": quoting })),
+        codex(AT, "event_msg", json!({ "type": "item_completed", "item": { "text": quoting } })),
+        codex(AT, "response_item", json!({ "type": "message", "role": "assistant", "content": [ { "type": "output_text", "text": quoting } ] })),
+        spaced(AT, "response_item", call("shell", "c1", json!({ "command": ["bash", "-lc", "cat .env"] }))),
+        spaced(AT, "response_item", json!({ "type": "local_shell_call", "call_id": "c2", "action": { "type": "exec", "command": ["git", "status"] } })),
+        spaced(AT, "response_item", json!({ "type": "custom_tool_call", "call_id": "c3", "name": "exec", "input": "await tools.exec_command({cmd:\"git push --force\"});" })),
+        spaced(AT, "event_msg", json!({ "type": "patch_apply_end", "call_id": "c4", "changes": { "/Users/me/.zshrc": { "type": "update" } } })),
+    ];
+    let mut t = AuditTally::new(AuditSource::Codex);
+    stream_codex("s", &lines.join("\n"), &mut t);
+    assert_eq!(t.actions, 4, "{t:?}");
+    assert_eq!(at(t.harmless, Decision::NoAsk), 1, "git status, in the repo session_meta named");
+    for label in ["secret touch", "git push --force", "out-of-repo write"] {
+        assert_eq!(t.silent_labels.get(label), Some(&1), "{label}: the spaced turn_context's policy applies: {:?}", t.silent_labels);
+    }
+    assert_eq!(t.silent_labels.get("rm -r"), None, "text quoting a call is not a call");
+}

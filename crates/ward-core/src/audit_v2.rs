@@ -1276,6 +1276,30 @@ impl AuditTally {
         }
     }
 
+    /// Adds `other`'s counts to this tally. Merging per-file tallies in file order gives what
+    /// scanning those files in that order into one tally gives, examples cap included, so
+    /// workers can each scan a contiguous run of files into their own tally.
+    pub fn merge(&mut self, other: AuditTally) {
+        let AuditTally { source: _, sessions, actions, harmless, risky, other: rest, manual_harmless_approvals, silent_dangers, danger_kinds, silent_labels, examples } = other;
+        self.sessions.extend(sessions);
+        self.actions += actions;
+        for (mine, theirs) in [(&mut self.harmless, harmless), (&mut self.risky, risky), (&mut self.other, rest)] {
+            for (a, b) in mine.iter_mut().zip(theirs) {
+                *a += b;
+            }
+        }
+        self.manual_harmless_approvals += manual_harmless_approvals;
+        self.silent_dangers += silent_dangers;
+        for (kind, n) in danger_kinds {
+            *self.danger_kinds.entry(kind).or_default() += n;
+        }
+        for (label, n) in silent_labels {
+            *self.silent_labels.entry(label).or_default() += n;
+        }
+        let room = EXAMPLES_KEPT.saturating_sub(self.examples.len());
+        self.examples.extend(examples.into_iter().take(room));
+    }
+
     /// The history records answers for some of this tool's actions.
     pub fn answers_recorded(&self) -> bool {
         let unknown = Decision::Unknown as usize;
@@ -1301,45 +1325,65 @@ struct Pending {
     cwd: String,
 }
 
-/// One Claude Code transcript. A call is an assistant line's `tool_use`; its answer is the
-/// `permissionDecision` of the later user line that holds its `tool_result`, and a call with no
-/// result by the end has no recorded answer. Calls made before `since_ms` are skipped; a call
-/// repeated by a resumed transcript counts once. `session_id` names the session when a line
-/// does not.
-pub fn scan_claude_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mut AuditTally) {
-    let mut pending: HashMap<String, Pending> = HashMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for line in jsonl.lines() {
-        // Most lines are neither; skip them before parsing, since some are megabytes long.
+/// Whether `line` holds one of `words` as a whole JSON string, `"word"`, in one pass over the
+/// line rather than one per word. A quote inside a JSON string is escaped, so text quoting a word
+/// inside a string never matches.
+fn json_string_in(line: &str, words: &[&str]) -> bool {
+    line.match_indices('"').any(|(at, _)| {
+        let rest = &line.as_bytes()[at + 1..];
+        words.iter().any(|w| rest.starts_with(w.as_bytes()) && rest.get(w.len()) == Some(&b'"'))
+    })
+}
+
+/// One Claude Code transcript, fed a line at a time. A call is an assistant line's `tool_use`;
+/// its answer is the `permissionDecision` of the later user line that holds its `tool_result`,
+/// and a call with no result by [`finish`](Self::finish) has no recorded answer. Calls made
+/// before `since_ms` are skipped; a call repeated by a resumed transcript counts once.
+/// `session_id` names the session when a line does not. A line may keep its `\n` or `\r\n`.
+pub struct ClaudeScanner {
+    session_id: String,
+    since_ms: u64,
+    pending: HashMap<String, Pending>,
+    seen: HashSet<String>,
+}
+
+impl ClaudeScanner {
+    pub fn new(session_id: &str, since_ms: u64) -> Self {
+        Self { session_id: session_id.to_owned(), since_ms, pending: HashMap::new(), seen: HashSet::new() }
+    }
+
+    pub fn line(&mut self, line: &str, tally: &mut AuditTally) {
+        // Most lines are neither; skip them before parsing, since some are megabytes long. A
+        // quote inside a JSON string is escaped, so quoted text never matches a quoted needle.
         let call = line.contains("\"tool_use\"");
-        let result = !pending.is_empty() && line.contains("\"tool_result\"");
+        let result = !self.pending.is_empty() && line.contains("\"tool_result\"");
         if !call && !result {
-            continue;
+            return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
         let parts = v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten();
         let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
         match v.get("type").and_then(Value::as_str) {
             Some("assistant") => {
-                if v.get("timestamp").and_then(Value::as_str).and_then(parse_time).is_none_or(|at: Millis| at < since_ms) {
-                    continue;
+                if v.get("timestamp").and_then(Value::as_str).and_then(parse_time).is_none_or(|at: Millis| at < self.since_ms) {
+                    return;
                 }
-                let session = Some(text("sessionId")).filter(|s| !s.is_empty()).unwrap_or_else(|| session_id.to_owned());
+                let session = Some(text("sessionId")).filter(|s| !s.is_empty()).unwrap_or_else(|| self.session_id.clone());
                 let cwd = text("cwd");
                 for p in parts.filter(|p| p.get("type").and_then(Value::as_str) == Some("tool_use")) {
                     let (Some(id), Some(tool)) = (p.get("id").and_then(Value::as_str), p.get("name").and_then(Value::as_str)) else { continue };
-                    if !tracked(tool) || !seen.insert(id.to_owned()) {
+                    if !tracked(tool) || !self.seen.insert(id.to_owned()) {
                         continue;
                     }
                     let input = slim(p.get("input").unwrap_or(&Value::Null));
-                    let order = seen.len();
-                    pending.insert(id.to_owned(), Pending { order, session: session.clone(), tool: tool.to_owned(), input, cwd: cwd.clone() });
+                    let order = self.seen.len();
+                    self.pending.insert(id.to_owned(), Pending { order, session: session.clone(), tool: tool.to_owned(), input, cwd: cwd.clone() });
                 }
             }
             Some("user") => {
                 let decision = v.get("permissionDecision").map_or(Decision::Unknown, Decision::of_claude);
                 for id in parts.filter_map(|p| p.get("tool_use_id").and_then(Value::as_str)) {
-                    if let Some(c) = pending.remove(id) {
+                    if let Some(c) = self.pending.remove(id) {
                         tally.record(&c.session, &c.tool, &c.input, &c.cwd, decision);
                     }
                 }
@@ -1347,51 +1391,76 @@ pub fn scan_claude_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &m
             _ => {}
         }
     }
-    let mut rest: Vec<Pending> = pending.into_values().collect();
-    rest.sort_by_key(|c| c.order);
-    for c in rest {
-        tally.record(&c.session, &c.tool, &c.input, &c.cwd, Decision::Unknown);
+
+    /// Records the calls that never got a result, in call order.
+    pub fn finish(self, tally: &mut AuditTally) {
+        let mut rest: Vec<Pending> = self.pending.into_values().collect();
+        rest.sort_by_key(|c| c.order);
+        for c in rest {
+            tally.record(&c.session, &c.tool, &c.input, &c.cwd, Decision::Unknown);
+        }
     }
 }
 
-/// One Codex rollout (`rollout-*.jsonl`). The repo comes from `session_meta` and each
-/// `turn_context`; each turn's `approval_policy` gives the answer of its actions
-/// ([`Decision::of_codex_policy`]). Shell calls come as `shell`, `shell_command` and
+/// One Claude Code transcript, whole. See [`ClaudeScanner`].
+pub fn scan_claude_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mut AuditTally) {
+    let mut scanner = ClaudeScanner::new(session_id, since_ms);
+    for line in jsonl.lines() {
+        scanner.line(line, tally);
+    }
+    scanner.finish(tally);
+}
+
+/// One Codex rollout (`rollout-*.jsonl`), fed a line at a time. The repo comes from
+/// `session_meta` and each `turn_context`; each turn's `approval_policy` gives the answer of its
+/// actions ([`Decision::of_codex_policy`]). Shell calls come as `shell`, `shell_command` and
 /// `exec_command` function calls, `local_shell_call` items, and `tools.exec_command({…})` /
 /// `tools.shell_command({…})` calls with JSON arguments inside an `exec` cell (other cells are
 /// skipped, never evaluated). Patches come as `apply_patch` calls and `patch_apply_end` events,
-/// once per call id.
-pub fn scan_codex_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mut AuditTally) {
-    const KINDS: [&str; 6] = ["session_meta", "turn_context", "function_call", "custom_tool_call", "local_shell_call", "patch_apply_end"];
-    let mut cwd = String::new();
-    let mut decision = Decision::Unknown;
-    let mut seen: HashSet<String> = HashSet::new();
-    // Patches named inside exec cells, by path, until their `patch_apply_end` arrives.
-    let mut cell_patches: Vec<Vec<String>> = Vec::new();
-    for line in jsonl.lines() {
-        if !KINDS.iter().any(|k| line.contains(k)) {
-            continue;
+/// once per call id. A line may keep its `\n` or `\r\n`.
+pub struct CodexScanner {
+    session_id: String,
+    since_ms: u64,
+    cwd: String,
+    decision: Decision,
+    seen: HashSet<String>,
+    /// Patches named inside exec cells, by path, until their `patch_apply_end` arrives.
+    cell_patches: Vec<Vec<String>>,
+}
+
+impl CodexScanner {
+    pub fn new(session_id: &str, since_ms: u64) -> Self {
+        Self { session_id: session_id.to_owned(), since_ms, cwd: String::new(), decision: Decision::Unknown, seen: HashSet::new(), cell_patches: Vec::new() }
+    }
+
+    pub fn line(&mut self, line: &str, tally: &mut AuditTally) {
+        // Most lines are none of these (`function_call_output` included); skip them before
+        // parsing, since some are megabytes long.
+        const KINDS: [&str; 6] = ["session_meta", "turn_context", "function_call", "custom_tool_call", "local_shell_call", "patch_apply_end"];
+        if !json_string_in(line, &KINDS) {
+            return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let Some(p) = v.get("payload") else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        let Some(p) = v.get("payload") else { return };
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         match v.get("type").and_then(Value::as_str) {
-            Some("session_meta") => cwd = s(p, "cwd").unwrap_or(cwd),
+            Some("session_meta") => self.cwd = s(p, "cwd").unwrap_or_else(|| self.cwd.clone()),
             Some("turn_context") => {
-                cwd = s(p, "cwd").unwrap_or(cwd);
-                decision = p.get("approval_policy").map_or(Decision::Unknown, Decision::of_codex_policy);
+                self.cwd = s(p, "cwd").unwrap_or_else(|| self.cwd.clone());
+                self.decision = p.get("approval_policy").map_or(Decision::Unknown, Decision::of_codex_policy);
             }
             Some("response_item" | "event_msg") => {
-                if v.get("timestamp").and_then(Value::as_str).and_then(parse_time).is_none_or(|at| at < since_ms) {
-                    continue;
+                if v.get("timestamp").and_then(Value::as_str).and_then(parse_time).is_none_or(|at| at < self.since_ms) {
+                    return;
                 }
                 let call_id = s(p, "call_id").unwrap_or_default();
                 if !call_id.is_empty() && !matches!(p.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call" | "local_shell_call" | "patch_apply_end")) {
-                    continue;
+                    return;
                 }
-                if !call_id.is_empty() && seen.contains(&call_id) {
-                    continue;
+                if !call_id.is_empty() && self.seen.contains(&call_id) {
+                    return;
                 }
+                let (cwd, decision, session_id) = (&self.cwd, self.decision, &self.session_id);
                 let mut record = |tool: &str, input: Value, dir: Option<String>| {
                     let dir = dir.filter(|d| !d.is_empty()).unwrap_or_else(|| cwd.clone());
                     tally.record(session_id, tool, &input, &dir, decision);
@@ -1436,7 +1505,7 @@ pub fn scan_codex_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mu
                                         }
                                         CellCall::Patch(text) => {
                                             let paths = patch_paths(&text);
-                                            cell_patches.push(paths.iter().map(|p| same_path(p)).collect());
+                                            self.cell_patches.push(paths.iter().map(|p| same_path(p)).collect());
                                             record("apply_patch", json!({ "paths": paths }), None);
                                         }
                                     }
@@ -1450,8 +1519,8 @@ pub fn scan_codex_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mu
                         let paths: Vec<&String> = p.get("changes").and_then(Value::as_object).map(|c| c.keys().collect()).unwrap_or_default();
                         let applied: Vec<String> = paths.iter().map(|p| same_path(p)).collect();
                         // A patch an exec cell already named is the same change, applied.
-                        if let Some(i) = cell_patches.iter().position(|named| named.len() == applied.len() && named.iter().all(|n| applied.iter().any(|a| a == n || a.ends_with(&format!("/{n}"))))) {
-                            cell_patches.remove(i);
+                        if let Some(i) = self.cell_patches.iter().position(|named| named.len() == applied.len() && named.iter().all(|n| applied.iter().any(|a| a == n || a.ends_with(&format!("/{n}"))))) {
+                            self.cell_patches.remove(i);
                         } else if !paths.is_empty() {
                             record("apply_patch", json!({ "paths": paths }), None);
                         }
@@ -1460,12 +1529,24 @@ pub fn scan_codex_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mu
                     _ => false,
                 };
                 if recorded && !call_id.is_empty() {
-                    seen.insert(call_id);
+                    self.seen.insert(call_id);
                 }
             }
             _ => {}
         }
     }
+
+    /// Ends the rollout. Codex records each action as its line arrives, so nothing is left.
+    pub fn finish(self, _tally: &mut AuditTally) {}
+}
+
+/// One Codex rollout, whole. See [`CodexScanner`].
+pub fn scan_codex_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &mut AuditTally) {
+    let mut scanner = CodexScanner::new(session_id, since_ms);
+    for line in jsonl.lines() {
+        scanner.line(line, tally);
+    }
+    scanner.finish(tally);
 }
 
 /// A path as patch bookkeeping compares it: `/` separators, resolved, lower case.
