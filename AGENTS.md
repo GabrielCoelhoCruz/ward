@@ -60,8 +60,8 @@ This file is the engineering contract for ward. `README.md` describes what users
   taken for an earlier request.
 - The rail treats an ask the policy judges `RedZone` in its own folder (`HookRequest.red_zone`,
   `Rail::dangerous`) like a destructive command, a superset of `risk::destructive`.
-- **Undo** takes two presses (`Undo` → `Yes, undo`), restores the row's own session's first
-  checkpoint of the run, keeps the index, saves a safety checkpoint first and shows its id.
+- **Undo** takes two presses (`Undo` → `Yes, undo`), restores the first checkpoint the row's
+  session took in that run, keeps the index, saves a safety checkpoint first and shows its id.
 - A repo's `.ward.toml` never waives a `RedZone` call; only an exact rule in the user's
   `~/.config/ward/policy.toml` does. All-wildcard allow rules are ignored with a warning.
 - **Shadow checkpoints never touch the user's git.** They live under `refs/ward/checkpoints/*`,

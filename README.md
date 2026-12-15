@@ -118,8 +118,8 @@ When you run several sessions at once, the HUD puts every ask that needs you in 
   in the menu) opens a card for the oldest ask: `⇥` moves, `↩` presses, `⎋` closes and gives the
   keys back. The rail never takes the keyboard from your editor.
 - **Safe asks allow in one press.** A command that destroys nothing sends on **Allow once**.
-- **Destructive commands catch fire.** On a destructive command, or a call the firewall calls Red
-  Zone where it runs (a write outside the repo, a push to a protected branch), **Allow once** turns into
+- **Destructive commands catch fire.** On a destructive command, or a Claude Code or Codex call the
+  firewall calls Red Zone where it runs (a write outside the repo, a push to a protected branch), **Allow once** turns into
   **Yes, allow** for 3 s and the row burns until you confirm. It never offers **Always** or
   **Allow repo**. Under Reduce Motion the row gets a still red border instead.
 - **Nothing destructive is allowed unseen.** When a destructive command is cut or a diff is
@@ -129,9 +129,9 @@ When you run several sessions at once, the HUD puts every ask that needs you in 
 - **Deny with a reason.** Click the speech bubble next to Deny, type what the agent should do
   instead, and press `↩`. The agent gets your text, and a shockwave puts the fire out.
 - **Allow repo and Undo on the row.** **Allow repo** saves the command to the repo's
-  `.ward.toml` (it never covers a Red Zone command). A Claude Code or Codex row that ward
-  checkpointed shows its run's diff stats (`+142 -38 · 4f`) and a two-press **Undo** that restores
-  that session's first checkpoint; the row then names the safety checkpoint (`Undone · safety
+  `.ward.toml` (it never covers a Red Zone command). When a Claude Code or Codex run of 2 min or more
+  that ward checkpointed ends while the panel is closed, its row shows the run's diff stats (`+142 -38 · 4f`) and a two-press **Undo** that restores
+  the first checkpoint of that run; the row then names the safety checkpoint (`Undone · safety
   <id>`), and `ward undo <id>` puts back what Undo replaced.
 - **Open a session.** Click its row. ward focuses its terminal tab in Ghostty 1.4+, Rex, iTerm2
   or Terminal.app, or opens the thread in T3 Code or Capy.
