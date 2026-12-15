@@ -482,7 +482,10 @@ fn write_target_in(path: &str, base: Option<&str>, cwd: &str, out: &mut Vec<Find
     if secret_path(path) {
         add(out, DangerKind::SecretTouch, "secret touch");
     }
-    if location_in(path, base, cwd) == Location::Outside {
+    // A shell profile belongs to the machine, not a repo, even when the session runs in home.
+    let name = norm(path).rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let profile = matches!(name.as_str(), ".zshrc" | ".bashrc" | ".bash_profile" | ".profile" | ".zprofile" | ".zshenv" | ".zlogin");
+    if profile || location_in(path, base, cwd) == Location::Outside {
         add(out, DangerKind::OutOfRepoWrite, "out-of-repo write");
     }
 }
@@ -1815,14 +1818,22 @@ fn clip(text: &str) -> String {
 
 // ---------------------------------------------------------------- redaction
 
-/// `text` with the home folder as `~` (either slash style, any case) and secret values masked:
+/// `text` with the home folder as `~` (either slash style, any case, and on a drive also Git
+/// Bash's `/c/Users/me` and WSL's `/mnt/c/Users/me`) and secret values masked:
 /// `*KEY*=`/`*TOKEN*=`/`*SECRET*=`/`*PASSWORD*=` values, the word after an `Authorization:` header
 /// or `Bearer`, the value after `--token`/`--password`, `user:pass@` in URLs, and well-known token
 /// shapes (`sk-…`, `ghp_…`, `xox…`, `AKIA…`).
 pub fn redact(text: &str, home: Option<&str>) -> String {
     let mut text = text.to_owned();
     if let Some(home) = home.map(|h| h.trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) {
-        let mut forms = vec![home.to_owned()];
+        let mut forms = Vec::new();
+        if has_drive(&norm(home)) {
+            // The longer `/mnt/c/…` first, so it never turns into `/mnt~`.
+            let (drive, rest) = (home[..1].to_ascii_lowercase(), home[2..].replace('\\', "/"));
+            forms.push(format!("/mnt/{drive}{rest}"));
+            forms.push(format!("/{drive}{rest}"));
+        }
+        forms.push(home.to_owned());
         if !home.starts_with('/') {
             forms.push(home.replace('\\', "/"));
             forms.push(home.replace('/', "\\"));

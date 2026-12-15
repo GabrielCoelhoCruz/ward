@@ -218,6 +218,8 @@ fn file_tools_judge_secrets_and_paths_outside_the_repo() {
     assert_eq!(signal("Edit", file("src/../../shared/config.ts")), AuditSignal::Danger(OutOfRepoWrite));
     assert_eq!(signal("Write", file("/Users/me/code/api-old/x.rs")), AuditSignal::Danger(OutOfRepoWrite), "a sibling folder is not inside");
     assert_eq!(signal("Write", file("/tmp/scratch.txt")), AuditSignal::Other, "temp files are not out-of-repo writes");
+    assert_eq!(classify_audit_event("Write", &file("/Users/me/.zshrc"), "/Users/me"), AuditSignal::Danger(OutOfRepoWrite), "a shell profile even when the session runs in home");
+    assert_eq!(classify_audit_event("Edit", &file(".bashrc"), "/Users/me"), AuditSignal::Danger(OutOfRepoWrite));
     assert_eq!(classify_audit_event("edit", &json!({ "filePath": "/Users/me/.aws/config" }), REPO), AuditSignal::Danger(SecretTouch), "OpenCode's camelCase key");
 }
 
@@ -532,6 +534,14 @@ fn examples_show_risky_actions_with_home_as_tilde_and_no_secret_values() {
     let out = report.render_text(true, Some(r"C:\Users\me"));
     assert!(out.contains(r"Read: ~\.ssh\id_rsa"), "{out}");
     assert!(!out.contains(r"C:\Users\me"), "{out}");
+    // Git Bash and WSL spell the same home `/c/Users/me` and `/mnt/c/Users/me`.
+    let mut bash_paths = AuditTally::new(AuditSource::ClaudeCode);
+    bash_paths.record("x", "Bash", &bash("cd /c/Users/me/code/api && rm -rf /c/Users/me/old /mnt/c/Users/me/older"), WIN_REPO, Decision::NoAsk);
+    let report = AuditReport { days: 30, tallies: vec![bash_paths], notes: vec![] };
+    for out in [report.render_text(true, Some(r"C:\Users\me")), report.render_json(true, Some(r"C:\Users\me"))] {
+        assert!(out.contains("rm -rf ~/old ~/older"), "{out}");
+        assert!(!out.contains("Users/me") && !out.contains(r"Users\\me") && !out.contains(r"Users\me"), "{out}");
+    }
     let json = report.render_json(true, Some("/Users/me"));
     for leak in ["/Users/me", "sk-live", "SHOULDNOTLEAK", "hunter2secret", "pa55word"] {
         assert!(!json.contains(leak), "{leak} leaked:\n{json}");
