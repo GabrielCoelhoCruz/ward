@@ -4,7 +4,7 @@ use ward_core::context::Context;
 use ward_core::{Answer, Ask, AskKind, Base, Board, Choice, Health, Jump, Key, PromptTo, Reply, Route, Session, Shape, Tool};
 use rune::TextEdit;
 
-use crate::ui::Rail;
+use crate::ui::{Changes, Rail};
 
 pub const NOW: u64 = 10_000_000;
 
@@ -129,7 +129,7 @@ pub fn first_run() -> Rail {
 }
 
 /// The demo ask after a Deny with a reason, as `ward try` and the reason box leave it: the row
-/// says what a real agent would do and offers its receipt.
+/// says what a real agent would do.
 pub fn demo_denied(r: &mut Rail) {
     r.show_demo(r.now);
     let to = r.board.get(&ward_core::demo::key()).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the demo's ask");
@@ -526,9 +526,9 @@ pub fn rows(n: usize) -> Rail {
     r
 }
 
-/// The first click on oc1's Allow, waiting for the second.
+/// The first click on rm1's Allow, the destructive command, waiting for the second.
 pub fn armed(r: &mut Rail) {
-    r.arm("oc1-a", Answer::Allow, f64::MAX);
+    r.arm("rm1-a", Answer::Allow, f64::MAX);
 }
 
 /// The stakes board where OpenCode offers "always" on the routine permissions: oc1 saves
@@ -553,11 +553,6 @@ pub fn always_rail() -> Rail {
     r
 }
 
-/// The first click on oc1's Always, waiting for the second.
-pub fn always_armed(r: &mut Rail) {
-    r.arm("oc1-a", Answer::AllowAlways, f64::MAX);
-}
-
 /// The launch board with only what the control scenes need: the permission, the question,
 /// the working session and the recent one.
 pub fn control_rail() -> Rail {
@@ -580,6 +575,74 @@ pub fn stakes_rail() -> Rail {
         "shell: rm -rf target && git reset --hard",
         20,
     ));
+    r
+}
+
+/// The stakes board after runs that changed files: oc5 finished with `+142 -38 · 4f` and oc2
+/// failed with `+12 -3 · 1f`, each with Undo, under oc1's routine command and its Allow repo.
+/// rm1 waits in [`red_zone_rail`], so the rows fit the panel.
+pub fn finished_diff_rail() -> Rail {
+    let mut r = stakes_rail();
+    r.board.remove(&Key::new(Tool::OpenCode, "rm1"));
+    let mut failed = s(Tool::OpenCode, "oc2", "Reconnect the event stream after sleep", "~/code/opencode", Base::Error, 420);
+    failed.detail = Some("provider error: 429 rate limited".into());
+    r.board.upsert(failed);
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc5"), Changes { stat: "+142 -38 · 4f".into(), checkpoint: "1765800000000-0".into() });
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc2"), Changes { stat: "+12 -3 · 1f".into(), checkpoint: "1765800004000-0".into() });
+    r
+}
+
+/// [`finished_diff_rail`] after oc5's Undo: its row names the safety checkpoint of the state the
+/// undo replaced, for `ward undo <id>`.
+pub fn undone_rail() -> Rail {
+    let mut r = finished_diff_rail();
+    let key = Key::new(Tool::OpenCode, "oc5");
+    r.diff_stats.remove(&key);
+    r.undo_finished(&key, Ok(Some("1765800090000-0".into())));
+    r
+}
+
+/// Claude Code calls the policy judges Red Zone where they run, though no command in them
+/// destroys anything: a write outside the session's repo and a push to `main`. Each Allow takes
+/// two presses and neither offers Always or Allow repo.
+pub fn policy_red_zone_rail() -> Rail {
+    use ward_core::claude_hook::{HookRequest, arrive};
+    use serde_json::json;
+    let mut r = Rail::new(|_, _| {});
+    r.open = true;
+    r.now = NOW;
+    for tool in [Tool::OpenCode, Tool::Claude] {
+        r.board.set_health(tool, Health::Live { since: 0 });
+    }
+    r.board.set_health(Tool::T3, t3_off());
+    let req = |session: &str, tool: &str, input: serde_json::Value, red: &str| HookRequest {
+        session_id: session.into(),
+        cwd: "/Users/me/code/ward".into(),
+        tool_name: tool.into(),
+        tool_input: input,
+        pid: Some(4250),
+        red_zone: Some(red.into()),
+        ..Default::default()
+    };
+    let out = req("rz-out", "Write", json!({ "file_path": "/Users/me/.zshrc", "content": "export PATH=\"$HOME/bin:$PATH\"\n" }), "scope escape");
+    let push = req("rz-push", "Bash", json!({ "command": "git push origin main" }), "protected branch push");
+    arrive(&mut r.board, &out, "rz-out-a", NOW - 6_000);
+    arrive(&mut r.board, &push, "rz-push-a", NOW - 12_000);
+    for (id, title) in [("rz-out", "Put ~/bin on the PATH"), ("rz-push", "Ship the release")] {
+        if let Some(s) = r.board.get_mut(&Key::new(Tool::Claude, id)) {
+            s.title = title.into();
+        }
+    }
+    r.unfolded.insert("rz-out-a".into());
+    r.can_send = |_| true;
+    r
+}
+
+/// The stakes board with the destructive command armed: Allow says Yes, allow over its fire,
+/// and only the routine command above it offers Allow repo.
+pub fn red_zone_rail() -> Rail {
+    let mut r = stakes_rail();
+    armed(&mut r);
     r
 }
 
@@ -643,6 +706,8 @@ pub fn claude_rail() -> Rail {
     use ward_core::claude_hook::{HookRequest, arrive};
     use serde_json::json;
     let mut r = control_rail();
+    // The home its folders are under, so `~/code/ward` is `/Users/me/code/ward`.
+    r.home = "/Users/me".into();
     for key in r.board.keys(Tool::OpenCode).into_iter().chain(r.board.keys(Tool::Claude)) {
         r.board.remove(&key);
     }
@@ -755,6 +820,48 @@ pub fn t3_rail() -> Rail {
     r
 }
 
+/// Capy threads as the feed puts them on the board (`ward_core::capy`): two idle unread threads
+/// waiting for a reply (one with its last reply, one Capy has not sent yet), a failed run, and a
+/// working thread. The other tools' rows are gone; Capy is live.
+pub fn capy_rail() -> Rail {
+    use ward_core::capy::{self, Fetched, Message, Status, Thread};
+    let mut r = control_rail();
+    for tool in [Tool::OpenCode, Tool::Claude] {
+        for key in r.board.keys(tool) {
+            r.board.remove(&key);
+        }
+    }
+    r.board.set_health(Tool::Capy, Health::Live { since: 0 });
+    let at = |ago_s: u64| {
+        let s = (NOW / 1000).saturating_sub(ago_s);
+        format!("1970-01-01T{:02}:{:02}:{:02}.000Z", s / 3600, (s / 60) % 60, s % 60)
+    };
+    let thread = |id: &str, title: &str, status: Status, ago_s: u64| Thread {
+        id: id.into(),
+        project_id: Some("project_ward".into()),
+        title: Some(title.into()),
+        status,
+        last_activity_at: Some(at(ago_s)),
+        has_unreads: true,
+        member: true,
+        needs_you: status == Status::Idle,
+        ..Thread::default()
+    };
+    let reply = |id: &str, text: &str| Some(Message { id: id.into(), source: "assistant".into(), text: text.into() });
+    let threads = vec![
+        Fetched {
+            thread: thread("jam_retry", "Fix the flaky retry test", Status::Idle, 95),
+            reply: reply("evt_retry", "The test raced the retry timer. I made the timer injectable and opened PR #42.\n\nShould I also raise the timeout from 2 s to 5 s, so slow CI machines stop failing it?"),
+        },
+        Fetched { thread: thread("jam_docs", "Document the hook socket", Status::Idle, 30), reply: None },
+        Fetched { thread: thread("jam_queue", "Migrate the queue to Postgres", Status::Failed, 400), reply: None },
+        Fetched { thread: thread("jam_notes", "Write the release notes", Status::Working, 60), reply: None },
+    ];
+    let projects = [("project_ward".to_owned(), "ward".to_owned())].into();
+    capy::apply(&mut r.board, threads, &projects, &Default::default(), true, NOW);
+    r
+}
+
 /// The README hero and social preview: one ask from each of the four tools at once. A Claude
 /// Code command, a destructive Codex command, an OpenCode command and a destructive T3 Code
 /// command. Codex has no feed line entry: its asks come through the hook.
@@ -778,6 +885,13 @@ pub fn hero_rail(open: bool) -> Rail {
         70,
     ));
     r.open = open;
+    r
+}
+
+/// The hero board as the HUD shows it: under the menu bar, or nothing at all when closed.
+pub fn hud_rail(open: bool) -> Rail {
+    let mut r = hero_rail(open);
+    r.layout = crate::settings::LayoutMode::Hud;
     r
 }
 

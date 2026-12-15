@@ -7,15 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod audit;
+pub mod audit_v2;
+pub mod capy;
+pub mod checkpoint;
 pub mod claude;
 pub mod claude_hook;
 pub mod codex_hook;
 pub mod context;
 pub mod demo;
 pub mod opencode;
+pub mod policy;
+pub mod pre_tool;
 pub mod problem;
 pub mod rex;
 pub mod risk;
+pub mod runner;
 pub mod t3;
 mod waits;
 
@@ -24,6 +30,11 @@ pub use waits::{Day, WaitLog};
 
 /// Milliseconds since the Unix epoch.
 pub type Millis = u64;
+
+/// The clock, in [`Millis`].
+pub fn now_ms() -> Millis {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis)
+}
 
 /// A finished row stays on the rail this long, then goes quiet.
 pub const DONE_TTL_MS: Millis = 2 * 60 * 60 * 1000;
@@ -39,12 +50,14 @@ pub enum Tool {
     Codex,
     /// The demo ask (`ward try`, [`demo`]): no feed, and its answer goes to no tool.
     Demo,
+    /// Capy's cloud threads, through its REST API ([`capy`]). Off until `ward capy login`.
+    Capy,
 }
 
 impl Tool {
     /// The tools with a feed, which `--feeds` names and the header lists. [`Tool::Codex`] and
     /// [`Tool::Demo`] have none.
-    pub const ALL: [Tool; 4] = [Tool::OpenCode, Tool::Claude, Tool::Rex, Tool::T3];
+    pub const ALL: [Tool; 5] = [Tool::OpenCode, Tool::Claude, Tool::Rex, Tool::T3, Tool::Capy];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -54,6 +67,7 @@ impl Tool {
             Tool::T3 => "T3 Code",
             Tool::Codex => "Codex",
             Tool::Demo => "ward demo",
+            Tool::Capy => "Capy",
         }
     }
 }
@@ -132,8 +146,29 @@ impl Ask {
     /// A permission whose command destroys work (`shell: rm -rf target`). The text before the
     /// first `: ` names the tool, not the command.
     pub fn destructive(&self) -> bool {
+        !self.destructive_kinds().is_empty()
+    }
+
+    /// The kinds of destructive command in a permission's command (`rm -r`), as
+    /// [`risk::kinds`] names them. Empty for a routine command or anything but a permission.
+    pub fn destructive_kinds(&self) -> Vec<&'static str> {
         let command = self.summary.split_once(": ").map_or(self.summary.as_str(), |(_, c)| c);
-        self.kind == AskKind::Approval && risk::destructive(command)
+        if self.kind == AskKind::Approval { risk::kinds(command) } else { Vec::new() }
+    }
+
+    /// What makes this permission destructive where it runs: [`Ask::destructive_kinds`], else
+    /// the policy's Red Zone category for the call in its folder (`scope escape` for a write
+    /// outside the repo, `protected branch push`), which a held hook ask carries. A superset of
+    /// [`Ask::destructive`].
+    pub fn danger(&self, board: &Board) -> Vec<String> {
+        let mut kinds: Vec<String> = self.destructive_kinds().into_iter().map(str::to_owned).collect();
+        if kinds.is_empty()
+            && self.kind == AskKind::Approval
+            && let Some(category) = claude_hook::red_zone(board, &self.id)
+        {
+            kinds.push(category.to_owned());
+        }
+        kinds
     }
 
     /// A permission to run a shell command on [`risk::routine`]'s table (`shell: cargo test`),
@@ -195,6 +230,8 @@ pub enum Route {
     Codex { session: String, ask: String },
     /// The demo ask ([`demo`]). The rail answers it on the board; nothing leaves the rail.
     Demo { ask: String },
+    /// An idle Capy thread's last reply, by the message id it answers ([`capy`]).
+    Capy { thread: String, ask: String },
 }
 
 impl Route {
@@ -205,6 +242,7 @@ impl Route {
             Route::T3 { .. } => Tool::T3,
             Route::Codex { .. } => Tool::Codex,
             Route::Demo { .. } => Tool::Demo,
+            Route::Capy { .. } => Tool::Capy,
         }
     }
 
@@ -212,7 +250,7 @@ impl Route {
     pub fn request(&self) -> &str {
         match self {
             Route::OpenCode { request, .. } | Route::T3 { request, .. } => request,
-            Route::Claude { ask, .. } | Route::Codex { ask, .. } | Route::Demo { ask } => ask,
+            Route::Claude { ask, .. } | Route::Codex { ask, .. } | Route::Demo { ask } | Route::Capy { ask, .. } => ask,
         }
     }
 
@@ -222,6 +260,7 @@ impl Route {
             Route::OpenCode { session, .. } | Route::Claude { session, .. } | Route::Codex { session, .. } => Key::new(self.tool(), session.clone()),
             Route::T3 { thread, .. } => Key::new(Tool::T3, thread.clone()),
             Route::Demo { .. } => demo::key(),
+            Route::Capy { thread, .. } => Key::new(Tool::Capy, thread.clone()),
         }
     }
 }
@@ -311,6 +350,8 @@ pub enum Jump {
     T3 { thread: String },
     /// The terminal that runs a Codex process.
     Codex { pid: Option<u32> },
+    /// A Capy thread, opened in the browser.
+    Capy { thread: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -443,6 +484,8 @@ pub struct Board {
     pub(crate) hooks: claude_hook::Hooks,
     /// T3 Code's project folders, by project id.
     pub(crate) t3: t3::Projects,
+    /// T3 Code cards already read, for asks that show after their card or come back.
+    pub(crate) t3_cards: t3::Cards,
 }
 
 impl Board {
@@ -597,10 +640,14 @@ impl Board {
         s.key.tool == Tool::Rex && s.app.as_deref() == Some("opencode") && matches!(self.health.get(&Tool::OpenCode), Some(Health::Live { .. }))
     }
 
-    /// The native session that a Rex record duplicates.
+    /// The native session that a Rex record duplicates, while that session has a row the record
+    /// can hide behind: not idle and not dismissed. Without one, a waiting record would show
+    /// nowhere.
     fn native_twin(&self, s: &Session) -> Option<&Session> {
         let pid = s.pid.filter(|_| s.key.tool == Tool::Rex)?;
-        self.sessions.values().find(|o| o.key.tool != Tool::Rex && o.pid == Some(pid))
+        self.sessions
+            .values()
+            .find(|o| o.key.tool != Tool::Rex && o.pid == Some(pid) && o.state() != State::Idle && (!o.dismissed || o.state().needs_you()))
     }
 
     /// Where a click on `s` goes. A native session whose process also reports through Rex jumps
@@ -657,10 +704,7 @@ pub fn place_name(path: &str) -> String {
         Some(i) if i + 1 < parts.len() => parts[i + 1],
         _ => parts.last().copied().unwrap_or_default(),
     };
-    let name = match name.rsplit_once('-') {
-        Some((head, hash)) if !head.is_empty() && hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) => head,
-        _ => name,
-    };
+    let name = unhashed(name);
     if name.chars().count() <= PLACE_CHARS {
         return name.to_owned();
     }
@@ -672,7 +716,8 @@ pub fn place_name(path: &str) -> String {
 
 /// [`place_name`] of `path`, unless another of `paths` has the same name: then the fewest last
 /// folders of `path`, two or more, that end no other one (`a/api` and `b/api` for two `api`
-/// projects), else the whole path.
+/// projects), else the whole path. Those folders drop a trailing hash
+/// (`t3-2ac4ebb2-fdfe75e683e492cc` reads `t3-2ac4ebb2`) unless the hash is what tells two apart.
 pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> String {
     let name = place_name(path);
     let folders = |p: &'a str| p.split('/').filter(|f| !f.is_empty()).collect::<Vec<_>>();
@@ -681,5 +726,31 @@ pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>
     if same.is_empty() {
         return name;
     }
-    (2..=own.len()).map(|k| &own[own.len() - k..]).find(|tail| same.iter().all(|p| !p.ends_with(tail))).map_or_else(|| path.to_owned(), |tail| tail.join("/"))
+    // The last `k` folders of `p`, each as written and with its hash dropped.
+    let tails = |p: &[&str], k: usize| {
+        let tail = &p[p.len().saturating_sub(k)..];
+        (tail.join("/"), tail.iter().map(|f| unhashed(f)).collect::<Vec<_>>().join("/"))
+    };
+    for k in 2..=own.len() {
+        let (raw, short) = tails(&own, k);
+        // A label that no other path's last `k` folders read as, either way: then the labels of
+        // two paths differ whichever form each takes.
+        let taken: Vec<(String, String)> = same.iter().filter(|p| p.len() >= k).map(|p| tails(p, k)).collect();
+        let free = |label: &str| taken.iter().all(|(r, s)| r != label && s != label);
+        if free(&short) {
+            return short;
+        }
+        if free(&raw) {
+            return raw;
+        }
+    }
+    path.to_owned()
+}
+
+/// `folder` without a trailing `-` and 8 or more hex digits.
+fn unhashed(folder: &str) -> &str {
+    match folder.rsplit_once('-') {
+        Some((head, hash)) if !head.is_empty() && hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) => head,
+        _ => folder,
+    }
 }

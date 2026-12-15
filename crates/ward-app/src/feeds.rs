@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
 use ward_core::problem::{self, Unreachable};
@@ -17,9 +17,7 @@ use crate::rex_cli;
 /// Runs a change on the board, on the UI thread.
 pub type Sink = Arc<dyn Fn(Box<dyn FnOnce(&mut Board, Millis) + Send>) + Send + Sync>;
 
-pub fn now_ms() -> Millis {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as Millis).unwrap_or(0)
-}
+pub use ward_core::now_ms;
 
 /// Starts one thread for each feed in `tools`. `optional`: Rex and T3 Code run because no
 /// `--feeds` was given, so a Mac without them hears nothing about them.
@@ -31,6 +29,7 @@ pub fn start(sink: Sink, tools: &[Tool], optional: bool) {
             Tool::Claude => ("rail-claude", Box::new(claude_loop)),
             Tool::Rex => ("rail-rex", Box::new(move |sink| rex_loop(sink, optional))),
             Tool::T3 => ("rail-t3", Box::new(move |sink| crate::t3_feed::run(sink, optional))),
+            Tool::Capy => ("rail-capy", Box::new(crate::capy_feed::run)),
             // No feed: Codex rows come only from its hook, through the hook server.
             Tool::Codex => continue,
             Tool::Demo => continue,
@@ -422,9 +421,20 @@ fn read_service_at(path: &std::path::Path) -> Result<Service, Problem> {
     let text = std::fs::read_to_string(path).map_err(|_| problem::opencode_no_service())?;
     let v: Value = serde_json::from_str(&text).map_err(|_| problem::opencode_bad_service_file())?;
     let url = v.get("url").and_then(Value::as_str).ok_or_else(problem::opencode_bad_service_file)?.trim_end_matches('/').to_owned();
+    if !on_this_mac(&url) {
+        return Err(problem::opencode_not_local(&url));
+    }
     let password = v.get("password").and_then(Value::as_str).unwrap_or_default();
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
     Ok(Service { url, auth })
+}
+
+/// `url` is plain HTTP to loopback, the only place the rail sends OpenCode's password.
+fn on_this_mac(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host });
+    ["127.0.0.1", "localhost", "[::1]"].contains(&host)
 }
 
 /// Why a call to the service at `url` failed, for the panel. An error that says nothing the
@@ -549,6 +559,7 @@ fn sender(tool: Tool) -> Option<Sender> {
         Tool::OpenCode => Some(send_opencode),
         Tool::Claude => Some(send_claude),
         Tool::T3 => Some(crate::t3_feed::send),
+        Tool::Capy => Some(crate::capy_feed::send),
         Tool::Codex => Some(send_codex),
         // The demo's answer never leaves the rail: `Rail::answer` settles it on the board.
         Tool::Rex | Tool::Demo => None,
@@ -1326,6 +1337,18 @@ mod tests {
         for text in ["not json", r#"{"password":"pw"}"#] {
             let broken = temp_file("broken", Some(text));
             assert_eq!(read_service_at(&broken).err(), Some(problem::opencode_bad_service_file()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_service_off_this_mac_never_gets_the_password() {
+        for url in ["http://192.168.1.5:4096", "https://127.0.0.1:4096", "http://evil.com:4096", "http://127.0.0.1.evil.com:80", "http://x@evil.com:1"] {
+            let file = temp_file("remote", Some(&format!(r#"{{"url":"{url}","password":"pw"}}"#)));
+            assert!(matches!(read_service_at(&file), Err(p) if p == problem::opencode_not_local(url)), "{url}");
+        }
+        for url in ["http://127.0.0.1:4096", "http://localhost:4096/", "http://[::1]:4096"] {
+            let file = temp_file("local", Some(&format!(r#"{{"url":"{url}","password":"pw"}}"#)));
+            assert!(read_service_at(&file).is_ok(), "{url}");
         }
     }
 

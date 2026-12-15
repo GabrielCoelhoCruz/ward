@@ -1,0 +1,1033 @@
+//! The local firewall: what a coding agent may do without asking, and what always stops for a
+//! person. In [`PolicyMode::Guard`] (the default, "YOLO with a Seatbelt") reads, searches, edits
+//! and everyday build, test and git commands inside the repo run silently; anything unknown asks
+//! once with a rule the user can save; anything [`RiskLevel::RedZone`] stops with a checkpoint.
+//! [`PolicyMode::Strict`] asks before every edit and every command off [`risk::routine`]'s table.
+//!
+//! Rules live in TOML (a global file and one per repo, [`PolicyConfig::merge`]), read and written
+//! here without a TOML crate. A wildcard allow rule (`git push *`) covers everyday commands, never a
+//! red-zone one: only a rule in the user's own file that names the exact command allows that, a
+//! repo's file never does, and no rule allows `mkfs`, `dd of=`, a secret, or a write outside the
+//! repo. A rule made only of wildcards (`* *`) is read as an error and ignored.
+
+use serde_json::Value;
+
+use crate::risk::{self, RiskCategory, RiskFinding, RiskLevel};
+
+/// How much the policy lets run without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolicyMode {
+    /// Safe in-repo work runs silently; unknown commands ask; red-zone ones stop.
+    #[default]
+    Guard,
+    /// Every edit and every command off the routine table asks.
+    Strict,
+}
+
+/// The rules one user or repo sets. Commands match `allow_commands` and `deny_commands` word by
+/// word (`*` inside a word is any text; a last word `*` is any further words). Paths match
+/// `allow_paths` and `deny_paths` as [`risk::path_rule`] reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyConfig {
+    pub mode: PolicyMode,
+    /// Ask the caller to snapshot the work tree before an edit or a red-zone command runs.
+    pub checkpoint: bool,
+    pub protected_branches: Vec<String>,
+    /// The user's own rules: an exact one may waive a red-zone command.
+    pub allow_commands: Vec<String>,
+    /// Rules from a repo's file ([`PolicyConfig::merge`]): they cover everyday commands only.
+    pub repo_allow_commands: Vec<String>,
+    pub deny_commands: Vec<String>,
+    pub allow_paths: Vec<String>,
+    /// Always holds [`DEFAULT_DENY_PATHS`].
+    pub deny_paths: Vec<String>,
+    /// What [`PolicyConfig::parse_toml`] read and ignored (`line 2: allow rule `* *` is only
+    /// wildcards and is ignored`), for the caller to show.
+    pub warnings: Vec<String>,
+}
+
+/// Paths no file tool may touch: env files (not their examples), git hooks, ssh and AWS keys.
+pub const DEFAULT_DENY_PATHS: &[&str] = &[".env", ".env.*", ".git/hooks/*", "~/.ssh/*", "~/.aws/*"];
+
+const DEFAULT_BRANCHES: &[&str] = &["main", "master"];
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            mode: PolicyMode::Guard,
+            checkpoint: true,
+            protected_branches: DEFAULT_BRANCHES.iter().map(|b| (*b).to_owned()).collect(),
+            allow_commands: Vec::new(),
+            repo_allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
+            allow_paths: Vec::new(),
+            deny_paths: DEFAULT_DENY_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// One tool call an agent wants to make. `cwd` is where it runs; `repo_root` bounds where it may
+/// write (`cwd` when there is no repo).
+#[derive(Clone, Copy, Debug)]
+pub struct ToolCall<'a> {
+    pub tool_name: &'a str,
+    pub tool_input: &'a Value,
+    pub cwd: &'a str,
+    pub repo_root: Option<&'a str>,
+}
+
+/// What the policy decides for a [`ToolCall`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Run it without asking.
+    Allow { reason: String },
+    /// Ask the user. `rule_suggestion`: a pattern for "Allow for repo" (a command pattern for a
+    /// shell call, a path pattern for a file tool), when one would cover this call safely.
+    /// `should_checkpoint`: snapshot the work tree before it runs.
+    Escalate { level: RiskLevel, category: RiskCategory, reason: String, rule_suggestion: Option<String>, should_checkpoint: bool },
+    /// Refuse without asking: a deny rule matched.
+    Deny { category: RiskCategory, reason: String },
+}
+
+/// What a tool does, by its name in Claude Code, Codex or OpenCode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    /// Reads or lists files.
+    Read,
+    /// Writes files.
+    Edit,
+    /// Runs a shell command ([`shell_command`]).
+    Shell,
+    Web,
+    /// Updates the agent's own todo list.
+    Todo,
+    Other,
+}
+
+impl ToolKind {
+    pub fn of(tool_name: &str) -> Self {
+        match tool_name {
+            "Read" | "Glob" | "Grep" | "LS" | "read" | "glob" | "grep" | "list" => ToolKind::Read,
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "patch" | "apply_patch" | "multiedit" => ToolKind::Edit,
+            "Bash" | "bash" | "shell" | "command" | "local_shell" => ToolKind::Shell,
+            "WebFetch" | "WebSearch" | "webfetch" | "websearch" => ToolKind::Web,
+            "TodoWrite" | "TodoRead" | "todowrite" | "todoread" => ToolKind::Todo,
+            _ => ToolKind::Other,
+        }
+    }
+}
+
+fn allow(reason: impl Into<String>) -> Verdict {
+    Verdict::Allow { reason: reason.into() }
+}
+
+impl PolicyConfig {
+    /// The verdict for `call`. See the module docs.
+    pub fn evaluate(&self, call: &ToolCall<'_>) -> Verdict {
+        match ToolKind::of(call.tool_name) {
+            ToolKind::Read => self.files(call, false),
+            ToolKind::Edit => self.files(call, true),
+            ToolKind::Shell => self.shell(call),
+            ToolKind::Web => self.web(call),
+            ToolKind::Todo => allow("only updates the agent's todo list"),
+            ToolKind::Other => Verdict::Escalate {
+                level: RiskLevel::Caution,
+                category: RiskCategory::Unclassified,
+                reason: format!("{} is a tool the policy does not know", call.tool_name),
+                rule_suggestion: None,
+                should_checkpoint: false,
+            },
+        }
+    }
+
+    // ---- Files -------------------------------------------------------------------------------
+
+    fn files(&self, call: &ToolCall<'_>, write: bool) -> Verdict {
+        let place = Place::of(call);
+        let targets = targets(call, &place, write);
+        if write && targets.is_empty() {
+            // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
+            return red(RiskCategory::Unclassified, format!("cannot tell which file {} changes", call.tool_name), None, self.checkpoint);
+        }
+        let lower_root = place.root.as_deref().map(str::to_ascii_lowercase);
+        for t in &targets {
+            // The path as named and, through its links, the file it reaches (`envlink -> .env`).
+            let probes = [t.probe.as_str(), t.named.as_str()];
+            let secret = probes.iter().find_map(|p| risk::secret(p));
+            // Also case-insensitive, as macOS names files: `.ENV` is `.env`.
+            let denies = |r: &String| {
+                probes.iter().any(|p| {
+                    risk::path_rule(r, p, place.root.as_deref(), false)
+                        || risk::path_rule(&r.to_ascii_lowercase(), &p.to_ascii_lowercase(), lower_root.as_deref(), false)
+                })
+            };
+            if let Some(rule) = self.deny_paths.iter().find(|r| denies(r)) {
+                let category = if secret.is_some() { RiskCategory::SecretAccess } else { RiskCategory::ScopeEscape };
+                return Verdict::Deny { category, reason: format!("{} matches the deny rule `{rule}`", t.shown) };
+            }
+            if let Some(kind) = secret {
+                return red(RiskCategory::SecretAccess, format!("{kind}: {}", t.shown), None, write && self.checkpoint);
+            }
+            if write && let Some(kind) = risk::sensitive_write(&t.probe) {
+                return red(RiskCategory::ScopeEscape, format!("{kind}: {}", t.shown), None, self.checkpoint);
+            }
+        }
+        for t in &targets {
+            let Some(path) = &t.scope else {
+                if write {
+                    return red(RiskCategory::ScopeEscape, format!("cannot tell where {} points", t.shown), None, self.checkpoint);
+                }
+                continue;
+            };
+            if place.inside(path) || risk::is_temp(path) || self.opened(path, &place) {
+                continue;
+            }
+            let rule = Some(format!("{}/**", if t.folder { path.as_str() } else { parent(path) }));
+            return if write {
+                red(RiskCategory::ScopeEscape, format!("writes {}, outside the repo", t.shown), rule, self.checkpoint)
+            } else {
+                caution(RiskCategory::ScopeEscape, format!("reads {}, outside the repo", t.shown), rule, false)
+            };
+        }
+        if write && self.mode == PolicyMode::Strict && !targets.iter().all(|t| t.scope.as_deref().is_some_and(|p| self.opened(p, &place))) {
+            return caution(RiskCategory::Unclassified, "strict mode asks before every edit", None, self.checkpoint);
+        }
+        allow(if write { "edits inside the repo" } else { "reads inside the repo" })
+    }
+
+    /// `path` matches one of `allow_paths`.
+    fn opened(&self, path: &str, place: &Place) -> bool {
+        self.allow_paths.iter().any(|r| risk::path_rule(&expand(r, place), path, place.root.as_deref(), true))
+    }
+
+    // ---- Shell -------------------------------------------------------------------------------
+
+    fn shell(&self, call: &ToolCall<'_>) -> Verdict {
+        let Some(command) = shell_command(call.tool_input) else {
+            return caution(RiskCategory::Unclassified, "cannot read the command", None, false);
+        };
+        let place = Place::of(call);
+        let workdir = ["workdir", "cwd", "dir"].iter().find_map(|k| call.tool_input.get(k).and_then(Value::as_str));
+        let cwd = workdir.and_then(|w| risk::resolve(w, Some(&place.cwd), place.home.as_deref())).unwrap_or_else(|| place.cwd.clone());
+        let opened: Vec<String> = self.allow_paths.iter().map(|r| expand(r, &place)).collect();
+        let pipes = risk::assess(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened);
+
+        for c in pipes.iter().flat_map(|p| &p.commands) {
+            let program = &c.words[c.start.min(c.words.len())..];
+            if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, &c.words) || matches_rule(r, program)) {
+                let category = worst(&c.findings).map_or(RiskCategory::Unclassified, |f| f.category);
+                return Verdict::Deny { category, reason: format!("`{}` matches the deny rule `{rule}`", c.text) };
+            }
+        }
+
+        // Only the user's own exact rule waives the red zone; any rule covers what is left.
+        let exact = |text: &str| self.allow_commands.iter().any(|r| risk::canonical(r) == text);
+        let any_exact = |text: &str| exact(text) || self.repo_allow_commands.iter().any(|r| risk::canonical(r) == text);
+        let covers = |words: &[String]| self.allow_commands.iter().chain(&self.repo_allow_commands).any(|r| matches_rule(r, words));
+        for p in &pipes {
+            let whole = !p.moved && exact(&p.text);
+            for c in &p.commands {
+                let own = !p.moved && exact(&c.text);
+                if let Some(f) = c.findings.iter().find(|f| f.level == RiskLevel::RedZone && !(waivable(f) && (whole || own))) {
+                    let rule = (waivable(f) && !p.moved).then(|| c.text.clone());
+                    return red(f.category, format!("{}: {}", f.kind, f.detail), rule, self.checkpoint);
+                }
+            }
+            if let Some(f) = p.findings.iter().find(|f| f.level == RiskLevel::RedZone && !(waivable(f) && whole)) {
+                let rule = (waivable(f) && !p.moved).then(|| p.text.clone());
+                return red(f.category, format!("{}: {}", f.kind, f.detail), rule, self.checkpoint);
+            }
+        }
+
+        let mut ask: Option<Verdict> = None;
+        for p in &pipes {
+            let whole = !p.moved && any_exact(&p.text);
+            for c in &p.commands {
+                if whole || covers(&c.words) {
+                    continue;
+                }
+                if c.findings.iter().any(|f| f.level == RiskLevel::RedZone) {
+                    continue; // allowed above by an exact rule
+                }
+                if let Some(f) = c.findings.iter().find(|f| f.level == RiskLevel::Caution) {
+                    ask.get_or_insert_with(|| caution(f.category, format!("{}: {}", f.kind, f.detail), suggest(c), false));
+                    continue;
+                }
+                let safe = (self.mode == PolicyMode::Guard && guard_safe(c)) || risk::routine(&c.text);
+                if !safe {
+                    ask.get_or_insert_with(|| caution(RiskCategory::Unclassified, format!("`{}` is not a known local command", c.text), suggest(c), false));
+                }
+            }
+        }
+        ask.unwrap_or_else(|| allow("local command"))
+    }
+
+    // ---- Web ---------------------------------------------------------------------------------
+
+    fn web(&self, call: &ToolCall<'_>) -> Verdict {
+        for key in ["url", "query"] {
+            if let Some(f) = call.tool_input.get(key).and_then(Value::as_str).and_then(risk::web_risk) {
+                return Verdict::Escalate { level: f.level, category: f.category, reason: format!("{}: {}", f.kind, f.detail), rule_suggestion: None, should_checkpoint: false };
+            }
+        }
+        if self.mode == PolicyMode::Strict {
+            return caution(RiskCategory::NetworkExfil, "strict mode asks before web access", None, false);
+        }
+        allow("reads the web")
+    }
+
+    // ---- TOML --------------------------------------------------------------------------------
+
+    /// Reads a policy file. Unknown top-level keys are errors; other tables (`[ui]`) are skipped.
+    /// `deny_paths` adds to [`DEFAULT_DENY_PATHS`]. Errors name their line: `line 3: …`.
+    pub fn parse_toml(text: &str) -> Result<PolicyConfig, String> {
+        let doc = parse_doc(text)?;
+        let mut c = PolicyConfig::default();
+        let mut seen: Vec<&str> = Vec::new();
+        for e in doc.entries.iter().filter(|e| !e.table) {
+            let at = |msg: String| format!("line {}: {msg}", e.line);
+            if seen.contains(&e.key.as_str()) {
+                return Err(at(format!("`{}` is set twice", e.key)));
+            }
+            seen.push(&e.key);
+            let strings = || match &e.value {
+                Toml::Arr(items) => items.iter().map(|v| if let Toml::Str(s) = v { Ok(s.clone()) } else { Err(at(format!("`{}` must list strings", e.key))) }).collect(),
+                _ => Err(at(format!("`{}` must be a list of strings", e.key))),
+            };
+            match e.key.as_str() {
+                "mode" => {
+                    c.mode = match &e.value {
+                        Toml::Str(s) if s.eq_ignore_ascii_case("guard") => PolicyMode::Guard,
+                        Toml::Str(s) if s.eq_ignore_ascii_case("strict") => PolicyMode::Strict,
+                        _ => return Err(at("`mode` must be \"guard\" or \"strict\"".into())),
+                    }
+                }
+                "checkpoint" => match e.value {
+                    Toml::Bool(b) => c.checkpoint = b,
+                    _ => return Err(at("`checkpoint` must be true or false".into())),
+                },
+                "protected_branches" => c.protected_branches = strings()?,
+                "allow_commands" => {
+                    let (everything, rules): (Vec<String>, Vec<String>) = strings()?.into_iter().partition(|r| only_wildcards(r));
+                    c.warnings.extend(everything.iter().map(|r| at(format!("allow rule `{r}` is only wildcards and is ignored"))));
+                    c.allow_commands = rules;
+                }
+                "deny_commands" => c.deny_commands = strings()?,
+                "allow_paths" => c.allow_paths = strings()?,
+                "deny_paths" => union(&mut c.deny_paths, &strings()?),
+                key => return Err(at(format!("unknown key `{key}`"))),
+            }
+        }
+        Ok(c)
+    }
+
+    /// `base` (the user's file) with `repo` (the file in the repo at `repo_root`) on top: allow and
+    /// deny rules from both; `repo`'s mode and checkpoint where it sets them. A repo file that does
+    /// not set a key reads as its default, so a repo can make the mode stricter but cannot loosen a
+    /// global `strict` back to `guard`.
+    ///
+    /// A repo file is written by whoever wrote the repo, so it only narrows what reaches outside
+    /// it: its `protected_branches` add to the base's, and its `allow_paths` stay inside
+    /// `repo_root` (a rule that names a place outside it, `~`, or `..` is dropped; a bare name
+    /// such as `*.log` matches only under the repo), and its `allow_commands` land in
+    /// `repo_allow_commands`, where none waives a red-zone command.
+    pub fn merge(base: &PolicyConfig, repo: &PolicyConfig, repo_root: &str) -> PolicyConfig {
+        let mut m = base.clone();
+        if repo.mode != PolicyMode::default() {
+            m.mode = repo.mode;
+        }
+        if repo.protected_branches.iter().map(String::as_str).ne(DEFAULT_BRANCHES.iter().copied()) {
+            union(&mut m.protected_branches, &repo.protected_branches);
+        }
+        m.checkpoint &= repo.checkpoint;
+        let repo_rules: Vec<String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).cloned().collect();
+        union(&mut m.repo_allow_commands, &repo_rules);
+        m.warnings.extend(repo.warnings.iter().cloned());
+        union(&mut m.deny_commands, &repo.deny_commands);
+        let root = risk::normalize(repo_root);
+        union(&mut m.allow_paths, &repo.allow_paths.iter().filter_map(|r| in_repo(r, &root)).collect::<Vec<_>>());
+        union(&mut m.deny_paths, &repo.deny_paths);
+        m
+    }
+}
+
+/// `rule` is made only of wildcards and space (`*`, `* *`, `**`, `?*`): an allow rule that would
+/// cover every command.
+pub fn only_wildcards(rule: &str) -> bool {
+    rule.contains(['*', '?']) && rule.chars().all(|c| c == '*' || c == '?' || c.is_whitespace())
+}
+
+/// `existing_toml` with `pattern` added to `allow_commands`, keeping its comments, other keys and
+/// tables. Unchanged when the pattern is already there, or when the text is not valid TOML
+/// ([`PolicyConfig::parse_toml`] says why).
+pub fn add_repo_allow_command(existing_toml: &str, pattern: &str) -> String {
+    add_to_list(existing_toml, "allow_commands", pattern)
+}
+
+/// `existing_toml` with `pattern` added to `allow_paths`. See [`add_repo_allow_command`].
+pub fn add_repo_allow_path(existing_toml: &str, pattern: &str) -> String {
+    add_to_list(existing_toml, "allow_paths", pattern)
+}
+
+/// A repo's `allow_paths` rule as it may stand: an absolute rule only when its literal folder is
+/// inside `root`, a bare name under the repo (`**/name`), a relative rule as is; `None` for `~`,
+/// `..` or an absolute rule that reaches outside.
+fn in_repo(rule: &str, root: &str) -> Option<String> {
+    let comps: Vec<&str> = rule.split('/').collect();
+    if rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
+        return None;
+    }
+    if rule.starts_with('/') {
+        let literal: Vec<&str> = comps.iter().take_while(|c| !c.contains(['*', '?', '[', '{'])).copied().collect();
+        let folder = risk::normalize(&literal.join("/"));
+        return (folder.starts_with('/') && root != "/" && risk::within(&folder, root)).then(|| rule.to_owned());
+    }
+    if !rule.trim_end_matches('/').contains('/') {
+        return Some(format!("**/{rule}"));
+    }
+    Some(rule.to_owned())
+}
+
+fn union(into: &mut Vec<String>, more: &[String]) {
+    for m in more {
+        if !into.contains(m) {
+            into.push(m.clone());
+        }
+    }
+}
+
+fn red(category: RiskCategory, reason: impl Into<String>, rule_suggestion: Option<String>, should_checkpoint: bool) -> Verdict {
+    Verdict::Escalate { level: RiskLevel::RedZone, category, reason: reason.into(), rule_suggestion, should_checkpoint }
+}
+
+fn caution(category: RiskCategory, reason: impl Into<String>, rule_suggestion: Option<String>, should_checkpoint: bool) -> Verdict {
+    Verdict::Escalate { level: RiskLevel::Caution, category, reason: reason.into(), rule_suggestion, should_checkpoint }
+}
+
+fn worst(findings: &[RiskFinding]) -> Option<&RiskFinding> {
+    findings.iter().max_by_key(|f| f.level)
+}
+
+/// A red-zone finding an exact allow rule may cover. Formatting a disk, writing raw bytes, secrets
+/// and writes outside the repo are never covered (`allow_paths` opens a folder instead).
+fn waivable(f: &RiskFinding) -> bool {
+    !matches!(f.category, RiskCategory::SecretAccess | RiskCategory::ScopeEscape) && !matches!(f.kind, "mkfs" | "dd of=")
+}
+
+/// `rule` covers the command `words`: word by word, `*` inside a word is any text, and a last word
+/// `*` is any further words (`docker compose *`).
+fn matches_rule(rule: &str, words: &[String]) -> bool {
+    let pattern: Vec<String> = rule.split_whitespace().map(str::to_owned).collect();
+    let (pattern, open) = match pattern.split_last() {
+        Some((last, head)) if last == "*" => (head, true),
+        _ => (&pattern[..], false),
+    };
+    !pattern.is_empty() && (if open { words.len() >= pattern.len() } else { words.len() == pattern.len() }) && pattern.iter().zip(words).all(|(p, w)| risk::glob(p, w))
+}
+
+/// "Allow for repo" for an unknown command: its program and subcommand with `*` (`npm install *`,
+/// `git push *`), or its program with `*` (`curl *`). None when a wrapper runs it or its program
+/// runs arbitrary code (`bash`, `python`, `sudo`), where a wildcard would allow anything.
+fn suggest(c: &risk::Command) -> Option<String> {
+    const OPEN: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "dash", "python", "python3", "node", "ruby", "perl", "php", "deno", "eval", "exec", "sudo", "doas", "env", "xargs", "ssh",
+        "source", ".", "nohup", "time", "timeout",
+    ];
+    const SUBCOMMANDS: &[&str] = &[
+        "git", "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "go", "docker", "podman", "kubectl", "brew", "pip", "pip3", "uv", "poetry", "gh", "aws",
+        "gcloud", "terraform", "fly", "flyctl", "vercel", "make", "just", "apt", "apt-get", "dnf", "rustup", "swift", "deno", "mise", "helm", "dotnet", "mvn",
+        "gradle",
+    ];
+    if c.start != 0 {
+        return None;
+    }
+    let program = c.words.first()?;
+    let name = program.rsplit('/').next().unwrap_or(program);
+    if OPEN.contains(&name) || program.contains(['$', '`', '(']) {
+        return None;
+    }
+    let sub = c.words.get(1).filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_')));
+    Some(match sub {
+        Some(sub) if SUBCOMMANDS.contains(&name) => format!("{program} {sub} *"),
+        _ => format!("{program} *"),
+    })
+}
+
+/// A command Guard mode runs silently once [`risk`] found nothing in it: reading, searching,
+/// building, testing, formatting and local git. Package installs, network tools, deploys,
+/// interpreters and unknown programs are not on it.
+fn guard_safe(c: &risk::Command) -> bool {
+    let (wrappers, words) = c.words.split_at(c.start.min(c.words.len()));
+    if wrappers.iter().any(|w| matches!(w.rsplit('/').next(), Some("sudo" | "doas")) || (w.contains('=') && !w.starts_with('-'))) {
+        return false;
+    }
+    let Some((program, args)) = words.split_first() else { return true };
+    if program.contains('/') {
+        return false; // a script of the repo: arbitrary code
+    }
+    let pos: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+    let sub = pos.first().copied().unwrap_or_default();
+    let has = |w: &str| args.iter().any(|a| a == w);
+    let risky_name = |s: &str| ["deploy", "publish", "release", "destroy", "prod", "upload", "push"].iter().any(|r| s.contains(r));
+    if matches!(args, [a] if a == "--version" || a == "--help") {
+        return true;
+    }
+    match program.as_str() {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "echo" | "printf" | "true" | "false" | ":" | "test" | "[" | "sleep" | "date" | "sort" | "uniq" | "cut"
+        | "tr" | "diff" | "cmp" | "comm" | "jq" | "yq" | "basename" | "dirname" | "realpath" | "readlink" | "stat" | "file" | "du" | "which" | "type"
+        | "tree" | "rg" | "grep" | "egrep" | "fgrep" | "column" | "nl" | "paste" | "tac" | "rev" | "xxd" | "hexdump" | "od" | "shasum" | "sha256sum"
+        | "md5" | "md5sum" | "uname" | "whoami" | "id" | "cd" | "pushd" | "popd" | "export" | "mkdir" | "touch" | "cp" | "ln" | "tee" | "chmod" | "pytest"
+        | "mypy" | "ruff" | "tsc" | "eslint" | "prettier" | "black" | "isort" | "rustfmt" | "gofmt" | "goimports" | "vitest" | "jest" | "biome"
+        | "oxlint" | "shellcheck" | "shfmt" | "clang-format" | "swiftformat" | "swiftlint" => true,
+        "env" => args.is_empty(),
+        "find" => !args.iter().any(|a| a.starts_with("-exec") || a.starts_with("-ok") || a == "-delete" || a.starts_with("-fprint") || a == "-fls"),
+        "fd" | "fdfind" => !args.iter().any(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")),
+        "sed" => sed_safe(&pos),
+        "awk" => !args.iter().any(|a| ["system", "|", ">", "getline"].iter().any(|m| a.contains(m))),
+        "git" => match sub {
+            "status" | "diff" | "log" | "show" | "add" | "commit" | "switch" | "checkout" | "branch" | "fetch" | "rev-parse" | "blame" | "ls-files"
+            | "describe" | "shortlog" | "merge-base" | "tag" | "restore" | "reset" | "init" | "mv" | "grep" => true,
+            "reflog" => matches!(pos.get(1).copied(), None | Some("show")),
+            "remote" => pos.len() == 1,
+            "stash" => matches!(pos.get(1).copied(), None | Some("push" | "list" | "show" | "apply" | "pop" | "save")),
+            _ => false,
+        },
+        "cargo" => matches!(sub, "build" | "b" | "check" | "c" | "test" | "t" | "run" | "r" | "fmt" | "clippy" | "doc" | "bench" | "clean" | "tree" | "metadata" | "nextest" | "fix"),
+        "npm" | "pnpm" | "yarn" | "bun" => match sub {
+            "run" | "run-script" => pos.get(1).is_some_and(|s| !risky_name(s)),
+            "test" | "t" | "lint" | "typecheck" | "check" | "build" | "dev" | "start" | "format" | "fmt" | "ls" | "list" | "outdated" | "why" => true,
+            _ => false,
+        },
+        "go" => matches!(sub, "build" | "test" | "vet" | "run" | "fmt" | "generate" | "list" | "doc" | "version" | "env"),
+        "make" | "just" => !pos.iter().any(|t| risky_name(t) || t.contains('=')) && !has("-f") && !has("--justfile"),
+        "python" | "python3" => args.first().is_some_and(|a| a == "-m") && matches!(args.get(1).map(String::as_str), Some("pytest" | "unittest" | "mypy" | "black" | "ruff")),
+        "swift" | "dotnet" => matches!(sub, "build" | "test"),
+        _ => false,
+    }
+}
+
+/// A `sed` script that only edits text: no `e` (run a command), `w` (write a file) or `r` (read
+/// one) command or flag.
+fn sed_safe(pos: &[&str]) -> bool {
+    pos.iter().take(1).all(|script| {
+        script.split([';', '\n', '}']).all(|cmd| {
+            let cmd = cmd.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | ',' | '$' | '!' | '{'));
+            match cmd.chars().next() {
+                Some('e' | 'w' | 'W' | 'r' | 'R') => false,
+                Some('s') => cmd.chars().nth(1).is_none_or(|d| cmd.split(d).nth(3).is_none_or(|flags| !flags.contains(['e', 'w']))),
+                _ => true,
+            }
+        })
+    })
+}
+
+/// The command line of a shell tool call: a string, or an argv array (`["bash", "-lc", "…"]`
+/// gives the string it runs).
+pub fn shell_command(input: &Value) -> Option<String> {
+    match input.get("command").or_else(|| input.get("cmd"))? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let words: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            let shell = words.first().is_some_and(|w| matches!(w.rsplit('/').next(), Some("sh" | "bash" | "zsh" | "dash")));
+            if shell && words.len() >= 3 && words[1].starts_with('-') && words[1].contains('c') {
+                Some(words[2].to_owned())
+            } else {
+                Some(words.iter().map(|w| risk::quote(w)).collect::<Vec<_>>().join(" "))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Where a call runs: its folder, the folder it may write in, and the home folder above them.
+struct Place {
+    cwd: String,
+    root: Option<String>,
+    home: Option<String>,
+}
+
+impl Place {
+    fn of(call: &ToolCall<'_>) -> Self {
+        let cwd = risk::normalize(call.cwd);
+        let root = call.repo_root.map_or_else(|| cwd.clone(), risk::normalize);
+        let root = Some(risk::real(&root).unwrap_or(root));
+        let home = root.as_deref().and_then(risk::home_of).or_else(|| risk::home_of(&cwd));
+        Self { cwd, root, home }
+    }
+
+    fn inside(&self, path: &str) -> bool {
+        self.root.as_deref().is_some_and(|r| risk::within(path, r))
+    }
+
+    fn resolve(&self, path: &str) -> Option<String> {
+        risk::resolve(path, Some(&self.cwd), self.home.as_deref())
+    }
+}
+
+/// `~/` in a path rule as the call's home folder, so it matches resolved paths.
+fn expand(rule: &str, place: &Place) -> String {
+    match (rule.strip_prefix("~/"), &place.home) {
+        (Some(rest), Some(home)) => format!("{home}/{rest}"),
+        _ => rule.to_owned(),
+    }
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(p, _)| if p.is_empty() { "/" } else { p })
+}
+
+/// One path a file tool touches. `scope`: where it points, for the repo check (the literal folder
+/// of a glob). `probe`: the path checked for secrets and deny rules (a glob without its wildcards,
+/// so `**/.env*` reads `.env`; a file with its links resolved). `named`: the same before its links
+/// are resolved, checked too. `folder`: it names a folder, not a file.
+struct Target {
+    shown: String,
+    scope: Option<String>,
+    probe: String,
+    named: String,
+    folder: bool,
+}
+
+fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
+    let input = call.tool_input;
+    let text = |k: &str| input.get(k).and_then(Value::as_str);
+    let mut out = Vec::new();
+    // A write lands where its symlinks point ([`risk::real`]); a dangling link reads as unknown.
+    // A read is checked for secrets and deny rules where its links point too.
+    let path = |raw: &str, folder: bool| {
+        let resolved = place.resolve(raw);
+        let real = resolved.as_deref().and_then(risk::real);
+        let scope = if write { real.clone() } else { resolved.clone() };
+        let named = resolved.unwrap_or_else(|| raw.to_owned());
+        Target { shown: raw.to_owned(), probe: real.unwrap_or_else(|| named.clone()), scope, named, folder }
+    };
+    let folder = matches!(call.tool_name, "Glob" | "glob" | "Grep" | "grep" | "LS" | "list");
+    for key in ["file_path", "filePath", "path", "notebook_path", "notebookPath"] {
+        if let Some(raw) = text(key) {
+            out.push(path(raw, folder));
+        }
+    }
+    let base = text("path").unwrap_or(".");
+    let globs: &[&str] = if matches!(call.tool_name, "Glob" | "glob") { &["pattern"] } else { &["glob", "include"] };
+    if !write {
+        for raw in globs.iter().filter_map(|k| text(k)) {
+            let comps: Vec<&str> = raw.split('/').collect();
+            let literal: Vec<&str> = comps.iter().take_while(|c| !c.contains(['*', '?', '[', '{'])).copied().collect();
+            let plain: Vec<String> = comps.iter().map(|c| c.replace(['*', '?', '[', ']', '{', '}'], "")).filter(|c| !c.is_empty()).collect();
+            let join = |rest: &str| if rest.starts_with('/') || rest.starts_with('~') { rest.to_owned() } else { format!("{base}/{rest}") };
+            let scope = place.resolve(&join(&literal.join("/")));
+            let probe = place.resolve(&join(&plain.join("/"))).unwrap_or_else(|| raw.to_owned());
+            out.push(Target { shown: raw.to_owned(), scope, named: probe.clone(), probe, folder: true });
+        }
+    }
+    // Codex sends `apply_patch` as `{"command": "<patch>"}` (or an argv that holds it).
+    for key in ["input", "patch", "patchText", "patch_text", "command"] {
+        let patch = match input.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+            _ => continue,
+        };
+        for file in patch_files(&patch) {
+            out.push(path(&file, false));
+        }
+    }
+    out
+}
+
+/// The files a patch touches: `*** Update File:` style headers (Codex's `apply_patch`) and
+/// unified diff `+++ b/` and `--- a/` lines.
+fn patch_files(patch: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in patch.lines() {
+        let file = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "]
+            .iter()
+            .find_map(|h| line.strip_prefix(h))
+            .or_else(|| line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")).map(|f| f.strip_prefix("a/").or_else(|| f.strip_prefix("b/")).unwrap_or(f)))
+            .map(str::trim)
+            .filter(|f| !f.is_empty() && *f != "/dev/null");
+        if let Some(f) = file
+            && !out.iter().any(|o| o == f)
+        {
+            out.push(f.to_owned());
+        }
+    }
+    out
+}
+
+// ---- TOML ------------------------------------------------------------------------------------
+
+/// A TOML value, as much as a policy file needs: strings, booleans and arrays. Anything else
+/// (numbers, dates, inline tables) is read past and kept as `Other`.
+#[derive(Clone, Debug, PartialEq)]
+enum Toml {
+    Str(String),
+    Bool(bool),
+    Arr(Vec<Toml>),
+    Other,
+}
+
+/// One `key = value` line: whether it sits under a `[table]`, where its value starts and ends,
+/// and the offset just past its line.
+struct Entry {
+    table: bool,
+    key: String,
+    value: Toml,
+    line: usize,
+    value_start: usize,
+    value_end: usize,
+    line_end: usize,
+}
+
+#[derive(Default)]
+struct Doc {
+    entries: Vec<Entry>,
+    /// The offset of the first `[table]` line.
+    first_table: Option<usize>,
+}
+
+struct Parser<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+fn parse_doc(s: &str) -> Result<Doc, String> {
+    let mut p = Parser { s, i: 0 };
+    let mut doc = Doc::default();
+    let mut table = false;
+    loop {
+        p.blank();
+        let Some(c) = p.peek() else { break };
+        if c == '[' {
+            doc.first_table.get_or_insert(p.s[..p.i].rfind('\n').map_or(0, |n| n + 1));
+            p.i += 1;
+            let array = p.eat('[');
+            p.key()?;
+            if !p.eat(']') || (array && !p.eat(']')) {
+                return Err(p.err(p.i, "expected `]`"));
+            }
+            p.eol()?;
+            table = true;
+            continue;
+        }
+        let line = p.line(p.i);
+        let key = p.key()?;
+        p.ws();
+        if !p.eat('=') {
+            return Err(p.err(p.i, "expected `=`"));
+        }
+        p.ws();
+        let value_start = p.i;
+        let value = p.value()?;
+        let value_end = p.i;
+        p.eol()?;
+        doc.entries.push(Entry { table, key, value, line, value_start, value_end, line_end: p.i });
+    }
+    Ok(doc)
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.s[self.i..].chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.i += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        let yes = self.peek() == Some(c);
+        if yes {
+            self.i += c.len_utf8();
+        }
+        yes
+    }
+
+    fn line(&self, at: usize) -> usize {
+        self.s[..at.min(self.s.len())].matches('\n').count() + 1
+    }
+
+    fn err(&self, at: usize, msg: &str) -> String {
+        format!("line {}: {msg}", self.line(at))
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.i += 1;
+        }
+    }
+
+    fn comment(&mut self) {
+        if self.peek() == Some('#') {
+            while self.peek().is_some_and(|c| c != '\n') {
+                self.bump();
+            }
+        }
+    }
+
+    /// Spaces, comments and newlines.
+    fn blank(&mut self) {
+        loop {
+            self.ws();
+            self.comment();
+            if !(self.eat('\n') || self.eat('\r')) {
+                break;
+            }
+        }
+    }
+
+    fn eol(&mut self) -> Result<(), String> {
+        self.ws();
+        self.comment();
+        self.eat('\r');
+        if self.peek().is_none() || self.eat('\n') { Ok(()) } else { Err(self.err(self.i, "expected the end of the line")) }
+    }
+
+    fn key(&mut self) -> Result<String, String> {
+        let mut parts = Vec::new();
+        loop {
+            self.ws();
+            let part = match self.peek() {
+                Some('"') => self.basic()?,
+                Some('\'') => self.literal()?,
+                _ => {
+                    let start = self.i;
+                    while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+                        self.i += 1;
+                    }
+                    if start == self.i {
+                        return Err(self.err(self.i, "expected a key"));
+                    }
+                    self.s[start..self.i].to_owned()
+                }
+            };
+            parts.push(part);
+            self.ws();
+            if !self.eat('.') {
+                return Ok(parts.join("."));
+            }
+        }
+    }
+
+    fn value(&mut self) -> Result<Toml, String> {
+        let rest = &self.s[self.i..];
+        match self.peek() {
+            Some('"') if rest.starts_with("\"\"\"") => self.multiline("\"\"\"").map(Toml::Str),
+            Some('\'') if rest.starts_with("'''") => self.multiline("'''").map(Toml::Str),
+            Some('"') => self.basic().map(Toml::Str),
+            Some('\'') => self.literal().map(Toml::Str),
+            Some('[') => self.array(),
+            Some('{') => {
+                let start = self.i;
+                let mut depth = 0;
+                while let Some(c) = self.bump() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Ok(Toml::Other);
+                            }
+                        }
+                        '"' => {
+                            self.i -= 1;
+                            self.basic()?;
+                        }
+                        _ => {}
+                    }
+                }
+                Err(self.err(start, "unclosed inline table"))
+            }
+            _ => {
+                let start = self.i;
+                while self.peek().is_some_and(|c| !matches!(c, ',' | ']' | '\n' | '#' | '\r')) {
+                    self.bump();
+                }
+                match self.s[start..self.i].trim_end() {
+                    "" => Err(self.err(start, "expected a value")),
+                    "true" => Ok(Toml::Bool(true)),
+                    "false" => Ok(Toml::Bool(false)),
+                    v if v.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-')) || matches!(v, "inf" | "nan") => Ok(Toml::Other),
+                    v => Err(self.err(start, &format!("`{v}` is not a value"))),
+                }
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<Toml, String> {
+        let start = self.i;
+        self.i += 1;
+        let mut items = Vec::new();
+        loop {
+            self.blank();
+            if self.eat(']') {
+                return Ok(Toml::Arr(items));
+            }
+            if self.peek().is_none() {
+                return Err(self.err(start, "unclosed list"));
+            }
+            items.push(self.value()?);
+            self.blank();
+            if self.eat(']') {
+                return Ok(Toml::Arr(items));
+            }
+            if !self.eat(',') {
+                return Err(self.err(if self.peek().is_none() { start } else { self.i }, "expected `,` or `]`"));
+            }
+        }
+    }
+
+    fn basic(&mut self) -> Result<String, String> {
+        let start = self.i;
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None | Some('\n') => return Err(self.err(start, "unclosed string")),
+                Some('"') => return Ok(out),
+                Some('\\') => out.push(self.escape(start)?),
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    fn escape(&mut self, start: usize) -> Result<char, String> {
+        Ok(match self.bump() {
+            Some('n') => '\n',
+            Some('t') => '\t',
+            Some('r') => '\r',
+            Some('b') => '\u{8}',
+            Some('f') => '\u{c}',
+            Some('e') => '\u{1b}',
+            Some('"') => '"',
+            Some('\\') => '\\',
+            Some(u @ ('u' | 'U')) => {
+                let n = if u == 'u' { 4 } else { 8 };
+                let hex = self.s.get(self.i..self.i + n).ok_or_else(|| self.err(start, "bad unicode escape"))?;
+                self.i += n;
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).ok_or_else(|| self.err(start, "bad unicode escape"))?
+            }
+            _ => return Err(self.err(start, "bad escape")),
+        })
+    }
+
+    fn literal(&mut self) -> Result<String, String> {
+        let start = self.i;
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None | Some('\n') => return Err(self.err(start, "unclosed string")),
+                Some('\'') => return Ok(out),
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    fn multiline(&mut self, quote: &str) -> Result<String, String> {
+        let start = self.i;
+        self.i += 3;
+        self.eat('\n');
+        let mut out = String::new();
+        loop {
+            if self.s[self.i..].starts_with(quote) {
+                self.i += 3;
+                return Ok(out);
+            }
+            match self.bump() {
+                None => return Err(self.err(start, "unclosed string")),
+                Some('\\') if quote == "\"\"\"" => out.push(self.escape(start)?),
+                Some(c) => out.push(c),
+            }
+        }
+    }
+}
+
+/// `value` as a TOML basic string.
+fn toml_string(value: &str) -> String {
+    let mut out = String::from('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
+    let Ok(doc) = parse_doc(text) else { return text.to_owned() };
+    let item = toml_string(pattern);
+    let Some(e) = doc.entries.iter().find(|e| !e.table && e.key == key) else {
+        let line = format!("{key} = [{item}]\n");
+        return if let Some(last) = doc.entries.iter().rfind(|e| !e.table) {
+            let gap = if text[..last.line_end].ends_with('\n') { "" } else { "\n" };
+            format!("{}{gap}{line}{}", &text[..last.line_end], &text[last.line_end..])
+        } else if let Some(t) = doc.first_table {
+            format!("{}{line}\n{}", &text[..t], &text[t..])
+        } else {
+            let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            format!("{text}{gap}{line}")
+        };
+    };
+    let Toml::Arr(items) = &e.value else { return text.to_owned() };
+    if items.iter().any(|v| *v == Toml::Str(pattern.to_owned())) {
+        return text.to_owned();
+    }
+    let close = e.value_end - 1;
+    let inner_start = e.value_start + 1;
+    let last = last_token(&text[inner_start..close]).map(|(i, c)| (inner_start + i, c));
+    let line_start = text[..close].rfind('\n').map_or(0, |n| n + 1);
+    let alone = line_start > e.value_start && text[line_start..close].trim().is_empty();
+    if alone {
+        let first_line = text[inner_start..close].split('\n').nth(1).unwrap_or_default();
+        let indent: String = first_line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+        let indent = if first_line.trim().is_empty() || indent.is_empty() { "    ".to_owned() } else { indent };
+        let (head, mid) = match last {
+            Some((i, c)) if c != ',' => (format!("{},", &text[..=i]), &text[i + 1..line_start]),
+            _ => (text[..line_start].to_owned(), ""),
+        };
+        format!("{head}{mid}{indent}{item},\n{}", &text[line_start..])
+    } else {
+        let head = text[..close].trim_end();
+        let sep = match last {
+            None => "",
+            Some((_, ',')) => " ",
+            Some(_) => ", ",
+        };
+        format!("{head}{sep}{item}{}", &text[close..])
+    }
+}
+
+/// The offset and character of the last thing in a list body that is not space or a comment.
+fn last_token(body: &str) -> Option<(usize, char)> {
+    let mut last = None;
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '#' => {
+                while chars.next_if(|(_, c)| *c != '\n').is_some() {}
+            }
+            '"' | '\'' => {
+                while let Some((j, d)) = chars.next() {
+                    if d == '\\' && c == '"' {
+                        chars.next();
+                    } else if d == c {
+                        last = Some((j, d));
+                        break;
+                    }
+                }
+            }
+            c if c.is_whitespace() => {}
+            c => last = Some((i, c)),
+        }
+    }
+    last
+}

@@ -4,24 +4,25 @@
 # dependencies = ["pillow>=10"]
 # ///
 """A neutral desktop backdrop for `--desktop` renders: a plain gradient, a menu bar and a few
-blurred generic window shapes. No app UI, no logos, no text.
+blurred generic window shapes. With `--tray N`, the menu bar shows ward's own item, its ring and
+the count of asks that need you, as the live app draws it; nothing else has a logo or text.
 
-usage: backdrop.py dark|light WIDTH HEIGHT OUT.png   (pixels)
+usage: backdrop.py dark|light WIDTH HEIGHT OUT.png [--tray N]   (pixels)
 """
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 THEMES = {
     "dark": {
         "top": (38, 42, 58), "bottom": (16, 17, 24),
         "window": (54, 58, 74), "bar": (66, 70, 88), "line": (84, 90, 110),
-        "menu": (12, 13, 18, 150), "shadow": 90,
+        "menu": (12, 13, 18, 150), "shadow": 90, "ink": (236, 238, 244),
     },
     "light": {
         "top": (214, 222, 236), "bottom": (176, 186, 204),
         "window": (244, 245, 248), "bar": (226, 229, 236), "line": (204, 209, 220),
-        "menu": (250, 250, 252, 170), "shadow": 28,
+        "menu": (250, 250, 252, 170), "shadow": 28, "ink": (24, 25, 30),
     },
 }
 
@@ -57,6 +58,17 @@ def window(img, box, c, s):
     img.alpha_composite(layer.filter(ImageFilter.GaussianBlur(7 * s)))
 
 
+def tray(img, count, c, s):
+    """ward's menu bar item, right of centre above the HUD: the ring and dot of `tray_icon`, then
+    the count (`tray_title`)."""
+    d = ImageDraw.Draw(img)
+    cx, cy, r = img.width - 300 * s, 24 * s, 13 * s
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=c["ink"], width=max(1, round(3 * s)))
+    d.ellipse((cx - 5 * s, cy - 5 * s, cx + 5 * s, cy + 5 * s), fill=c["ink"])
+    font = ImageFont.load_default(size=round(26 * s))
+    d.text((cx + r + 10 * s, cy), str(count), font=font, fill=c["ink"], anchor="lm")
+
+
 def main():
     theme, w, h, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
     c = THEMES[theme]
@@ -65,10 +77,12 @@ def main():
     # Two generic windows on the left and middle; the right edge stays clear for the rail.
     window(img, (int(150 * s), int(170 * s), int(1350 * s), int(1250 * s)), c, s)
     window(img, (int(900 * s), int(520 * s), int(2050 * s), int(1640 * s)), c, s)
-    # A menu bar along the top, empty.
+    # A menu bar along the top, empty but for ward's item when asked.
     bar = Image.new("RGBA", img.size, (0, 0, 0, 0))
     ImageDraw.Draw(bar).rectangle((0, 0, w, int(48 * s)), fill=c["menu"])
     img.alpha_composite(bar)
+    if "--tray" in sys.argv:
+        tray(img, int(sys.argv[sys.argv.index("--tray") + 1]), c, s)
     img.convert("RGB").save(out)
 
 

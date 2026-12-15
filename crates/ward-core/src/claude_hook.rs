@@ -49,6 +49,10 @@ pub struct HookRequest {
     /// The session's name, when the hook finds one (Codex's thread name).
     #[serde(default)]
     pub title: Option<String>,
+    /// What the policy calls this call where it runs, when Red Zone (`scope escape`, `protected
+    /// branch push`): the rail fills it from the call's folder. It only ever adds a confirm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_zone: Option<String>,
 }
 
 /// What the rail answers. `Pass`: the rail will not answer, so the hook prints nothing and
@@ -100,6 +104,8 @@ struct Held {
     seen_waiting: bool,
     /// The change a file edit makes, from this call's own input.
     change: Option<Change>,
+    /// The policy's Red Zone category for the call where it runs ([`HookRequest::red_zone`]).
+    red_zone: Option<String>,
 }
 
 /// What [`arrive`] did with an ask.
@@ -129,13 +135,19 @@ pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Ar
     let reply = Reply { route: Route::Claude { session: req.session_id.clone(), ask: id.to_owned() }, shape };
     s.asks.push(Ask { id: id.to_owned(), kind, summary, since: now, live: true, reply: Some(reply) });
     board.hooks.quiet.remove(&key);
-    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd));
+    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd), req.red_zone.clone());
     Arrival::Shown
 }
 
-/// Records that a hook holds ask `id` on `key`'s row, with the change it makes.
-pub(crate) fn hold(board: &mut Board, id: &str, key: Key, change: Option<Change>) {
-    board.hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change });
+/// Records that a hook holds ask `id` on `key`'s row, with the change it makes and its Red Zone
+/// category.
+pub(crate) fn hold(board: &mut Board, id: &str, key: Key, change: Option<Change>, red_zone: Option<String>) {
+    board.hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change, red_zone });
+}
+
+/// The policy's Red Zone category for the held ask `id`, when it judged the call Red Zone.
+pub fn red_zone<'a>(board: &'a Board, id: &str) -> Option<&'a str> {
+    board.hooks.held.get(id)?.red_zone.as_deref()
 }
 
 /// The change the held file edit `id` makes, built from its own hook input, so a parallel call
@@ -199,6 +211,11 @@ pub(crate) fn settle(board: &mut Board, key: &Key, waiting: bool, now: Millis) -
     left
 }
 
+/// A hook holds an ask of `key`'s.
+pub(crate) fn holds(board: &Board, key: &Key) -> bool {
+    board.hooks.held.values().any(|h| &h.key == key)
+}
+
 /// The rail answered `key` so recently that a poll showing it waiting is behind.
 pub(crate) fn quiet(board: &Board, key: &Key, now: Millis) -> bool {
     board.hooks.quiet.get(key).is_some_and(|until| now < *until)
@@ -210,14 +227,15 @@ pub(crate) fn is_hook(ask: &Ask) -> bool {
 }
 
 /// The ask's kind, its summary and what answers it. `None` for a question that needs the
-/// terminal (more than one question, several picks, or no options) and for a command the rail
-/// cannot show as it will run.
+/// terminal (more than one question, several picks, or no options), for a command the rail
+/// cannot show as it will run, and for a tool whose input the row does not show whole.
 fn shape_of(req: &HookRequest) -> Option<(AskKind, String, Shape)> {
     if req.tool_name == "Bash" && !shows_as_is(req.tool_input.get("command").and_then(Value::as_str).unwrap_or_default()) {
         return None;
     }
     if req.tool_name != "AskUserQuestion" {
-        return Some((AskKind::Approval, summary(&req.tool_name, &req.tool_input), Shape::Permission { always: vec![] }));
+        return shows_whole(&req.tool_name, &req.tool_input)
+            .then(|| (AskKind::Approval, summary(&req.tool_name, &req.tool_input), Shape::Permission { always: vec![] }));
     }
     let [q] = req.tool_input.get("questions")?.as_array()?.as_slice() else { return None };
     if q.get("multiSelect").and_then(Value::as_bool) == Some(true) {
@@ -237,15 +255,39 @@ fn shape_of(req: &HookRequest) -> Option<(AskKind, String, Shape)> {
     Some((AskKind::Input, question.clone(), Shape::Question { field: question.clone(), question, choices, custom: false }))
 }
 
+/// The tools the rail shows whole, each with the input its summary shows and the inputs that
+/// only tune how it runs. An edit's text shows in its diff. Any other tool or input (an MCP
+/// call's arguments, a plan, `dangerouslyDisableSandbox`) is not on the row, so its ask passes to
+/// Claude Code's own dialog.
+const SHOWN: &[(&str, &str, &[&str])] = &[
+    ("Bash", "command", &["description", "timeout", "run_in_background"]),
+    ("Edit", "file_path", &["old_string", "new_string", "replace_all"]),
+    ("MultiEdit", "file_path", &["edits"]),
+    ("Write", "file_path", &["content"]),
+    ("Read", "file_path", &["offset", "limit", "pages"]),
+    ("Glob", "pattern", &["path"]),
+    ("Grep", "pattern", &["path", "glob", "type", "output_mode", "-i", "-n", "-A", "-B", "-C", "multiline", "head_limit", "offset"]),
+    ("WebFetch", "url", &["prompt"]),
+    ("WebSearch", "query", &["allowed_domains", "blocked_domains"]),
+];
+
+/// `tool`'s ask shows whole on its row: [`SHOWN`] lists the tool, its shown input is text, and
+/// it has no input [`SHOWN`] does not name.
+fn shows_whole(tool: &str, input: &Value) -> bool {
+    let Some((_, main, tuning)) = SHOWN.iter().find(|(t, _, _)| *t == tool) else { return false };
+    let Some(fields) = input.as_object() else { return false };
+    fields.get(*main).is_some_and(Value::is_string) && fields.keys().all(|k| k == main || tuning.contains(&k.as_str()))
+}
+
 /// `shell: <command>` for Bash, with the command exactly as it will run (newlines and indents
-/// kept: the risk check and the rail read this text), else `<tool>: <its file, path, URL or
-/// pattern>`, else the tool.
+/// kept: the risk check and the rail read this text), else `<tool>: <the input [`SHOWN`] shows>`,
+/// else the tool.
 pub fn summary(tool: &str, input: &Value) -> String {
-    let arg = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
     if tool == "Bash" {
         return format!("shell: {}", input.get("command").and_then(Value::as_str).unwrap_or_default());
     }
-    match ["file_path", "notebook_path", "path", "url", "pattern", "query"].into_iter().find_map(arg) {
+    let main = SHOWN.iter().find(|(t, _, _)| *t == tool).and_then(|(_, k, _)| input.get(*k)?.as_str()).map(str::trim).filter(|v| !v.is_empty());
+    match main {
         Some(main) => format!("{tool}: {main}"),
         None => tool.to_owned(),
     }

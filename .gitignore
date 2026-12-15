@@ -2,3 +2,4 @@ target/
 /dist
 /proof/
 .DS_Store
+.tear-failures/

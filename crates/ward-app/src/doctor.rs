@@ -139,12 +139,13 @@ fn all() -> Vec<Check> {
         checks.push(check);
     }
     // Codex: `$CODEX_HOME`, else `~/.codex`, where `codex-hook install` writes by default.
-    let codex_dir = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map_or_else(|| home.join(".codex"), PathBuf::from);
+    let codex_dir = ward_cli::commands::codex_home();
     let codex_in_use = feeds::find_on_path("codex").is_some() || codex_dir.is_dir();
     let codex_want = bin.as_deref().map(claude_hook::codex_hook_command);
     let hooks = std::fs::read_to_string(codex_dir.join("hooks.json")).ok();
     checks.push(codex_hook_check(&codex_dir, hooks.as_deref(), codex_want.as_deref(), &me, codex_in_use));
     checks.push(t3(&t3_home(&home), probe_tcp));
+    checks.push(crate::capy_feed::doctor());
     checks.push(terminals(ghostty_version(&home), rex_cli::bin().is_some(), rex_running(), &other_terminals(&home)));
     checks.push(notifications(bin.as_deref().and_then(app_bundle).is_some(), bin.as_deref().and_then(notification_permission)));
     checks.push(login(&login_item::plist_path(&home), &me));
@@ -252,17 +253,18 @@ fn claude_cli(path: Option<PathBuf>) -> Check {
     }
 }
 
-/// Whether `settings` (the text of `config/settings.json`) holds the rail's hook, and whether it
-/// runs `want` (this binary's hook command). `in_use`: Claude Code's CLI or this config folder
-/// exists; without either, a missing hook is a note, not a fix.
+/// Whether `settings` (the text of `config/settings.json`) holds the rail's `PreToolUse` and
+/// `PermissionRequest` hooks, and whether both run this binary (`want`, its hook command).
+/// `in_use`: Claude Code's CLI or this config folder exists; without either, missing hooks are a
+/// note, not a fix.
 pub fn claude_hook_check(config: &Path, settings: Option<&str>, want: Option<&str>, me: &str, in_use: bool) -> Check {
     let default = config == home().join(".claude");
     let hook = HookLine { label: "Claude hook", agent: "claude", file: config.join("settings.json"), tool: "Claude Code", missing: "rows show; answers stay in the terminal", done: "" };
     hook.check(default, config, settings, want, me, in_use)
 }
 
-/// Whether `hooks` (the text of Codex's `dir/hooks.json`) holds the rail's hook, and whether it
-/// runs `want`. `in_use`: the codex CLI or this folder exists. An installed hook still needs the
+/// Whether `hooks` (the text of Codex's `dir/hooks.json`) holds the rail's two hooks, and whether
+/// both run `want`. `in_use`: the codex CLI or this folder exists. Installed hooks still need the
 /// user's trust in Codex, which only Codex can check.
 pub fn codex_hook_check(dir: &Path, hooks: Option<&str>, want: Option<&str>, me: &str, in_use: bool) -> Check {
     let codex_home = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -285,29 +287,55 @@ struct HookLine {
 }
 
 impl HookLine {
-    /// `default`: `dir` is where `<agent>-hook install` writes with no `--config`.
+    /// `default`: `dir` is where `<agent>-hook install` writes with no `--config`. `want` is this
+    /// binary's `PermissionRequest` command; its `PreToolUse` command adds `--pre-tool`.
     fn check(&self, default: bool, dir: &Path, text: Option<&str>, want: Option<&str>, me: &str, in_use: bool) -> Check {
         let flag = if default { String::new() } else { format!(" --config {}", dir.display()) };
         let install = format!("{me} {}-hook install{flag}", self.agent);
-        let suffix = format!(" hook {}", self.agent);
-        let found: Vec<String> = text
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .and_then(|v| v.pointer("/hooks/PermissionRequest").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .iter()
+        let settings = text.and_then(|t| serde_json::from_str::<Value>(t).ok());
+        let permission = Found::in_event(settings.as_ref(), "PermissionRequest", &format!(" hook {}", self.agent), want);
+        let firewall = Found::in_event(settings.as_ref(), "PreToolUse", &format!(" hook {} --pre-tool", self.agent), want.map(|w| format!("{w} --pre-tool")).as_deref());
+        let (label, file) = (self.label, &self.file);
+        match (firewall, permission) {
+            (Found::None, Found::None) if !in_use => Check::note(label, format!("{} is not set up on this Mac (optional)", self.tool)),
+            (Found::None, Found::None) => Check::gap(label, format!("not installed in {} ({})", file.display(), self.missing), install),
+            (Found::Here, Found::Here) => Check::ok(label, format!("PreToolUse + PermissionRequest installed in {}, runs this binary{}", file.display(), self.done)),
+            (Found::Many(n), _) | (_, Found::Many(n)) => Check::gap(label, format!("{n} ward hooks for one event in {}", file.display()), format!("{me} {}-hook uninstall{flag}, then {install}", self.agent)),
+            (Found::Other(one), _) | (_, Found::Other(one)) => Check::gap(label, format!("runs another binary: {one}"), format!("{install}  (points it here)")),
+            (Found::None, Found::Here) => Check::gap(label, "PermissionRequest installed, PreToolUse firewall missing", install),
+            (Found::Here, Found::None) => Check::gap(label, format!("PreToolUse installed, PermissionRequest missing ({})", self.missing), install),
+        }
+    }
+}
+
+/// What one hook event's list holds of the rail's hook.
+enum Found {
+    None,
+    /// One, and it runs this binary.
+    Here,
+    /// One, running another binary: its command.
+    Other(String),
+    Many(usize),
+}
+
+impl Found {
+    /// The rail's commands (a `ward` binary, ending in `suffix`) under `/hooks/<event>`.
+    fn in_event(settings: Option<&Value>, event: &str, suffix: &str, want: Option<&str>) -> Found {
+        let found: Vec<&str> = settings
+            .and_then(|v| v.pointer(&format!("/hooks/{event}")))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
             .filter_map(|g| g.get("hooks").and_then(Value::as_array))
             .flatten()
             .filter_map(|h| h.get("command").and_then(Value::as_str))
-            .filter(|c| c.contains("ward") && c.trim_end().ends_with(suffix.as_str()))
-            .map(str::to_owned)
+            .filter(|c| c.contains("ward") && c.trim_end().ends_with(suffix))
             .collect();
-        let (label, file) = (self.label, &self.file);
-        match (found.as_slice(), want) {
-            ([], _) if !in_use => Check::note(label, format!("{} is not set up on this Mac (optional)", self.tool)),
-            ([], _) => Check::gap(label, format!("not installed in {} ({})", file.display(), self.missing), install),
-            ([one], Some(want)) if one == want => Check::ok(label, format!("installed in {}, runs this binary{}", file.display(), self.done)),
-            ([one], _) => Check::gap(label, format!("runs another binary: {one}"), format!("{install}  (points it here)")),
-            (_, _) => Check::gap(label, format!("{} ward hooks in {}", found.len(), file.display()), format!("{me} {}-hook uninstall{flag}, then {install}", self.agent)),
+        match found.as_slice() {
+            [] => Found::None,
+            [one] if Some(*one) == want => Found::Here,
+            [one] => Found::Other((*one).to_owned()),
+            many => Found::Many(many.len()),
         }
     }
 }
@@ -518,25 +546,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A settings file with these commands under `PreToolUse` and `PermissionRequest`.
+    fn hooks(pre: &[&str], perm: &[&str]) -> String {
+        let group = |cmds: &[&str]| serde_json::json!([{"matcher": "*", "hooks": cmds.iter().map(|c| serde_json::json!({"type": "command", "command": c})).collect::<Vec<_>>()}]);
+        let mut events = serde_json::Map::new();
+        if !pre.is_empty() {
+            events.insert("PreToolUse".into(), group(pre));
+        }
+        if !perm.is_empty() {
+            events.insert("PermissionRequest".into(), group(perm));
+        }
+        serde_json::json!({ "hooks": events }).to_string()
+    }
+
     #[test]
-    fn the_claude_hook_check_tells_installed_here_from_elsewhere_and_missing() {
+    fn the_claude_hook_check_needs_both_the_firewall_and_the_permission_hook_from_this_binary() {
         let config = home().join(".claude");
-        let here = "/Applications/Ward.app/Contents/MacOS/ward";
-        let want = claude_hook::hook_command(Path::new(here));
-        let settings = |cmd: &str| serde_json::json!({"hooks": {"PermissionRequest": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}]}}).to_string();
+        let want = claude_hook::hook_command(Path::new("/Applications/Ward.app/Contents/MacOS/ward"));
+        let pre = format!("{want} --pre-tool");
+        let check = |text: &str| claude_hook_check(&config, Some(text), Some(&want), "ward", true);
 
-        let ok = claude_hook_check(&config, Some(&settings(&want)), Some(&want), "ward", true);
+        let ok = check(&hooks(&[&pre], &[&want]));
         assert_eq!(ok.status, Status::Ok, "{ok:?}");
+        assert!(ok.what.starts_with("PreToolUse + PermissionRequest installed in ") && ok.what.contains("settings.json") && ok.what.contains("runs this binary"), "{ok:?}");
 
-        let other = claude_hook_check(&config, Some(&settings("/tmp/x/ward hook claude")), Some(&want), "ward", true);
-        assert_eq!(other.status, Status::Gap);
-        assert!(other.what.contains("/tmp/x/ward"), "names the binary it runs: {other:?}");
-        assert_eq!(other.fix.as_deref(), Some("ward claude-hook install  (points it here)"));
+        let no_firewall = check(&hooks(&[], &[&want]));
+        assert_eq!((no_firewall.status, no_firewall.what.as_str(), no_firewall.fix.as_deref()), (Status::Gap, "PermissionRequest installed, PreToolUse firewall missing", Some("ward claude-hook install")));
 
-        for text in [None, Some("{}"), Some("not json"), Some(r#"{"hooks":{"PermissionRequest":[{"hooks":[{"command":"other-tool hook"}]}]}}"#)] {
-            let missing = claude_hook_check(&config, text, Some(&want), "ward", true);
+        let no_permission = check(&hooks(&[&pre], &[]));
+        assert_eq!((no_permission.status, no_permission.fix.as_deref()), (Status::Gap, Some("ward claude-hook install")));
+        assert!(no_permission.what.contains("PermissionRequest missing"), "{no_permission:?}");
+
+        for (pre_cmd, perm_cmd) in [("/tmp/x/ward hook claude --pre-tool", want.as_str()), (pre.as_str(), "/tmp/x/ward hook claude")] {
+            let other = check(&hooks(&[pre_cmd], &[perm_cmd]));
+            assert_eq!(other.status, Status::Gap);
+            assert!(other.what.contains("/tmp/x/ward"), "names the binary it runs: {other:?}");
+            assert_eq!(other.fix.as_deref(), Some("ward claude-hook install  (points it here)"));
+        }
+
+        let twice = check(&hooks(&[&pre, "/tmp/x/ward hook claude --pre-tool"], &[&want]));
+        assert_eq!((twice.status, twice.fix.as_deref()), (Status::Gap, Some("ward claude-hook uninstall, then ward claude-hook install")));
+
+        for text in ["{}", "not json", r#"{"hooks":{"PermissionRequest":[{"hooks":[{"command":"other-tool hook"}]}]}}"#] {
+            let missing = check(text);
             assert_eq!((missing.status, missing.fix.as_deref()), (Status::Gap, Some("ward claude-hook install")), "{text:?}");
         }
+        let missing = claude_hook_check(&config, None, Some(&want), "ward", true);
+        assert_eq!((missing.status, missing.fix.as_deref()), (Status::Gap, Some("ward claude-hook install")));
     }
 
     #[test]
@@ -568,19 +624,25 @@ mod tests {
     }
 
     #[test]
-    fn the_codex_hook_check_reads_hooks_json_and_says_to_trust_it_in_codex() {
+    fn the_codex_hook_check_reads_both_hooks_in_hooks_json_and_says_to_trust_them_in_codex() {
         let dir = home().join(".codex");
         let want = claude_hook::codex_hook_command(Path::new("/Applications/Ward.app/Contents/MacOS/ward"));
-        let hooks = |cmd: &str| serde_json::json!({"hooks": {"PermissionRequest": [{"matcher": "^(Bash|apply_patch)$", "hooks": [{"type": "command", "command": cmd}]}]}}).to_string();
+        let pre = format!("{want} --pre-tool");
+        let check = |text: &str| codex_hook_check(&dir, Some(text), Some(&want), "ward", true);
 
-        let ok = codex_hook_check(&dir, Some(&hooks(&want)), Some(&want), "ward", true);
+        let ok = check(&hooks(&[&pre], &[&want]));
         assert_eq!(ok.status, Status::Ok, "{ok:?}");
-        assert!(ok.what.contains("hooks.json") && ok.what.contains("/hooks"), "where, and how Codex trusts it: {ok:?}");
+        assert!(ok.what.contains("PreToolUse + PermissionRequest") && ok.what.contains("hooks.json") && ok.what.contains("/hooks"), "where, and how Codex trusts it: {ok:?}");
 
-        let other = codex_hook_check(&dir, Some(&hooks("/tmp/x/ward hook codex")), Some(&want), "ward", true);
+        let no_firewall = check(&hooks(&[], &[&want]));
+        assert_eq!((no_firewall.status, no_firewall.what.as_str(), no_firewall.fix.as_deref()), (Status::Gap, "PermissionRequest installed, PreToolUse firewall missing", Some("ward codex-hook install")));
+        let no_permission = check(&hooks(&[&pre], &[]));
+        assert_eq!((no_permission.status, no_permission.fix.as_deref()), (Status::Gap, Some("ward codex-hook install")));
+
+        let other = check(&hooks(&["/tmp/x/ward hook codex --pre-tool"], &["/tmp/x/ward hook codex"]));
         assert_eq!((other.status, other.fix.as_deref()), (Status::Gap, Some("ward codex-hook install  (points it here)")));
 
-        let claude_only = codex_hook_check(&dir, Some(&hooks("/Applications/ward hook claude")), Some(&want), "ward", true);
+        let claude_only = check(&hooks(&["/Applications/ward hook claude --pre-tool"], &["/Applications/ward hook claude"]));
         assert_eq!((claude_only.status, claude_only.fix.as_deref()), (Status::Gap, Some("ward codex-hook install")), "a Claude hook is not Codex's");
         let unused = codex_hook_check(&dir, None, Some(&want), "ward", false);
         assert_eq!((unused.status, unused.fix.as_deref()), (Status::Note, None), "no Codex on this Mac: {unused:?}");

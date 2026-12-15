@@ -1,0 +1,39 @@
+{
+ "items": [
+  {
+   "id": "evt_0000000000001",
+   "source": "user",
+   "text": "Fix the flaky retry test in packages/queue and open a PR.",
+   "authorName": "Me",
+   "createdAt": "2026-12-14T10:00:00.000Z"
+  },
+  {
+   "id": "evt_0000000000002",
+   "source": "tool",
+   "tool": "bash",
+   "text": "bash",
+   "calls": [
+    {
+     "tool": "bash",
+     "durationMs": 1200
+    }
+   ],
+   "createdAt": "2026-12-14T10:01:00.000Z"
+  },
+  {
+   "id": "evt_0000000000003",
+   "source": "assistant",
+   "text": "The test raced the retry timer. I made the timer injectable and opened PR #42.\n\nShould I also bump the timeout to 5 s?",
+   "model": "claude-opus-5-5",
+   "createdAt": "2026-12-14T10:05:00.000Z"
+  },
+  {
+   "id": "evt_0000000000004",
+   "source": "tool",
+   "tool": "github",
+   "text": "github",
+   "createdAt": "2026-12-14T10:05:01.000Z"
+  }
+ ],
+ "cursor": "evt_0000000000004"
+}

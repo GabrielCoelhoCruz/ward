@@ -6,17 +6,20 @@
 pub struct Problem {
     pub what: String,
     pub fix: Option<String>,
+    /// The feed's state in a word or two, for a feed that waiting will not bring back
+    /// (`password rejected`). `None`: the feed is offline and may come back.
+    pub state: Option<&'static str>,
 }
 
 impl Problem {
     fn fixable(what: impl Into<String>, fix: &str) -> Self {
-        Self { what: what.into(), fix: Some(fix.to_owned()) }
+        Self { what: what.into(), fix: Some(fix.to_owned()), state: None }
     }
 }
 
 impl From<String> for Problem {
     fn from(what: String) -> Self {
-        Self { what, fix: None }
+        Self { what, fix: None, state: None }
     }
 }
 
@@ -54,6 +57,15 @@ pub fn opencode_bad_service_file() -> Problem {
     Problem::fixable("OpenCode's service file cannot be read", RESTART)
 }
 
+/// OpenCode's service file names a server off this Mac. The rail sends its password only over
+/// loopback, so it does not connect. Only the host shows.
+pub fn opencode_not_local(url: &str) -> Problem {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    Problem::fixable(format!("OpenCode's service at {host} is not on this Mac"), "Run OpenCode on this Mac, or start the rail with --feeds claude,t3,rex")
+}
+
 /// The service at `url` did not answer as it should. Only its host and port show: never a
 /// user, password or path.
 pub fn opencode_unreachable(url: &str, why: Unreachable) -> Problem {
@@ -66,7 +78,8 @@ pub fn opencode_unreachable(url: &str, why: Unreachable) -> Problem {
         Unreachable::Unauthorized => "rejected the rail's password".to_owned(),
         Unreachable::Status(code) => format!("answered HTTP {code}"),
     };
-    Problem::fixable(format!("OpenCode's service at {host} {how}"), RESTART)
+    let state = matches!(why, Unreachable::Unauthorized).then_some("password rejected");
+    Problem { state, ..Problem::fixable(format!("OpenCode's service at {host} {how}"), RESTART) }
 }
 
 /// The Claude Code feed is on and there is no `claude` to run.

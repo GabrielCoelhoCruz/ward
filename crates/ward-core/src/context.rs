@@ -294,10 +294,22 @@ pub fn change(path: String, edits: &[(&str, &str)]) -> Change {
 }
 
 /// A line diff of `old` to `new`, with [`AROUND`] unchanged lines kept beside each change and a
-/// [`DiffLine::Gap`] where more were left out.
+/// [`DiffLine::Gap`] where more were left out. Line ends are part of the text: a `\r` stays in
+/// its line, and a final newline that only one side has is an empty line, so a change of line
+/// ends alone is never an empty diff.
 pub fn diff(old: &str, new: &str) -> Vec<DiffLine> {
-    let a: Vec<&str> = if old.is_empty() { Vec::new() } else { old.lines().collect() };
-    let b: Vec<&str> = if new.is_empty() { Vec::new() } else { new.lines().collect() };
+    // A final newline ends the last line, unless only one side of two texts has one: then it
+    // shows as an empty line.
+    let strip = old.ends_with('\n') == new.ends_with('\n') || old.is_empty() || new.is_empty();
+    let lines = |s: &'_ str| -> Vec<String> {
+        if s.is_empty() {
+            return Vec::new();
+        }
+        let s = if strip { s.strip_suffix('\n').unwrap_or(s) } else { s };
+        s.split('\n').map(str::to_owned).collect()
+    };
+    let (a, b) = (lines(old), lines(new));
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.iter().map(String::as_str).collect(), b.iter().map(String::as_str).collect());
     if a.len() > DIFF_INPUT_LINES || b.len() > DIFF_INPUT_LINES {
         let mut out: Vec<DiffLine> = a.iter().map(|l| DiffLine::Del((*l).to_owned())).collect();
         out.extend(b.iter().map(|l| DiffLine::Add((*l).to_owned())));

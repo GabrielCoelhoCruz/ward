@@ -1,0 +1,89 @@
+{
+ "items": [
+  {
+   "id": "jam_06waiting",
+   "projectId": "project_ward",
+   "authorId": "user_01",
+   "previousAuthorId": null,
+   "title": "Wait for CI on #42",
+   "titleCustom": false,
+   "status": "waiting",
+   "archived": false,
+   "lastModelId": "claude-opus-5-5",
+   "queuedAt": null,
+   "linearIssue": null,
+   "pullRequestAuthor": null,
+   "usage": {
+    "llmCredits": 1.5,
+    "imageCredits": 0,
+    "vmCredits": 0.25,
+    "totalCredits": 1.75
+   },
+   "createdAt": "2026-12-14T09:00:00.000Z",
+   "updatedAt": "2026-12-14T10:04:00.000Z",
+   "lastActivityAt": "2026-12-14T10:04:00.000Z",
+   "hasUnreads": false,
+   "mentionCount": 0,
+   "owed": false,
+   "member": true,
+   "visibility": "org"
+  },
+  {
+   "id": "jam_07teammate",
+   "projectId": "project_ward",
+   "authorId": "user_01",
+   "previousAuthorId": null,
+   "title": "A teammate's refactor",
+   "titleCustom": false,
+   "status": "working",
+   "archived": false,
+   "lastModelId": "claude-opus-5-5",
+   "queuedAt": null,
+   "linearIssue": null,
+   "pullRequestAuthor": null,
+   "usage": {
+    "llmCredits": 1.5,
+    "imageCredits": 0,
+    "vmCredits": 0.25,
+    "totalCredits": 1.75
+   },
+   "createdAt": "2026-12-14T09:00:00.000Z",
+   "updatedAt": "2026-12-14T10:02:00.000Z",
+   "lastActivityAt": "2026-12-14T10:02:00.000Z",
+   "hasUnreads": true,
+   "mentionCount": 0,
+   "owed": false,
+   "member": false,
+   "visibility": "org"
+  },
+  {
+   "id": "jam_08failedread",
+   "projectId": "project_ward",
+   "authorId": "user_01",
+   "previousAuthorId": null,
+   "title": "Read failure",
+   "titleCustom": false,
+   "status": "failed",
+   "archived": false,
+   "lastModelId": "claude-opus-5-5",
+   "queuedAt": null,
+   "linearIssue": null,
+   "pullRequestAuthor": null,
+   "usage": {
+    "llmCredits": 1.5,
+    "imageCredits": 0,
+    "vmCredits": 0.25,
+    "totalCredits": 1.75
+   },
+   "createdAt": "2026-12-14T09:00:00.000Z",
+   "updatedAt": "2026-12-14T08:00:00.000Z",
+   "lastActivityAt": "2026-12-14T08:00:00.000Z",
+   "hasUnreads": false,
+   "mentionCount": 0,
+   "owed": false,
+   "member": true,
+   "visibility": "org"
+  }
+ ],
+ "cursor": null
+}

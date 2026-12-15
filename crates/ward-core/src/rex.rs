@@ -281,3 +281,69 @@ pub fn session_label(title: &str, dir: &str) -> String {
     let base = if title.trim().is_empty() { folder_name(dir) } else { title.trim() };
     base.chars().filter(|c| !c.is_control()).take(40).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    //! `parse_time` reads every RFC 3339 time a tool writes as the instant it names, and any other
+    //! text without a panic.
+
+    use super::*;
+    use tear_pbt::prelude::*;
+
+    fn leap(y: i64) -> bool {
+        (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    }
+
+    fn month_days(y: i64, mo: i64) -> i64 {
+        [31, if leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(mo - 1) as usize]
+    }
+
+    /// Days from 1970-01-01, counted a year and a month at a time.
+    fn days(y: i64, mo: i64, d: i64) -> i64 {
+        (1970..y).map(|y| if leap(y) { 366 } else { 365 }).sum::<i64>() + (1..mo).map(|m| month_days(y, m)).sum::<i64>() + d - 1
+    }
+
+    #[tear_pbt::test(runs = 1000)]
+    fn an_rfc_3339_time_reads_as_the_instant_it_names() {
+        let date = gens::tuple((gens::i64_range(1971..=9998), gens::i64_range(1..=12), gens::i64_range(1..=31)));
+        let clock = gens::tuple((gens::i64_range(0..=23), gens::i64_range(0..=59), gens::i64_range(0..=59), gens::option(gens::string_of(gens::char_range('0'..='9'), 1..=9))));
+        let zone = gens::option(gens::i64_range(-(23 * 60 + 59)..=23 * 60 + 59));
+        property(gens::tuple((date, clock, zone)), |_cx, ((y, mo, d), (h, mi, s, frac), zone)| {
+            let d = d.min(month_days(y, mo));
+            let zone_text = match zone {
+                None => "Z".to_owned(),
+                Some(z) => format!("{}{:02}:{:02}", if z < 0 { '-' } else { '+' }, z.abs() / 60, z.abs() % 60),
+            };
+            let frac_text = frac.as_ref().map(|f| format!(".{f}")).unwrap_or_default();
+            let t = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}{frac_text}{zone_text}");
+            let ms = frac.map_or(0, |f| format!("{f:0<3}")[..3].parse::<i64>().unwrap());
+            let want = (days(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s - zone.unwrap_or(0) * 60) * 1000 + ms;
+            prop_assert_eq!(parse_time(&t), Some(want as Millis), "{t}");
+        })
+        .check();
+    }
+
+    #[tear_pbt::test(runs = 1000)]
+    fn any_text_reads_without_a_panic() {
+        // A real time with characters swapped in, so that each field gets odd text.
+        let edit = gens::tuple((gens::u8_range(0..=40), gens::one_of([gens::char(), gens::constant_from(vec!['-', '+', '.', ':', 'Z', '9', 'é'])])));
+        let text = gens::one_of([
+            gens::string(),
+            gens::vec(edit, 1..=6).map(|edits| {
+                let mut t: Vec<char> = "2026-12-04T17:45:00.814922-03:00".chars().collect();
+                for (at, c) in edits {
+                    match usize::from(at) {
+                        i if i < t.len() => t[i] = c,
+                        i if i < t.len() + 4 => t.truncate(i - 4),
+                        _ => t.push(c),
+                    }
+                }
+                t.into_iter().collect::<String>()
+            }),
+        ]);
+        property(text, |_cx, t| {
+            let _ = parse_time(&t);
+        })
+        .check();
+    }
+}
