@@ -19,13 +19,11 @@ pub struct Settings {
     pub edge: Edge,
     /// Ring when an ask arrives while the panel is closed.
     pub alert: bool,
-    /// "Allow routine commands in one click": off unless turned on.
-    pub one_click: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { edge: Edge::Right, alert: true, one_click: false }
+        Settings { edge: Edge::Right, alert: true }
     }
 }
 
@@ -35,10 +33,11 @@ impl Settings {
             Edge::Right => "right",
             Edge::Left => "left",
         };
-        json!({ "edge": edge, "alert": self.alert, "one_click": self.one_click }).to_string()
+        json!({ "edge": edge, "alert": self.alert }).to_string()
     }
 
-    /// The settings in `text`. A missing, broken or unknown value keeps its default.
+    /// The settings in `text`. A missing, broken or unknown value keeps its default. An old
+    /// file's `one_click` is ignored: Allow on a command that destroys nothing takes one press.
     pub fn from_json(text: &str) -> Settings {
         let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         let edge = match v.get("edge").and_then(Value::as_str) {
@@ -46,9 +45,7 @@ impl Settings {
             _ => Edge::Right,
         };
         let alert = v.get("alert").and_then(Value::as_bool).unwrap_or(true);
-        // Anything but a saved `true` keeps the second click.
-        let one_click = v.get("one_click").and_then(Value::as_bool).unwrap_or(false);
-        Settings { edge, alert, one_click }
+        Settings { edge, alert }
     }
 
     /// The settings saved at `path`, or the defaults when there are none.
@@ -119,7 +116,7 @@ mod tests {
     fn alerts_are_on_until_turned_off_and_both_choices_come_back() {
         let path = temp("alert");
         assert!(Settings::load(&path).alert, "no file: alerts on");
-        let chosen = Settings { edge: Edge::Left, alert: false, one_click: true };
+        let chosen = Settings { edge: Edge::Left, alert: false };
         chosen.save(&path).unwrap();
         assert_eq!(Settings::load(&path), chosen);
         for text in ["", "not json", r#"{"edge":"left"}"#, r#"{"alert":"no"}"#] {
@@ -128,14 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn one_click_is_off_until_turned_on_and_comes_back_on() {
-        let path = temp("one-click");
-        assert!(!Settings::load(&path).one_click, "no file: two clicks");
-        for text in ["", "not json", r#"{"edge":"left"}"#, r#"{"one_click":"yes"}"#, r#"{"one_click":1}"#] {
-            assert!(!Settings::from_json(text).one_click, "{text:?}");
+    fn an_old_file_with_one_click_loads_its_other_choices() {
+        for text in [r#"{"edge":"left","alert":false,"one_click":true}"#, r#"{"edge":"left","alert":false,"one_click":false}"#] {
+            assert_eq!(Settings::from_json(text), Settings { edge: Edge::Left, alert: false }, "{text:?}");
         }
-        Settings { one_click: true, ..Settings::default() }.save(&path).unwrap();
-        assert!(Settings::load(&path).one_click);
+        assert!(!Settings::default().to_json().contains("one_click"), "a new save drops it");
     }
 
     #[test]

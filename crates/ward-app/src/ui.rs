@@ -165,10 +165,6 @@ pub struct Rail {
     pub card_link: Option<CardLink>,
     /// The card as the composer (or the preview) last got it.
     card_shown: Option<Card>,
-    /// "Allow routine commands in one click": Allow once on a known read-only or test command
-    /// ([`ward_core::Ask::routine`]) that hides nothing ([`Rail::hides_text`]) sends on the first
-    /// press.
-    pub one_click: bool,
     /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
     /// run started.
     running: BTreeMap<Key, Millis>,
@@ -182,10 +178,12 @@ pub const LATE_MS: Millis = 5 * 60 * 1000;
 /// What a click on an ask's Allow does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AllowGate {
-    /// It arms, or sends when armed.
+    /// The ask destroys nothing: the click sends.
+    Send,
+    /// A destructive command: the click arms, and a second one within [`CONFIRM_S`] sends.
     Arm,
-    /// The ask has text the row does not show yet (a cut command, a diff, a diff that loads): the
-    /// click unfolds it and arms nothing.
+    /// The ask has text the row does not show yet (a cut destructive command, a diff, a diff
+    /// that loads): the click unfolds it and sends nothing.
     Review,
     /// A file edit the rail cannot show whole: the click opens the session instead.
     Open,
@@ -418,8 +416,8 @@ pub type ComposerLink = Arc<dyn Fn(Option<Open>) + Send + Sync>;
 /// What the composer hands back to the rail: what Enter built, or `None` for a close.
 pub type Done = Arc<dyn Fn(&DraftTarget, Option<Outgoing>) + Send + Sync>;
 
-/// One ask's answer from the rail: Allow once and Always take two clicks within [`CONFIRM_S`],
-/// the rest one.
+/// One ask's answer from the rail: Allow once on a destructive command takes two clicks within
+/// [`CONFIRM_S`], the rest one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReplyStep {
     /// `answer` (Allow or AllowAlways) was clicked once on the ask whose content is `body`
@@ -537,7 +535,6 @@ impl Rail {
             drawn: BTreeMap::new(),
             card_link: None,
             card_shown: None,
-            one_click: false,
             running: BTreeMap::new(),
         }
     }
@@ -656,62 +653,56 @@ impl Rail {
         }
     }
 
-    /// A click on an allow button. The first arms a confirm for `answer` and returns its
-    /// deadline, for a wake; a second one on the same button before the deadline sends, and a
-    /// routine command's send discharges a ripple from the click. A click on the other allow
-    /// button arms that one instead.
+    /// A click on an allow button. On an ask that destroys nothing it sends `answer` at once and
+    /// discharges a ripple from the click. On a destructive command the first click arms a
+    /// confirm and returns its deadline, for a wake; a second one before the deadline sends.
     fn press_confirm(&mut self, key: &Key, answer: Answer, clock: f64, at: Option<[f32; 2]>) -> Option<f64> {
         let reply = self.answerable(key).filter(|r| matches!(r.shape, Shape::Permission { .. }))?.clone();
         if !self.settled(&reply, clock) {
             return None;
         }
-        let body = self.body(self.board.get(key)?)?;
-        // Nothing is allowed unseen: a cut command or a file change opens before Allow arms, a
-        // file change the row cannot show whole opens the session instead, and an Allow that
-        // would arm waits until a pane has shown every point of the ask as it is now.
-        if let Some(s) = self.board.get(key) {
-            match self.allow_gate(s) {
-                AllowGate::Arm if !self.seen_whole(reply.request(), body) => return None,
-                AllowGate::Arm => {}
-                AllowGate::Review => {
-                    self.unfolded.insert(reply.request().to_owned());
-                    return None;
-                }
-                AllowGate::Open => {
-                    (self.opener)(&self.board.jump(s), &s.title);
-                    return None;
-                }
+        let s = self.board.get(key)?;
+        let (body, gate, watched) = (self.body(s)?, self.allow_gate(s), self.watched(s));
+        // Nothing is allowed unseen: a cut destructive command or a file change opens first, a
+        // file change the row cannot show whole opens the session instead, and either waits
+        // until a pane has shown every point of the ask as it is now.
+        match gate {
+            AllowGate::Review => {
+                self.unfolded.insert(reply.request().to_owned());
+                return None;
             }
+            AllowGate::Open => {
+                (self.opener)(&self.board.jump(s), &s.title);
+                return None;
+            }
+            _ if watched && !self.seen_whole(reply.request(), body) => return None,
+            AllowGate::Send | AllowGate::Arm => {}
         }
-        // One-click on: a known read-only or test command that showed all of itself sends now.
-        let one_click = self.one_click
-            && answer == Answer::Allow
-            && self.board.get(key).is_some_and(|s| s.top_ask().is_some_and(ward_core::Ask::routine) && !self.hides_text(s));
-        match self.replies.get(reply.request()) {
-            Some(ReplyStep::Sending(_)) => None,
-            Some(ReplyStep::Confirm { until, answer: armed, body: on }) if one_click || (clock < *until && *armed == answer && *on == body) => {
-                if !self.destructive(key) {
-                    self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
-                }
+        match (gate, self.replies.get(reply.request())) {
+            (_, Some(ReplyStep::Sending(_))) => None,
+            (AllowGate::Arm, Some(ReplyStep::Confirm { until, answer: armed, body: on })) if clock < *until && *armed == answer && *on == body => {
                 self.answer(reply, answer);
                 None
             }
-            _ if one_click => {
-                self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
-                self.answer(reply, answer);
-                None
-            }
-            _ => {
+            (AllowGate::Arm, _) => {
                 let until = clock + CONFIRM_S;
                 self.replies.insert(reply.request().to_owned(), ReplyStep::Confirm { until, answer, body });
                 Some(until)
             }
+            _ => {
+                self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
+                self.answer(reply, answer);
+                None
+            }
         }
     }
 
-    /// Arms `answer` on `request` as a first click does, until `until`: a preview's armed face.
+    /// Arms `answer` on `request` as a first click on a destructive command's Allow does, until
+    /// `until`: a preview's armed face. An ask whose Allow sends at once never arms.
     pub fn arm(&mut self, request: &str, answer: Answer, until: f64) {
-        if let Some(body) = self.asking(request).and_then(|s| self.body(s)) {
+        if let Some(s) = self.asking(request).filter(|s| self.allow_gate(s) == AllowGate::Arm)
+            && let Some(body) = self.body(s)
+        {
             self.replies.insert(request.to_owned(), ReplyStep::Confirm { until, answer, body });
         }
     }
@@ -1158,22 +1149,31 @@ impl Rail {
         self.context(&ask.id)?.change.as_ref().filter(|c| names_file(&ask.summary, &c.path))
     }
 
-    /// What a click on `s`'s Allow does now. A file edit arms only once its own diff shows whole;
-    /// one whose diff is still on its way only unfolds; one with no diff opens the session.
+    /// What a click on `s`'s Allow does now. Only a destructive command arms; the rest send. A
+    /// file edit sends only once its own diff shows whole; one whose diff is still on its way
+    /// only unfolds; one with no diff opens the session. A command that destroys nothing sends
+    /// as it is, cut or not.
     fn allow_gate(&self, s: &Session) -> AllowGate {
-        let Some(ask) = s.top_ask() else { return AllowGate::Arm };
+        let Some(ask) = s.top_ask() else { return AllowGate::Send };
         let shown = self.shows_all(s);
+        let allow = if ask.destructive() { AllowGate::Arm } else { AllowGate::Send };
         if ask.edits_file() {
             return match self.change_of(s) {
                 Some(c) if !shows_whole(c) => AllowGate::Open,
-                Some(_) if shown => AllowGate::Arm,
+                Some(_) if shown => allow,
                 Some(_) => AllowGate::Review,
                 None if self.loading(ask) => AllowGate::Review,
                 None => AllowGate::Open,
             };
         }
         // The demo shows Review first, so a new user sees the whole turn open before Allow.
-        if (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { AllowGate::Arm }
+        if ask.destructive() && (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { allow }
+    }
+
+    /// A press on `s`'s Allow counts only once every point of its ask has shown in one pane: a
+    /// destructive command and a file change. A command that destroys nothing sends unwatched.
+    fn watched(&self, s: &Session) -> bool {
+        matches!(self.allow_gate(s), AllowGate::Send | AllowGate::Arm) && s.top_ask().is_some_and(|a| a.destructive() || a.edits_file())
     }
 
     /// `ask`'s change may still come: its context is on its way. A hook's change came with the ask.
@@ -2379,9 +2379,9 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
             body = body.child(diff_view(p, id, change));
         }
         // Nothing is allowed unseen: the panel's view is at most 540 points tall, so until every
-        // point of an ask that would arm has shown in it, Allow says Review.
+        // point of a destructive command or a file change has shown in it, Allow says Review.
         let unseen = match (r.answerable(&s.key), r.body(s)) {
-            (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.allow_gate(s) == AllowGate::Arm && !r.seen_whole(reply.request(), content) => {
+            (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.watched(s) && !r.seen_whole(reply.request(), content) => {
                 Some((reply.request().to_owned(), r.seen_in(Pane::Row, reply.request(), content)))
             }
             _ => None,
@@ -2558,8 +2558,7 @@ fn draft_button(k: &Kit, glyph: &'static Icon, label: &str, target: DraftTarget)
 }
 
 /// `Allow once`, `Always` (when the permission offers patterns to save), `Deny` and the
-/// deny-with-a-reason button under a permission, the patterns an armed Always saves, and why
-/// the last send failed. `review`: part of the ask's body has not shown, from that point on, so
+/// deny-with-a-reason button under a permission, and why the last send failed. `review`: part of the ask's body has not shown, from that point on, so
 /// Allow says Review, moves the list to show it, and Always waits.
 /// `held`: a Deny went out while an allow was armed, so that button keeps its armed face,
 /// dimmed, until the ask clears. `on_fire`: the row burns, so the buttons sit on a solid chip
@@ -2581,13 +2580,12 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     if gate == AllowGate::Open {
         allow = allow.help(say::OPEN_SESSION_HELP);
     }
-    let rule = say::always_rule(always);
     let mut always_button = (!always.is_empty()).then(|| {
         let (text, armed) = say::face(step, held, Answer::AllowAlways, say::ALWAYS);
         let key = s.key.clone();
         kit_button(k, format!("always-{id}"), text, variant(armed))
             .min_w(say::ALWAYS_W)
-            .help(rule.clone())
+            .help(say::always_rule(always))
             .on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
                 if let Some(until) = r.press_always(&key, tx.clock(), pressed_at(tx)) {
                     tx.wake_at(until);
@@ -2641,16 +2639,7 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     if on_fire {
         buttons = buttons.fill(p.surface).box_shadow(Shadow::core_animation(0.0, 0.0, 10.0, p.surface));
     }
-    let mut line = row().key(format!("reply-{id}")).w_full().center_y().child(buttons);
-    // An armed Always says what it saves before the second click commits it.
-    if matches!(step, Some(ReplyStep::Confirm { answer: Answer::AllowAlways, .. })) {
-        let note = rule;
-        line = col()
-            .w_full()
-            .gap(4.0)
-            .child(line)
-            .child(text(note.clone()).key(format!("always-rule-{id}")).font(META).color(p.muted).truncate().help(note).w_full());
-    }
+    let line = row().key(format!("reply-{id}")).w_full().center_y().child(buttons);
     with_failure(line, p, id, step)
 }
 
@@ -3291,9 +3280,16 @@ mod tests {
         Outgoing::Answer { to: Reply::opencode_permission("oc1", "oc1-a", vec![]), answer }
     }
 
+    /// The open test board with oc1 asking to run a destructive command, whose Allow arms.
+    fn runtime_red() -> Runtime<Rail> {
+        let mut r = demo::rail(true);
+        r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")).unwrap().asks[0].summary = "shell: rm -rf target".into();
+        runtime_of(r)
+    }
+
     #[test]
-    fn allow_sends_once_only_on_a_second_click_and_then_ignores_clicks() {
-        let mut rt = runtime(true);
+    fn a_destructive_allow_sends_once_only_on_a_second_click_and_then_ignores_clicks() {
+        let mut rt = runtime_red();
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "one click sends nothing");
@@ -3317,7 +3313,7 @@ mod tests {
 
     #[test]
     fn an_armed_allow_expires_after_three_seconds() {
-        let mut rt = runtime(true);
+        let mut rt = runtime_red();
         click(&mut rt, "allow-oc1");
         for _ in 0..30 {
             rt.frame(0.1);
@@ -3330,7 +3326,7 @@ mod tests {
 
     #[test]
     fn a_new_request_on_the_row_resets_an_armed_allow() {
-        let mut rt = runtime(true);
+        let mut rt = runtime_red();
         click(&mut rt, "allow-oc1");
         let s = rt.state.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")).unwrap();
         s.asks[0].id = "oc1-b".into();
@@ -3345,7 +3341,7 @@ mod tests {
 
     #[test]
     fn leaving_the_row_disarms_allow() {
-        let mut rt = runtime(true);
+        let mut rt = runtime_red();
         click(&mut rt, "allow-oc1");
         let (x, y) = rt.find("row-cc2").expect("another row");
         rt.pointer_move(x, y);
@@ -4624,10 +4620,7 @@ mod tests {
     fn a_routine_allow_never_burns_and_its_send_sweeps_a_ripple() {
         let mut rt = stakes();
         tap(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
-        assert!(effects(&rt).is_empty(), "arming a routine command shows nothing");
-        tap(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
+        assert_eq!(replied(), [oc1(Answer::Allow)], "one press sends");
         assert_eq!(effects(&rt), [gfx::RIPPLE]);
         run(&mut rt, gfx::RIPPLE_S + 0.1);
         assert!(effects(&rt).is_empty());
@@ -4888,49 +4881,16 @@ mod tests {
     }
 
     #[test]
-    fn always_names_its_rule_on_the_first_click_and_saves_it_on_the_second() {
+    fn always_names_its_rule_in_its_help_and_saves_it_on_one_click() {
         let mut rt = always_rt();
         assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
-        assert!(!keyed(&rt, "always-rule-oc1"), "the rule line shows only once armed");
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty(), "one click saves nothing");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "only the clicked button arms");
-        assert_eq!(shown_text(&rt, "always-rule-oc1").as_deref(), Some("Always allow cargo test *"));
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("always-oc1")).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Always allow cargo test *"));
         click(&mut rt, "always-oc1");
         assert_eq!(replied(), [always_oc1()]);
         assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::SENDING));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied().len(), 1, "a reply in flight ignores clicks");
-    }
-
-    #[test]
-    fn a_click_on_the_other_allow_button_arms_that_one_and_sends_nothing() {
-        let mut rt = always_rt();
-        click(&mut rt, "always-oc1");
-        click(&mut rt, "allow-oc1");
-        assert!(replied().is_empty());
-        assert_eq!((label(&rt, "allow-oc1").as_deref(), label(&rt, "always-oc1").as_deref()), (Some(say::CONFIRM_ONCE), Some(say::ALWAYS)));
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty(), "back to Always: armed again, not sent");
-        click(&mut rt, "always-oc1");
-        assert_eq!(replied(), [always_oc1()]);
-    }
-
-    #[test]
-    fn an_armed_always_expires_and_leaving_the_row_disarms_it() {
-        let mut rt = always_rt();
-        click(&mut rt, "always-oc1");
-        for _ in 0..30 {
-            rt.frame(0.1);
-        }
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
-        click(&mut rt, "always-oc1");
-        let (x, y) = rt.find("row-oc3").expect("another row");
-        rt.pointer_move(x, y);
-        settle(&mut rt);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
-        assert!(replied().is_empty());
     }
 
     #[test]
@@ -4963,20 +4923,19 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS), "a press 33 ms after the ask appeared does not arm");
+        assert!(replied().is_empty(), "a press 33 ms after the ask appeared sends nothing");
         settle(&mut rt);
         click(&mut rt, "always-oc1");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS), "past the guard it arms");
+        assert_eq!(replied().len(), 1, "past the guard it sends");
     }
 
     #[test]
     fn the_buttons_of_a_long_command_stay_inside_the_panel() {
         let mut rt = always_rt();
-        click(&mut rt, "always-lg1");
-        assert!(rt.find("always-rule-lg1").is_none(), "the first click shows the whole command");
-        click(&mut rt, "always-lg1");
+        rt.update(|r, _| r.toggle_context("lg1-a"));
+        settle(&mut rt);
         let panel = rect(&rt, "panel");
-        for key in ["reply-chip-lg1", "always-rule-lg1", "reason-lg1", "row-lg1"] {
+        for key in ["reply-chip-lg1", "reason-lg1", "row-lg1"] {
             let r = rect(&rt, key);
             assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{key} {r:?} inside the panel {panel:?}");
         }
@@ -4987,19 +4946,19 @@ mod tests {
     /// `say::ALWAYS_W` must fit every face their labels give.
     #[test]
     fn the_buttons_after_allow_stay_put_for_every_face() {
-        let at_rest = rect(&always_rt(), "deny-oc1");
-        for (presses, face) in [
-            (&["allow-oc1"][..], ("allow-oc1", say::CONFIRM_ONCE)),
-            (&["allow-oc1", "allow-oc1"][..], ("allow-oc1", say::SENDING)),
-            (&["always-oc1"][..], ("always-oc1", say::CONFIRM_ALWAYS)),
-            (&["always-oc1", "always-oc1"][..], ("always-oc1", say::SENDING)),
+        let rest = always_rt();
+        for (presses, face, deny) in [
+            (&["allow-oc1"][..], ("allow-oc1", say::SENDING), "deny-oc1"),
+            (&["always-oc1"][..], ("always-oc1", say::SENDING), "deny-oc1"),
+            (&["allow-rm1"][..], ("allow-rm1", say::CONFIRM_ONCE), "deny-rm1"),
+            (&["allow-rm1", "allow-rm1"][..], ("allow-rm1", say::SENDING), "deny-rm1"),
         ] {
             let mut rt = always_rt();
             for key in presses {
                 click(&mut rt, key);
             }
             assert_eq!(label(&rt, face.0).as_deref(), Some(face.1));
-            assert_eq!(rect(&rt, "deny-oc1")[..3], at_rest[..3], "Deny moved when {} said {}", face.0, face.1);
+            assert_eq!(rect(&rt, deny)[..3], rect(&rest, deny)[..3], "Deny moved when {} said {}", face.0, face.1);
         }
     }
 
@@ -5146,16 +5105,11 @@ mod tests {
     }
 
     #[test]
-    fn allow_on_a_cut_command_first_shows_all_of_it_and_only_then_arms() {
+    fn a_cut_command_the_danger_check_passes_sends_on_one_click_with_no_review() {
         let mut rt = context_runtime();
         load_all(&mut rt);
         assert!(clipped(&request_text(&rt.state.board.get(&oc("long1")).unwrap().asks[0].summary, "")));
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::REVIEW), "the first click only unfolds, and says so");
-        click(&mut rt, "allow-long1");
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::ALLOW_ONCE), "not armed");
-        assert!(shown_text(&rt, "ask-long1").unwrap().ends_with("| sh"), "the whole command, tail included");
-        click(&mut rt, "allow-long1");
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-long1");
         assert!(replied().iter().any(|o| matches!(o, Outgoing::Answer { to, answer: Answer::Allow } if to.request() == "long1-a")));
     }
@@ -5179,15 +5133,15 @@ mod tests {
         assert_eq!(shown_text(&rt, "diff-line-cc-e-0").as_deref(), Some("    let reset = args.flag(\"--hard\");"), "this call's own diff");
         assert_eq!(label(&rt, allow).as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, allow);
-        assert_eq!(label(&rt, allow).as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(replied().iter().any(|o| matches!(o, Outgoing::Answer { to, answer: Answer::Allow } if to.route.key().id == "cc-e")), "{:?}", replied());
     }
 
     #[test]
-    fn a_short_command_with_no_change_arms_on_the_first_click() {
+    fn a_short_command_with_no_change_sends_on_the_first_click() {
         let mut rt = context_runtime();
         load_all(&mut rt);
         click(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied(), [oc1(Answer::Allow)]);
     }
 
     #[test]
@@ -5246,8 +5200,8 @@ mod tests {
 
     // ------------------------------------------------------------ Codex
     //
-    // Failure modes: a Codex row reads as another tool; Allow sends on one click or to another
-    // ask; Always shows for Codex, or for a destructive command; a deny loses its typed reason; a
+    // Failure modes: a Codex row reads as another tool; a destructive Allow sends on one click,
+    // or any Allow goes to another ask; Always shows for Codex, or for a destructive command; a deny loses its typed reason; a
     // patch allows before its diff shows, or shows a diff the row cuts.
 
     /// A Codex ask from its hook on a new row `id`, as the hook server puts it on the board.
@@ -5275,7 +5229,7 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_command_shows_as_codex_and_allows_once_on_the_second_click() {
+    fn a_codex_command_shows_as_codex_and_allows_once_on_one_click() {
         let mut rt = only(|r| {
             codex_ask(r, "cx1", "Bash", serde_json::json!({ "command": "cargo test -p api" }));
             claude_edit(r, "ce9", serde_json::json!({ "file_path": "/w/a.rs" }));
@@ -5284,9 +5238,6 @@ mod tests {
         assert_eq!(shown_text(&rt, "ask-cx1").as_deref(), Some("$ cargo test -p api"));
         assert!(rt.find("always-cx1").is_none(), "Codex takes no Always from the rail");
         assert_eq!(label(&rt, "allow-cx1").as_deref(), Some(say::ALLOW_ONCE));
-        click(&mut rt, "allow-cx1");
-        assert!(replied().is_empty(), "one click sends nothing");
-        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-cx1");
         assert_eq!(replied(), [codex_reply("cx1", Answer::Allow)]);
     }
@@ -5325,7 +5276,7 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_line_command_shows_as_it_will_run_and_unfolds_before_allow() {
+    fn a_multi_line_command_shows_as_it_will_run_and_only_a_destructive_one_unfolds_before_allow() {
         // verify-v2 #1: a newline inside quotes showed as "; " with the next line's indent gone.
         let command = "printf 'a\n  b' > out.txt";
         let mut rt = only(|r| codex_ask(r, "cx6", "Bash", serde_json::json!({ "command": command })));
@@ -5333,7 +5284,10 @@ mod tests {
         assert_eq!(label(&rt, "allow-cx6").as_deref(), Some(say::ALLOW_ONCE), "two lines show whole at rest");
         let three = "cd api\ncargo build\n  && cargo test";
         rt = only(|r| codex_ask(r, "cx7", "Bash", serde_json::json!({ "command": three })));
-        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some(say::REVIEW), "a third line is cut at rest, so it unfolds first");
+        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some(say::ALLOW_ONCE), "a third line is cut at rest, and it destroys nothing");
+        let three = "cd api\ncargo build\n  && rm -rf target";
+        rt = only(|r| codex_ask(r, "cx9", "Bash", serde_json::json!({ "command": three })));
+        assert_eq!(label(&rt, "allow-cx9").as_deref(), Some(say::REVIEW), "a cut destructive command unfolds first");
     }
 
     #[test]
@@ -5463,7 +5417,7 @@ mod tests {
     /// Presses row `id`'s Allow while it says Review, wheeling the list down by hand when a page
     /// left the button out of view, until it says Allow once. Nothing is sent on the way, and by
     /// then every point of the request and its diff has been inside the panel's view. Allow then
-    /// takes its two clicks.
+    /// sends on one click, or on two for a destructive command.
     fn review_row_then_allow(rt: &mut Runtime<Rail>, id: &str, shown: &mut Shown) {
         let allow = format!("allow-{id}");
         let mut steps = 0;
@@ -5482,10 +5436,13 @@ mod tests {
         wheel_to_allow(rt, id, shown);
         // Past the guard on buttons that just moved into view.
         settle_noting(rt, id, shown);
+        let destructive = rt.state.board.rows(rt.state.now).iter().any(|s| s.key.id == id && s.top_ask().is_some_and(Ask::destructive));
+        if destructive {
+            click_noting(rt, &allow, id, shown);
+            assert!(replied().is_empty(), "one click arms a destructive command");
+        }
         click_noting(rt, &allow, id, shown);
-        assert!(replied().is_empty(), "one click arms");
-        click_noting(rt, &allow, id, shown);
-        assert_eq!(replied().len(), 1, "the second click sends");
+        assert_eq!(replied().len(), 1, "once all of it showed, Allow sends");
     }
 
     /// Clicks `key` if it shows in the panel's view; a hidden button takes no click.
@@ -5693,12 +5650,14 @@ mod tests {
     #[test]
     fn an_armed_allow_does_not_survive_a_new_command_under_the_same_request() {
         let mut rt = runtime(true);
+        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: rm -rf target".into());
+        settle(&mut rt);
         click(&mut rt, "allow-oc1");
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
-        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: cargo publish".into());
+        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: git reset --hard".into());
         settle(&mut rt);
         settle(&mut rt);
-        assert_eq!(shown_text(&rt, "ask-oc1").as_deref(), Some("$ cargo publish"));
+        assert_eq!(shown_text(&rt, "ask-oc1").as_deref(), Some("$ git reset --hard"));
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "the arm was for the old command");
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "one click on the new command sent {:?}", replied());
@@ -5721,18 +5680,6 @@ mod tests {
             click_if_shown(&mut rt, "allow-oc1");
         }
         assert!(replied().is_empty(), "{:?}", replied());
-    }
-
-    #[test]
-    fn an_armed_always_does_not_survive_new_patterns_under_the_same_request() {
-        let mut rt = runtime_of(demo::always_rail());
-        click(&mut rt, "always-oc1");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
-        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").reply = Some(Reply::opencode_permission("oc1", "oc1-a", vec!["*".into()])));
-        settle(&mut rt);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS), "the arm saved other patterns");
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty(), "one click on the new patterns sent {:?}", replied());
     }
 
     #[test]
@@ -5845,7 +5792,7 @@ mod tests {
             assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::REVIEW), "{id} loads");
         }
         assert!(rt.find("always-oe1").is_some());
-        // Clicks while it loads unfold the row and arm nothing.
+        // Clicks while it loads unfold the row and send nothing.
         click(&mut rt, "allow-oe1");
         click(&mut rt, "allow-oe1");
         assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::REVIEW));
@@ -5859,7 +5806,7 @@ mod tests {
         assert!(rt.find("diff-oe1").is_some());
         assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::ALLOW_ONCE), "unfolded with its diff");
         click(&mut rt, "allow-oe1");
-        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied().len(), 1, "a shown diff sends on one click");
         assert_eq!(label(&rt, "allow-oe2").as_deref(), Some(say::OPEN_SESSION), "a diff of another file is not this request's");
         assert_eq!(label(&rt, "allow-oe3").as_deref(), Some(say::OPEN_SESSION), "no diff at all");
         assert!(rt.find("always-oe3").is_none(), "no Always on an edit the rail cannot show");
@@ -5936,7 +5883,7 @@ mod tests {
         assert!(rt.find("diff-ln1").is_some(), "the first click shows the diff");
         assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::ALLOW_ONCE), "all 10 changed lines show");
         click(&mut rt, "allow-ln1");
-        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied().len(), 1, "a diff that shows whole sends on one click");
         for id in ["ln2", "ln3"] {
             assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::OPEN_SESSION), "{id} has a changed line the row cannot show");
         }
@@ -6033,91 +5980,92 @@ mod tests {
         assert!(r.take_alerts().is_empty(), "a later poll's ask is not a reconnect's");
     }
 
-    /// The stakes board (routine oc1 over destructive rm1) with "Allow routine commands in one
-    /// click" set to `on`.
-    fn one_click(on: bool) -> Runtime<Rail> {
-        let mut r = demo::stakes_rail();
-        r.one_click = on;
-        runtime_of(r)
+    // ------------------------------------------------------------ one press, two for the red zone
+    //
+    // Failure modes: a command that destroys nothing still takes a second press, a dwell or a
+    // review; a destructive one sends on one press, skips its review when cut, or forgets that
+    // the second press is pinned to what armed; a file edit sends before its diff has shown.
+
+    fn rm1(answer: Answer) -> Outgoing {
+        Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer }
     }
 
     #[test]
-    fn with_one_click_off_a_routine_allow_still_takes_two_clicks() {
-        let mut rt = one_click(false);
-        click(&mut rt, "allow-oc1");
-        assert!(replied().is_empty());
-        click(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
-    }
-
-    #[test]
-    fn with_one_click_on_a_routine_allow_sends_on_the_first_click() {
-        let mut rt = one_click(true);
+    fn allow_on_a_command_that_destroys_nothing_sends_on_the_first_press() {
+        let mut rt = runtime_of(demo::stakes_rail());
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::SENDING));
+        click(&mut rt, "allow-oc1");
+        assert_eq!(replied().len(), 1, "an answer on its way ignores presses");
     }
 
     #[test]
-    fn with_one_click_on_a_destructive_allow_still_asks_to_confirm() {
-        let mut rt = one_click(true);
+    fn allow_on_a_destructive_command_arms_then_says_yes_allow_and_sends_on_the_second_press() {
+        let mut rt = runtime_of(demo::stakes_rail());
         click(&mut rt, "allow-rm1");
         assert!(replied().is_empty());
         assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-rm1");
-        assert_eq!(replied(), [Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer: Answer::Allow }]);
+        assert_eq!(replied(), [rm1(Answer::Allow)]);
     }
 
     #[test]
-    fn with_one_click_on_always_still_takes_two_clicks() {
-        let mut r = demo::always_rail();
-        r.one_click = true;
+    fn an_armed_destructive_allow_runs_out_and_starts_over() {
+        let mut rt = runtime_of(demo::stakes_rail());
+        click(&mut rt, "allow-rm1");
+        for _ in 0..((CONFIRM_S + 0.2) * 60.0) as usize {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
+        click(&mut rt, "allow-rm1");
+        assert!(replied().is_empty(), "a press after the time ran out arms again");
+    }
+
+    #[test]
+    fn any_command_the_danger_check_passes_sends_on_one_press_routine_or_not() {
+        let mut r = demo::stakes_rail();
+        r.board.get_mut(&oc("oc1")).unwrap().asks[0].summary = "shell: rm notes.txt".into();
         let mut rt = runtime_of(r);
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty());
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
+        click(&mut rt, "allow-oc1");
+        assert_eq!(replied(), [oc1(Answer::Allow)]);
     }
 
     #[test]
-    fn with_one_click_on_a_file_edit_still_goes_review_then_allow_then_confirm() {
+    fn a_long_command_that_destroys_nothing_sends_with_no_review() {
+        let mut rt = runtime_of(demo::always_rail());
+        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::ALLOW_ONCE), "cut at two lines, and nothing to review");
+        click(&mut rt, "allow-lg1");
+        assert_eq!(replied().len(), 1);
+    }
+
+    #[test]
+    fn a_cut_destructive_command_reviews_its_tail_before_it_arms() {
+        let mut r = demo::stakes_rail();
+        r.board.get_mut(&oc("rm1")).unwrap().asks[0].summary = format!("shell: rm -rf target && git reset --hard && {}", "echo cleaning the whole workspace now; ".repeat(4));
+        let mut rt = runtime_of(r);
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::REVIEW));
+        click(&mut rt, "allow-rm1");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE), "the review unfolded the command");
+        click(&mut rt, "allow-rm1");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(replied().is_empty());
+        click(&mut rt, "allow-rm1");
+        assert_eq!(replied().len(), 1);
+    }
+
+    #[test]
+    fn a_file_edit_reviews_its_diff_then_sends_on_the_next_press() {
         let mut r = demo::edits_rail();
         r.unfolded.clear();
-        r.one_click = true;
         let mut rt = runtime_of(r);
         assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-ce-ok");
         assert!(replied().is_empty());
         assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::ALLOW_ONCE), "the review unfolded the diff");
         click(&mut rt, "allow-ce-ok");
-        assert!(replied().is_empty(), "a file edit arms first");
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::CONFIRM_ONCE));
-        click(&mut rt, "allow-ce-ok");
-        assert_eq!(replied().len(), 1);
-    }
-
-    #[test]
-    fn with_one_click_on_a_command_off_the_routine_table_still_takes_two_clicks() {
-        let mut r = demo::stakes_rail();
-        r.one_click = true;
-        r.board.get_mut(&oc("oc1")).unwrap().asks[0].summary = "shell: rm notes.txt".into();
-        let mut rt = runtime_of(r);
-        click(&mut rt, "allow-oc1");
-        assert!(replied().is_empty(), "a plain rm destroys nothing the danger check knows, and is still not routine");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
-        click(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
-    }
-
-    #[test]
-    fn with_one_click_on_a_cut_command_still_reviews_first() {
-        let mut r = demo::always_rail();
-        r.one_click = true;
-        let mut rt = runtime_of(r);
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::REVIEW));
-        click(&mut rt, "allow-lg1");
-        click(&mut rt, "allow-lg1");
-        assert!(replied().is_empty(), "the long command arms after its review");
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied().len(), 1, "a file edit that destroys nothing sends once its diff showed");
     }
 
     // ------------------------------------------------------------ first run: the demo ask

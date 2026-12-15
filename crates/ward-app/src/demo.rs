@@ -526,9 +526,9 @@ pub fn rows(n: usize) -> Rail {
     r
 }
 
-/// The first click on oc1's Allow, waiting for the second.
+/// The first click on rm1's Allow, the destructive command, waiting for the second.
 pub fn armed(r: &mut Rail) {
-    r.arm("oc1-a", Answer::Allow, f64::MAX);
+    r.arm("rm1-a", Answer::Allow, f64::MAX);
 }
 
 /// The stakes board where OpenCode offers "always" on the routine permissions: oc1 saves
@@ -551,11 +551,6 @@ pub fn always_rail() -> Rail {
     ));
     patterns(&mut r.board, "lg1", &["cargo test *", "cargo nextest run --workspace --all-targets *"]);
     r
-}
-
-/// The first click on oc1's Always, waiting for the second.
-pub fn always_armed(r: &mut Rail) {
-    r.arm("oc1-a", Answer::AllowAlways, f64::MAX);
 }
 
 /// The launch board with only what the control scenes need: the permission, the question,

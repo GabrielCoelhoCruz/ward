@@ -208,18 +208,18 @@ fn preview() {
             // Twelve rows; `--script scripts/proof/scroll-next-out.json --at 1.2` scrolls to the last
             // one, so the next decision is out of view.
             ("twelve", |r| *r = demo::rows(12)),
-            // The first click on Allow armed it: the button asks to confirm.
+            // The first click on the destructive command's Allow armed it: it asks to confirm.
             ("confirm", |r| {
-                *r = demo::launch_rail(true);
+                *r = demo::stakes_rail();
                 demo::armed(r);
             }),
-            // `confirm`, then a feed's reconnect gives oc1 another command under the same
+            // `confirm`, then a feed's reconnect gives rm1 another command under the same
             // request: the arm and what showed were for the old one, so Allow starts over.
             ("confirm-new-command", |r| {
-                *r = demo::launch_rail(true);
+                *r = demo::stakes_rail();
                 demo::armed(r);
-                if let Some(ask) = r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")).and_then(|s| s.asks.last_mut()) {
-                    ask.summary = "shell: cargo publish -p ward-core".into();
+                if let Some(ask) = r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "rm1")).and_then(|s| s.asks.last_mut()) {
+                    ask.summary = "shell: rm -rf dist && git clean -fdx".into();
                 }
             }),
             ("signal-loss", |r| {
@@ -485,18 +485,8 @@ fn preview() {
                 let to = r.board.get(&ward_core::Key::new(Tool::Claude, "cc-a")).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the hook's ask");
                 demo::draft(r, ui::DraftTarget::Reason { to }, "Run only the claude_hook tests");
             }),
-            // The first click on Allow once under the Claude Code permission.
-            ("claude-armed", |r| {
-                *r = demo::claude_rail();
-                r.arm("cc-1", ward_core::Answer::Allow, f64::MAX);
-            }),
             // OpenCode offers "always" on the routine permissions, not on the destructive one.
             ("always", |r| *r = demo::always_rail()),
-            // The first click on Always: it names the rule before the second click saves it.
-            ("always-armed", |r| {
-                *r = demo::always_rail();
-                demo::always_armed(r);
-            }),
             // Rows come and go above rm1 while the pointer rests on its Deny
             // (`--script proof/scripts/shift.json`).
             ("shift", |r| *r = demo::shift_rail()),
@@ -589,7 +579,6 @@ fn live(start: Instant) {
     let saved = settings_path.as_deref().map(Settings::load).unwrap_or_default();
     let left = settings::edge_for_run(&args, saved.edge) == Edge::Left;
     let alert_on = saved.alert;
-    let one_click = saved.one_click;
     if alert_on {
         alert::prepare();
     }
@@ -597,7 +586,6 @@ fn live(start: Instant) {
     let mut state = Rail::new(jump::open);
     state.left = left;
     state.alert = alert_on;
-    state.one_click = one_click;
     state.waits = load_waits();
     let rail = app.overlay(spec, state);
     // A click on a row that cannot open its session says why on that row for a moment.
@@ -756,7 +744,7 @@ fn live(start: Instant) {
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let menu_tray = tray_slot.clone();
     // What the menu chose; each change saves both choices.
-    let chosen = Mutex::new(Settings { edge: if left { Edge::Left } else { Edge::Right }, alert: alert_on, one_click });
+    let chosen = Mutex::new(Settings { edge: if left { Edge::Left } else { Edge::Right }, alert: alert_on });
     let spec = TraySpec::new("dev.ward", "ward", tray_icon()).tooltip(TRAY_TOOLTIP).menu(tray_menu(&chosen.lock().expect("not poisoned")));
     let tray = Tray::new(spec, move |event| match tray_action(&event) {
         Some(TrayAction::TogglePanel) => tray_rail.update(|r, tx| {
@@ -796,14 +784,6 @@ fn live(start: Instant) {
                 keep(&chosen, settings_path.as_deref(), &menu_tray);
             }
         }
-        Some(TrayAction::ToggleOneClick) => {
-            if let Ok(mut chosen) = chosen.lock() {
-                chosen.one_click = !chosen.one_click;
-                let on = chosen.one_click;
-                tray_rail.update(move |r, _| r.one_click = on);
-                keep(&chosen, settings_path.as_deref(), &menu_tray);
-            }
-        }
         None => {}
     });
     match tray {
@@ -838,7 +818,6 @@ enum TrayAction {
     TogglePanel,
     Next,
     Answer,
-    ToggleOneClick,
     Quit,
     Edge { left: bool },
     ToggleAlert,
@@ -851,7 +830,6 @@ fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
         TrayEvent::Menu(id) => match id.as_str() {
             "next" => Some(TrayAction::Next),
             "answer" => Some(TrayAction::Answer),
-            "one-click" => Some(TrayAction::ToggleOneClick),
             "quit" => Some(TrayAction::Quit),
             "edge-left" => Some(TrayAction::Edge { left: true }),
             "edge-right" => Some(TrayAction::Edge { left: false }),
@@ -866,14 +844,13 @@ fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
 /// Opens the answer card from any app: Option-Shift-Return.
 const ANSWER_SHORTCUT: &str = "alt+shift+enter";
 
-/// The menu bar menu, with the rail's edge checked, and the alert and one-click when they are on.
+/// The menu bar menu, with the rail's edge checked, and the alert when it is on.
 fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
     let left = chosen.edge == Edge::Left;
     vec![
         TrayItem::action("answer", "Answer oldest request  ⌥⇧↩"),
         TrayItem::action("next", format!("{}  {}", ui::say::OPEN_NEXT, ui::say::NEXT_KEYS)),
         TrayItem::check("alert", "Alert on new ask or finished run", chosen.alert),
-        TrayItem::check("one-click", "Allow routine commands in one click", chosen.one_click),
         TrayItem::action("demo", ui::say::DEMO),
         TrayItem::Separator,
         TrayItem::check("edge-right", "Right edge", !left),
@@ -1000,31 +977,26 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_checks_exactly_the_rail_s_edge_and_alerts_and_one_click_when_on() {
+    fn the_menu_checks_exactly_the_rail_s_edge_and_alerts_when_on() {
         use ward_app::settings::{Edge, Settings};
         use rune::TrayItem;
         for left in [false, true] {
             for alert in [false, true] {
-                for one_click in [false, true] {
-                    let edge = if left { Edge::Left } else { Edge::Right };
-                    let checked: Vec<String> = super::tray_menu(&Settings { edge, alert, one_click })
-                        .into_iter()
-                        .filter_map(|item| match item {
-                            TrayItem::Check { id, checked: true, .. } => Some(id),
-                            _ => None,
-                        })
-                        .collect();
-                    let edge = if left { "edge-left" } else { "edge-right" };
-                    let mut want = Vec::new();
-                    if alert {
-                        want.push("alert");
-                    }
-                    if one_click {
-                        want.push("one-click");
-                    }
-                    want.push(edge);
-                    assert_eq!(checked, want);
+                let edge = if left { Edge::Left } else { Edge::Right };
+                let checked: Vec<String> = super::tray_menu(&Settings { edge, alert })
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        TrayItem::Check { id, checked: true, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                let edge = if left { "edge-left" } else { "edge-right" };
+                let mut want = Vec::new();
+                if alert {
+                    want.push("alert");
                 }
+                want.push(edge);
+                assert_eq!(checked, want);
             }
         }
         let names: Vec<String> = super::tray_menu(&Settings::default()).into_iter().filter_map(|i| match i {
@@ -1043,7 +1015,7 @@ mod tests {
         let menu = |id: &str| tray_action(&TrayEvent::Menu(id.into()));
         assert_eq!(menu("next"), Some(TrayAction::Next));
         assert_eq!(menu("answer"), Some(TrayAction::Answer));
-        assert_eq!(menu("one-click"), Some(TrayAction::ToggleOneClick));
+        assert_eq!(menu("one-click"), None, "the one-click setting is gone: one press is the rule");
         assert_eq!(menu("quit"), Some(TrayAction::Quit));
         assert_eq!(menu("edge-left"), Some(TrayAction::Edge { left: true }));
         assert_eq!(menu("edge-right"), Some(TrayAction::Edge { left: false }));
