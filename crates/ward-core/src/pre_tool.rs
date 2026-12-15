@@ -41,6 +41,8 @@ pub enum PermissionMode {
     Default,
     AcceptEdits,
     Plan,
+    /// Claude Code's auto mode: a classifier approves calls without asking.
+    Auto,
     DontAsk,
     BypassPermissions,
     /// A mode this version of the rail does not know, by its name.
@@ -54,6 +56,7 @@ impl PermissionMode {
             "default" => PermissionMode::Default,
             "acceptEdits" => PermissionMode::AcceptEdits,
             "plan" => PermissionMode::Plan,
+            "auto" => PermissionMode::Auto,
             "dontAsk" => PermissionMode::DontAsk,
             "bypassPermissions" => PermissionMode::BypassPermissions,
             other => PermissionMode::Unknown(other.to_owned()),
@@ -62,7 +65,7 @@ impl PermissionMode {
 
     /// The tool runs some calls without asking in this mode, so only a `PreToolUse` hook sees them.
     pub fn is_autonomous(&self) -> bool {
-        matches!(self, PermissionMode::BypassPermissions | PermissionMode::DontAsk | PermissionMode::AcceptEdits)
+        matches!(self, PermissionMode::BypassPermissions | PermissionMode::DontAsk | PermissionMode::AcceptEdits | PermissionMode::Auto)
     }
 }
 
@@ -82,7 +85,7 @@ pub struct PreToolRequest {
     pub tool_input: Value,
     #[serde(default)]
     pub transcript_path: Option<String>,
-    /// `default`, `acceptEdits`, `plan`, `dontAsk` or `bypassPermissions`; see [`PreToolRequest::mode`].
+    /// `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` or `bypassPermissions`; see [`PreToolRequest::mode`].
     #[serde(default)]
     pub permission_mode: Option<String>,
     /// `PreToolUse` or `PermissionRequest`.

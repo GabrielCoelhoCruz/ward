@@ -92,6 +92,15 @@ fn bypass_mode_allows_safe_work_and_blocks_red_zone_without_a_rail_or_terminal()
 }
 
 #[test]
+fn auto_mode_blocks_red_zone_without_a_rail_like_bypass() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let safe = evaluate_claude_pre_tool(&bash(repo.path(), "auto", "cargo test -p ward-core"), &env(&home), NO_RAIL);
+    assert_eq!(decision(safe).as_deref(), Some("allow"));
+    let danger = evaluate_claude_pre_tool(&bash(repo.path(), "auto", "rm -rf src && git reset --hard"), &env(&home), NO_RAIL);
+    assert_eq!(decision(danger).as_deref(), Some("deny"), "auto mode runs calls unseen, so a Red Zone call no rail answers is denied");
+}
+
+#[test]
 fn the_rail_answers_escalations_and_never_sees_safe_work() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
     let asked = Cell::new(0);

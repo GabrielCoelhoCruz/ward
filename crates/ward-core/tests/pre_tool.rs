@@ -119,9 +119,10 @@ fn permission_modes_read_by_name() {
     assert_eq!(mode("plan").mode(), PermissionMode::Plan);
     assert_eq!(mode("dontAsk").mode(), PermissionMode::DontAsk);
     assert_eq!(mode("bypassPermissions").mode(), PermissionMode::BypassPermissions);
+    assert_eq!(mode("auto").mode(), PermissionMode::Auto);
     assert_eq!(mode("yolo").mode(), PermissionMode::Unknown("yolo".into()));
-    let autonomous: Vec<&str> = ["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions", "yolo"].into_iter().filter(|m| mode(m).is_autonomous()).collect();
-    assert_eq!(autonomous, ["acceptEdits", "dontAsk", "bypassPermissions"]);
+    let autonomous: Vec<&str> = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions", "yolo"].into_iter().filter(|m| mode(m).is_autonomous()).collect();
+    assert_eq!(autonomous, ["acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 }
 
 // Claude Code's output
