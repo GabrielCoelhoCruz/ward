@@ -35,6 +35,24 @@ pub enum RiskCategory {
     Unclassified,
 }
 
+impl RiskCategory {
+    /// The category in words: `destructive git`, `secret access`.
+    pub fn label(self) -> &'static str {
+        match self {
+            RiskCategory::DestructiveFs => "destructive fs",
+            RiskCategory::DestructiveGit => "destructive git",
+            RiskCategory::ProtectedBranchPush => "protected branch push",
+            RiskCategory::ScriptDestructive => "destructive script",
+            RiskCategory::DatabaseDestructive => "destructive database",
+            RiskCategory::InfraProd => "infra/prod",
+            RiskCategory::SecretAccess => "secret access",
+            RiskCategory::NetworkExfil => "network exfil",
+            RiskCategory::ScopeEscape => "scope escape",
+            RiskCategory::Unclassified => "unclassified",
+        }
+    }
+}
+
 /// One risk in a command. `kind` names it without its arguments (`rm -r`), so a report can count
 /// kinds and never print a path; `detail` says what it does, in words a person reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -293,6 +311,41 @@ pub fn routine(command: &str) -> bool {
             !writes && ROUTINE.iter().any(listed)
         })
         && !destructive(command)
+}
+
+/// True when every command in `command` only reads: a reader on [`reader`]'s list with no flag
+/// that writes or runs another program, no command substitution (`$(…)`, backticks, `<(…)`), and
+/// no redirection that writes a file (`2>&1` and `> /dev/null` pass). The hooks take no
+/// checkpoint before such a command.
+pub fn read_only(command: &str) -> bool {
+    let simples = lex(command);
+    let quiet = |(op, target): &(String, Word)| !op.contains('>') || target.text == "/dev/null" || (op.ends_with('&') && target.text.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    !simples.is_empty() && simples.iter().all(|s| s.subs().next().is_none() && s.redirects.iter().all(quiet) && reader(&s.texts()))
+}
+
+/// `words` run a program that only reads: listing, printing, searching, and git's read-only
+/// subcommands, with each program's writing flags ruled out. A git option before the subcommand
+/// (`-C`, `-c core.pager=…`) is not read.
+fn reader(words: &[String]) -> bool {
+    let Some((program, args)) = words.split_first() else { return false };
+    let flag = |names: &[&str]| args.iter().any(|a| names.iter().any(|n| a == n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('='))));
+    let positional = || args.iter().skip(1).any(|a| !a.starts_with('-'));
+    match program.as_str() {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "which" | "stat" | "echo" | "printf" | "cd" | "true" => true,
+        "rg" => !flag(&["--pre"]),
+        "tree" => !flag(&["-o"]),
+        "file" => !flag(&["-C", "--compile"]),
+        "fd" | "fdfind" => !flag(&["-x", "--exec", "-X", "--exec-batch"]),
+        "find" => !args.iter().any(|a| a == "-delete" || a.starts_with("-exec") || a.starts_with("-ok") || a.starts_with("-fprint") || a == "-fls"),
+        "git" => match args.first().map(String::as_str) {
+            Some("status" | "rev-parse" | "ls-files" | "blame") => true,
+            Some("diff" | "log" | "show") => !flag(&["--output"]),
+            Some("stash") => args.get(1).is_some_and(|a| a == "list"),
+            Some("branch") => !positional() && !flag(&["-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "-u", "--set-upstream-to", "--unset-upstream", "--edit-description"]),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The simple commands in `line`, each as its words with quotes removed.
@@ -1865,7 +1918,93 @@ mod tests {
     //! contains `rm`, a safe mode of the same command (`git reset --soft`, `git clean -n`,
     //! `chmod -R 755`). Broken input: empty text, an unclosed quote.
 
-    use super::{destructive, routine};
+    use super::{destructive, read_only, routine};
+
+    // Failure modes of the checkpoint skip: a reader with a write flag (`find -delete`,
+    // `git diff --output`, `tree -o`, `rg --pre`), a redirection into a file, `tee`, a writer
+    // after `&&`, `;` or `|`, a command substitution, an option before git's subcommand, a
+    // wrapper or `NAME=value`.
+
+    #[test]
+    fn readers_alone_are_read_only() {
+        for c in [
+            "git status",
+            "git status --short",
+            "git diff --stat HEAD~1",
+            "git log --oneline -5",
+            "git show HEAD:src/lib.rs",
+            "git rev-parse --show-toplevel",
+            "git ls-files src",
+            "git blame src/lib.rs",
+            "git stash list",
+            "git branch",
+            "git branch -a --show-current",
+            "ls -la src",
+            "pwd",
+            "cat README.md",
+            "head -n 5 a && tail -n 5 b",
+            "wc -l src/*.rs",
+            "rg foo src",
+            "rg -n 'a|b' src | head -20",
+            "grep -rn TODO .",
+            "fd -e rs",
+            "find . -name '*.rs' -type f",
+            "tree -L 2",
+            "which cargo",
+            "stat Cargo.toml",
+            "file target/debug/ward",
+            "echo hello",
+            "printf '%s\\n' done",
+            "cd crates && ls",
+            "rg foo 2>/dev/null",
+            "git log 2>&1 | head",
+            "cat <<EOF\nhi\nEOF",
+        ] {
+            assert!(read_only(c), "{c:?} only reads");
+        }
+    }
+
+    #[test]
+    fn a_write_anywhere_in_the_line_is_not_read_only() {
+        for c in [
+            "touch x",
+            "echo hi > notes.txt",
+            "echo hi >> notes.txt",
+            "git status > s.txt",
+            "rg foo &> out.log",
+            "cat a | tee b",
+            "git status && rm -rf src",
+            "ls; touch x",
+            "rg foo | xargs rm",
+            "echo $(touch x)",
+            "cat <(touch x)",
+            "find . -name '*.o' -delete",
+            "find . -exec rm {} +",
+            "find . -ok rm {} ;",
+            "find . -fprint out",
+            "fd -e o -x rm",
+            "rg --pre ./script foo",
+            "tree -o out.txt",
+            "git diff --output=patch.diff",
+            "git log --output patch",
+            "git branch new-branch",
+            "git branch -D old",
+            "git stash",
+            "git stash pop",
+            "git checkout -- src",
+            "git -C other status",
+            "git -c core.pager=x log",
+            "sudo ls",
+            "FOO=1 ls",
+            "./scripts/check",
+            "cargo test",
+            "npm install",
+            "",
+            "   ",
+        ] {
+            assert!(!read_only(c), "{c:?} may write");
+        }
+    }
 
     #[test]
     fn recursive_rm_in_any_spelling_is_destructive() {

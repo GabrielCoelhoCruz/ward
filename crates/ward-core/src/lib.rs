@@ -30,6 +30,11 @@ pub use waits::{Day, WaitLog};
 /// Milliseconds since the Unix epoch.
 pub type Millis = u64;
 
+/// The clock, in [`Millis`].
+pub fn now_ms() -> Millis {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis)
+}
+
 /// A finished row stays on the rail this long, then goes quiet.
 pub const DONE_TTL_MS: Millis = 2 * 60 * 60 * 1000;
 
