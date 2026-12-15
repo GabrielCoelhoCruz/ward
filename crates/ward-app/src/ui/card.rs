@@ -233,7 +233,7 @@ impl Rail {
             },
             text: if prose { ask.summary.clone() } else { request_text(&ask.summary, &s.dir) },
             prose,
-            destructive: ask.destructive().then(|| say::destructive(&ask.destructive_kinds())),
+            destructive: Some(ask.danger(&self.board)).filter(|d| !d.is_empty()).map(|d| say::destructive(&d)),
             loading: change.is_none() && ask.edits_file() && self.loading(ask),
             change,
             seen,

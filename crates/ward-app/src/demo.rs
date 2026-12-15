@@ -4,7 +4,7 @@ use ward_core::context::Context;
 use ward_core::{Answer, Ask, AskKind, Base, Board, Choice, Health, Jump, Key, PromptTo, Reply, Route, Session, Shape, Tool};
 use rune::TextEdit;
 
-use crate::ui::Rail;
+use crate::ui::{Changes, Rail};
 
 pub const NOW: u64 = 10_000_000;
 
@@ -587,8 +587,54 @@ pub fn finished_diff_rail() -> Rail {
     let mut failed = s(Tool::OpenCode, "oc2", "Reconnect the event stream after sleep", "~/code/opencode", Base::Error, 420);
     failed.detail = Some("provider error: 429 rate limited".into());
     r.board.upsert(failed);
-    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc5"), "+142 -38 · 4f".into());
-    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc2"), "+12 -3 · 1f".into());
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc5"), Changes { stat: "+142 -38 · 4f".into(), checkpoint: "1765800000000-0".into() });
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc2"), Changes { stat: "+12 -3 · 1f".into(), checkpoint: "1765800004000-0".into() });
+    r
+}
+
+/// [`finished_diff_rail`] after oc5's Undo: its row names the safety checkpoint of the state the
+/// undo replaced, for `ward undo <id>`.
+pub fn undone_rail() -> Rail {
+    let mut r = finished_diff_rail();
+    let key = Key::new(Tool::OpenCode, "oc5");
+    r.diff_stats.remove(&key);
+    r.undo_finished(&key, Ok(Some("1765800090000-0".into())));
+    r
+}
+
+/// Claude Code calls the policy judges Red Zone where they run, though no command in them
+/// destroys anything: a write outside the session's repo and a push to `main`. Each Allow takes
+/// two presses and neither offers Always or Allow repo.
+pub fn policy_red_zone_rail() -> Rail {
+    use ward_core::claude_hook::{HookRequest, arrive};
+    use serde_json::json;
+    let mut r = Rail::new(|_, _| {});
+    r.open = true;
+    r.now = NOW;
+    for tool in [Tool::OpenCode, Tool::Claude] {
+        r.board.set_health(tool, Health::Live { since: 0 });
+    }
+    r.board.set_health(Tool::T3, t3_off());
+    let req = |session: &str, tool: &str, input: serde_json::Value, red: &str| HookRequest {
+        session_id: session.into(),
+        cwd: "/Users/me/code/ward".into(),
+        tool_name: tool.into(),
+        tool_input: input,
+        pid: Some(4250),
+        red_zone: Some(red.into()),
+        ..Default::default()
+    };
+    let out = req("rz-out", "Write", json!({ "file_path": "/Users/me/.zshrc", "content": "export PATH=\"$HOME/bin:$PATH\"\n" }), "scope escape");
+    let push = req("rz-push", "Bash", json!({ "command": "git push origin main" }), "protected branch push");
+    arrive(&mut r.board, &out, "rz-out-a", NOW - 6_000);
+    arrive(&mut r.board, &push, "rz-push-a", NOW - 12_000);
+    for (id, title) in [("rz-out", "Put ~/bin on the PATH"), ("rz-push", "Ship the release")] {
+        if let Some(s) = r.board.get_mut(&Key::new(Tool::Claude, id)) {
+            s.title = title.into();
+        }
+    }
+    r.unfolded.insert("rz-out-a".into());
+    r.can_send = |_| true;
     r
 }
 

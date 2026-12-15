@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ward_core::claude_hook::{self, Agent, Arrival, Control, HookReply, HookRequest};
-use ward_cli::policy_eval::HookEnv;
+use ward_cli::policy_eval::{self, HookEnv};
+use ward_core::policy::{ToolCall, Verdict};
+use ward_core::risk::RiskLevel;
 use ward_core::pre_tool::{PreToolAgent, PreToolRequest};
 use ward_core::{Answer, Board, PromptTo, Reply, Route, claude, codex_hook};
 use serde_json::{Value, json};
@@ -85,8 +87,30 @@ pub fn escalate_pre_tool(req: &PreToolRequest, socket: &Path) -> Option<HookRepl
         pid: req.pid,
         transcript_path: req.transcript_path.clone(),
         title: req.title.clone(),
+        red_zone: None,
     };
     escalate_within(&ask, socket, HOLD)
+}
+
+/// The policy's Red Zone category for `req` in its own folder (`~/.config/ward/policy.toml`
+/// merged with the repo's `.ward.toml`), as the `PreToolUse` firewall judges it: `scope escape`
+/// for a write outside the repo, `protected branch push` for a push to `main`. `None` when the
+/// policy does not call it Red Zone or there is no folder. A deny rule counts as Red Zone.
+pub fn red_zone(req: &HookRequest) -> Option<String> {
+    red_zone_under(req, &policy_eval::global_policy_path())
+}
+
+/// [`red_zone`] with the user's policy file at `global`.
+fn red_zone_under(req: &HookRequest, global: &Path) -> Option<String> {
+    if req.cwd.is_empty() {
+        return None;
+    }
+    let (policy, root) = policy_eval::load_effective_policy(global, Path::new(&req.cwd), None);
+    let call = ToolCall { tool_name: &req.tool_name, tool_input: &req.tool_input, cwd: &req.cwd, repo_root: root.as_deref().and_then(Path::to_str) };
+    match policy.evaluate(&call) {
+        Verdict::Escalate { level: RiskLevel::RedZone, category, .. } | Verdict::Deny { category, .. } => Some(category.label().to_owned()),
+        Verdict::Escalate { .. } | Verdict::Allow { .. } => None,
+    }
 }
 
 fn escalate_within(ask: &HookRequest, socket: &Path, hold: Duration) -> Option<HookReply> {
@@ -281,11 +305,14 @@ impl Server {
             reply_control(&stream, Control::Shown);
             return;
         }
-        let Some(req) = read.ok().and_then(|_| serde_json::from_str::<HookRequest>(line.trim()).ok()) else {
+        let Some(mut req) = read.ok().and_then(|_| serde_json::from_str::<HookRequest>(line.trim()).ok()) else {
             reply(&stream, &HookReply::Pass);
             return;
         };
         let _ = stream.set_read_timeout(None);
+        // Off the UI thread: what the policy calls this call where it runs. A hook's own value
+        // can only add a confirm, so the rail keeps it.
+        req.red_zone = req.red_zone.take().or_else(|| red_zone(&req));
         let prefix = match req.agent {
             Agent::Claude => "cc",
             Agent::Codex => "cx",
@@ -801,6 +828,48 @@ mod tests {
         let hook = run_hook(input(session, "Bash", json!({ "command": command })), env(), socket);
         wait_for("the ask", || top_reply(board, session).is_some());
         (hook, top_reply(board, session).unwrap())
+    }
+
+    /// A git repository in a fresh folder, with one commit on `main`.
+    fn repo(name: &str) -> Scratch {
+        let dir = temp_dir(name);
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&*dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]);
+        dir
+    }
+
+    #[test]
+    fn the_rail_judges_red_zone_by_where_the_call_runs() {
+        let dir = repo("rz");
+        let root = std::fs::canonicalize(&*dir).unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+        let no_policy = Path::new("/nonexistent/ward/policy.toml");
+        let req = |tool: &str, input: Value| HookRequest { session_id: "s1".into(), cwd: cwd.clone(), tool_name: tool.into(), tool_input: input, ..Default::default() };
+        let outside = req("Write", json!({ "file_path": "/Users/nobody-ward/notes.txt", "content": "x" }));
+        assert_eq!(red_zone_under(&outside, no_policy).as_deref(), Some("scope escape"));
+        assert_eq!(red_zone_under(&req("Bash", json!({ "command": "git push origin main" })), no_policy).as_deref(), Some("protected branch push"));
+        let inside = req("Write", json!({ "file_path": root.join("b.txt"), "content": "x" }));
+        assert_eq!(red_zone_under(&inside, no_policy), None, "a write inside the repo");
+        assert_eq!(red_zone_under(&req("Bash", json!({ "command": "git push origin feature" })), no_policy), None);
+        assert_eq!(red_zone_under(&req("Bash", json!({ "command": "ls" })), no_policy), None);
+        assert_eq!(red_zone_under(&HookRequest { cwd: String::new(), ..outside }, no_policy), None, "no folder, no verdict");
+    }
+
+    #[test]
+    fn a_held_ask_carries_the_policy_s_red_zone_to_the_rail() {
+        let (socket, _server, board) = started("rzh");
+        let dir = repo("rzr");
+        let cwd = std::fs::canonicalize(&*dir).unwrap().to_string_lossy().into_owned();
+        let line = json!({ "session_id": "s1", "cwd": cwd, "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": "git push origin main" } }).to_string();
+        let _hook = run_hook(line, env(), &socket);
+        wait_for("the ask", || top_reply(&board, "s1").is_some());
+        let b = board.lock().unwrap();
+        let ask = b.get(&Key::new(Tool::Claude, "s1")).unwrap().top_ask().unwrap().clone();
+        assert!(!ask.destructive(), "no command in it destroys anything");
+        assert_eq!(ask.danger(&b), ["protected branch push"]);
     }
 
     fn decision(out: &str) -> Value {

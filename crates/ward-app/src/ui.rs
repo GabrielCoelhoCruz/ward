@@ -180,12 +180,15 @@ pub struct Rail {
     /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
     /// run started.
     running: BTreeMap<Key, Millis>,
-    /// What each session's last run changed, as `+142 -38 · 4f`, from its checkpoint. A finished
-    /// or failed row with one shows it and offers Undo. The checkpoint's owner fills it.
-    pub diff_stats: BTreeMap<Key, String>,
-    /// Rolls a session back to its checkpoint, with the stat its row showed. The second press on
-    /// Undo calls it ([`Rail::press_undo`]); tests swap in a recorder.
+    /// What each session changed since its first checkpoint in this run, and that checkpoint. A
+    /// finished or failed row with one shows the stat and offers Undo. The checkpoint's owner
+    /// fills it.
+    pub diff_stats: BTreeMap<Key, Changes>,
+    /// Rolls a session back to its own checkpoint. The second press on Undo calls it
+    /// ([`Rail::press_undo`]); tests swap in a recorder.
     pub undoer: Undoer,
+    /// Rows whose Undo went out: the line and help they show in its place ([`Rail::undo_finished`]).
+    undone: BTreeMap<Key, (String, String)>,
     /// Finished rows whose Undo is armed, until when (Rune clock).
     undo_armed: BTreeMap<Key, f64>,
     /// Saves a rule that allows a command in its session's repo (`.ward.toml`), with the command
@@ -449,8 +452,18 @@ pub struct Dissolve {
 pub const DISSOLVE_S: f64 = 0.56;
 
 pub type Replier = Arc<dyn Fn(&Outgoing) + Send + Sync>;
-/// Rolls `key`'s session back to its checkpoint; the text is the stat its row showed.
-pub type Undoer = Arc<dyn Fn(&Key, &str) + Send + Sync>;
+/// Rolls `key`'s session back to [`Changes::checkpoint`].
+pub type Undoer = Arc<dyn Fn(&Key, &Changes) + Send + Sync>;
+
+/// What a session changed since the first checkpoint ward took for it in this run, which its
+/// row's Undo restores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    /// `+142 -38 · 4f`.
+    pub stat: String,
+    /// The checkpoint's id, for `ward undo <id>`.
+    pub checkpoint: String,
+}
 /// Allows the command (the text, as its row showed it) in `key`'s repo from now on.
 pub type RepoAllower = Arc<dyn Fn(&Key, &str) + Send + Sync>;
 /// `Some` shows the composer at the slot and gives it the keyboard; `None` hides it, which gives
@@ -585,6 +598,7 @@ impl Rail {
             diff_stats: BTreeMap::new(),
             undoer: Arc::new(|_, _| {}),
             undo_armed: BTreeMap::new(),
+            undone: BTreeMap::new(),
             repo_allower: Arc::new(|_, _| {}),
         }
     }
@@ -772,14 +786,15 @@ impl Rail {
     }
 
     /// A press on a finished row's Undo. The first arms it and returns until when, for a wake;
-    /// a second before then hands the row and its stat to [`Rail::undoer`] and drops the stat,
-    /// so the row offers no second Undo.
+    /// a second before then hands the row and its checkpoint to [`Rail::undoer`] and drops the
+    /// stat, so the row offers no second Undo and says it is undoing.
     pub fn press_undo(&mut self, key: &Key, clock: f64) -> Option<f64> {
-        let stat = self.diff_stats.get(key)?.clone();
+        let changes = self.diff_stats.get(key)?.clone();
         match self.undo_armed.remove(key) {
             Some(until) if clock < until => {
                 self.diff_stats.remove(key);
-                (self.undoer)(key, &stat);
+                self.undone.insert(key.clone(), (say::UNDOING.to_owned(), say::undo_help(&changes.stat)));
+                (self.undoer)(key, &changes);
                 None
             }
             _ => {
@@ -788,6 +803,28 @@ impl Rail {
                 Some(until)
             }
         }
+    }
+
+    /// How `key`'s undo ended: `Ok` with the safety checkpoint it took of the state it replaced
+    /// (`None` when that state was already saved), shown so `ward undo <id>` can undo the undo;
+    /// `Err` with why it failed.
+    pub fn undo_finished(&mut self, key: &Key, result: Result<Option<String>, String>) {
+        let shown = match result {
+            Ok(Some(safety)) => (say::undone(Some(&safety)), say::undone_help(Some(&safety))),
+            Ok(None) => (say::undone(None), say::undone_help(None)),
+            Err(why) => (say::undo_failed(&why), why),
+        };
+        self.undone.insert(key.clone(), shown);
+    }
+
+    /// A finished run's changes for `key`, from its checkpoint: a new run's replace what an
+    /// earlier undo said.
+    pub fn set_changes(&mut self, key: Key, changes: Option<Changes>) {
+        self.undone.remove(&key);
+        match changes {
+            Some(c) => self.diff_stats.insert(key, c),
+            None => self.diff_stats.remove(&key),
+        };
     }
 
     /// Arms `answer` on `request` as a first click on a destructive command's Allow does, until
@@ -880,9 +917,15 @@ impl Rail {
         true
     }
 
-    /// `key`'s top ask is a destructive command.
+    /// `key`'s top ask is destructive ([`Rail::dangerous`]).
     fn destructive(&self, key: &Key) -> bool {
-        self.board.get(key).and_then(Session::top_ask).is_some_and(ward_core::Ask::destructive)
+        self.board.get(key).and_then(Session::top_ask).is_some_and(|a| self.dangerous(a))
+    }
+
+    /// `ask` destroys work or the policy judged it Red Zone where it runs ([`Ask::danger`]): its
+    /// Allow takes two presses, unfolds first when cut, and offers no Always and no Allow repo.
+    fn dangerous(&self, ask: &Ask) -> bool {
+        ask.destructive() || !ask.danger(&self.board).is_empty()
     }
 
     /// Starts `kind` on `key`'s row. A click with no pointer (an accessibility action) has no
@@ -897,7 +940,7 @@ impl Rail {
     fn armed_destructive(&self) -> BTreeMap<String, (String, f64)> {
         let mut out = BTreeMap::new();
         for s in self.board.rows(self.now) {
-            if let Some(ask) = s.top_ask().filter(|a| a.destructive())
+            if let Some(ask) = s.top_ask().filter(|a| self.dangerous(a))
                 && let Some(reply) = &ask.reply
                 && let Some(ReplyStep::Confirm { until, .. }) = self.replies.get(reply.request())
             {
@@ -1271,7 +1314,7 @@ impl Rail {
             return AllowGate::Open;
         }
         let shown = self.shows_all(s);
-        let allow = if ask.destructive() { AllowGate::Arm } else { AllowGate::Send };
+        let allow = if self.dangerous(ask) { AllowGate::Arm } else { AllowGate::Send };
         if ask.edits_file() {
             return match self.change_of(s) {
                 Some(c) if !shows_whole(c) => AllowGate::Open,
@@ -1282,13 +1325,13 @@ impl Rail {
             };
         }
         // The demo shows Review first, so a new user sees the whole turn open before Allow.
-        if ask.destructive() && (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { allow }
+        if self.dangerous(ask) && (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { allow }
     }
 
     /// A press on `s`'s Allow counts only once every point of its ask has shown in one pane: a
     /// destructive command and a file change. A command that destroys nothing sends unwatched.
     fn watched(&self, s: &Session) -> bool {
-        matches!(self.allow_gate(s), AllowGate::Send | AllowGate::Arm) && s.top_ask().is_some_and(|a| a.destructive() || a.edits_file())
+        matches!(self.allow_gate(s), AllowGate::Send | AllowGate::Arm) && s.top_ask().is_some_and(|a| self.dangerous(a) || a.edits_file())
     }
 
     /// `ask`'s change may still come: its context is on its way. A hook's change came with the ask.
@@ -1700,9 +1743,9 @@ const DESTRUCTIVE: Glyph = ["#...#", "##.##", ".###.", "##.##", "#...#"];
 
 /// `s`'s glyph and its colour: a destructive permission's own cross in the danger colour, or
 /// its state's.
-fn session_mark(p: Palette, s: &Session) -> (&'static Glyph, Color) {
+fn session_mark(p: Palette, r: &Rail, s: &Session) -> (&'static Glyph, Color) {
     let state = s.state();
-    if state == State::NeedsApproval && s.top_ask().is_some_and(ward_core::Ask::destructive) {
+    if state == State::NeedsApproval && s.top_ask().is_some_and(|a| r.dangerous(a)) {
         let ink = if s.stale { p.danger.mix(p.surface, 0.5) } else { p.danger };
         return (&DESTRUCTIVE, ink);
     }
@@ -1990,7 +2033,7 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     for s in rows {
         let id = &s.key.id;
         let late = !s.stale && s.waiting_since().is_some_and(|since| r.now.saturating_sub(since) >= LATE_MS);
-        let (pattern, ink) = match session_mark(p, s) {
+        let (pattern, ink) = match session_mark(p, r, s) {
             (pattern, _) if late && pattern != &DESTRUCTIVE => (pattern, p.warning),
             mark => mark,
         };
@@ -2292,7 +2335,7 @@ fn section_header(p: Palette, k: &Kit, section: Section, count: usize, reduced: 
 
 /// When `s`'s destructive ask was armed, while it waits for its confirm.
 fn armed_at(r: &Rail, s: &Session) -> Option<f64> {
-    let reply = s.top_ask().filter(|a| a.destructive())?.reply.as_ref()?;
+    let reply = s.top_ask().filter(|a| r.dangerous(a))?.reply.as_ref()?;
     match r.replies.get(reply.request()) {
         Some(ReplyStep::Confirm { until, .. }) => Some(until - CONFIRM_S),
         _ => None,
@@ -2429,7 +2472,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     let mark = if state == State::Running && !s.stale && !reduced {
         Spinner::new().size(10.0).color(color).build(k)
     } else {
-        let (pattern, color) = session_mark(p, s);
+        let (pattern, color) = session_mark(p, r, s);
         mark_glyph(pattern, color)
     };
     // An answered ask's glyph dissolves in the lane; the new mark takes the lane after it.
@@ -2523,10 +2566,13 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         detail = detail.child(text(message.clone()).font(CODE).color(p.muted).truncate().help(message.clone()).mt(2.0));
     }
     // What a finished or failed run changed, after what it said or why it failed.
-    if matches!(state, State::Done | State::Error)
-        && let Some(stat) = r.diff_stats.get(&s.key)
-    {
-        detail = detail.child(changes_line(p, k, s, stat, r.undo_armed.contains_key(&s.key)));
+    // After its Undo, the row says how it went and names the safety checkpoint instead.
+    if matches!(state, State::Done | State::Error) {
+        if let Some((line, help)) = r.undone.get(&s.key) {
+            detail = detail.child(text(line.clone()).key(format!("undone-{id}")).font(META).color(p.muted).max_lines(1).help(help.clone()).w_full().mt(4.0));
+        } else if let Some(changes) = r.diff_stats.get(&s.key) {
+            detail = detail.child(changes_line(p, k, s, &changes.stat, r.undo_armed.contains_key(&s.key)));
+        }
     }
     if let Some(ask) = s.top_ask() {
         // The request as typed, indented under the title. Two lines at most, so a question reads
@@ -2547,8 +2593,9 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         };
         // A destructive command keeps a quiet danger hairline at rest, and heat haze over it
         // while it burns.
-        let request = if ask.destructive() {
-            let kinds = say::destructive(&ask.destructive_kinds());
+        let danger = ask.danger(&r.board);
+        let request = if !danger.is_empty() {
+            let kinds = say::destructive(&danger);
             let mut inset = col()
                 .key(format!("inset-{id}"))
                 .w_full()
@@ -2593,7 +2640,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
                 let held = r.held.get(reply.request());
                 let gate = r.allow_gate(s);
                 let repo = review.is_none() && r.offers_repo(s);
-                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo))));
+                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo, r.destructive(&s.key)))));
                 ask_block = with_draft(ask_block, r, p, k, &DraftTarget::Reason { to: reply.clone() });
             }
             Some(reply @ Reply { shape: Shape::Question { choices, custom, .. }, .. }) => {
@@ -2783,8 +2830,9 @@ fn changes_line(p: Palette, k: &Kit, s: &Session, stat: &str, armed: bool) -> El
 /// `held`: a Deny went out while an allow was armed, so that button keeps its armed face,
 /// dimmed, until the ask clears. `on_fire`: the row burns, so the buttons sit on a solid chip
 /// over the flames. `repo`: the ask offers Allow repo, a quiet button after the others that
-/// wraps to its own line when they fill the row.
-fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire, repo): (Option<&Answer>, bool, bool)) -> El {
+/// wraps to its own line when they fill the row. `dangerous`: the ask is destructive
+/// ([`Rail::dangerous`]).
+fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire, repo, dangerous): (Option<&Answer>, bool, bool, bool)) -> El {
     let id = &s.key.id;
     let sending = matches!(step, Some(ReplyStep::Sending(_)));
     let held = held.filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
@@ -2816,7 +2864,7 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     // While a destructive command burns, Deny, the way out, keeps a solid face over the flames.
     // In light mode the armed Submit is already near-black, so a Contrast Deny would read as a
     // second armed button: Deny stays Neutral (white) there.
-    let burning = allow_armed && s.top_ask().is_some_and(ward_core::Ask::destructive);
+    let burning = allow_armed && dangerous;
     let deny_variant = if burning && k.dark { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
     let mut deny = kit_button(k, format!("deny-{id}"), deny_text, deny_variant);
     let mut reason = draft_button(k, &icons::SPEECH_BUBBLE, say::DENY_REASON, DraftTarget::Reason { to: reply.clone() })
@@ -6657,7 +6705,7 @@ mod tests {
 
     /// `r` with Undo and Allow repo recorded in one list, each as the row and the text it got.
     fn hooks(mut r: Rail) -> Runtime<Rail> {
-        r.undoer = Arc::new(|key, stat| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("undo {stat}")))));
+        r.undoer = Arc::new(|key, c| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("undo {} {}", c.checkpoint, c.stat)))));
         r.repo_allower = Arc::new(|key, command| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("repo {command}")))));
         runtime_of(r)
     }
@@ -6680,7 +6728,7 @@ mod tests {
     #[test]
     fn a_row_still_working_or_with_no_stat_offers_no_undo() {
         let mut r = demo::finished_diff_rail();
-        r.diff_stats.insert(oc("oc3"), "+1 -1 · 1f".into());
+        r.diff_stats.insert(oc("oc3"), Changes { stat: "+1 -1 · 1f".into(), checkpoint: "1-0".into() });
         r.diff_stats.remove(&oc("oc2"));
         let rt = hooks(r);
         assert!(rt.find("undo-oc3").is_none(), "oc3 still works");
@@ -6694,9 +6742,33 @@ mod tests {
         assert!(hooked().is_empty(), "one press throws nothing away");
         assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::CONFIRM_UNDO));
         click(&mut rt, "undo-oc5");
-        assert_eq!(hooked(), [(oc("oc5"), "undo +142 -38 · 4f".to_owned())]);
+        assert_eq!(hooked(), [(oc("oc5"), "undo 1765800000000-0 +142 -38 · 4f".to_owned())], "Undo restores the row's own checkpoint");
         assert!(rt.find("undo-oc5").is_none() && rt.find("diff-stat-oc5").is_none(), "nothing left to undo");
+        assert_eq!(shown_text(&rt, "undone-oc5").as_deref(), Some(say::UNDOING));
         assert!(replied().is_empty() && opened().is_empty(), "Undo sends nothing to the tool and opens nothing");
+    }
+
+    #[test]
+    fn after_an_undo_the_row_names_the_safety_checkpoint_to_undo_the_undo() {
+        let mut rt = hooks(demo::finished_diff_rail());
+        click(&mut rt, "undo-oc5");
+        click(&mut rt, "undo-oc5");
+        rt.update(|r, _| r.undo_finished(&oc("oc5"), Ok(Some("1765800090000-0".into()))));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "undone-oc5").as_deref(), Some("Undone · safety 1765800090000-0"));
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("undone-oc5")).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Run `ward undo 1765800090000-0` to put back what Undo replaced"));
+        assert!(rt.find("undo-oc5").is_none(), "no second Undo");
+        assert_eq!(label(&rt, "undo-oc2").as_deref(), Some(say::UNDO), "the other row keeps its own");
+
+        rt.update(|r, _| r.undo_finished(&oc("oc2"), Err("git failed: index.lock exists".into())));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "undone-oc2").as_deref(), Some("Undo failed: git failed: index.lock exists"));
+
+        rt.update(|r, _| r.set_changes(oc("oc5"), Some(Changes { stat: "+3 -0 · 1f".into(), checkpoint: "1765800100000-0".into() })));
+        settle(&mut rt);
+        assert!(rt.find("undone-oc5").is_none(), "a new run's changes replace the undone line");
+        assert_eq!(label(&rt, "diff-stat-oc5").as_deref(), Some("+3 -0 · 1f"));
     }
 
     #[test]
@@ -6731,6 +6803,40 @@ mod tests {
         assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         assert!(rt.find("allow-repo-rm1").is_none(), "nor while armed");
         assert!(hooked().is_empty() && replied().is_empty());
+    }
+
+    /// Claude Code asks the policy judged Red Zone where they run, though no command in them
+    /// destroys anything: a write outside the repo, and a push to `main`.
+    fn policy_red_zone() -> Runtime<Rail> {
+        hooks(demo::policy_red_zone_rail())
+    }
+
+    #[test]
+    fn a_push_to_main_the_policy_calls_red_zone_takes_two_presses_and_offers_no_always_or_allow_repo() {
+        let mut rt = policy_red_zone();
+        assert_eq!(shown_text(&rt, "danger-rz-push").as_deref(), Some("Destructive · protected branch push"));
+        assert_eq!(label(&rt, "allow-rz-push").as_deref(), Some(say::ALLOW_ONCE));
+        assert!(rt.find("allow-repo-rz-push").is_none() && rt.find("always-rz-push").is_none());
+        click(&mut rt, "allow-rz-push");
+        assert!(replied().is_empty(), "one press only arms");
+        assert_eq!(label(&rt, "allow-rz-push").as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(rt.find("allow-repo-rz-push").is_none(), "nor while armed");
+        click(&mut rt, "allow-rz-push");
+        assert_eq!(replied().len(), 1, "the second press sends");
+        assert!(hooked().is_empty(), "no rule saved");
+    }
+
+    #[test]
+    fn a_write_outside_the_repo_the_policy_calls_red_zone_takes_two_presses_and_offers_no_allow_repo() {
+        let mut rt = policy_red_zone();
+        assert_eq!(shown_text(&rt, "danger-rz-out").as_deref(), Some("Destructive · scope escape"));
+        assert_eq!(label(&rt, "allow-rz-out").as_deref(), Some(say::ALLOW_ONCE));
+        assert!(rt.find("allow-repo-rz-out").is_none() && rt.find("always-rz-out").is_none());
+        click(&mut rt, "allow-rz-out");
+        assert!(replied().is_empty(), "one press only arms");
+        assert_eq!(label(&rt, "allow-rz-out").as_deref(), Some(say::CONFIRM_ONCE));
+        click(&mut rt, "allow-rz-out");
+        assert_eq!(replied().len(), 1);
     }
 
     #[test]

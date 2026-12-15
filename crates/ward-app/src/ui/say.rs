@@ -41,6 +41,8 @@ pub const ALLOW_REPO_HELP: &str = "Allow this, and save a rule so this repo neve
 /// A finished row's Undo, which rolls its session back to its checkpoint, and its armed face.
 pub const UNDO: &str = "Undo";
 pub const CONFIRM_UNDO: &str = "Yes, undo";
+/// A row's line while its Undo runs.
+pub const UNDOING: &str = "Undoing…";
 pub const DENY: &str = "Deny";
 /// Deny with a reason: the card's button text, and the row's speech-bubble label and tooltip.
 pub const DENY_REASON: &str = "Deny with reason…";
@@ -51,7 +53,8 @@ pub const ANSWER: &str = "Answer…";
 pub const DEMO: &str = "Show a demo ask";
 
 /// `Destructive · rm -r, git reset --hard`: over a destructive command, on the row and the card.
-pub fn destructive(kinds: &[&str]) -> String {
+pub fn destructive(kinds: &[impl AsRef<str>]) -> String {
+    let kinds: Vec<&str> = kinds.iter().map(AsRef::as_ref).collect();
     format!("Destructive · {}", kinds.join(", "))
 }
 
@@ -252,6 +255,28 @@ fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
 /// `Roll back +142 -38 · 4f`: what Undo throws away, its help.
 pub fn undo_help(stat: &str) -> String {
     format!("Roll back {stat} to before this run")
+}
+
+/// `Undone · safety 1765800000000-0`: a row after its Undo, naming the checkpoint of the state
+/// it replaced; `Undone` when that state was already saved.
+pub fn undone(safety: Option<&str>) -> String {
+    match safety {
+        Some(id) => format!("Undone · safety {id}"),
+        None => "Undone".to_owned(),
+    }
+}
+
+/// The undone line's help: how to undo the undo.
+pub fn undone_help(safety: Option<&str>) -> String {
+    match safety {
+        Some(id) => format!("Run `ward undo {id}` to put back what Undo replaced"),
+        None => "Nothing had changed since the last checkpoint".to_owned(),
+    }
+}
+
+/// `Undo failed: <why>`: a row whose Undo failed.
+pub fn undo_failed(why: &str) -> String {
+    format!("Undo failed: {why}")
 }
 
 /// `Always allow cargo test *`: what Always saves, the Always button's help.

@@ -44,7 +44,7 @@ pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis, shows
     }
     let reply = Reply { route: Route::Codex { session: req.session_id.clone(), ask: id.to_owned() }, shape: Shape::Permission { always: vec![] } };
     s.asks.push(Ask { id: id.to_owned(), kind: AskKind::Approval, summary, since: now, live: true, reply: Some(reply) });
-    claude_hook::hold(board, id, key, change);
+    claude_hook::hold(board, id, key, change, req.red_zone.clone());
     Arrival::Shown
 }
 

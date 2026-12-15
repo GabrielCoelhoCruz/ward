@@ -49,6 +49,10 @@ pub struct HookRequest {
     /// The session's name, when the hook finds one (Codex's thread name).
     #[serde(default)]
     pub title: Option<String>,
+    /// What the policy calls this call where it runs, when Red Zone (`scope escape`, `protected
+    /// branch push`): the rail fills it from the call's folder. It only ever adds a confirm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_zone: Option<String>,
 }
 
 /// What the rail answers. `Pass`: the rail will not answer, so the hook prints nothing and
@@ -100,6 +104,8 @@ struct Held {
     seen_waiting: bool,
     /// The change a file edit makes, from this call's own input.
     change: Option<Change>,
+    /// The policy's Red Zone category for the call where it runs ([`HookRequest::red_zone`]).
+    red_zone: Option<String>,
 }
 
 /// What [`arrive`] did with an ask.
@@ -129,13 +135,19 @@ pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Ar
     let reply = Reply { route: Route::Claude { session: req.session_id.clone(), ask: id.to_owned() }, shape };
     s.asks.push(Ask { id: id.to_owned(), kind, summary, since: now, live: true, reply: Some(reply) });
     board.hooks.quiet.remove(&key);
-    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd));
+    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd), req.red_zone.clone());
     Arrival::Shown
 }
 
-/// Records that a hook holds ask `id` on `key`'s row, with the change it makes.
-pub(crate) fn hold(board: &mut Board, id: &str, key: Key, change: Option<Change>) {
-    board.hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change });
+/// Records that a hook holds ask `id` on `key`'s row, with the change it makes and its Red Zone
+/// category.
+pub(crate) fn hold(board: &mut Board, id: &str, key: Key, change: Option<Change>, red_zone: Option<String>) {
+    board.hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change, red_zone });
+}
+
+/// The policy's Red Zone category for the held ask `id`, when it judged the call Red Zone.
+pub fn red_zone<'a>(board: &'a Board, id: &str) -> Option<&'a str> {
+    board.hooks.held.get(id)?.red_zone.as_deref()
 }
 
 /// The change the held file edit `id` makes, built from its own hook input, so a parallel call

@@ -336,6 +336,10 @@ fn preview() {
             // Finished and failed runs with their diff stat and Undo, over a routine ask's Allow
             // repo.
             ("finished-diff", |r| *r = demo::finished_diff_rail()),
+            // oc5 after its Undo: the row names the safety checkpoint, for `ward undo <id>`.
+            ("undone", |r| *r = demo::undone_rail()),
+            // Red Zone by the policy where the call runs: a write outside the repo, a push to main.
+            ("red-zone-policy", |r| *r = demo::policy_red_zone_rail()),
             // The red zone: the destructive command armed, the only Allow that takes two presses.
             ("red-zone", |r| *r = demo::red_zone_rail()),
             // The destructive row armed: Deny beside the armed Allow, in each theme.
@@ -747,31 +751,24 @@ fn live(start: Instant) {
             });
         });
     });
-    // Undo: restores the latest shadow git checkpoint for that session's repo off the UI thread,
-    // then refreshes its diff-stat badge.
+    // Undo: restores the row's own checkpoint (the first ward took for its session in this run)
+    // off the UI thread, then shows the safety checkpoint of the state it replaced on the row.
     let undo_rail = rail.clone();
-    let undoer: ui::Undoer = Arc::new(move |key: &Key, _stat: &str| {
-        let (key, rail) = (key.clone(), undo_rail.clone());
-        let refresh_rail = rail.clone();
+    let undoer: ui::Undoer = Arc::new(move |key: &Key, changes: &ui::Changes| {
+        let (key, checkpoint_id, rail) = (key.clone(), changes.checkpoint.clone(), undo_rail.clone());
+        let done_rail = rail.clone();
         rail.update(move |r, _| {
-            let Some(cwd) = r.board.get(&key).map(|s| s.dir.clone()).filter(|d| !d.is_empty()) else { return };
-            let key = key.clone();
+            let Some(cwd) = r.board.get(&key).map(|s| s.dir.clone()).filter(|d| !d.is_empty()) else {
+                r.undo_finished(&key, Err("the session has no folder".into()));
+                return;
+            };
             std::thread::spawn(move || {
-                let path = std::path::Path::new(&cwd);
-                match checkpoint::restore(path, None, feeds::now_ms()) {
-                    Ok(_) => {
-                        let stat = checkpoint::diff_stats(path).ok().map(|d| d.compact()).filter(|s| s != "clean");
-                        refresh_rail.update(move |r, _| match stat {
-                            Some(s) => {
-                                r.diff_stats.insert(key, s);
-                            }
-                            None => {
-                                r.diff_stats.remove(&key);
-                            }
-                        });
-                    }
-                    Err(e) => eprintln!("ward: undo failed: {e}"),
+                let result = checkpoint::restore(std::path::Path::new(&cwd), Some(&checkpoint_id), feeds::now_ms());
+                let result = result.map(|done| done.safety_checkpoint.map(|c| c.id)).map_err(|e| e.to_string());
+                if let Err(e) = &result {
+                    eprintln!("ward: undo failed: {e}");
                 }
+                done_rail.update(move |r, _| r.undo_finished(&key, result));
             });
         });
     });
@@ -792,6 +789,8 @@ fn live(start: Instant) {
     // The menu bar shows how many sessions need you, next to the icon, whatever the layout.
     let count_tray = tray_slot.clone();
     let counted = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    // A row's Undo restores a checkpoint ward took for its session since the rail started.
+    let run_started = feeds::now_ms();
     let sink_rail = rail.clone();
     let sink: feeds::Sink = Arc::new(move |change| {
         let (count_tray, counted, diff_handle) = (count_tray.clone(), counted.clone(), sink_rail.clone());
@@ -814,15 +813,16 @@ fn live(start: Instant) {
             for s in r.take_finished() {
                 let diff_rail = diff_handle.clone();
                 std::thread::spawn(move || {
-                    if !s.dir.is_empty()
-                        && let Ok(stats) = checkpoint::diff_stats(std::path::Path::new(&s.dir))
-                        && stats.compact() != "clean"
-                    {
-                        let key = s.key.clone();
-                        let compact = stats.compact();
-                        diff_rail.update(move |r, _| {
-                            r.diff_stats.insert(key, compact);
+                    // What the session changed since the first checkpoint ward took for it in
+                    // this run: the state its row's Undo puts back.
+                    if !s.dir.is_empty() {
+                        let dir = std::path::Path::new(&s.dir);
+                        let changes = checkpoint::first_for_session(dir, &s.key.id, run_started).ok().flatten().and_then(|cp| {
+                            let stat = checkpoint::stats_since(dir, &cp.id).ok()?.compact();
+                            (stat != "clean").then_some(ui::Changes { stat, checkpoint: cp.id })
                         });
+                        let key = s.key.clone();
+                        diff_rail.update(move |r, _| r.set_changes(key, changes));
                     }
                     let said = context_feed::load(&s).and_then(|c| c.said).or_else(|| s.summary.clone());
                     alert::finished(&s, said.as_deref());

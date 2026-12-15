@@ -141,10 +141,29 @@ pub fn diff_against_worktree(cwd: &Path, id: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The first checkpoint ward took for `session` at or after `since_ms`: the work tree before that
+/// session's first change in the span, which a row's Undo puts back. An undo's safety snapshot
+/// belongs to no session. `None` when the session has none.
+pub fn first_for_session(cwd: &Path, session: &str, since_ms: u64) -> Result<Option<Checkpoint>> {
+    let all = all(&repo_root(cwd)?)?;
+    Ok(all.into_iter().rev().find(|c| c.session == session && c.tool != UNDO_TOOL && c.created_ms >= since_ms))
+}
+
+/// How the working tree differs from checkpoint `id`: what restoring it would roll back. New
+/// files count as changed files. Reads only.
+pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
+    let root = repo_root(cwd)?;
+    let cp = find(&root, id)?;
+    let now = snapshot_tree(&root)?;
+    let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
+    add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?);
+    Ok(stats)
+}
+
 /// Puts checkpoint `id` (else the newest one not taken by an undo) back into the working tree:
-/// its files are written, and files it did not have are removed, but ignored files stay. `HEAD`
-/// and the branch do not move; the index is reset to `HEAD`, so `git diff` shows the restored
-/// changes. The state it replaces is checkpointed first.
+/// its files are written, and files it did not have are removed, but ignored files stay. `HEAD`,
+/// the branch and the index do not move, so what the user staged stays staged. The state it
+/// replaces is checkpointed first.
 pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResult> {
     let root = repo_root(cwd)?;
     let target = match id {
@@ -168,10 +187,6 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
         let paths: Vec<u8> = written.iter().flat_map(|p| p.bytes().chain([0])).collect();
         run_with_input(git(&root).env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
     }
-    match head(&root)? {
-        Some(_) => run(git(&root).args(["reset", "-q", "--mixed", "HEAD"]))?,
-        None => run(git(&root).args(["read-tree", "--empty"]))?,
-    };
     Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: changes.len() })
 }
 
@@ -185,14 +200,25 @@ pub fn prune(cwd: &Path, keep: usize) -> Result<usize> {
 /// How the working tree differs from `HEAD` (from nothing, before the first commit). Reads only.
 pub fn diff_stats(cwd: &Path) -> Result<DiffStats> {
     let root = repo_root(cwd)?;
-    let branch = git(&root).args(["symbolic-ref", "-q", "--short", "HEAD"]).output()?;
-    let branch = branch.status.success().then(|| String::from_utf8_lossy(&branch.stdout).trim().to_owned());
     let base = match head(&root)? {
         Some(head) => head,
         None => text(run_with_input(git(&root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?),
     };
-    let numstat = run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &base]))?;
-    let mut stats = DiffStats { branch, ..DiffStats::default() };
+    let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
+    add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &base]))?);
+    let untracked = run(git(&root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    stats.untracked = untracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).count();
+    Ok(stats)
+}
+
+/// `HEAD`'s branch, `None` on a detached `HEAD`.
+fn branch(root: &Path) -> Result<Option<String>> {
+    let out = git(root).args(["symbolic-ref", "-q", "--short", "HEAD"]).output()?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+}
+
+/// Adds `git diff --numstat`'s lines to `stats`.
+fn add_numstat(stats: &mut DiffStats, numstat: &Output) {
     for line in String::from_utf8_lossy(&numstat.stdout).lines() {
         let mut fields = line.split('\t');
         // Binary files show `-` for both counts.
@@ -200,9 +226,6 @@ pub fn diff_stats(cwd: &Path) -> Result<DiffStats> {
         stats.deletions += fields.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
         stats.files_changed += 1;
     }
-    let untracked = run(git(&root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
-    stats.untracked = untracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).count();
-    Ok(stats)
 }
 
 /// What a checkpoint commit's message stores; the rest comes from git.

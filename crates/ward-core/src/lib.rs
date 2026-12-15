@@ -156,6 +156,21 @@ impl Ask {
         if self.kind == AskKind::Approval { risk::kinds(command) } else { Vec::new() }
     }
 
+    /// What makes this permission destructive where it runs: [`Ask::destructive_kinds`], else
+    /// the policy's Red Zone category for the call in its folder (`scope escape` for a write
+    /// outside the repo, `protected branch push`), which a held hook ask carries. A superset of
+    /// [`Ask::destructive`].
+    pub fn danger(&self, board: &Board) -> Vec<String> {
+        let mut kinds: Vec<String> = self.destructive_kinds().into_iter().map(str::to_owned).collect();
+        if kinds.is_empty()
+            && self.kind == AskKind::Approval
+            && let Some(category) = claude_hook::red_zone(board, &self.id)
+        {
+            kinds.push(category.to_owned());
+        }
+        kinds
+    }
+
     /// A permission to run a shell command on [`risk::routine`]'s table (`shell: cargo test`),
     /// which one-click Allow may send on the first press.
     pub fn routine(&self) -> bool {
