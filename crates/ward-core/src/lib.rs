@@ -14,6 +14,7 @@ pub mod context;
 pub mod demo;
 pub mod opencode;
 pub mod policy;
+pub mod pre_tool;
 pub mod problem;
 pub mod rex;
 pub mod risk;
