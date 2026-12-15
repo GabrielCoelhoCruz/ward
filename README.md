@@ -21,7 +21,7 @@ Coding agents force a bad tradeoff: leave permission prompts on and waste half a
 
 **ward flips that:**
 1. **`PreToolUse` Policy Firewall** — silently auto-allows safe in-repo reads, edits, builds, tests, and local git ops, while intercepting hard boundaries (secrets, out-of-repo writes, destructive git/FS/SQL/script one-liners, prod/infra mutations) **even in bypass/auto mode**.
-2. **Shadow Git Checkpoints + Instant `ward undo`** — automatically snapshots your working tree in ~30 ms (`refs/ward/checkpoints/*`) before mutations without touching `git status`, `git log`, `git stash`, or `.gitignore`d build artifacts. Every undo takes a safety snapshot first.
+2. **Shadow Git Checkpoints + Instant `ward undo`** — automatically snapshots your working tree (`refs/ward/checkpoints/*`) before mutations without touching `git status`, `git log`, `git stash`, or `.gitignore`d build artifacts. Every undo takes a safety snapshot first.
 3. **Zero-Config Single-Session Trial** — run `ward run claude` or `ward run codex` to guard one session with zero edits to `~/.claude/settings.json` or `~/.codex/hooks.json`.
 4. **Menu Bar HUD (with opt-in Edge Rail)** — stays completely out of your way at rest (0 animating frames, no forced screen-edge hover strip). Only surfaces real boundary hits, agent questions, and finished sessions with live git diff stats (`+142 -38 · 4f`), one-press Allow on non-destructive asks, **Allow repo** (writes `.ward.toml`), and two-press **Undo**.
 
@@ -53,7 +53,7 @@ ward run codex
 ward run --strict claude   # ask before every edit and non-routine command
 ```
 
-`ward run` creates a temporary settings overlay, cleans it up automatically on exit, checkpoints your git working tree before mutations, auto-allows safe in-repo work, and blocks Red Zone commands even when the HUD isn't running.
+`ward run` creates a temporary settings overlay, cleans it up automatically on exit, checkpoints your git working tree before mutations, auto-allows safe in-repo work, and stops Red Zone commands even when the HUD isn't running: it asks in the terminal ([below](#global-hook-setup-optional)).
 
 ## Policy as code: `.ward.toml`
 
@@ -82,11 +82,11 @@ ward policy allow "docker compose *"
 
 ward parses shell commands, pipes, `sh -c`, wrappers (`sudo`, `env`, `xargs`), scripting one-liners, and file tool paths:
 
-- **Destructive FS:** `rm -rf`, `rm -r`, `sudo rm`, multi-file/glob `rm`, `find -delete`, `shred`, `chmod -R 777`, `mkfs`, `dd of=`.
+- **Destructive FS:** `rm -rf`, `rm -r`, `sudo rm`, multi-file/glob `rm`, `find -delete`, `shred`, `chmod -R 777`, `mkfs`, `dd of=`, `rsync --delete`.
 - **Destructive Git:** `git reset --hard`, `git checkout --`, `git restore` (working tree), `git clean -f`, `git push --force` / `+refspec`, `git push` to protected branches, `git branch -D`, `git branch -f`, `git stash drop` / `clear`, `git reflog expire`.
 - **Scripting one-liners:** `python -c` (`shutil.rmtree`, `os.remove`, `os.unlink`), `node -e` (`rmSync`, `unlinkSync`, `rmdirSync`), `ruby -e` (`rm_rf`).
 - **Database & Infra/Prod:** `DROP TABLE`/`DATABASE`, `TRUNCATE`, unscoped `DELETE FROM`, `terraform apply`/`destroy`, `kubectl delete`/`apply`, `aws`/`gcloud` deletes, `fly destroy`/`deploy`, `vercel --prod`, `cargo publish`, `npm publish`, `gh repo delete`/`pr merge`.
-- **Secrets & Exfiltration:** touching `.env` (excluding `.env.example`/`.sample`), `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, macOS Keychain (`security find-generic-password`), `gh auth token`; `curl -X POST`/`-d`/`-F`, `curl ... | sh`, `wget ... | sh`, `scp`, `rsync --delete`, `nc`.
+- **Secrets & Exfiltration:** touching `.env` (excluding `.env.example`/`.sample`), `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, macOS Keychain (`security find-generic-password`), `gh auth token`; `curl -X POST`/`-d`/`-F`, `curl ... | sh`, `wget ... | sh`, `scp`, `nc`.
 - **Scope Escape:** writing outside the repo/worktree (e.g. `~/.zshrc`, `.git/hooks/*`, `../other-repo`, `/etc/*`).
 
 Wildcard `allow_commands` cover everyday commands, never Red Zone commands; `mkfs`, `dd of=`, secrets, and out-of-repo writes can never be bypassed by a command rule.
@@ -142,7 +142,7 @@ Each row starts with its tool's logo. A feed that goes down shows one chip, `Ope
 | Claude Code | Allow once, Allow repo, Deny (with a reason), a one-question choice, a message to an idle session | `ward claude-hook install`, or `ward run claude` |
 | Codex CLI | Allow once, Allow repo, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install`, then trust the hook in Codex; or `ward run codex` |
 | OpenCode 2.4+ | Allow once, Always, Allow repo, Deny (with a reason), a question, a message | `opencode service start` |
-| T3 Code | Allow once, Deny (with a reason), a one-question choice, a message | Open T3 Code |
+| T3 Code | Allow once, Allow repo, Deny (with a reason), a one-question choice, a message | Open T3 Code |
 | Capy (cloud) | A typed reply to a thread that waits for you | `ward capy login` ([below](#capy-setup)) |
 
 Each ask shows the agent's last words before it asked. A file edit also shows its diff.
@@ -152,8 +152,8 @@ too, with no buttons.
 
 ### Codex setup
 
-1. Run `ward codex-hook install`. It adds one hook to `~/.codex/hooks.json` (or
-   `$CODEX_HOME/hooks.json`) and backs the file up first.
+1. Run `ward codex-hook install`. It adds its `PreToolUse` and `PermissionRequest` hooks to
+   `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) and backs the file up first.
 2. Start `codex`. Choose **Review hooks**, or run `/hooks`.
 3. Trust `ward hook codex`. Codex runs a new hook only after you trust it.
 
@@ -240,10 +240,11 @@ upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
    you do not have. It exits 1 only while a `FIX` line remains.
 
 6. Optional, for Claude Code: `ward claude-hook install`. Then start new Claude Code
-   sessions. The command adds one hook to `~/.claude/settings.json` and backs the file up first.
+   sessions. The command adds its `PreToolUse` and `PermissionRequest` hooks to
+   `~/.claude/settings.json` and backs the file up first.
    Use `--config DIR` for another config folder.
 
-7. Optional, for the Codex CLI: `ward codex-hook install`. The command adds one hook to
+7. Optional, for the Codex CLI: `ward codex-hook install`. The command adds its two hooks to
    `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) and backs the file up first. Codex runs
    a new hook only after you trust it: at the next `codex` start, choose **Review hooks** (or run
    `/hooks`) and trust `ward hook codex`.
@@ -288,8 +289,9 @@ ward login-item off
 - **Bypass mode is still guarded.** With the `PreToolUse` hook, a Red Zone call in
   `--dangerously-skip-permissions`, auto or `dontAsk` mode is denied when no HUD can answer it.
   Under `ward run` in a terminal, it asks there.
-- **Checkpoints stay out of your git.** They live under `refs/ward/checkpoints/*`. Your index,
-  `git status`, `git log` and `git stash` never change, and every undo saves a checkpoint first.
+- **Checkpoints stay out of your git.** They live under `refs/ward/checkpoints/*`. Taking one never
+  changes your index, `git status`, `git log` or `git stash`. Every undo saves a checkpoint first,
+  then puts the files back and unstages them (your index matches `HEAD`).
 - **Secrets stay in memory.** ward reads OpenCode's password from its `service.json` and never
   prints it. The T3 Code token lasts one hour and is revoked when you quit. The Capy key is in
   your login Keychain; ward holds it in memory only while it runs, and never prints it, logs it
@@ -299,7 +301,7 @@ ward login-item off
   own dialog decides. An ask the row cannot show whole (an MCP tool's arguments, a plan, a
   patch over several files) stays in the tool's own dialog.
 - **What it writes.** Its own folder `~/Library/Application Support/ward/`, the checkpoint refs,
-  and `.ward.toml` only on `ward init` or **Allow repo**. It changes `~/.claude/settings.json`
+  and `.ward.toml` only on `ward init`, `ward policy allow` or **Allow repo**. It changes `~/.claude/settings.json`
   only on `claude-hook install` or `uninstall`, Codex's `hooks.json` only on `codex-hook install`
   or `uninstall`, and `~/Library/LaunchAgents/dev.ward.plist` only on `login-item on`.
 

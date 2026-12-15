@@ -45,8 +45,9 @@ This file is the engineering contract for ward. `README.md` describes what users
 ## Product Invariants
 
 - **Fast on safe work, nothing destructive unseen.** An ask that destroys nothing allows on one
-  press. A destructive command (`risk::destructive`: `RedZone` deletes, secrets, out-of-repo
-  writes, infra and prod changes, destructive git, SQL and scripts) never offers **Always** or
+  press. A destructive command (`risk::destructive`: a `RedZone` risk the command shows with no
+  context: deletes, secrets, writes to dotfiles, git hooks and system paths, infra and prod
+  changes, destructive git, SQL and scripts) never offers **Always** or
   **Allow repo**, unfolds first when clipped, and takes two presses (`Allow` → `Yes, allow` within
   3 s), pinned to one request and its content (`Rail::body`: text, diff, Always patterns).
 - A destructive command and a file edit say **Review** until a scroll view has shown the whole ask
@@ -63,7 +64,8 @@ This file is the engineering contract for ward. `README.md` describes what users
   directories never change. A call the policy denies takes no checkpoint.
 - **When ward is down or unsure, the tool decides, except in bypass.** Under `PermissionRequest`
   the hook prints nothing and the tool's own dialog decides. Under `PreToolUse` in autonomous or
-  bypass mode (`bypassPermissions`, `dontAsk`, Codex without prompts) with the HUD closed, a
+  bypass mode (`bypassPermissions`, `auto`, `acceptEdits`, `dontAsk`, and every Codex session,
+  whose `PreToolUse` hook cannot ask) with the HUD closed, a
   `RedZone` call is denied so it never runs unseen. A `ward run` session in a terminal (not
   `dontAsk`, `claude -p` or CI) asks on `/dev/tty`; Enter, end of input or 50 s without an answer
   deny.
