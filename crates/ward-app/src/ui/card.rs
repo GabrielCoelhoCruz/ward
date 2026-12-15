@@ -36,15 +36,13 @@ pub struct Card {
     pub change: Option<Change>,
     /// A file change that may still come.
     pub loading: bool,
-    /// For a permission whose Allow arms and whose ask has not all shown ([`Rail::seen_whole`]),
-    /// how much of it has shown in the card's view. While it is taller than the view, the card
+    /// For a destructive command or a file change whose ask has not all shown
+    /// ([`Rail::seen_whole`]), how much of it has shown in the card's view. While it is taller than the view, the card
     /// shows Allow as Review, which moves the view to what has not shown, and hides Always.
     pub seen: Option<Seen>,
     pub buttons: Vec<CardButton>,
     /// The box open under the buttons, and what Return sends from it.
     pub typing: Option<DraftTarget>,
-    /// What an armed Always saves.
-    pub note: Option<String>,
     /// Why the last send failed.
     pub failed: Option<String>,
 }
@@ -66,6 +64,7 @@ pub struct CardButton {
 pub enum CardPress {
     Allow,
     Always,
+    AllowRepo,
     Deny,
     Choose(String),
     /// Opens the box for a deny reason or a typed answer.
@@ -105,9 +104,9 @@ pub const CARD_HEAD: &str = "card-head";
 impl Rail {
     /// The tray's "Answer oldest request" and its shortcut: opens the card on the oldest live ask
     /// the rail can answer, or closes the card that is open. A text box open under a row closes,
-    /// so one box at a time takes the keys. The card's Allow says Review until every point of the
-    /// ask has shown, in the card's view or its row ([`Rail::seen_whole`]); a file change still
-    /// arms only once its diff shows ([`Rail::allow_gate`]).
+    /// so one box at a time takes the keys. On a destructive command or a file change, the card's
+    /// Allow says Review until every point of the ask has shown, in the card's view or its row
+    /// ([`Rail::seen_whole`]); a file change sends only once its diff shows ([`Rail::allow_gate`]).
     pub fn answer_oldest(&mut self) {
         if self.answering.take().is_some() {
             return;
@@ -166,7 +165,6 @@ impl Rail {
                 seen: None,
                 buttons: Vec::new(),
                 typing: None,
-                note: None,
                 failed: None,
             });
         };
@@ -176,7 +174,6 @@ impl Rail {
         let sending = matches!(step, Some(ReplyStep::Sending(_)));
         let button = |key: &str, label: &str, press: CardPress| CardButton { key: key.into(), label: label.into(), press, armed: false, dim: sending, help: None };
         let mut buttons = Vec::new();
-        let mut note = None;
         let mut seen = None;
         let typing = match &reply.shape {
             Shape::Permission { .. } => {
@@ -184,7 +181,7 @@ impl Rail {
                 // Nothing is allowed unseen: the card's view is 380 points tall, so the card shows
                 // this Allow as Review until every point of the ask has shown.
                 let body = self.body(s)?;
-                seen = (gate == AllowGate::Arm && !self.seen_whole(&ask.id, body)).then(|| self.seen_in(Pane::Card, &ask.id, body));
+                seen = (self.watched(s) && !self.seen_whole(&ask.id, body)).then(|| self.seen_in(Pane::Card, &ask.id, body));
                 let held = self.held.get(reply.request()).filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
                 let (label, armed) = say::face(step, held, Answer::Allow, say::allow_rest(gate));
                 let mut allow = CardButton { armed, ..button("card-allow", label, CardPress::Allow) };
@@ -196,13 +193,13 @@ impl Rail {
                 if !always.is_empty() {
                     let rule = say::always_rule(always);
                     let (label, armed) = say::face(step, held, Answer::AllowAlways, say::ALWAYS);
-                    buttons.push(CardButton { armed, help: Some(rule.clone()), ..button("card-always", label, CardPress::Always) });
-                    if matches!(step, Some(ReplyStep::Confirm { answer: Answer::AllowAlways, .. })) {
-                        note = Some(rule);
-                    }
+                    buttons.push(CardButton { armed, help: Some(rule), ..button("card-always", label, CardPress::Always) });
                 }
                 buttons.push(button("card-deny", say::deny(step), CardPress::Deny));
                 buttons.push(button("card-reason", say::DENY_REASON, CardPress::Type));
+                if self.offers_repo(s) {
+                    buttons.push(CardButton { help: Some(say::ALLOW_REPO_HELP.into()), ..button("card-allow-repo", say::ALLOW_REPO, CardPress::AllowRepo) });
+                }
                 DraftTarget::Reason { to: reply.clone() }
             }
             Shape::Question { choices, custom, .. } => {
@@ -242,7 +239,6 @@ impl Rail {
             seen,
             buttons,
             typing: answering.typing.then_some(typing),
-            note,
             failed: match step {
                 Some(ReplyStep::Failed(message)) => Some(message.clone()),
                 _ => None,
@@ -280,6 +276,7 @@ impl Rail {
         match press {
             CardPress::Allow => return self.press_allow(key, clock, None),
             CardPress::Always => return self.press_always(key, clock, None),
+            CardPress::AllowRepo => self.press_allow_repo(key, clock, None),
             CardPress::Deny => self.press_deny(key, clock, None),
             CardPress::Choose(value) => self.press_choice(key, &value, clock, None),
             CardPress::Type => {
@@ -453,7 +450,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     for b in &card.buttons {
         let review_face;
         let b = match (review, b.press.clone()) {
-            (Some(_), CardPress::Always) => continue,
+            (Some(_), CardPress::Always | CardPress::AllowRepo) => continue,
             (Some(from), CardPress::Allow) => {
                 let help = "Shows the rest of the request. Allow comes once all of it has shown.".to_owned();
                 review_face = CardButton { label: say::allow_rest(AllowGate::Review).into(), press: CardPress::Review { from }, armed: false, help: Some(help), ..b.clone() };
@@ -494,9 +491,6 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
         let submit = move |s: &mut S, tx: &mut Tx| card_submit(s, request.clone(), tx);
         content = content.child(draft_input(p, k, target, edit, S::card_edit, submit, S::card_close));
     }
-    if let Some(note) = &card.note {
-        content = content.child(text(note.clone()).key("card-note").font(META).color(p.muted).truncate().help(note.clone()).w_full());
-    }
     if let Some(message) = &card.failed {
         content = content.child(send_failure(p, ("card-failure".into(), "card-error".into()), say::ANSWER_NOT_SENT, message, 3));
     }
@@ -520,16 +514,17 @@ fn tab_stop(e: El) -> El {
     e.on_key_any(|_, _| false)
 }
 
-/// `card` on the screen edge, where the open panel sits.
-pub(super) fn card_on_edge(card: El, left: bool) -> El {
-    let root = row().key("card-root").w_full().h_full().center_y();
+/// `card` where the open panel sits: on the screen edge, or under the menu bar in the HUD.
+pub(super) fn card_on_edge(card: El, left: bool, layout: LayoutMode) -> El {
+    let root = row().key("card-root").w_full().h_full();
+    let root = if layout == LayoutMode::Hud { root.items_start().pt(HUD_TOP) } else { root.center_y() };
     if left { root.pl(EDGE_GAP).child(card).child(el().grow(1.0)) } else { root.pr(EDGE_GAP).child(el().grow(1.0)).child(card) }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Card failure modes: it opens on a newer ask, or one the rail cannot send; Return sends an
-    //! Allow at once, or a destructive one in one press with one-click on; a file change arms
+    //! Card failure modes: it opens on a newer ask, or one the rail cannot send; Return arms a
+    //! command that destroys nothing, or sends a destructive one in one press; a file change sends
     //! before its diff shows; Always shows where the row hides it; a deny reason is lost or sent
     //! empty; Escape sends something or leaves the keys taken; the card outlives its ask; two
     //! boxes take the keys at once; Tab leaves the card, or skips its buttons with macOS Keyboard
@@ -731,14 +726,11 @@ mod tests {
     }
 
     #[test]
-    fn allow_takes_two_returns_and_then_ignores_presses() {
+    fn allow_on_a_command_that_destroys_nothing_takes_one_return_and_then_ignores_presses() {
         let mut rt = rail(demo::stakes_rail());
         open_card(&mut rt);
         enter_on(&mut rt, "card-allow");
-        assert!(sent().is_empty(), "one Return arms, it sends nothing");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
-        key(&mut rt, K::Enter);
-        assert_eq!(sent(), [allow("oc1")]);
+        assert_eq!(sent(), [allow("oc1")], "one Return sends");
         assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::SENDING));
         key(&mut rt, K::Enter);
         assert_eq!(sent().len(), 1, "an answer on its way ignores presses");
@@ -749,7 +741,6 @@ mod tests {
         let mut rt = rail(demo::stakes_rail());
         open_card(&mut rt);
         enter_on(&mut rt, "card-allow");
-        key(&mut rt, K::Enter);
         assert_eq!(sent(), [allow("oc1")]);
         rt.state.reply_failed("oc1-a", "already answered".into());
         rt.invalidate();
@@ -767,9 +758,7 @@ mod tests {
         r.board.remove(&oc("rm1"));
         let mut rt = linked(r);
         open_card(&mut rt);
-        for _ in 0..2 {
-            from_composer(&mut rt, CardPress::Allow);
-        }
+        from_composer(&mut rt, CardPress::Allow);
         assert_eq!(sent(), [allow("oc1")]);
         rt.update(|r, _| r.board.get_mut(&oc("oc1")).unwrap().asks.clear());
         settle(&mut rt);
@@ -863,28 +852,14 @@ mod tests {
     }
 
     #[test]
-    fn a_destructive_command_needs_allow_then_confirm_even_with_one_click_on() {
-        for one_click in [false, true] {
-            let mut r = rm1_only();
-            r.one_click = one_click;
-            let mut rt = rail(r);
-            open_card(&mut rt);
-            enter_on(&mut rt, "card-allow");
-            assert!(sent().is_empty(), "one_click={one_click}: the first Return arms");
-            assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
-            key(&mut rt, K::Enter);
-            assert_eq!(sent(), [allow("rm1")]);
-        }
-    }
-
-    #[test]
-    fn one_click_sends_a_routine_allow_on_the_first_return() {
-        let mut r = demo::stakes_rail();
-        r.one_click = true;
-        let mut rt = rail(r);
+    fn a_destructive_command_needs_allow_then_yes_allow() {
+        let mut rt = rail(rm1_only());
         open_card(&mut rt);
         enter_on(&mut rt, "card-allow");
-        assert_eq!(sent(), [allow("oc1")]);
+        assert!(sent().is_empty(), "the first Return arms");
+        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
+        key(&mut rt, K::Enter);
+        assert_eq!(sent(), [allow("rm1")]);
     }
 
     #[test]
@@ -924,15 +899,12 @@ mod tests {
         let mut r = demo::edits_rail();
         r.unfolded.clear();
         r.board.remove(&Key::new(Tool::Claude, "ce-none"));
-        r.one_click = true;
         let mut rt = rail(r);
         open_card(&mut rt);
         assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("ce-ok-a"));
         assert!(rt.find("diff-card").is_some(), "the card shows the diff");
         enter_on(&mut rt, "card-allow");
-        assert!(sent().is_empty(), "a file edit arms first, one-click or not");
-        key(&mut rt, K::Enter);
-        assert_eq!(sent().len(), 1);
+        assert_eq!(sent().len(), 1, "a shown diff that destroys nothing sends on one Return");
 
         let mut r = demo::edits_rail();
         for id in ["ce-none", "ce-ok"] {
@@ -1001,7 +973,8 @@ mod tests {
     }
 
     /// Return on the card's Allow, which says Review, pages its view down and sends nothing,
-    /// until the view has shown the whole ask; then Allow takes its two Returns.
+    /// until the view has shown the whole ask; then Allow sends on one Return, or on two for a
+    /// destructive command.
     fn review_then_allow(rt: &mut Runtime<Rail>) {
         tab_to(rt, "card-allow");
         assert_eq!(label(rt, "card-allow").as_deref(), Some(say::REVIEW));
@@ -1017,8 +990,10 @@ mod tests {
         assert!(at_the_end(rt), "Allow before the end of the ask showed");
         assert_eq!(focus(rt).as_deref(), Some("card-allow"), "focus stays on the button");
         assert_eq!(label(rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE));
-        key(rt, K::Enter);
-        assert!(sent().is_empty(), "one Return arms");
+        if rt.state.card().is_some_and(|c| c.destructive.is_some()) {
+            key(rt, K::Enter);
+            assert!(sent().is_empty(), "one Return arms a destructive command");
+        }
         key(rt, K::Enter);
         assert_eq!(sent().len(), 1);
     }
@@ -1031,8 +1006,7 @@ mod tests {
         assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("cx-wrap-a"), "the row's fit test passes it");
         assert!(a_diff_line_is_hidden(&rt), "the card's view cuts the diff");
         enter_on(&mut rt, "card-allow");
-        key(&mut rt, K::Enter);
-        assert!(sent().is_empty(), "two Returns with changed lines out of view sent {:?}", sent());
+        assert!(sent().is_empty(), "a Return with changed lines out of view sent {:?}", sent());
     }
 
     #[test]
@@ -1042,8 +1016,7 @@ mod tests {
         assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("ce-long-a"));
         assert!(a_diff_line_is_hidden(&rt), "the card's view cuts the diff");
         enter_on(&mut rt, "card-allow");
-        key(&mut rt, K::Enter);
-        assert!(sent().is_empty(), "two Returns with changed lines out of view sent {:?}", sent());
+        assert!(sent().is_empty(), "a Return with changed lines out of view sent {:?}", sent());
     }
 
     #[test]
@@ -1108,7 +1081,7 @@ mod tests {
         assert!(sent().is_empty(), "two Returns with the command's tail out of view sent {:?}", sent());
     }
 
-    /// oc1's routine `cargo test` (40 s), then oc5's routine `cargo check` (20 s), one-click on.
+    /// oc1's routine `cargo test` (40 s), then oc5's routine `cargo check` (20 s).
     fn two_routine() -> Rail {
         let mut r = demo::stakes_rail();
         r.board.remove(&oc("rm1"));
@@ -1116,13 +1089,12 @@ mod tests {
         let reply = Some(Reply::opencode_permission("oc5", "oc5-a", vec![]));
         s.asks.push(ward_core::Ask { id: "oc5-a".into(), kind: AskKind::Approval, summary: "shell: cargo check".into(), since: demo::NOW - 20_000, live: true, reply });
         r.board.upsert(s);
-        r.one_click = true;
         r
     }
 
     #[test]
     fn a_late_press_for_an_earlier_request_never_answers_the_next() {
-        // verify-v2 finding 4: Return on oc1's card sends its one-click Allow; a second Return
+        // verify-v2 finding 4: Return on oc1's card sends its Allow; a second Return
         // for oc1 reaches the rail only after the card stepped to oc5.
         let mut rt = linked(two_routine());
         open_card(&mut rt);
@@ -1186,9 +1158,9 @@ mod tests {
 
     #[test]
     fn escape_closes_the_card_sends_nothing_and_hides_the_composer() {
-        let mut rt = linked(demo::stakes_rail());
+        let mut rt = linked(rm1_only());
         open_card(&mut rt);
-        assert_eq!(CARDS.with(|c| c.borrow().clone()), [Some(Some("oc1-a".into()))], "the composer shows the card");
+        assert_eq!(CARDS.with(|c| c.borrow().clone()), [Some(Some("rm1-a".into()))], "the composer shows the card");
         from_composer(&mut rt, CardPress::Allow);
         from_composer(&mut rt, CardPress::Close);
         assert!(sent().is_empty());
@@ -1197,7 +1169,7 @@ mod tests {
         assert!(!rt.state.replies.values().any(|s| matches!(s, ReplyStep::Confirm { .. })) || rt.state.card().is_none());
 
         // In a preview the rail takes the keys: Escape on a button, and in the reason box.
-        let mut rt = rail(demo::stakes_rail());
+        let mut rt = rail(rm1_only());
         open_card(&mut rt);
         enter_on(&mut rt, "card-allow");
         key(&mut rt, K::Escape);
@@ -1248,13 +1220,13 @@ mod tests {
         let mut rt = rail(demo::stakes_rail());
         open_card(&mut rt);
         let mut order = vec![focus(&rt).unwrap()];
-        for _ in 0..4 {
+        for _ in 0..5 {
             key(&mut rt, K::Tab);
             order.push(focus(&rt).unwrap());
         }
-        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD]);
+        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", "card-allow-repo", CARD_HEAD]);
         shift_tab(&mut rt);
-        assert_eq!(focus(&rt).as_deref(), Some("card-reason"));
+        assert_eq!(focus(&rt).as_deref(), Some("card-allow-repo"));
     }
 
     #[test]
@@ -1348,7 +1320,7 @@ mod tests {
         }
         assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE));
         r.press_card(on("cx-wrap-a", CardPress::Allow), clock);
-        assert!(r.replies.get("cx-wrap-a").is_some_and(|s| matches!(s, ReplyStep::Confirm { .. })), "the rail arms it");
+        assert!(r.replies.get("cx-wrap-a").is_some_and(|s| matches!(s, ReplyStep::Sending(Answer::Allow))), "the rail sends it");
         let [_, top, _, h] = rect(&rt, CARD_SCROLL);
         let [_, body_top, _, body_h] = rect(&rt, "card-body");
         assert!(body_top + body_h <= top + h + 0.5, "the composer's view reached the end");
@@ -1361,9 +1333,10 @@ mod tests {
 
     #[test]
     fn what_the_composer_showed_of_an_old_command_does_not_count_for_a_new_one() {
-        // The composer showed oc1's short card whole, but the rail's oc1 became a 41-line
-        // command under the same request before that report arrived.
+        // The composer showed oc1's short destructive card whole, but the rail's oc1 became a
+        // 41-line command under the same request before that report arrived.
         let mut r = demo::stakes_rail();
+        replace_oc1(&mut r, "shell: rm -rf target".into());
         r.answer_oldest();
         let card = r.card().unwrap();
         let script: String = (0..40).map(|i| format!("echo step {i}\n")).collect();
@@ -1382,12 +1355,14 @@ mod tests {
 
     #[test]
     fn the_cards_armed_allow_does_not_survive_a_new_command_under_the_same_request() {
-        let mut rt = rail(demo::stakes_rail());
+        let mut r = demo::stakes_rail();
+        replace_oc1(&mut r, "shell: rm -rf target".into());
+        let mut rt = rail(r);
         open_card(&mut rt);
         settle(&mut rt);
         enter_on(&mut rt, "card-allow");
         assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
-        rt.update(|r, _| replace_oc1(r, "shell: cargo publish".into()));
+        rt.update(|r, _| replace_oc1(r, "shell: git reset --hard".into()));
         settle(&mut rt);
         assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::ALLOW_ONCE), "the arm was for the old command");
         key(&mut rt, K::Enter);
@@ -1414,11 +1389,11 @@ mod tests {
         let (mut rt, _) = composer_card();
         rt.set_full_keyboard_access(false);
         let mut order = vec![focus(&rt).unwrap()];
-        for _ in 0..4 {
+        for _ in 0..5 {
             key(&mut rt, K::Tab);
             order.push(focus(&rt).unwrap());
         }
-        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD]);
+        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", "card-allow-repo", CARD_HEAD]);
         enter_on(&mut rt, "card-allow");
         assert_eq!(pressed(), [on("oc1-a", CardPress::Allow)], "Return presses the focused button");
 
@@ -1427,5 +1402,23 @@ mod tests {
         open_card(&mut rt);
         key(&mut rt, K::Tab);
         assert_eq!(focus(&rt).as_deref(), Some("card-allow"));
+    }
+
+    #[test]
+    fn the_card_offers_allow_repo_only_where_allow_sends_at_once() {
+        thread_local! {
+            static REPO: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        let mut r = demo::stakes_rail();
+        r.repo_allower = Arc::new(|_, command| REPO.with(|c| c.borrow_mut().push(command.to_owned())));
+        let mut rt = rail(r);
+        open_card(&mut rt);
+        enter_on(&mut rt, "card-allow-repo");
+        assert_eq!(REPO.with(|c| c.borrow().clone()), ["shell: cargo test -p ward-core"]);
+        assert_eq!(sent(), [allow("oc1")]);
+
+        let mut rt = rail(rm1_only());
+        open_card(&mut rt);
+        assert!(rt.find("card-allow-repo").is_none(), "a destructive command offers none");
     }
 }

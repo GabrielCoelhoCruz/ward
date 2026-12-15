@@ -21,13 +21,12 @@ use rune_theme_opencode::{icons, provider_icons};
 
 use crate::fx;
 use crate::gfx::{self, shot};
+use crate::settings::LayoutMode;
 
 mod card;
 use card::{Answering, CardHost, card_on_edge, card_view};
 pub use card::{CARD_HEAD, Card, CardAction, CardButton, CardLink, CardPress, CardPresser};
-mod receipt;
 pub mod say;
-pub use receipt::{Offer, RECEIPT_S, RECEIPT_SIZE, Receipt, ReceiptMaker, ReceiptStep, render_png, tilde, to_clipboard};
 
 /// Inter, the OpenCode theme's sans (`rune_theme_opencode::FONTS`), for UI text, and OpenMono
 /// (https://openmono.com, SIL OFL 1.1, `assets/fonts/openmono/OFL.txt`) in four weights for
@@ -49,6 +48,8 @@ const SHADOW_ROOM: f32 = 28.0;
 /// Gap between the screen edge and the rail. The window sits on the screen edge, so a shadow
 /// cut at this side is cut where the screen ends anyway.
 const EDGE_GAP: f32 = 6.0;
+/// The HUD's gap between the top of its window, which sits under the menu bar, and the panel.
+const HUD_TOP: f32 = 4.0;
 pub const SIZE: (f32, f32) = (PANEL_W + SHADOW_ROOM + EDGE_GAP, 680.0);
 /// The closed strip shows this many glyphs; the open panel scrolls through every row.
 const STRIP_MAX_ROWS: usize = 9;
@@ -75,8 +76,14 @@ pub struct Rail {
     pub open: bool,
     /// The pointer is over the open panel.
     pub hovered: bool,
-    /// The rail sits on the left screen edge; the panel opens to its right.
+    /// The rail sits on the left screen edge; the panel opens to its right. Always false in the
+    /// HUD, which hangs under the menu bar on the right.
     pub left: bool,
+    /// Where the rail lives. [`Rail::new`] draws the edge rail, as previews and tests expect; the
+    /// live app sets the saved layout. A closed HUD draws nothing.
+    pub layout: LayoutMode,
+    /// The home folder, for a session dir written with `~` when rows name their places.
+    pub home: String,
     /// Reduce motion whatever the system says (the `reduced` preview scenes).
     pub reduce_motion: bool,
     /// Opens a session. Tests swap in a recorder.
@@ -170,20 +177,20 @@ pub struct Rail {
     pub card_link: Option<CardLink>,
     /// The card as the composer (or the preview) last got it.
     card_shown: Option<Card>,
-    /// "Allow routine commands in one click": Allow once on a known read-only or test command
-    /// ([`ward_core::Ask::routine`]) that hides nothing ([`Rail::hides_text`]) sends on the first
-    /// press.
-    pub one_click: bool,
     /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
     /// run started.
     running: BTreeMap<Key, Millis>,
-    /// The home folder, written as `~` on a receipt.
-    pub home: String,
-    /// Each row's receipt on offer after a deny on a destructive ask, by session id.
-    pub receipts: BTreeMap<String, Offer>,
-    /// Renders a receipt and puts it on the clipboard, off the UI thread; the result comes back
-    /// through [`Rail::receipt_copied`]. Tests swap in a recorder.
-    pub receipt_maker: ReceiptMaker,
+    /// What each session's last run changed, as `+142 -38 · 4f`, from its checkpoint. A finished
+    /// or failed row with one shows it and offers Undo. The checkpoint's owner fills it.
+    pub diff_stats: BTreeMap<Key, String>,
+    /// Rolls a session back to its checkpoint, with the stat its row showed. The second press on
+    /// Undo calls it ([`Rail::press_undo`]); tests swap in a recorder.
+    pub undoer: Undoer,
+    /// Finished rows whose Undo is armed, until when (Rune clock).
+    undo_armed: BTreeMap<Key, f64>,
+    /// Saves a rule that allows a command in its session's repo (`.ward.toml`), with the command
+    /// the row showed. Allow repo calls it, then allows the ask ([`Rail::press_allow_repo`]).
+    pub repo_allower: RepoAllower,
 }
 
 /// A run at least this long alerts when it stops ([`Rail::take_finished`]).
@@ -194,10 +201,12 @@ pub const LATE_MS: Millis = 5 * 60 * 1000;
 /// What a click on an ask's Allow does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AllowGate {
-    /// It arms, or sends when armed.
+    /// The ask destroys nothing: the click sends.
+    Send,
+    /// A destructive command: the click arms, and a second one within [`CONFIRM_S`] sends.
     Arm,
-    /// The ask has text the row does not show yet (a cut command, a diff, a diff that loads): the
-    /// click unfolds it and arms nothing.
+    /// The ask has text the row does not show yet (a cut destructive command, a diff, a diff
+    /// that loads): the click unfolds it and sends nothing.
     Review,
     /// A file edit the rail cannot show whole: the click opens the session instead.
     Open,
@@ -440,14 +449,18 @@ pub struct Dissolve {
 pub const DISSOLVE_S: f64 = 0.56;
 
 pub type Replier = Arc<dyn Fn(&Outgoing) + Send + Sync>;
+/// Rolls `key`'s session back to its checkpoint; the text is the stat its row showed.
+pub type Undoer = Arc<dyn Fn(&Key, &str) + Send + Sync>;
+/// Allows the command (the text, as its row showed it) in `key`'s repo from now on.
+pub type RepoAllower = Arc<dyn Fn(&Key, &str) + Send + Sync>;
 /// `Some` shows the composer at the slot and gives it the keyboard; `None` hides it, which gives
 /// the keyboard back.
 pub type ComposerLink = Arc<dyn Fn(Option<Open>) + Send + Sync>;
 /// What the composer hands back to the rail: what Enter built, or `None` for a close.
 pub type Done = Arc<dyn Fn(&DraftTarget, Option<Outgoing>) + Send + Sync>;
 
-/// One ask's answer from the rail: Allow once and Always take two clicks within [`CONFIRM_S`],
-/// the rest one.
+/// One ask's answer from the rail: Allow once on a destructive command takes two clicks within
+/// [`CONFIRM_S`], the rest one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReplyStep {
     /// `answer` (Allow or AllowAlways) was clicked once on the ask whose content is `body`
@@ -528,6 +541,8 @@ impl Rail {
             open: false,
             hovered: false,
             left: false,
+            layout: LayoutMode::EdgeRail,
+            home: std::env::var("HOME").unwrap_or_default(),
             reduce_motion: false,
             opener,
             replier: Arc::new(|_| {}),
@@ -566,11 +581,11 @@ impl Rail {
             drawn: BTreeMap::new(),
             card_link: None,
             card_shown: None,
-            one_click: false,
             running: BTreeMap::new(),
-            home: std::env::var("HOME").unwrap_or_default(),
-            receipts: BTreeMap::new(),
-            receipt_maker: Arc::new(|_, _, _| {}),
+            diff_stats: BTreeMap::new(),
+            undoer: Arc::new(|_, _| {}),
+            undo_armed: BTreeMap::new(),
+            repo_allower: Arc::new(|_, _| {}),
         }
     }
 
@@ -578,26 +593,6 @@ impl Rail {
     pub fn show_demo(&mut self, now: Millis) {
         ward_core::demo::show(&mut self.board, now);
         self.open = true;
-    }
-
-    /// A press on a row's "Copy receipt": renders its receipt in the rail's theme (`dark`) and
-    /// copies it, once at a time.
-    pub fn press_receipt(&mut self, session: &str, dark: bool) {
-        let Some(offer) = self.receipts.get_mut(session).filter(|o| o.step != ReceiptStep::Copying) else { return };
-        offer.step = ReceiptStep::Copying;
-        (self.receipt_maker)(session, &offer.receipt, dark);
-    }
-
-    /// The copy of `session`'s receipt ended. The row says so for at least [`SENT_S`]; returns
-    /// until when, for a wake.
-    pub fn receipt_copied(&mut self, session: &str, result: Result<(), String>, clock: f64) -> Option<f64> {
-        let offer = self.receipts.get_mut(session)?;
-        offer.step = match result {
-            Ok(()) => ReceiptStep::Copied,
-            Err(why) => ReceiptStep::Failed(why),
-        };
-        offer.until = offer.until.max(clock + SENT_S);
-        Some(offer.until)
     }
 
     /// The long runs that stopped since the last call, while the panel is closed and alerts are
@@ -708,62 +703,99 @@ impl Rail {
         }
     }
 
-    /// A click on an allow button. The first arms a confirm for `answer` and returns its
-    /// deadline, for a wake; a second one on the same button before the deadline sends, and a
-    /// routine command's send discharges a ripple from the click. A click on the other allow
-    /// button arms that one instead.
+    /// A click on an allow button. On an ask that destroys nothing it sends `answer` at once and
+    /// discharges a ripple from the click. On a destructive command the first click arms a
+    /// confirm and returns its deadline, for a wake; a second one before the deadline sends.
     fn press_confirm(&mut self, key: &Key, answer: Answer, clock: f64, at: Option<[f32; 2]>) -> Option<f64> {
         let reply = self.answerable(key).filter(|r| matches!(r.shape, Shape::Permission { .. }))?.clone();
         if !self.settled(&reply, clock) {
             return None;
         }
-        let body = self.body(self.board.get(key)?)?;
-        // Nothing is allowed unseen: a cut command or a file change opens before Allow arms, a
-        // file change the row cannot show whole opens the session instead, and an Allow that
-        // would arm waits until a pane has shown every point of the ask as it is now.
-        if let Some(s) = self.board.get(key) {
-            match self.allow_gate(s) {
-                AllowGate::Arm if !self.seen_whole(reply.request(), body) => return None,
-                AllowGate::Arm => {}
-                AllowGate::Review => {
-                    self.unfolded.insert(reply.request().to_owned());
-                    return None;
-                }
-                AllowGate::Open => {
-                    (self.opener)(&self.board.jump(s), &s.title);
-                    return None;
-                }
+        let s = self.board.get(key)?;
+        let (body, gate, watched) = (self.body(s)?, self.allow_gate(s), self.watched(s));
+        // Nothing is allowed unseen: a cut destructive command or a file change opens first, a
+        // file change the row cannot show whole opens the session instead, and either waits
+        // until a pane has shown every point of the ask as it is now.
+        match gate {
+            AllowGate::Review => {
+                self.unfolded.insert(reply.request().to_owned());
+                return None;
             }
+            AllowGate::Open => {
+                (self.opener)(&self.board.jump(s), &s.title);
+                return None;
+            }
+            _ if watched && !self.seen_whole(reply.request(), body) => return None,
+            AllowGate::Send | AllowGate::Arm => {}
         }
-        // One-click on: a known read-only or test command that showed all of itself sends now.
-        let one_click = self.one_click
-            && answer == Answer::Allow
-            && self.board.get(key).is_some_and(|s| s.top_ask().is_some_and(ward_core::Ask::routine) && !self.hides_text(s));
-        match self.replies.get(reply.request()) {
-            Some(ReplyStep::Sending(_)) => None,
-            Some(ReplyStep::Confirm { until, answer: armed, body: on }) if one_click || (clock < *until && *armed == answer && *on == body) => {
-                if !self.destructive(key) {
-                    self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
-                }
+        match (gate, self.replies.get(reply.request())) {
+            (_, Some(ReplyStep::Sending(_))) => None,
+            (AllowGate::Arm, Some(ReplyStep::Confirm { until, answer: armed, body: on })) if clock < *until && *armed == answer && *on == body => {
                 self.answer(reply, answer);
                 None
             }
-            _ if one_click => {
+            (AllowGate::Arm, _) => {
+                let until = clock + CONFIRM_S;
+                self.replies.insert(reply.request().to_owned(), ReplyStep::Confirm { until, answer, body });
+                Some(until)
+            }
+            _ => {
                 self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
                 self.answer(reply, answer);
                 None
             }
+        }
+    }
+
+    /// A press on Allow repo at `at`: where Allow would send at once, it hands the command to
+    /// [`Rail::repo_allower`] and allows the ask, with a ripple. A destructive command, an ask
+    /// still to review and an answer on its way offer no Allow repo, and a file change counts it
+    /// only once all of its diff has shown, as Allow does.
+    pub fn press_allow_repo(&mut self, key: &Key, clock: f64, at: Option<[f32; 2]>) {
+        let Some(s) = self.board.get(key).filter(|s| self.offers_repo(s)) else { return };
+        let (Some(summary), Some(body)) = (s.top_ask().map(|a| a.summary.clone()), self.body(s)) else { return };
+        let watched = self.watched(s);
+        let Some(reply) = self.answerable(key).cloned().filter(|r| self.settled(r, clock)) else { return };
+        if watched && !self.seen_whole(reply.request(), body) {
+            return;
+        }
+        (self.repo_allower)(key, &summary);
+        self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
+        self.answer(reply, Answer::Allow);
+    }
+
+    /// `s`'s ask offers Allow repo: a permission whose Allow sends at once, with no answer on its
+    /// way.
+    fn offers_repo(&self, s: &Session) -> bool {
+        let Some(reply) = self.answerable(&s.key).filter(|r| matches!(r.shape, Shape::Permission { .. })) else { return false };
+        self.allow_gate(s) == AllowGate::Send && !self.sending(reply)
+    }
+
+    /// A press on a finished row's Undo. The first arms it and returns until when, for a wake;
+    /// a second before then hands the row and its stat to [`Rail::undoer`] and drops the stat,
+    /// so the row offers no second Undo.
+    pub fn press_undo(&mut self, key: &Key, clock: f64) -> Option<f64> {
+        let stat = self.diff_stats.get(key)?.clone();
+        match self.undo_armed.remove(key) {
+            Some(until) if clock < until => {
+                self.diff_stats.remove(key);
+                (self.undoer)(key, &stat);
+                None
+            }
             _ => {
                 let until = clock + CONFIRM_S;
-                self.replies.insert(reply.request().to_owned(), ReplyStep::Confirm { until, answer, body });
+                self.undo_armed.insert(key.clone(), until);
                 Some(until)
             }
         }
     }
 
-    /// Arms `answer` on `request` as a first click does, until `until`: a preview's armed face.
+    /// Arms `answer` on `request` as a first click on a destructive command's Allow does, until
+    /// `until`: a preview's armed face. An ask whose Allow sends at once never arms.
     pub fn arm(&mut self, request: &str, answer: Answer, until: f64) {
-        if let Some(body) = self.asking(request).and_then(|s| self.body(s)) {
+        if let Some(s) = self.asking(request).filter(|s| self.allow_gate(s) == AllowGate::Arm)
+            && let Some(body) = self.body(s)
+        {
             self.replies.insert(request.to_owned(), ReplyStep::Confirm { until, answer, body });
         }
     }
@@ -1071,10 +1103,10 @@ impl Rail {
     /// Ends confirms whose time ran out and "Sent" notes past their time, and forgets asks,
     /// messages and a draft whose row is gone. True when something changed.
     pub fn expire_replies(&mut self, clock: f64) -> bool {
-        let (jump_errors, offers) = (self.jump_errors.len(), self.receipts.len());
+        let (jump_errors, undos) = (self.jump_errors.len(), self.undo_armed.len());
         self.jump_errors.retain(|_, (_, until)| clock < *until);
-        self.receipts.retain(|_, o| clock < o.until);
-        let notes = jump_errors != self.jump_errors.len() || offers != self.receipts.len();
+        self.undo_armed.retain(|_, until| clock < *until);
+        let notes = jump_errors != self.jump_errors.len() || undos != self.undo_armed.len();
         if self.replies.is_empty() && self.prompts.is_empty() && self.draft.is_none() {
             return notes;
         }
@@ -1083,8 +1115,7 @@ impl Rail {
         let live: BTreeSet<String> = rows.iter().filter(|s| self.messageable(s).is_some()).map(|s| s.key.id.clone()).collect();
         let before = (self.replies.len(), self.prompts.len());
         // An answer from the rail went through: its glyph dissolves on its row, and a deny is
-        // noted there with the reason the rail sent. A deny on a destructive command offers its
-        // receipt.
+        // noted there with the reason the rail sent.
         for (request, step) in &self.replies {
             if let ReplyStep::Sending(answer) = step
                 && !asks.contains(request)
@@ -1094,12 +1125,7 @@ impl Rail {
                 if let (Answer::Deny { reason }, Some(ask)) = (answer, ask)
                     && let Some(s) = self.board.get_mut(key)
                 {
-                    let denied = ward_core::Denied { reason: reason.clone(), ..ward_core::Denied::of(ask) };
-                    if ask.destructive() {
-                        let receipt = Receipt::of(s, &denied, self.now, &self.home);
-                        self.receipts.insert(key.id.clone(), Offer { receipt, until: clock + RECEIPT_S, step: ReceiptStep::Offered });
-                    }
-                    s.denied = Some(denied);
+                    s.denied = Some(ward_core::Denied { reason: reason.clone(), ..ward_core::Denied::of(ask) });
                 }
             }
         }
@@ -1123,7 +1149,7 @@ impl Rail {
         if draft_gone {
             self.close_draft();
         }
-        draft_gone || before != (self.replies.len(), self.prompts.len()) || notes || offers != self.receipts.len()
+        draft_gone || before != (self.replies.len(), self.prompts.len()) || notes
     }
 
     /// The clock's once-a-second tick. The open panel redraws each second for its ages; the
@@ -1154,6 +1180,15 @@ impl Rail {
             self.hold = None;
         } else {
             self.open = true;
+        }
+    }
+
+    /// Option-Shift-Space: in the HUD it shows or hides the panel, which has no strip to hover;
+    /// on the edge it opens the next decision's session.
+    pub fn space_shortcut(&mut self) {
+        match self.layout {
+            LayoutMode::Hud => self.toggle(),
+            LayoutMode::EdgeRail => self.jump_next(),
         }
     }
 
@@ -1224,27 +1259,36 @@ impl Rail {
         self.context(&ask.id)?.change.as_ref().filter(|c| names_file(&ask.summary, &c.path))
     }
 
-    /// What a click on `s`'s Allow does now. A file edit arms only once its own diff shows whole;
-    /// one whose diff is still on its way only unfolds; one with no diff opens the session. A
-    /// permission whose text draws other than it reads ([`ward_core::claude_hook::shows_as_is`])
-    /// opens the session, from any tool: Claude Code's and Codex's hooks already pass those.
+    /// What a click on `s`'s Allow does now. Only a destructive command arms; the rest send. A
+    /// file edit sends only once its own diff shows whole; one whose diff is still on its way
+    /// only unfolds; one with no diff opens the session. A command that destroys nothing sends
+    /// as it is, cut or not. A permission whose text draws other than it reads
+    /// ([`ward_core::claude_hook::shows_as_is`]) opens the session, from any tool: Claude Code's
+    /// and Codex's hooks already pass those.
     fn allow_gate(&self, s: &Session) -> AllowGate {
-        let Some(ask) = s.top_ask() else { return AllowGate::Arm };
+        let Some(ask) = s.top_ask() else { return AllowGate::Send };
         if ask.kind == AskKind::Approval && !ward_core::claude_hook::shows_as_is(&ask.summary) {
             return AllowGate::Open;
         }
         let shown = self.shows_all(s);
+        let allow = if ask.destructive() { AllowGate::Arm } else { AllowGate::Send };
         if ask.edits_file() {
             return match self.change_of(s) {
                 Some(c) if !shows_whole(c) => AllowGate::Open,
-                Some(_) if shown => AllowGate::Arm,
+                Some(_) if shown => allow,
                 Some(_) => AllowGate::Review,
                 None if self.loading(ask) => AllowGate::Review,
                 None => AllowGate::Open,
             };
         }
         // The demo shows Review first, so a new user sees the whole turn open before Allow.
-        if (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { AllowGate::Arm }
+        if ask.destructive() && (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { allow }
+    }
+
+    /// A press on `s`'s Allow counts only once every point of its ask has shown in one pane: a
+    /// destructive command and a file change. A command that destroys nothing sends unwatched.
+    fn watched(&self, s: &Session) -> bool {
+        matches!(self.allow_gate(s), AllowGate::Send | AllowGate::Arm) && s.top_ask().is_some_and(|a| a.destructive() || a.edits_file())
     }
 
     /// `ask`'s change may still come: its context is on its way. A hook's change came with the ask.
@@ -1396,9 +1440,9 @@ pub(crate) fn shows_whole(change: &Change) -> bool {
     let changed = shown.iter().filter(|l| matches!(l, DiffLine::Add(_) | DiffLine::Del(_))).count();
     changed > 0
         && changed == change.added + change.removed
+        // A context line that draws other than it reads can hide what moved around it.
         && shown.iter().all(|l| match l {
-            DiffLine::Add(t) | DiffLine::Del(t) => diff_line_fits(t) && ward_core::claude_hook::shows_as_is(&t.replace('\t', " ")),
-            DiffLine::Same(t) => diff_line_fits(t),
+            DiffLine::Add(t) | DiffLine::Del(t) | DiffLine::Same(t) => diff_line_fits(t) && ward_core::claude_hook::shows_as_is(&t.replace('\t', " ")),
             DiffLine::Hunk(t) => diff_line_fits(&format!("@@ {t}")),
             DiffLine::Gap => true,
         })
@@ -1453,9 +1497,6 @@ pub fn poll(r: &mut Rail, clock: f64, tx: &mut Tx) -> bool {
     changed |= r.flares.len() != before;
     for f in &r.flares {
         tx.wake_at(f.start + f.kind.seconds());
-    }
-    for o in r.receipts.values() {
-        tx.wake_at(o.until);
     }
     changed
 }
@@ -1804,17 +1845,20 @@ pub fn view(r: &Rail, cx: &mut Cx<Rail>) -> El {
     if r.card_link.is_none()
         && let Some(card) = r.card()
     {
-        return card_on_edge(card_view::<Rail>(p, k, &card, &r.preview), r.left);
+        return card_on_edge(card_view::<Rail>(p, k, &card, &r.preview), r.left, r.layout);
     }
+    let hud = r.layout == LayoutMode::Hud;
     let rows = r.board.rows(r.now);
-    let body = if r.open {
-        panel(r, p, k, &rows, reduced, list_max_h(cx.window_size().1))
-    } else {
-        strip(r, p, k, &rows[..rows.len().min(STRIP_MAX_ROWS)], reduced)
-    };
-    let mut dock = row().key("rail").w(PANEL_W).h_full().child(body);
+    let mut dock = row().key("rail").w(PANEL_W).h_full();
+    // A closed HUD draws nothing: no strip holds a screen edge, and nothing animates at rest.
+    if r.open {
+        dock = dock.child(panel(r, p, k, &rows, reduced, list_max_h(cx.window_size().1)));
+    } else if !hud {
+        dock = dock.child(strip(r, p, k, &rows[..rows.len().min(STRIP_MAX_ROWS)], reduced));
+    }
     dock = match pinned_top(r, cx) {
         Some(top) => dock.items_start().pt(top),
+        None if hud => dock.items_start().pt(HUD_TOP),
         None => dock.center_y(),
     };
     if !r.left {
@@ -1822,7 +1866,8 @@ pub fn view(r: &Rail, cx: &mut Cx<Rail>) -> El {
     }
 
     // This layer stays mounted across hover. The first failure time stays fixed through retries.
-    if !reduced {
+    // It breaks the strip, so the HUD has none.
+    if !reduced && !hud {
         for (tool, since) in down_feeds(&r.board).filter(|(_, since)| r.now.saturating_sub(*since) < 700) {
             dock = dock.child(signal_loss(p, r.left, tool, since));
         }
@@ -2076,7 +2121,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool, list_h
             .child(list),
     );
     if let Some(next) = next_live {
-        content = content.child(footer(p, &next.title, r.next_out, r.below_fold()));
+        content = content.child(footer(p, r.layout, &next.title, r.next_out, r.below_fold()));
     }
     // Quench: Deny on a destructive command sends a shockwave across the panel from the click.
     if let Some(data) = r.flares.iter().filter(|_| !reduced).rev().find_map(|f| match f.kind {
@@ -2085,7 +2130,11 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool, list_h
     }) {
         content = content.child(fill(gfx::slot(gfx::SHOCK, data)).key("shock").effect_backdrop(true));
     }
-    let anchor = if r.left { Vec2::new(0.0, 0.5) } else { Vec2::new(1.0, 0.5) };
+    let anchor = match (r.layout, r.left) {
+        (LayoutMode::Hud, _) => Vec2::new(1.0, 0.0),
+        (LayoutMode::EdgeRail, true) => Vec2::new(0.0, 0.5),
+        (LayoutMode::EdgeRail, false) => Vec2::new(1.0, 0.5),
+    };
     shell(p.surface, p.edge, "panel", 10.0, content)
         .w(PANEL_W)
         .hit()
@@ -2469,12 +2518,15 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         let line = denied.line();
         detail = detail.child(text(line.clone()).key(format!("denied-{id}")).font(META).color(p.muted).max_lines(1).help(line).w_full());
     }
-    if let Some(offer) = r.receipts.get(id) {
-        detail = detail.child(receipt_button(p, k, id, offer));
-    }
     if let Some(message) = &s.detail {
         // The red mark says it failed; the message stays neutral, as in OpenCode's sidebar.
         detail = detail.child(text(message.clone()).font(CODE).color(p.muted).truncate().help(message.clone()).mt(2.0));
+    }
+    // What a finished or failed run changed, after what it said or why it failed.
+    if matches!(state, State::Done | State::Error)
+        && let Some(stat) = r.diff_stats.get(&s.key)
+    {
+        detail = detail.child(changes_line(p, k, s, stat, r.undo_armed.contains_key(&s.key)));
     }
     if let Some(ask) = s.top_ask() {
         // The request as typed, indented under the title. Two lines at most, so a question reads
@@ -2521,9 +2573,9 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
             body = body.child(diff_view(p, id, change));
         }
         // Nothing is allowed unseen: the panel's view is shorter than a tall ask, so until every
-        // point of an ask that would arm has shown in it, Allow says Review.
+        // point of a destructive command or a file change has shown in it, Allow says Review.
         let unseen = match (r.answerable(&s.key), r.body(s)) {
-            (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.allow_gate(s) == AllowGate::Arm && !r.seen_whole(reply.request(), content) => {
+            (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.watched(s) && !r.seen_whole(reply.request(), content) => {
                 Some((reply.request().to_owned(), r.seen_in(Pane::Row, reply.request(), content)))
             }
             _ => None,
@@ -2540,7 +2592,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
             Some(reply @ Reply { shape: Shape::Permission { .. }, .. }) => {
                 let held = r.held.get(reply.request());
                 let gate = r.allow_gate(s);
-                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some()))));
+                let repo = review.is_none() && r.offers_repo(s);
+                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo))));
                 ask_block = with_draft(ask_block, r, p, k, &DraftTarget::Reason { to: reply.clone() });
             }
             Some(reply @ Reply { shape: Shape::Question { choices, custom, .. }, .. }) => {
@@ -2699,32 +2752,39 @@ fn draft_button(k: &Kit, glyph: &'static Icon, label: &str, target: DraftTarget)
         .focusable(false)
 }
 
-/// "Copy receipt" under a denied destructive command, and what the copy did.
-fn receipt_button(p: Palette, k: &Kit, id: &str, offer: &Offer) -> El {
-    let label = match offer.step {
-        ReceiptStep::Offered | ReceiptStep::Failed(_) => "Copy receipt",
-        ReceiptStep::Copying => "Copying…",
-        ReceiptStep::Copied => "Copied",
-    };
-    let (session, dark) = (id.to_owned(), k.dark);
-    let button = kit_button(k, format!("receipt-{id}"), label, ButtonVariant::Neutral)
-        .help("Copy an image of this command and your reason, to paste where you choose")
-        .on_press(move |r: &mut Rail| r.press_receipt(&session, dark));
-    let mut line = row().key(format!("receipt-line-{id}")).w_full().mt(4.0).gap(8.0).center_y().child(button);
-    if let ReceiptStep::Failed(why) = &offer.step {
-        line = line.child(text(why.clone()).font(SMALL).color(p.danger).truncate().help(why.clone()).grow(1.0).min_w(0.0));
+/// What a finished run changed, as a mono badge (`+142 -38 · 4f`: added lines in the diff's
+/// green, removed in its red, files muted), and Undo, which rolls it back on its second press.
+fn changes_line(p: Palette, k: &Kit, s: &Session, stat: &str, armed: bool) -> El {
+    let id = &s.key.id;
+    let mut badge = row().key(format!("diff-stat-{id}")).px(5.0).h(18.0).gap(5.0).center_y().radius(4.0).fill(p.raised).label(stat.to_owned()).help(stat.to_owned());
+    for word in stat.split_whitespace() {
+        let ink = match word.chars().next() {
+            Some('+') => p.success,
+            Some('-') => p.danger,
+            _ => p.muted,
+        };
+        badge = badge.child(text(word.to_owned()).font(MONO).color(ink).a11y_hidden());
     }
-    line
+    let key = s.key.clone();
+    let variant = if armed { ButtonVariant::Submit } else { ButtonVariant::Neutral };
+    let undo = kit_button(k, format!("undo-{id}"), if armed { say::CONFIRM_UNDO } else { say::UNDO }, variant)
+        .help(say::undo_help(stat))
+        .on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
+            if let Some(until) = r.press_undo(&key, tx.clock()) {
+                tx.wake_at(until);
+            }
+        });
+    row().key(format!("changes-{id}")).w_full().mt(4.0).gap(8.0).center_y().child(badge).child(el().grow(1.0)).child(undo)
 }
 
 /// `Allow once`, `Always` (when the permission offers patterns to save), `Deny` and the
-/// deny-with-a-reason button under a permission, the patterns an armed Always saves, and why
-/// the last send failed. `review`: part of the ask's body has not shown, from that point on, so
+/// deny-with-a-reason button under a permission, and why the last send failed. `review`: part of the ask's body has not shown, from that point on, so
 /// Allow says Review, moves the list to show it, and Always waits.
 /// `held`: a Deny went out while an allow was armed, so that button keeps its armed face,
 /// dimmed, until the ask clears. `on_fire`: the row burns, so the buttons sit on a solid chip
-/// over the flames.
-fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire): (Option<&Answer>, bool)) -> El {
+/// over the flames. `repo`: the ask offers Allow repo, a quiet button after the others that
+/// wraps to its own line when they fill the row.
+fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire, repo): (Option<&Answer>, bool, bool)) -> El {
     let id = &s.key.id;
     let sending = matches!(step, Some(ReplyStep::Sending(_)));
     let held = held.filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
@@ -2741,13 +2801,12 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     if gate == AllowGate::Open {
         allow = allow.help(say::OPEN_SESSION_HELP);
     }
-    let rule = say::always_rule(always);
     let mut always_button = (!always.is_empty()).then(|| {
         let (text, armed) = say::face(step, held, Answer::AllowAlways, say::ALWAYS);
         let key = s.key.clone();
         kit_button(k, format!("always-{id}"), text, variant(armed))
             .min_w(say::ALWAYS_W)
-            .help(rule.clone())
+            .help(say::always_rule(always))
             .on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
                 if let Some(until) = r.press_always(&key, tx.clock(), pressed_at(tx)) {
                     tx.wake_at(until);
@@ -2801,15 +2860,13 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     if on_fire {
         buttons = buttons.fill(p.surface).box_shadow(Shadow::core_animation(0.0, 0.0, 10.0, p.surface));
     }
-    let mut line = row().key(format!("reply-{id}")).w_full().center_y().child(buttons);
-    // An armed Always says what it saves before the second click commits it.
-    if matches!(step, Some(ReplyStep::Confirm { answer: Answer::AllowAlways, .. })) {
-        let note = rule;
-        line = col()
-            .w_full()
-            .gap(4.0)
-            .child(line)
-            .child(text(note.clone()).key(format!("always-rule-{id}")).font(META).color(p.muted).truncate().help(note).w_full());
+    let mut line = row().key(format!("reply-{id}")).w_full().flex_wrap().gap(6.0).center_y().child(buttons);
+    if repo {
+        let key = s.key.clone();
+        let allow_repo = kit_button(k, format!("allow-repo-{id}"), say::ALLOW_REPO, ButtonVariant::GhostMuted)
+            .help(say::ALLOW_REPO_HELP)
+            .on_press_tx(move |r: &mut Rail, tx: &mut Tx| r.press_allow_repo(&key, tx.clock(), pressed_at(tx)));
+        line = line.child(allow_repo);
     }
     with_failure(line, p, id, step)
 }
@@ -2960,13 +3017,15 @@ pub struct Composer {
     pub press: CardPresser,
     /// The rail sits on the left edge, so the card does too.
     pub left: bool,
+    /// The rail is the HUD, so the card hangs under the menu bar as its panel does.
+    pub layout: LayoutMode,
     /// The overlay has had the keyboard since it opened, so a blur means a click elsewhere.
     focused: bool,
 }
 
 impl Composer {
     pub fn new(done: Done) -> Self {
-        Self { open: None, card: None, edit: TextEdit::default(), done, press: Arc::new(|_| {}), left: false, focused: false }
+        Self { open: None, card: None, edit: TextEdit::default(), done, press: Arc::new(|_| {}), left: false, layout: LayoutMode::EdgeRail, focused: false }
     }
 
     /// The rail's card. Another ask's card takes focus on its head and waits for the keys again;
@@ -3034,7 +3093,7 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
     let p = Palette::new(k);
     let mut root = el().key("composer").w_full().h_full().on_window_focus(|c: &mut Composer, focused, _| c.window_focus(focused));
     if let Some(card) = &c.card {
-        root = root.child(card_on_edge(card_view::<Composer>(p, k, card, &c.edit), c.left));
+        root = root.child(card_on_edge(card_view::<Composer>(p, k, card, &c.edit), c.left, c.layout));
     } else if let Some(open) = &c.open {
         let [x, y, w, _] = open.slot;
         let input = draft_input(p, k, &open.target, &c.edit, |c: &mut Composer| &mut c.edit, Composer::submit, Composer::cancel);
@@ -3043,29 +3102,39 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
     root
 }
 
-/// What ⌥⇧Space does, and the next decision's `title` when the list scrolled it out of view
-/// (`out`). The tooltip always names it. Then what ⌥⇧↩ does. `below`: rows under the list's view.
-fn footer(p: Palette, title: &str, out: bool, below: usize) -> El {
-    let line = say::open_next(out.then_some(title));
+/// The footer's shortcuts. On the edge, what ⌥⇧Space does and the next decision's `title` when
+/// the list scrolled it out of view (`out`); the tooltip always names it. In the HUD ⌥⇧Space hides
+/// the panel, so only ⌥⇧↩ shows. `below`: rows under the list's view.
+fn footer(p: Palette, layout: LayoutMode, title: &str, out: bool, below: usize) -> El {
+    let next = (layout == LayoutMode::EdgeRail).then(|| say::open_next(out.then_some(title)));
     let more = (below > 0).then(|| say::below(below));
     let keycap = |keys: &'static str| row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(keys).font(MONO).color(p.muted));
-    let mut label = format!("{} {line} · {} {}", say::NEXT_KEYS, say::ANSWER_KEYS, say::ANSWER_OLDEST);
+    let mut label = format!("{} {}", say::ANSWER_KEYS, say::ANSWER_OLDEST);
+    if let Some(line) = &next {
+        label = format!("{} {line} · {label}", say::NEXT_KEYS);
+    }
     if let Some(more) = &more {
         label = format!("{label} · {more}");
     }
-    let footer = row()
+    let help = match next {
+        Some(_) => say::open_next(Some(title)),
+        None => format!("{} {} the oldest request", say::ANSWER_KEYS, say::ANSWER_OLDEST),
+    };
+    let mut footer = row()
         .key("footer")
         .label(label)
-        .help(say::open_next(Some(title)))
+        .help(help)
         .w_full()
         .px(16.0)
         .h(36.0)
         .gap(6.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(keycap(say::NEXT_KEYS))
-        .child(text(line).font(META).color(p.muted).truncate().shrink())
-        .child(keycap(say::ANSWER_KEYS).ml(6.0))
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line);
+    if let Some(line) = next {
+        footer = footer.child(keycap(say::NEXT_KEYS)).child(text(line).font(META).color(p.muted).truncate().shrink()).child(el().w(6.0));
+    }
+    let footer = footer
+        .child(keycap(say::ANSWER_KEYS))
         .child(text(say::ANSWER_OLDEST).font(META).color(p.muted));
     match more {
         Some(more) => footer.child(el().grow(1.0)).child(text(more).key("footer-below").font(META).color(p.muted)),
@@ -3473,9 +3542,16 @@ mod tests {
         Outgoing::Answer { to: Reply::opencode_permission("oc1", "oc1-a", vec![]), answer }
     }
 
+    /// The open test board with oc1 asking to run a destructive command, whose Allow arms.
+    fn runtime_red() -> Runtime<Rail> {
+        let mut r = demo::rail(true);
+        r.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")).unwrap().asks[0].summary = "shell: rm -rf target".into();
+        runtime_of(r)
+    }
+
     #[test]
-    fn allow_sends_once_only_on_a_second_click_and_then_ignores_clicks() {
-        let mut rt = runtime(true);
+    fn a_destructive_allow_sends_once_only_on_a_second_click_and_then_ignores_clicks() {
+        let mut rt = runtime_red();
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "one click sends nothing");
@@ -3499,7 +3575,7 @@ mod tests {
 
     #[test]
     fn an_armed_allow_expires_after_three_seconds() {
-        let mut rt = runtime(true);
+        let mut rt = runtime_red();
         click(&mut rt, "allow-oc1");
         for _ in 0..30 {
             rt.frame(0.1);
@@ -3512,7 +3588,7 @@ mod tests {
 
     #[test]
     fn a_new_request_on_the_row_resets_an_armed_allow() {
-        let mut rt = runtime(true);
+        let mut rt = runtime_red();
         click(&mut rt, "allow-oc1");
         let s = rt.state.board.get_mut(&ward_core::Key::new(Tool::OpenCode, "oc1")).unwrap();
         s.asks[0].id = "oc1-b".into();
@@ -3527,7 +3603,7 @@ mod tests {
 
     #[test]
     fn leaving_the_row_disarms_allow() {
-        let mut rt = runtime(true);
+        let mut rt = runtime_red();
         click(&mut rt, "allow-oc1");
         let (x, y) = rt.find("row-cc2").expect("another row");
         rt.pointer_move(x, y);
@@ -4910,10 +4986,7 @@ mod tests {
     fn a_routine_allow_never_burns_and_its_send_sweeps_a_ripple() {
         let mut rt = stakes();
         tap(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
-        assert!(effects(&rt).is_empty(), "arming a routine command shows nothing");
-        tap(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
+        assert_eq!(replied(), [oc1(Answer::Allow)], "one press sends");
         assert_eq!(effects(&rt), [gfx::RIPPLE]);
         run(&mut rt, gfx::RIPPLE_S + 0.1);
         assert!(effects(&rt).is_empty());
@@ -5174,49 +5247,16 @@ mod tests {
     }
 
     #[test]
-    fn always_names_its_rule_on_the_first_click_and_saves_it_on_the_second() {
+    fn always_names_its_rule_in_its_help_and_saves_it_on_one_click() {
         let mut rt = always_rt();
         assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
-        assert!(!keyed(&rt, "always-rule-oc1"), "the rule line shows only once armed");
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty(), "one click saves nothing");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "only the clicked button arms");
-        assert_eq!(shown_text(&rt, "always-rule-oc1").as_deref(), Some("Always allow cargo test *"));
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("always-oc1")).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Always allow cargo test *"));
         click(&mut rt, "always-oc1");
         assert_eq!(replied(), [always_oc1()]);
         assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::SENDING));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied().len(), 1, "a reply in flight ignores clicks");
-    }
-
-    #[test]
-    fn a_click_on_the_other_allow_button_arms_that_one_and_sends_nothing() {
-        let mut rt = always_rt();
-        click(&mut rt, "always-oc1");
-        click(&mut rt, "allow-oc1");
-        assert!(replied().is_empty());
-        assert_eq!((label(&rt, "allow-oc1").as_deref(), label(&rt, "always-oc1").as_deref()), (Some(say::CONFIRM_ONCE), Some(say::ALWAYS)));
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty(), "back to Always: armed again, not sent");
-        click(&mut rt, "always-oc1");
-        assert_eq!(replied(), [always_oc1()]);
-    }
-
-    #[test]
-    fn an_armed_always_expires_and_leaving_the_row_disarms_it() {
-        let mut rt = always_rt();
-        click(&mut rt, "always-oc1");
-        for _ in 0..30 {
-            rt.frame(0.1);
-        }
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
-        click(&mut rt, "always-oc1");
-        let (x, y) = rt.find("row-oc3").expect("another row");
-        rt.pointer_move(x, y);
-        settle(&mut rt);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS));
-        assert!(replied().is_empty());
     }
 
     #[test]
@@ -5249,20 +5289,19 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS), "a press 33 ms after the ask appeared does not arm");
+        assert!(replied().is_empty(), "a press 33 ms after the ask appeared sends nothing");
         settle(&mut rt);
         click(&mut rt, "always-oc1");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS), "past the guard it arms");
+        assert_eq!(replied().len(), 1, "past the guard it sends");
     }
 
     #[test]
     fn the_buttons_of_a_long_command_stay_inside_the_panel() {
         let mut rt = always_rt();
-        click(&mut rt, "always-lg1");
-        assert!(rt.find("always-rule-lg1").is_none(), "the first click shows the whole command");
-        click(&mut rt, "always-lg1");
+        rt.update(|r, _| r.toggle_context("lg1-a"));
+        settle(&mut rt);
         let panel = rect(&rt, "panel");
-        for key in ["reply-chip-lg1", "always-rule-lg1", "reason-lg1", "row-lg1"] {
+        for key in ["reply-chip-lg1", "reason-lg1", "row-lg1"] {
             let r = rect(&rt, key);
             assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{key} {r:?} inside the panel {panel:?}");
         }
@@ -5273,19 +5312,19 @@ mod tests {
     /// `say::ALWAYS_W` must fit every face their labels give.
     #[test]
     fn the_buttons_after_allow_stay_put_for_every_face() {
-        let at_rest = rect(&always_rt(), "deny-oc1");
-        for (presses, face) in [
-            (&["allow-oc1"][..], ("allow-oc1", say::CONFIRM_ONCE)),
-            (&["allow-oc1", "allow-oc1"][..], ("allow-oc1", say::SENDING)),
-            (&["always-oc1"][..], ("always-oc1", say::CONFIRM_ALWAYS)),
-            (&["always-oc1", "always-oc1"][..], ("always-oc1", say::SENDING)),
+        let rest = always_rt();
+        for (presses, face, deny) in [
+            (&["allow-oc1"][..], ("allow-oc1", say::SENDING), "deny-oc1"),
+            (&["always-oc1"][..], ("always-oc1", say::SENDING), "deny-oc1"),
+            (&["allow-rm1"][..], ("allow-rm1", say::CONFIRM_ONCE), "deny-rm1"),
+            (&["allow-rm1", "allow-rm1"][..], ("allow-rm1", say::SENDING), "deny-rm1"),
         ] {
             let mut rt = always_rt();
             for key in presses {
                 click(&mut rt, key);
             }
             assert_eq!(label(&rt, face.0).as_deref(), Some(face.1));
-            assert_eq!(rect(&rt, "deny-oc1")[..3], at_rest[..3], "Deny moved when {} said {}", face.0, face.1);
+            assert_eq!(rect(&rt, deny)[..3], rect(&rest, deny)[..3], "Deny moved when {} said {}", face.0, face.1);
         }
     }
 
@@ -5432,16 +5471,20 @@ mod tests {
     }
 
     #[test]
-    fn allow_on_a_cut_command_first_shows_all_of_it_and_only_then_arms() {
+    fn a_cut_command_the_danger_check_passes_sends_on_one_click_with_no_review() {
         let mut rt = context_runtime();
         load_all(&mut rt);
+        // `long1` pipes curl into sh, which the expanded RedZone analyzer now flags: it must Review first.
         assert!(clipped(&request_text(&rt.state.board.get(&oc("long1")).unwrap().asks[0].summary, "")));
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::REVIEW), "the first click only unfolds, and says so");
-        click(&mut rt, "allow-long1");
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::ALLOW_ONCE), "not armed");
-        assert!(shown_text(&rt, "ask-long1").unwrap().ends_with("| sh"), "the whole command, tail included");
-        click(&mut rt, "allow-long1");
-        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::REVIEW));
+        // A long benign command that passes the danger check sends on one click with no Review.
+        rt.state.board.get_mut(&oc("long1")).unwrap().asks[0].summary =
+            "shell: cargo test --workspace --all-targets -- --nocapture --test-threads=1 --show-output".into();
+        // Its Destructive line goes, so the buttons move up: a click waits out the settle.
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(clipped(&request_text(&rt.state.board.get(&oc("long1")).unwrap().asks[0].summary, "")));
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-long1");
         assert!(replied().iter().any(|o| matches!(o, Outgoing::Answer { to, answer: Answer::Allow } if to.request() == "long1-a")));
     }
@@ -5465,15 +5508,15 @@ mod tests {
         assert_eq!(shown_text(&rt, "diff-line-cc-e-0").as_deref(), Some("    let reset = args.flag(\"--hard\");"), "this call's own diff");
         assert_eq!(label(&rt, allow).as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, allow);
-        assert_eq!(label(&rt, allow).as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(replied().iter().any(|o| matches!(o, Outgoing::Answer { to, answer: Answer::Allow } if to.route.key().id == "cc-e")), "{:?}", replied());
     }
 
     #[test]
-    fn a_short_command_with_no_change_arms_on_the_first_click() {
+    fn a_short_command_with_no_change_sends_on_the_first_click() {
         let mut rt = context_runtime();
         load_all(&mut rt);
         click(&mut rt, "allow-oc1");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied(), [oc1(Answer::Allow)]);
     }
 
     #[test]
@@ -5532,8 +5575,8 @@ mod tests {
 
     // ------------------------------------------------------------ Codex
     //
-    // Failure modes: a Codex row reads as another tool; Allow sends on one click or to another
-    // ask; Always shows for Codex, or for a destructive command; a deny loses its typed reason; a
+    // Failure modes: a Codex row reads as another tool; a destructive Allow sends on one click,
+    // or any Allow goes to another ask; Always shows for Codex, or for a destructive command; a deny loses its typed reason; a
     // patch allows before its diff shows, or shows a diff the row cuts.
 
     /// A Codex ask from its hook on a new row `id`, as the hook server puts it on the board.
@@ -5561,7 +5604,7 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_command_shows_as_codex_and_allows_once_on_the_second_click() {
+    fn a_codex_command_shows_as_codex_and_allows_once_on_one_click() {
         let mut rt = only(|r| {
             codex_ask(r, "cx1", "Bash", serde_json::json!({ "command": "cargo test -p api" }));
             claude_edit(r, "ce9", serde_json::json!({ "file_path": "/w/a.rs" }));
@@ -5570,9 +5613,6 @@ mod tests {
         assert_eq!(shown_text(&rt, "ask-cx1").as_deref(), Some("$ cargo test -p api"));
         assert!(rt.find("always-cx1").is_none(), "Codex takes no Always from the rail");
         assert_eq!(label(&rt, "allow-cx1").as_deref(), Some(say::ALLOW_ONCE));
-        click(&mut rt, "allow-cx1");
-        assert!(replied().is_empty(), "one click sends nothing");
-        assert_eq!(label(&rt, "allow-cx1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-cx1");
         assert_eq!(replied(), [codex_reply("cx1", Answer::Allow)]);
     }
@@ -5611,7 +5651,7 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_line_command_shows_as_it_will_run_and_unfolds_before_allow() {
+    fn a_multi_line_command_shows_as_it_will_run_and_only_a_destructive_one_unfolds_before_allow() {
         // verify-v2 #1: a newline inside quotes showed as "; " with the next line's indent gone.
         let command = "printf 'a\n  b' > out.txt";
         let mut rt = only(|r| codex_ask(r, "cx6", "Bash", serde_json::json!({ "command": command })));
@@ -5619,7 +5659,10 @@ mod tests {
         assert_eq!(label(&rt, "allow-cx6").as_deref(), Some(say::ALLOW_ONCE), "two lines show whole at rest");
         let three = "cd api\ncargo build\n  && cargo test";
         rt = only(|r| codex_ask(r, "cx7", "Bash", serde_json::json!({ "command": three })));
-        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some(say::REVIEW), "a third line is cut at rest, so it unfolds first");
+        assert_eq!(label(&rt, "allow-cx7").as_deref(), Some(say::ALLOW_ONCE), "a third line is cut at rest, and it destroys nothing");
+        let three = "cd api\ncargo build\n  && rm -rf target";
+        rt = only(|r| codex_ask(r, "cx9", "Bash", serde_json::json!({ "command": three })));
+        assert_eq!(label(&rt, "allow-cx9").as_deref(), Some(say::REVIEW), "a cut destructive command unfolds first");
     }
 
     #[test]
@@ -5749,7 +5792,7 @@ mod tests {
     /// Presses row `id`'s Allow while it says Review, wheeling the list down by hand when a page
     /// left the button out of view, until it says Allow once. Nothing is sent on the way, and by
     /// then every point of the request and its diff has been inside the panel's view. Allow then
-    /// takes its two clicks.
+    /// sends on one click, or on two for a destructive command.
     fn review_row_then_allow(rt: &mut Runtime<Rail>, id: &str, shown: &mut Shown) {
         let allow = format!("allow-{id}");
         let mut steps = 0;
@@ -5768,10 +5811,13 @@ mod tests {
         wheel_to_allow(rt, id, shown);
         // Past the guard on buttons that just moved into view.
         settle_noting(rt, id, shown);
+        let destructive = rt.state.board.rows(rt.state.now).iter().any(|s| s.key.id == id && s.top_ask().is_some_and(Ask::destructive));
+        if destructive {
+            click_noting(rt, &allow, id, shown);
+            assert!(replied().is_empty(), "one click arms a destructive command");
+        }
         click_noting(rt, &allow, id, shown);
-        assert!(replied().is_empty(), "one click arms");
-        click_noting(rt, &allow, id, shown);
-        assert_eq!(replied().len(), 1, "the second click sends");
+        assert_eq!(replied().len(), 1, "once all of it showed, Allow sends");
     }
 
     /// Clicks `key` if it shows in the panel's view; a hidden button takes no click.
@@ -5979,12 +6025,14 @@ mod tests {
     #[test]
     fn an_armed_allow_does_not_survive_a_new_command_under_the_same_request() {
         let mut rt = runtime(true);
+        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: rm -rf target".into());
+        settle(&mut rt);
         click(&mut rt, "allow-oc1");
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
-        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: cargo publish".into());
+        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").summary = "shell: git reset --hard".into());
         settle(&mut rt);
         settle(&mut rt);
-        assert_eq!(shown_text(&rt, "ask-oc1").as_deref(), Some("$ cargo publish"));
+        assert_eq!(shown_text(&rt, "ask-oc1").as_deref(), Some("$ git reset --hard"));
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE), "the arm was for the old command");
         click(&mut rt, "allow-oc1");
         assert!(replied().is_empty(), "one click on the new command sent {:?}", replied());
@@ -6007,18 +6055,6 @@ mod tests {
             click_if_shown(&mut rt, "allow-oc1");
         }
         assert!(replied().is_empty(), "{:?}", replied());
-    }
-
-    #[test]
-    fn an_armed_always_does_not_survive_new_patterns_under_the_same_request() {
-        let mut rt = runtime_of(demo::always_rail());
-        click(&mut rt, "always-oc1");
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
-        rt.update(|r, _| top_ask(r, Tool::OpenCode, "oc1").reply = Some(Reply::opencode_permission("oc1", "oc1-a", vec!["*".into()])));
-        settle(&mut rt);
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::ALWAYS), "the arm saved other patterns");
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty(), "one click on the new patterns sent {:?}", replied());
     }
 
     #[test]
@@ -6131,7 +6167,7 @@ mod tests {
             assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::REVIEW), "{id} loads");
         }
         assert!(rt.find("always-oe1").is_some());
-        // Clicks while it loads unfold the row and arm nothing.
+        // Clicks while it loads unfold the row and send nothing.
         click(&mut rt, "allow-oe1");
         click(&mut rt, "allow-oe1");
         assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::REVIEW));
@@ -6145,7 +6181,7 @@ mod tests {
         assert!(rt.find("diff-oe1").is_some());
         assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::ALLOW_ONCE), "unfolded with its diff");
         click(&mut rt, "allow-oe1");
-        assert_eq!(label(&rt, "allow-oe1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied().len(), 1, "a shown diff sends on one click");
         assert_eq!(label(&rt, "allow-oe2").as_deref(), Some(say::OPEN_SESSION), "a diff of another file is not this request's");
         assert_eq!(label(&rt, "allow-oe3").as_deref(), Some(say::OPEN_SESSION), "no diff at all");
         assert!(rt.find("always-oe3").is_none(), "no Always on an edit the rail cannot show");
@@ -6222,7 +6258,7 @@ mod tests {
         assert!(rt.find("diff-ln1").is_some(), "the first click shows the diff");
         assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::ALLOW_ONCE), "all 10 changed lines show");
         click(&mut rt, "allow-ln1");
-        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied().len(), 1, "a diff that shows whole sends on one click");
         for id in ["ln2", "ln3"] {
             assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::OPEN_SESSION), "{id} has a changed line the row cannot show");
         }
@@ -6319,91 +6355,92 @@ mod tests {
         assert!(r.take_alerts().is_empty(), "a later poll's ask is not a reconnect's");
     }
 
-    /// The stakes board (routine oc1 over destructive rm1) with "Allow routine commands in one
-    /// click" set to `on`.
-    fn one_click(on: bool) -> Runtime<Rail> {
-        let mut r = demo::stakes_rail();
-        r.one_click = on;
-        runtime_of(r)
+    // ------------------------------------------------------------ one press, two for the red zone
+    //
+    // Failure modes: a command that destroys nothing still takes a second press, a dwell or a
+    // review; a destructive one sends on one press, skips its review when cut, or forgets that
+    // the second press is pinned to what armed; a file edit sends before its diff has shown.
+
+    fn rm1(answer: Answer) -> Outgoing {
+        Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer }
     }
 
     #[test]
-    fn with_one_click_off_a_routine_allow_still_takes_two_clicks() {
-        let mut rt = one_click(false);
-        click(&mut rt, "allow-oc1");
-        assert!(replied().is_empty());
-        click(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
-    }
-
-    #[test]
-    fn with_one_click_on_a_routine_allow_sends_on_the_first_click() {
-        let mut rt = one_click(true);
+    fn allow_on_a_command_that_destroys_nothing_sends_on_the_first_press() {
+        let mut rt = runtime_of(demo::stakes_rail());
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
         assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::SENDING));
+        click(&mut rt, "allow-oc1");
+        assert_eq!(replied().len(), 1, "an answer on its way ignores presses");
     }
 
     #[test]
-    fn with_one_click_on_a_destructive_allow_still_asks_to_confirm() {
-        let mut rt = one_click(true);
+    fn allow_on_a_destructive_command_arms_then_says_yes_allow_and_sends_on_the_second_press() {
+        let mut rt = runtime_of(demo::stakes_rail());
         click(&mut rt, "allow-rm1");
         assert!(replied().is_empty());
         assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
         click(&mut rt, "allow-rm1");
-        assert_eq!(replied(), [Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer: Answer::Allow }]);
+        assert_eq!(replied(), [rm1(Answer::Allow)]);
     }
 
     #[test]
-    fn with_one_click_on_always_still_takes_two_clicks() {
-        let mut r = demo::always_rail();
-        r.one_click = true;
+    fn an_armed_destructive_allow_runs_out_and_starts_over() {
+        let mut rt = runtime_of(demo::stakes_rail());
+        click(&mut rt, "allow-rm1");
+        for _ in 0..((CONFIRM_S + 0.2) * 60.0) as usize {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
+        click(&mut rt, "allow-rm1");
+        assert!(replied().is_empty(), "a press after the time ran out arms again");
+    }
+
+    #[test]
+    fn any_command_the_danger_check_passes_sends_on_one_press_routine_or_not() {
+        let mut r = demo::stakes_rail();
+        r.board.get_mut(&oc("oc1")).unwrap().asks[0].summary = "shell: rm notes.txt".into();
         let mut rt = runtime_of(r);
-        click(&mut rt, "always-oc1");
-        assert!(replied().is_empty());
-        assert_eq!(label(&rt, "always-oc1").as_deref(), Some(say::CONFIRM_ALWAYS));
+        click(&mut rt, "allow-oc1");
+        assert_eq!(replied(), [oc1(Answer::Allow)]);
     }
 
     #[test]
-    fn with_one_click_on_a_file_edit_still_goes_review_then_allow_then_confirm() {
+    fn a_long_command_that_destroys_nothing_sends_with_no_review() {
+        let mut rt = runtime_of(demo::always_rail());
+        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::ALLOW_ONCE), "cut at two lines, and nothing to review");
+        click(&mut rt, "allow-lg1");
+        assert_eq!(replied().len(), 1);
+    }
+
+    #[test]
+    fn a_cut_destructive_command_reviews_its_tail_before_it_arms() {
+        let mut r = demo::stakes_rail();
+        r.board.get_mut(&oc("rm1")).unwrap().asks[0].summary = format!("shell: rm -rf target && git reset --hard && {}", "echo cleaning the whole workspace now; ".repeat(4));
+        let mut rt = runtime_of(r);
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::REVIEW));
+        click(&mut rt, "allow-rm1");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE), "the review unfolded the command");
+        click(&mut rt, "allow-rm1");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(replied().is_empty());
+        click(&mut rt, "allow-rm1");
+        assert_eq!(replied().len(), 1);
+    }
+
+    #[test]
+    fn a_file_edit_reviews_its_diff_then_sends_on_the_next_press() {
         let mut r = demo::edits_rail();
         r.unfolded.clear();
-        r.one_click = true;
         let mut rt = runtime_of(r);
         assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::REVIEW));
         click(&mut rt, "allow-ce-ok");
         assert!(replied().is_empty());
         assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::ALLOW_ONCE), "the review unfolded the diff");
         click(&mut rt, "allow-ce-ok");
-        assert!(replied().is_empty(), "a file edit arms first");
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::CONFIRM_ONCE));
-        click(&mut rt, "allow-ce-ok");
-        assert_eq!(replied().len(), 1);
-    }
-
-    #[test]
-    fn with_one_click_on_a_command_off_the_routine_table_still_takes_two_clicks() {
-        let mut r = demo::stakes_rail();
-        r.one_click = true;
-        r.board.get_mut(&oc("oc1")).unwrap().asks[0].summary = "shell: rm notes.txt".into();
-        let mut rt = runtime_of(r);
-        click(&mut rt, "allow-oc1");
-        assert!(replied().is_empty(), "a plain rm destroys nothing the danger check knows, and is still not routine");
-        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::CONFIRM_ONCE));
-        click(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
-    }
-
-    #[test]
-    fn with_one_click_on_a_cut_command_still_reviews_first() {
-        let mut r = demo::always_rail();
-        r.one_click = true;
-        let mut rt = runtime_of(r);
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::REVIEW));
-        click(&mut rt, "allow-lg1");
-        click(&mut rt, "allow-lg1");
-        assert!(replied().is_empty(), "the long command arms after its review");
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert_eq!(replied().len(), 1, "a file edit that destroys nothing sends once its diff showed");
     }
 
     // ------------------------------------------------------------ first run: the demo ask
@@ -6503,11 +6540,10 @@ mod tests {
         assert!(replied().is_empty(), "the demo's answer goes to no tool");
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: allowed once. A real agent would run the command now."));
         assert!(rt.state.board.take_answered().is_empty(), "a demo is not one of today's waits");
-        assert!(rt.find("receipt-demo").is_none(), "an allow earns no receipt");
     }
 
     #[test]
-    fn a_demo_deny_with_a_reason_says_what_a_real_agent_would_do_and_offers_a_receipt() {
+    fn a_demo_deny_with_a_reason_says_what_a_real_agent_would_do() {
         let mut rt = empty();
         click(&mut rt, "demo-button");
         click(&mut rt, "reason-demo");
@@ -6517,7 +6553,6 @@ mod tests {
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied with your reason. A real agent would read it."));
         assert_eq!(shown_text(&rt, "denied-demo").as_deref(), Some("Denied: rm -rf target && git reset --hard · “use cargo clean, keep my changes”"));
         assert_eq!(shown_text(&rt, "demo-badge").as_deref(), Some("DEMO"), "the row stays labelled");
-        assert_eq!(label(&rt, "receipt-demo").as_deref(), Some("Copy receipt"));
     }
 
     #[test]
@@ -6529,117 +6564,193 @@ mod tests {
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied. A real agent would stop and try another way."));
     }
 
-    // ------------------------------------------------------------ burn receipt
+    // ------------------------------------------------------------ the HUD
     //
-    // Failure modes: a receipt is offered after an allow, a routine deny, or a deny that did not go
-    // through; the offer never leaves; the image names a path under home or any folder path; the
-    // press sends anything to a tool; the PNG is not 1200x630 or never reaches the clipboard.
+    // Failure modes: a closed HUD leaves a strip on the screen edge, or animates at rest; the open
+    // HUD sits mid-edge instead of under the menu bar; Option-Shift-Space opens a session instead
+    // of the HUD, or the panel on the edge; the footer names a shortcut that does something else.
 
-    thread_local! {
-        static RECEIPTS: RefCell<Vec<Receipt>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn receipts_made() -> Vec<Receipt> {
-        RECEIPTS.with(|r| r.borrow().clone())
-    }
-
-    fn stakes_with_receipts() -> Runtime<Rail> {
+    fn hud(open: bool) -> Runtime<Rail> {
         let mut r = demo::stakes_rail();
-        r.receipt_maker = Arc::new(|_, receipt, _| RECEIPTS.with(|r| r.borrow_mut().push(receipt.clone())));
-        r.home = "/Users/me".into();
+        r.layout = LayoutMode::Hud;
+        r.open = open;
         runtime_of(r)
     }
 
-    /// OpenCode reports the ask answered: it leaves its row.
-    fn answered_upstream(rt: &mut Runtime<Rail>, id: &str) {
-        rt.state.board.get_mut(&oc(id)).unwrap().asks.clear();
-        rt.invalidate();
-        settle(rt);
+    #[test]
+    fn a_closed_hud_draws_nothing_and_neither_it_nor_the_strip_animates_at_rest() {
+        let mut rt = hud(false);
+        assert!(rt.find("strip").is_none() && rt.find("panel").is_none(), "nothing holds a screen edge");
+        assert!(!rt.elements().iter().any(|e| e.label.is_some()), "nothing to point at or read out");
+        assert!(!rt.frame(1.0 / 60.0), "a closed HUD draws no frames at rest");
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        let mut rt = runtime_of(r);
+        assert!(rt.find("strip").is_some(), "the edge rail keeps its strip");
+        assert!(!rt.frame(1.0 / 60.0), "the closed strip draws no frames at rest");
     }
 
-    fn run_for(rt: &mut Runtime<Rail>, seconds: f64) {
-        for _ in 0..(seconds * 60.0).ceil() as usize {
+    #[test]
+    fn the_open_hud_hangs_from_the_top_right_and_the_edge_rail_centres_on_its_edge() {
+        let rt = hud(true);
+        let [x, y, w, _] = rect(&rt, "panel");
+        assert!((y - HUD_TOP).abs() < 0.5, "under the menu bar: y {y}");
+        assert!((x + w - (SIZE.0 - EDGE_GAP)).abs() < 0.5, "on the right: x {x} w {w}");
+        let rt = runtime_of(demo::stakes_rail());
+        let [_, y, _, h] = rect(&rt, "panel");
+        assert!((y + h / 2.0 - SIZE.1 / 2.0).abs() < 1.0, "the edge rail centres: y {y} h {h}");
+    }
+
+    #[test]
+    fn the_hud_answer_card_hangs_where_its_panel_does() {
+        let mut r = demo::stakes_rail();
+        r.layout = LayoutMode::Hud;
+        r.open = false;
+        r.answer_oldest();
+        let rt = runtime_of(r);
+        let [_, y, _, _] = rect(&rt, "card-oc1-a");
+        assert!((y - HUD_TOP).abs() < 0.5, "y {y}");
+    }
+
+    #[test]
+    fn option_shift_space_shows_and_hides_the_hud_and_on_the_edge_opens_the_next_session() {
+        let mut rt = hud(false);
+        rt.update(|r, _| r.space_shortcut());
+        assert!(rt.frame(1.0 / 60.0), "it animates in, so the still frames below are measured");
+        settle(&mut rt);
+        assert!(rt.find("panel").is_some(), "the HUD shows");
+        rt.update(|r, _| r.space_shortcut());
+        settle(&mut rt);
+        assert!(rt.find("panel").is_none(), "and hides");
+        assert!(!rt.frame(1.0 / 60.0), "hidden again, it is still");
+        assert!(opened().is_empty(), "no session opened");
+
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        let mut rt = runtime_of(r);
+        rt.update(|r, _| r.space_shortcut());
+        settle(&mut rt);
+        assert_eq!(opened().len(), 1, "the next decision's session opens");
+        assert!(!rt.state.open, "the strip stays closed");
+    }
+
+    #[test]
+    fn the_footer_says_what_its_keys_do_in_each_layout() {
+        assert_eq!(label(&hud(true), "footer").as_deref(), Some("⌥⇧↩ Answer"), "in the HUD, ⌥⇧Space would hide it");
+        assert_eq!(label(&runtime_of(demo::stakes_rail()), "footer").as_deref(), Some("⌥⇧Space Open next · ⌥⇧↩ Answer"));
+    }
+
+    // ------------------------------------------------------------ diff stats, Undo, Allow repo
+    //
+    // Failure modes: a finished run's changes go unsaid, or a working row offers Undo; one press
+    // throws work away, or a stale arm does; Undo calls the hook with another row or stat, or
+    // twice; Allow repo shows on a destructive command or an ask still to review, saves a rule
+    // without allowing the ask, or allows without saving it; its button leaves the panel.
+
+    thread_local! {
+        static HOOKED: RefCell<Vec<(Key, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn hooked() -> Vec<(Key, String)> {
+        HOOKED.with(|h| h.borrow().clone())
+    }
+
+    /// `r` with Undo and Allow repo recorded in one list, each as the row and the text it got.
+    fn hooks(mut r: Rail) -> Runtime<Rail> {
+        r.undoer = Arc::new(|key, stat| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("undo {stat}")))));
+        r.repo_allower = Arc::new(|key, command| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("repo {command}")))));
+        runtime_of(r)
+    }
+
+    #[test]
+    fn a_finished_or_failed_row_shows_its_diff_stat_and_undo() {
+        let rt = hooks(demo::finished_diff_rail());
+        assert_eq!(label(&rt, "diff-stat-oc5").as_deref(), Some("+142 -38 · 4f"));
+        assert_eq!(label(&rt, "diff-stat-oc2").as_deref(), Some("+12 -3 · 1f"), "a failed run keeps its changes too");
+        assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::UNDO));
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("undo-oc5")).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Roll back +142 -38 · 4f to before this run"));
+        let panel = rect(&rt, "panel");
+        for key in ["changes-oc5", "undo-oc5", "diff-stat-oc5"] {
+            let r = rect(&rt, key);
+            assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{key} {r:?} inside the panel {panel:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_still_working_or_with_no_stat_offers_no_undo() {
+        let mut r = demo::finished_diff_rail();
+        r.diff_stats.insert(oc("oc3"), "+1 -1 · 1f".into());
+        r.diff_stats.remove(&oc("oc2"));
+        let rt = hooks(r);
+        assert!(rt.find("undo-oc3").is_none(), "oc3 still works");
+        assert!(rt.find("undo-oc2").is_none() && rt.find("diff-stat-oc2").is_none(), "no checkpoint, nothing to undo");
+    }
+
+    #[test]
+    fn undo_takes_two_presses_then_hands_its_row_and_stat_to_the_hook_once() {
+        let mut rt = hooks(demo::finished_diff_rail());
+        click(&mut rt, "undo-oc5");
+        assert!(hooked().is_empty(), "one press throws nothing away");
+        assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::CONFIRM_UNDO));
+        click(&mut rt, "undo-oc5");
+        assert_eq!(hooked(), [(oc("oc5"), "undo +142 -38 · 4f".to_owned())]);
+        assert!(rt.find("undo-oc5").is_none() && rt.find("diff-stat-oc5").is_none(), "nothing left to undo");
+        assert!(replied().is_empty() && opened().is_empty(), "Undo sends nothing to the tool and opens nothing");
+    }
+
+    #[test]
+    fn an_armed_undo_runs_out() {
+        let mut rt = hooks(demo::finished_diff_rail());
+        click(&mut rt, "undo-oc5");
+        for _ in 0..((CONFIRM_S + 0.2) * 60.0) as usize {
             rt.frame(1.0 / 60.0);
         }
+        assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::UNDO));
+        click(&mut rt, "undo-oc5");
+        assert!(hooked().is_empty(), "a press after the time ran out arms again");
     }
 
     #[test]
-    fn a_deny_on_a_destructive_ask_offers_a_receipt_for_ten_seconds() {
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "deny-rm1");
-        assert!(rt.find("receipt-rm1").is_none(), "not before the deny went through");
-        answered_upstream(&mut rt, "rm1");
-        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copy receipt"));
-        run_for(&mut rt, RECEIPT_S + 0.2);
-        assert!(rt.find("receipt-rm1").is_none(), "the offer goes after about 10 s");
+    fn allow_repo_saves_the_rule_and_allows_the_ask_in_one_press() {
+        let mut rt = hooks(demo::stakes_rail());
+        assert_eq!(label(&rt, "allow-repo-oc1").as_deref(), Some(say::ALLOW_REPO));
+        click(&mut rt, "allow-repo-oc1");
+        assert_eq!(hooked(), [(oc("oc1"), "repo shell: cargo test -p ward-core".to_owned())]);
+        assert_eq!(replied(), [oc1(Answer::Allow)]);
+        assert!(rt.find("allow-repo-oc1").is_none(), "an answer on its way offers it no more");
     }
 
     #[test]
-    fn a_routine_deny_and_an_allow_offer_no_receipt() {
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "deny-oc1");
-        answered_upstream(&mut rt, "oc1");
-        assert!(rt.find("receipt-oc1").is_none());
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "allow-rm1");
-        click(&mut rt, "allow-rm1");
-        answered_upstream(&mut rt, "rm1");
-        assert!(rt.find("receipt-rm1").is_none());
-    }
-
-    #[test]
-    fn copy_receipt_makes_the_receipt_of_what_was_denied_and_sends_nothing_to_the_tool() {
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "reason-rm1");
-        type_text(&mut rt, "keep /Users/me/code/ward/target");
-        press(&mut rt, rune::Key::Enter);
-        answered_upstream(&mut rt, "rm1");
-        let sent = replied().len();
-        click(&mut rt, "receipt-rm1");
-        assert_eq!(replied().len(), sent, "the receipt goes to no tool");
-        let made = receipts_made();
-        assert_eq!(made.len(), 1);
-        let r = &made[0];
-        assert_eq!(r.command, "rm -rf target && git reset --hard");
-        assert_eq!(r.reason.as_deref(), Some("keep ~/code/ward/target"), "home reads as ~");
-        assert_eq!((r.tool, r.project.as_str()), (Tool::OpenCode, "ward"), "the project's name, not its path");
-        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copying…"));
-        click(&mut rt, "receipt-rm1");
-        assert_eq!(receipts_made().len(), 1, "one copy at a time");
-        rt.update(|r, tx| {
-            r.receipt_copied("rm1", Ok(()), tx.clock());
-        });
+    fn a_destructive_command_never_offers_allow_repo() {
+        let mut rt = hooks(demo::stakes_rail());
+        assert!(rt.find("allow-repo-rm1").is_none());
+        rt.update(|r, tx| r.press_allow_repo(&oc("rm1"), tx.clock() + 10.0, None));
         settle(&mut rt);
-        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copied"));
+        click(&mut rt, "allow-rm1");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(rt.find("allow-repo-rm1").is_none(), "nor while armed");
+        assert!(hooked().is_empty() && replied().is_empty());
     }
 
     #[test]
-    fn a_receipt_shows_home_as_a_tilde_and_no_folder_path() {
-        assert_eq!(tilde("rm -rf /Users/me/code/app/target", "/Users/me"), "rm -rf ~/code/app/target");
-        assert_eq!(tilde("cd /Users/me && rm -rf .", "/Users/me/"), "cd ~ && rm -rf .");
-        assert_eq!(tilde("rm -rf /Users/meg/x", "/Users/me"), "rm -rf /Users/meg/x", "another user's home stays");
-        assert_eq!(tilde("rm -rf /tmp/x", ""), "rm -rf /tmp/x");
-        let s = Session::new(oc("x"), "t", "/Users/me/code/shop-api", Base::Running, 0, Jump::None);
-        let d = ward_core::Denied { command: "rm -rf /Users/me/.ssh".into(), reason: None };
-        let r = Receipt::of(&s, &d, 0, "/Users/me");
-        assert_eq!((r.command.as_str(), r.project.as_str()), ("rm -rf ~/.ssh", "shop-api"));
-        let home = Session::new(oc("x"), "t", "/Users/me", Base::Running, 0, Jump::None);
-        assert_eq!(Receipt::of(&home, &d, 0, "/Users/me").project, "~", "a session in home is not named by the user's name");
+    fn a_file_edit_offers_allow_repo_only_once_its_diff_shows() {
+        let mut r = demo::edits_rail();
+        r.unfolded.clear();
+        let mut rt = hooks(r);
+        assert!(rt.find("allow-repo-ce-ok").is_none(), "its diff has not shown");
+        click(&mut rt, "allow-ce-ok");
+        assert_eq!(label(&rt, "allow-repo-ce-ok").as_deref(), Some(say::ALLOW_REPO));
+        assert!(rt.find("allow-repo-ce-none").is_none(), "an edit the rail cannot show opens the session instead");
     }
 
     #[test]
-    fn the_receipt_png_is_1200_by_630_and_goes_on_the_clipboard() {
-        let receipt = Receipt { command: "rm -rf target && git reset --hard".into(), reason: Some("use cargo clean".into()), tool: Tool::Claude, project: "ward".into(), at: demo::NOW };
-        for dark in [true, false] {
-            let png = render_png(&receipt, dark).expect("renders off screen");
-            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-            let (w, h) = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
-            assert_eq!((w, h), (1200, 630));
-            let mut rt = stakes_with_receipts();
-            rt.update(|_, tx| to_clipboard(tx, png.clone()).expect("a PNG the clipboard takes"));
-            let image = rt.copy_request.as_ref().and_then(|c| c.content().image().cloned()).expect("an image on the clipboard");
-            assert_eq!(image.size(), (1200, 630));
-        }
+    fn allow_repo_wraps_inside_the_panel_beside_always() {
+        let rt = hooks(demo::always_rail());
+        let panel = rect(&rt, "panel");
+        let r = rect(&rt, "allow-repo-oc1");
+        assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{r:?} inside the panel {panel:?}");
+        assert!(r[1] > rect(&rt, "deny-oc1")[1], "it wraps under Deny rather than leave the row");
     }
 
     /// One event in a scroll view's life, as [`Rail::count_seen`] drives a [`Seen`].

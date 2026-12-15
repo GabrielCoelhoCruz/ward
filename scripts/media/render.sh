@@ -4,7 +4,7 @@
 #   scripts/media/render.sh
 set -eu
 cd "$(dirname "$0")/../.."
-cargo build -p ward-app --example hero --example receipt
+cargo build -p ward-app --example hero
 cargo build -p ward-app
 ward=target/debug/ward
 hero=target/debug/examples/hero
@@ -40,9 +40,6 @@ for theme in dark light; do
   $media/compose.py media/empty-$theme.png "$tmp/empty.png"
   $ward --scene stale --theme $theme --snap "$tmp/stale.png"
   $media/compose.py media/stale-$theme.png "$tmp/stale.png"
-
-  # A burn receipt, as Copy receipt puts it on the clipboard.
-  target/debug/examples/receipt $theme media/receipt-$theme.png
 done
 
 # The GitHub social preview: the pitch beside the rail on the desktop, 1280x640.

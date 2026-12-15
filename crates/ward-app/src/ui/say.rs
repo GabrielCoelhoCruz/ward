@@ -15,10 +15,8 @@ use super::{AllowGate, ReplyStep, age};
 /// Allow while part of the ask has not shown. A tall ask takes several presses, so it says
 /// "Review", not "Show all".
 pub const REVIEW: &str = "Review";
-/// An armed Allow once: says what the second press does.
+/// A destructive command's armed Allow: says what the second press does.
 pub const CONFIRM_ONCE: &str = "Yes, allow";
-/// An armed Always.
-pub const CONFIRM_ALWAYS: &str = "Yes, always";
 /// `true`: today's stats are the header count's tooltip. `false`: not shown.
 pub const WAIT_STAT_TOOLTIP: bool = true;
 
@@ -26,7 +24,7 @@ pub const WAIT_STAT_TOOLTIP: bool = true;
 /// when it arms. Raise it with a longer label above;
 /// `the_buttons_after_allow_stay_put_for_every_face` fails until it fits.
 pub const ALLOW_W: f32 = 84.0;
-/// The Always button's width: it fits the longest of its faces.
+/// The Always button's width: it fits the longest of its faces (Always sends on one press).
 pub const ALWAYS_W: f32 = 86.0;
 
 // ---- Buttons --------------------------------------------------------------------------
@@ -36,6 +34,13 @@ pub const OPEN_SESSION: &str = "Open session";
 /// The help on an Allow that opens the session, on the row and on the card.
 pub const OPEN_SESSION_HELP: &str = "The rail cannot show this change whole. Answer it in the session.";
 pub const ALWAYS: &str = "Always";
+/// Allows this ask, and saves a rule for its repo so the next one like it never asks: on an ask
+/// whose Allow sends at once.
+pub const ALLOW_REPO: &str = "Allow repo";
+pub const ALLOW_REPO_HELP: &str = "Allow this, and save a rule so this repo never asks for it again";
+/// A finished row's Undo, which rolls its session back to its checkpoint, and its armed face.
+pub const UNDO: &str = "Undo";
+pub const CONFIRM_UNDO: &str = "Yes, undo";
 pub const DENY: &str = "Deny";
 /// Deny with a reason: the card's button text, and the row's speech-bubble label and tooltip.
 pub const DENY_REASON: &str = "Deny with reason…";
@@ -76,6 +81,7 @@ pub fn open_next(title: Option<&str>) -> String {
 pub fn below(n: usize) -> String {
     format!("+{n} below")
 }
+
 
 // ---- Sent and not sent ---------------------------------------------------------------
 
@@ -243,7 +249,12 @@ fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
         .collect()
 }
 
-/// `Always allow cargo test *`: what an armed Always saves, and the Always button's help.
+/// `Roll back +142 -38 · 4f`: what Undo throws away, its help.
+pub fn undo_help(stat: &str) -> String {
+    format!("Roll back {stat} to before this run")
+}
+
+/// `Always allow cargo test *`: what Always saves, the Always button's help.
 pub fn always_rule(patterns: &[String]) -> String {
     format!("Always allow {}", patterns.join(", "))
 }
@@ -252,25 +263,17 @@ pub fn always_rule(patterns: &[String]) -> String {
 /// answer whose armed face a Deny keeps while the Deny is on its way.
 pub(super) fn face(step: Option<&ReplyStep>, held: Option<&Answer>, answer: Answer, rest: &'static str) -> (&'static str, bool) {
     match step {
-        Some(ReplyStep::Confirm { answer: armed, .. }) if *armed == answer => (confirm(&answer), true),
+        Some(ReplyStep::Confirm { answer: armed, .. }) if *armed == answer => (CONFIRM_ONCE, true),
         Some(ReplyStep::Sending(sent)) if *sent == answer => (SENDING, false),
-        _ if held == Some(&answer) => (confirm(&answer), true),
+        _ if held == Some(&answer) => (CONFIRM_ONCE, true),
         _ => (rest, false),
-    }
-}
-
-/// The armed face of an allow button.
-fn confirm(answer: &Answer) -> &'static str {
-    match answer {
-        Answer::AllowAlways => CONFIRM_ALWAYS,
-        _ => CONFIRM_ONCE,
     }
 }
 
 /// At rest, Allow says what its click does: unfold the ask first, open the session, or allow.
 pub(super) fn allow_rest(gate: AllowGate) -> &'static str {
     match gate {
-        AllowGate::Arm => ALLOW_ONCE,
+        AllowGate::Send | AllowGate::Arm => ALLOW_ONCE,
         AllowGate::Review => REVIEW,
         AllowGate::Open => OPEN_SESSION,
     }
@@ -298,7 +301,9 @@ mod tests {
             }
         };
         distinct(&[ALLOW_ONCE, REVIEW, OPEN_SESSION, CONFIRM_ONCE, SENDING]);
-        distinct(&[ALWAYS, CONFIRM_ALWAYS, SENDING]);
+        distinct(&[ALWAYS, SENDING]);
+        distinct(&[UNDO, CONFIRM_UNDO]);
+        distinct(&[ALLOW_ONCE, ALWAYS, ALLOW_REPO]);
         distinct(&[DENY, DENY_REASON, SENDING]);
     }
 
@@ -307,6 +312,7 @@ mod tests {
     fn the_phrases_read_right() {
         assert_eq!(not_sent(ANSWER_NOT_SENT, "already answered"), "Answer not sent: already answered");
         assert_eq!(always_rule(&["cargo test *".into(), "git status".into()]), "Always allow cargo test *, git status");
+        assert_eq!(undo_help("+142 -38 · 4f"), "Roll back +142 -38 · 4f to before this run");
         assert_eq!(Empty::live_line(&[Tool::OpenCode]), "OpenCode is live.");
         assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude]), "OpenCode and Claude Code are live.");
         assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude, Tool::Rex]), "OpenCode, Claude Code and Rex are live.");

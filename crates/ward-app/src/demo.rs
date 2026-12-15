@@ -129,7 +129,7 @@ pub fn first_run() -> Rail {
 }
 
 /// The demo ask after a Deny with a reason, as `ward try` and the reason box leave it: the row
-/// says what a real agent would do and offers its receipt.
+/// says what a real agent would do.
 pub fn demo_denied(r: &mut Rail) {
     r.show_demo(r.now);
     let to = r.board.get(&ward_core::demo::key()).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the demo's ask");
@@ -526,9 +526,9 @@ pub fn rows(n: usize) -> Rail {
     r
 }
 
-/// The first click on oc1's Allow, waiting for the second.
+/// The first click on rm1's Allow, the destructive command, waiting for the second.
 pub fn armed(r: &mut Rail) {
-    r.arm("oc1-a", Answer::Allow, f64::MAX);
+    r.arm("rm1-a", Answer::Allow, f64::MAX);
 }
 
 /// The stakes board where OpenCode offers "always" on the routine permissions: oc1 saves
@@ -553,11 +553,6 @@ pub fn always_rail() -> Rail {
     r
 }
 
-/// The first click on oc1's Always, waiting for the second.
-pub fn always_armed(r: &mut Rail) {
-    r.arm("oc1-a", Answer::AllowAlways, f64::MAX);
-}
-
 /// The launch board with only what the control scenes need: the permission, the question,
 /// the working session and the recent one.
 pub fn control_rail() -> Rail {
@@ -580,6 +575,28 @@ pub fn stakes_rail() -> Rail {
         "shell: rm -rf target && git reset --hard",
         20,
     ));
+    r
+}
+
+/// The stakes board after runs that changed files: oc5 finished with `+142 -38 · 4f` and oc2
+/// failed with `+12 -3 · 1f`, each with Undo, under oc1's routine command and its Allow repo.
+/// rm1 waits in [`red_zone_rail`], so the rows fit the panel.
+pub fn finished_diff_rail() -> Rail {
+    let mut r = stakes_rail();
+    r.board.remove(&Key::new(Tool::OpenCode, "rm1"));
+    let mut failed = s(Tool::OpenCode, "oc2", "Reconnect the event stream after sleep", "~/code/opencode", Base::Error, 420);
+    failed.detail = Some("provider error: 429 rate limited".into());
+    r.board.upsert(failed);
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc5"), "+142 -38 · 4f".into());
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc2"), "+12 -3 · 1f".into());
+    r
+}
+
+/// The stakes board with the destructive command armed: Allow says Yes, allow over its fire,
+/// and only the routine command above it offers Allow repo.
+pub fn red_zone_rail() -> Rail {
+    let mut r = stakes_rail();
+    armed(&mut r);
     r
 }
 
@@ -822,6 +839,13 @@ pub fn hero_rail(open: bool) -> Rail {
         70,
     ));
     r.open = open;
+    r
+}
+
+/// The hero board as the HUD shows it: under the menu bar, or nothing at all when closed.
+pub fn hud_rail(open: bool) -> Rail {
+    let mut r = hero_rail(open);
+    r.layout = crate::settings::LayoutMode::Hud;
     r
 }
 

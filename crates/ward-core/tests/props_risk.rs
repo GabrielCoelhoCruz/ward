@@ -110,8 +110,10 @@ fn a_destructive_command_stays_destructive_in_every_context_that_runs_it() {
 #[tear_pbt::test(runs = 500)]
 fn a_safe_command_stays_safe_in_every_context_that_runs_it() {
     property(nest(RUNS, SAFE), |_cx, command| {
-        let sudo_rm = (command.contains("sudo") || command.contains("doas")) && command.contains("rm ");
-        prop_assert!(sudo_rm || !destructive(&command), "flagged: {command}");
+        // A plain `rm` is destructive when it runs privileged or over many inputs (`xargs`,
+        // `find -exec`): what it deletes is not the one file the line names.
+        let wide_rm = ["sudo", "doas", "xargs", "-exec"].iter().any(|w| command.contains(w)) && command.contains("rm ");
+        prop_assert!(wide_rm || !destructive(&command), "flagged: {command}");
     })
     .check();
 }

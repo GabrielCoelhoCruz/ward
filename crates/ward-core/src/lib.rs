@@ -7,16 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod audit;
+pub mod audit_v2;
 pub mod capy;
+pub mod checkpoint;
 pub mod claude;
 pub mod claude_hook;
 pub mod codex_hook;
 pub mod context;
 pub mod demo;
 pub mod opencode;
+pub mod policy;
+pub mod pre_tool;
 pub mod problem;
 pub mod rex;
 pub mod risk;
+pub mod runner;
 pub mod t3;
 mod waits;
 
@@ -25,6 +30,11 @@ pub use waits::{Day, WaitLog};
 
 /// Milliseconds since the Unix epoch.
 pub type Millis = u64;
+
+/// The clock, in [`Millis`].
+pub fn now_ms() -> Millis {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis)
+}
 
 /// A finished row stays on the rail this long, then goes quiet.
 pub const DONE_TTL_MS: Millis = 2 * 60 * 60 * 1000;

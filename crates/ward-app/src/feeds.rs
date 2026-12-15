@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
 use ward_core::problem::{self, Unreachable};
@@ -17,9 +17,7 @@ use crate::rex_cli;
 /// Runs a change on the board, on the UI thread.
 pub type Sink = Arc<dyn Fn(Box<dyn FnOnce(&mut Board, Millis) + Send>) + Send + Sync>;
 
-pub fn now_ms() -> Millis {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as Millis).unwrap_or(0)
-}
+pub use ward_core::now_ms;
 
 /// Starts one thread for each feed in `tools`. `optional`: Rex and T3 Code run because no
 /// `--feeds` was given, so a Mac without them hears nothing about them.
