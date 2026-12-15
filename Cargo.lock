@@ -3991,6 +3991,15 @@ dependencies = [
  "serde_json",
  "tungstenite",
  "ureq",
+ "ward-cli",
+ "ward-core",
+]
+
+[[package]]
+name = "ward-cli"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
  "ward-core",
 ]
 

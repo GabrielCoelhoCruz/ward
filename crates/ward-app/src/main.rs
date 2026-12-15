@@ -17,8 +17,11 @@ use rune::{
     OverlaySpec, PresentedOutcome, ScreenEdge, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, el,
 };
 use ward_app::settings::{self, Edge, LayoutMode, Settings};
-use ward_app::{alert, claude_hook, context_feed, demo, feeds, gfx, jump, policy_io, ui};
-use ward_core::{Health, Key, Outgoing, PromptTo, Reply, Tool, WaitLog, checkpoint, policy, problem, runner};
+use ward_app::{alert, claude_hook, context_feed, demo, feeds, gfx, jump, ui};
+use ward_cli::commands;
+use ward_cli::policy_eval::{self, HookEnv};
+use ward_core::pre_tool::{PreToolAgent, PreToolRequest};
+use ward_core::{Health, Key, Outgoing, PromptTo, Reply, Tool, WaitLog, checkpoint, problem};
 use ui::Rail;
 
 use ui::{FAMILIES, FONTS};
@@ -31,16 +34,19 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["hook", "claude"] => return hook_claude(),
-        ["hook", "claude", "--pre-tool"] => return hook_claude_pre_tool(),
+        ["hook", "claude", "--pre-tool"] => return hook_pre_tool(PreToolAgent::Claude),
         ["hook", "codex"] => return hook_codex(),
-        ["hook", "codex", "--pre-tool"] => return hook_codex_pre_tool(),
-        ["run", rest @ ..] => return ward_run(rest),
-        ["init", rest @ ..] => return ward_init(rest),
-        ["policy", rest @ ..] => return ward_policy(rest),
-        ["checkpoint", rest @ ..] => return ward_checkpoint(rest),
-        ["checkpoints", rest @ ..] => return ward_checkpoints(rest),
-        ["undo", rest @ ..] => return ward_undo(rest),
-        ["diff", rest @ ..] => return ward_diff(rest),
+        ["hook", "codex", "--pre-tool"] => return hook_pre_tool(PreToolAgent::Codex),
+        ["run", rest @ ..] => {
+            let socket = claude_hook::socket_path();
+            return commands::run(rest, socket.exists().then_some(socket.as_path()));
+        }
+        ["init", rest @ ..] => return commands::init(rest),
+        ["policy", rest @ ..] => return commands::policy(rest),
+        ["checkpoint", rest @ ..] => return commands::checkpoint(rest),
+        ["checkpoints", rest @ ..] => return commands::checkpoints(rest),
+        ["undo", rest @ ..] => return commands::undo(rest),
+        ["diff", rest @ ..] => return commands::diff(rest),
         ["claude-hook", action, rest @ ..] => return claude_hook_settings(action, rest),
         ["codex-hook", action, rest @ ..] => return codex_hook_settings(action, rest),
         ["doctor", rest @ ..] => return ward_app::doctor::run(rest),
@@ -117,7 +123,7 @@ fn hook_claude() {
     use std::io::Read;
     let mut stdin = String::new();
     if std::io::stdin().read_to_string(&mut stdin).is_ok()
-        && let Some(out) = claude_hook::hook(&stdin, &claude_hook::HookEnv::from_env(), &claude_hook::socket_path())
+        && let Some(out) = claude_hook::hook(&stdin, &HookEnv::from_env(), &claude_hook::socket_path())
     {
         println!("{out}");
     }
@@ -129,247 +135,17 @@ fn hook_codex() {
     use std::io::Read;
     let mut stdin = String::new();
     if std::io::stdin().read_to_string(&mut stdin).is_ok()
-        && let Some(out) = claude_hook::hook_codex(&stdin, &claude_hook::socket_path(), Some(std::os::unix::process::parent_id()), claude_hook::HOLD)
+        && let Some(out) = claude_hook::hook_codex(&stdin, &claude_hook::socket_path(), commands::parent_pid(), claude_hook::HOLD)
     {
         println!("{out}");
     }
 }
 
-/// `ward hook claude --pre-tool`: evaluates Claude Code's `PreToolUse` event against policy,
-/// checkpoints mutating calls, escalates boundary hits to the HUD, and blocks RedZone calls in
-/// autonomous mode when no HUD answers. Always exits 0.
-fn hook_claude_pre_tool() {
-    use std::io::Read;
-    let mut stdin = String::new();
-    if std::io::stdin().read_to_string(&mut stdin).is_ok()
-        && let Some(out) = policy_io::hook_claude_pre_tool(&stdin, &claude_hook::HookEnv::from_env(), &claude_hook::socket_path())
-    {
-        println!("{out}");
-    }
-}
-
-/// `ward hook codex --pre-tool`: evaluates Codex's `PreToolUse` event against policy. Always exits 0.
-fn hook_codex_pre_tool() {
-    use std::io::Read;
-    let mut stdin = String::new();
-    if std::io::stdin().read_to_string(&mut stdin).is_ok()
-        && let Some(out) = policy_io::hook_codex_pre_tool(&stdin, &claude_hook::socket_path(), Some(std::os::unix::process::parent_id()), claude_hook::HOLD)
-    {
-        println!("{out}");
-    }
-}
-
-/// `ward run [--strict] claude|codex [args...]`: guard one session with zero global config edits.
-fn ward_run(args: &[&str]) {
-    let parsed = runner::parse_run_args(args).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
-    let bin = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|e| {
-        eprintln!("ward run: cannot find this binary: {e}");
-        std::process::exit(1);
-    });
-    let scratch = runner::unique_scratch_dir(&std::env::temp_dir());
+/// `ward hook claude|codex --pre-tool`: the policy decides; an escalated call waits on the rail.
+/// Always exits 0.
+fn hook_pre_tool(agent: PreToolAgent) {
     let socket = claude_hook::socket_path();
-    let socket_opt = socket.exists().then_some(socket.as_path());
-    let plan = match parsed.target {
-        runner::RunTarget::Claude => runner::plan_claude_run(&bin, &parsed.args, &scratch, socket_opt, parsed.mode()),
-        runner::RunTarget::Codex => runner::plan_codex_run(&bin, &parsed.args, &codex_home(), &scratch, socket_opt, parsed.mode()),
-    }
-    .unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
-    match runner::execute(&plan) {
-        Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// `ward init [--force]`: write a starter `.ward.toml` in the repo root (or cwd).
-fn ward_init(args: &[&str]) {
-    let force = match args {
-        [] => false,
-        ["--force"] => true,
-        _ => {
-            eprintln!("usage: ward init [--force]");
-            std::process::exit(2);
-        }
-    };
-    let cwd = std::env::current_dir().unwrap_or_else(|e| {
-        eprintln!("ward init: {e}");
-        std::process::exit(1);
-    });
-    let root = checkpoint::repo_root(&cwd).unwrap_or(cwd);
-    let path = root.join(".ward.toml");
-    if path.exists() && !force {
-        eprintln!("ward init: {} already exists (use --force to overwrite)", path.display());
-        std::process::exit(1);
-    }
-    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
-    let text = runner::default_repo_policy_toml(name);
-    if let Err(e) = std::fs::write(&path, text) {
-        eprintln!("ward init: {}: {e}", path.display());
-        std::process::exit(1);
-    }
-    println!("Wrote {}", path.display());
-}
-
-/// `ward policy show|test <cmd>|allow <pattern>`.
-fn ward_policy(args: &[&str]) {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let mode_override = std::env::var("WARD_POLICY_MODE").ok();
-    match args {
-        ["show"] | [] => {
-            let (cfg, root) = policy_io::load_effective_policy(&cwd, mode_override.as_deref());
-            println!("mode: {:?}", cfg.mode);
-            println!("checkpoint: {}", cfg.checkpoint);
-            println!("repo_root: {}", root.as_deref().map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()));
-            println!("protected_branches: {:?}", cfg.protected_branches);
-            println!("allow_commands: {:?}", cfg.allow_commands);
-            println!("deny_commands: {:?}", cfg.deny_commands);
-            println!("allow_paths: {:?}", cfg.allow_paths);
-            println!("deny_paths: {:?}", cfg.deny_paths);
-        }
-        ["test", rest @ ..] if !rest.is_empty() => {
-            let cmd = rest.join(" ");
-            let (cfg, root) = policy_io::load_effective_policy(&cwd, mode_override.as_deref());
-            let cwd_str = cwd.to_string_lossy();
-            let root_str = root.as_deref().and_then(|p| p.to_str());
-            let input = serde_json::json!({ "command": cmd });
-            let call = policy::ToolCall { tool_name: "Bash", tool_input: &input, cwd: &cwd_str, repo_root: root_str };
-            match cfg.evaluate(&call) {
-                policy::Verdict::Allow { reason } => println!("ALLOW: {reason}"),
-                policy::Verdict::Deny { category, reason } => {
-                    println!("DENY ({category:?}): {reason}");
-                    std::process::exit(1);
-                }
-                policy::Verdict::Escalate { level, category, reason, rule_suggestion, should_checkpoint } => {
-                    println!("ESCALATE ({level:?} · {category:?}): {reason}");
-                    if should_checkpoint {
-                        println!("  checkpoint: yes");
-                    }
-                    if let Some(rule) = rule_suggestion {
-                        println!("  allow rule suggestion: ward policy allow '{rule}'");
-                    }
-                }
-            }
-        }
-        ["allow", rest @ ..] if !rest.is_empty() => {
-            let pattern = rest.join(" ");
-            match policy_io::save_repo_allow_command(&cwd, &pattern) {
-                Ok(path) => println!("Added `{pattern}` to {}", path.display()),
-                Err(e) => {
-                    eprintln!("ward policy allow: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: ward policy show | test <command> | allow <pattern>");
-            std::process::exit(2);
-        }
-    }
-}
-
-/// `ward checkpoint [summary]`: take a manual shadow git checkpoint.
-fn ward_checkpoint(args: &[&str]) {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let summary = if args.is_empty() { "manual checkpoint".to_owned() } else { args.join(" ") };
-    match checkpoint::create(&cwd, "cli", "manual", &summary, feeds::now_ms()) {
-        Ok(Some(cp)) => println!("Created checkpoint {} ({})", cp.id, cp.summary),
-        Ok(None) => println!("Working tree matches the latest checkpoint; nothing new saved."),
-        Err(e) => {
-            eprintln!("ward checkpoint: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// `ward checkpoints [--limit N]`: list shadow git checkpoints newest-first.
-fn ward_checkpoints(args: &[&str]) {
-    let limit = match args {
-        [] => 20,
-        ["--limit", n] => n.parse::<usize>().unwrap_or_else(|_| {
-            eprintln!("usage: ward checkpoints [--limit N]");
-            std::process::exit(2);
-        }),
-        _ => {
-            eprintln!("usage: ward checkpoints [--limit N]");
-            std::process::exit(2);
-        }
-    };
-    let cwd = std::env::current_dir().unwrap_or_default();
-    match checkpoint::list(&cwd, limit) {
-        Ok(list) if list.is_empty() => println!("No checkpoints in this repo yet."),
-        Ok(list) => {
-            for cp in list {
-                println!("{}  {:<10} {}", cp.id, cp.tool, cp.summary);
-            }
-        }
-        Err(e) => {
-            eprintln!("ward checkpoints: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// `ward undo [checkpoint-id]`: restore working tree from a shadow checkpoint.
-fn ward_undo(args: &[&str]) {
-    let id = match args {
-        [] => None,
-        [id] => Some(*id),
-        _ => {
-            eprintln!("usage: ward undo [checkpoint-id]");
-            std::process::exit(2);
-        }
-    };
-    let cwd = std::env::current_dir().unwrap_or_default();
-    match checkpoint::restore(&cwd, id, feeds::now_ms()) {
-        Ok(res) => {
-            println!("Restored checkpoint {} ({} files changed): {}", res.restored.id, res.files_restored, res.restored.summary);
-            if let Some(safety) = res.safety_checkpoint {
-                println!("Pre-undo state saved as checkpoint {} (run `ward undo {}` to revert this undo).", safety.id, safety.id);
-            }
-        }
-        Err(e) => {
-            eprintln!("ward undo: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// `ward diff [checkpoint-id]`: unified diff between a checkpoint (default latest) and working tree.
-fn ward_diff(args: &[&str]) {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let id = match args {
-        [] => match checkpoint::list(&cwd, 1) {
-            Ok(list) if !list.is_empty() => list[0].id.clone(),
-            Ok(_) => {
-                eprintln!("ward diff: no checkpoints in this repo");
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("ward diff: {e}");
-                std::process::exit(1);
-            }
-        },
-        [id] => (*id).to_owned(),
-        _ => {
-            eprintln!("usage: ward diff [checkpoint-id]");
-            std::process::exit(2);
-        }
-    };
-    match checkpoint::diff_against_worktree(&cwd, &id) {
-        Ok(diff) => print!("{diff}"),
-        Err(e) => {
-            eprintln!("ward diff: {e}");
-            std::process::exit(1);
-        }
-    }
+    commands::hook_pre_tool(agent, Some(&|req: &PreToolRequest| claude_hook::escalate_pre_tool(req, &socket)));
 }
 
 /// `ward codex-hook install|uninstall [--config DIR]`: adds or removes the rail's hook in
@@ -377,7 +153,7 @@ fn ward_diff(args: &[&str]) {
 fn codex_hook_settings(action: &str, rest: &[&str]) {
     let usage = "usage: ward codex-hook install|uninstall [--config DIR]";
     let dir = match rest {
-        [] => codex_home(),
+        [] => commands::codex_home(),
         ["--config", dir] => std::path::PathBuf::from(dir),
         _ => {
             eprintln!("{usage}");
@@ -401,14 +177,6 @@ fn codex_hook_settings(action: &str, rest: &[&str]) {
             eprintln!("ward: {e}");
             std::process::exit(1);
         }
-    }
-}
-
-/// Codex's config folder: `$CODEX_HOME`, else `~/.codex`.
-fn codex_home() -> std::path::PathBuf {
-    match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => dir.into(),
-        None => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".codex"),
     }
 }
 
@@ -950,7 +718,7 @@ fn live(start: Instant) {
         rail.update(move |r, _| {
             let Some(cwd) = r.board.get(&key).map(|s| s.dir.clone()).filter(|d| !d.is_empty()) else { return };
             std::thread::spawn(move || {
-                if let Err(e) = policy_io::save_repo_allow_command(std::path::Path::new(&cwd), &command) {
+                if let Err(e) = policy_eval::save_repo_allow_command(std::path::Path::new(&cwd), &command) {
                     eprintln!("ward: could not save repo allow rule: {e}");
                 }
             });

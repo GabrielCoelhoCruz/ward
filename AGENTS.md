@@ -18,10 +18,12 @@ This file is the engineering contract for ward. `README.md` describes what users
 
 ## Architecture
 
-- Two crates: `ward-core` (`crates/ward-core`, pure model: board, asks, answers, risk & policy
+- Three crates: `ward-core` (`crates/ward-core`, pure model: board, asks, answers, risk & policy
   engine, `PreToolUse` protocol, shadow git checkpoints, ephemeral runner, `audit_v2`, parsers for
-  each tool) and `ward-app` (`crates/ward-app`, the Rune HUD/rail app, `policy_io`, feeds, hook
-  server, jumps, and CLI).
+  each tool), `ward-cli` (`crates/ward-cli`, the `PreToolUse` firewall and the shared commands,
+  plus the `ward-cli` binary; depends only on `ward-core` and `serde_json`, no `unsafe`) and
+  `ward-app` (`crates/ward-app`, the Rune HUD/rail app, feeds, hook server, jumps, and CLI, which
+  plugs its rail into `ward-cli` as the escalation).
 - Feeds run on their own threads and send board changes to the UI thread. All board changes run
   on the UI thread.
 - One answer model for every tool: `Reply { route, shape }` with `Answer::{Allow, AllowAlways,
@@ -31,7 +33,7 @@ This file is the engineering contract for ward. `README.md` describes what users
   - `PreToolUse` evaluates `~/.config/ward/policy.toml` merged with `<repo>/.ward.toml` (`Guard`
     default: silently auto-allows safe in-repo work, takes shadow git checkpoints before mutations,
     escalates boundary hits to the HUD, and hard-blocks `RedZone` calls in autonomous/bypass mode
-    when the HUD is closed).
+    when the HUD is closed; under `ward run` in a terminal it asks on `/dev/tty` instead).
   - `ward run claude|codex` injects these hooks ephemerally for one session without touching global
     settings files.
 - OpenCode is SSE plus HTTP on loopback. T3 Code is its WebSocket orchestration API with an
@@ -52,7 +54,9 @@ This file is the engineering contract for ward. `README.md` describes what users
 - **Autonomous safety fallback.** Under `PermissionRequest`, when the HUD is down or unsure, the
   hook prints nothing and the tool's own dialog decides. Under `PreToolUse` in autonomous/bypass
   mode (`bypassPermissions`, `dontAsk`, or Codex without prompts), when the HUD is closed, a
-  `RedZone` action is explicitly denied so it never slips through unseen.
+  `RedZone` action is explicitly denied so it never slips through unseen. The one exception is a
+  `ward run` session in a terminal (not `dontAsk`, `claude -p` or CI): it asks on `/dev/tty`, and
+  Enter, end of input, or no answer in 50 s deny.
 - **Menu bar HUD default, edge rail opt-in.** The default layout is a menu bar counter + hotkey
   floating HUD (`LayoutMode::Hud`) with 0 animating frames at rest. The screen-edge strip
   (`LayoutMode::EdgeRail`) is opt-in via the tray menu or `--edge`.
