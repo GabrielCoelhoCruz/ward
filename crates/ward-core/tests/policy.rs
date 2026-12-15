@@ -174,7 +174,7 @@ fn secrets_are_red_zone_but_their_examples_are_not() {
         "source .env",
         "grep KEY .env.production",
         "cat ~/.ssh/id_ed25519",
-        "ls ~/.aws",
+        "tail ~/.aws/credentials",
         "cat ~/.netrc",
         "sudo cat /etc/shadow",
         "security find-generic-password -s github -w",

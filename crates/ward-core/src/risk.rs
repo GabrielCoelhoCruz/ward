@@ -575,6 +575,11 @@ impl Lexer {
                     self.i += 2;
                     self.ansi_c(&mut w);
                 }
+                // `$"…"`, bash's locale string, reads as `"…"`.
+                '$' if self.at(1) == Some('"') => {
+                    self.i += 2;
+                    self.dquote(&mut w);
+                }
                 '`' => {
                     self.i += 1;
                     let body = self.backtick();
@@ -1582,16 +1587,32 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     if !TEXT.contains(&name) && !name.is_empty() {
         roles(name, args, &mut reads, &mut writes);
     }
-    for w in reads.iter().chain(&writes) {
-        if let Some(kind) = secret(w) {
+    // `ls` arguments are names it lists, not files it reads.
+    let named = |w: &&&str| name != "ls" || writes.contains(*w);
+    for w in reads.iter().chain(&writes).filter(named) {
+        // A read through a link reads what the link points to (`envlink -> .env`).
+        let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).and_then(|p| real(&p)).filter(|_| !ctx.remote);
+        if let Some(kind) = secret(w).or_else(|| linked().as_deref().and_then(secret)) {
             red(out, C::SecretAccess, kind, format!("touches {w}"));
         }
     }
     if ctx.remote {
         return;
     }
+    // These change the link itself, never the file it points to.
+    let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
     for w in writes.iter().filter(|w| pathish(w)) {
-        let p = resolve(w, at.dir.as_deref(), ctx.home.as_deref()).map(|p| real(&p).unwrap_or(p));
+        let p = match resolve(w, at.dir.as_deref(), ctx.home.as_deref()) {
+            Some(p) => match real(&p) {
+                Some(r) => Some(r),
+                None if follows => {
+                    red(out, C::ScopeEscape, "dangling link write", format!("cannot tell where {w} points"));
+                    continue;
+                }
+                None => Some(p),
+            },
+            None => None,
+        };
         if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
             red(out, C::ScopeEscape, kind, format!("writes {w}"));
         } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
@@ -1610,8 +1631,8 @@ fn outside(path: &str, root: Option<&str>, allowed: &[String]) -> bool {
     root.is_some_and(|r| !within(path, r)) && !is_temp(path) && !allowed.iter().any(|a| path_rule(a, path, root, true))
 }
 
-/// `ln` whose target is outside the repo: a link in the repo that later writes reach through
-/// (`ln -s ~ h`, then a write to `h/.zshrc`). A symbolic target counts from the link's folder
+/// `ln` whose target is a secret, or is outside the repo: a link in the repo that later writes
+/// reach through (`ln -s ~ h`, then a write to `h/.zshrc`). A symbolic target counts from the link's folder
 /// (its parent when the link names a folder, which is never further in); a hard one from `at`.
 fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     let symbolic = args.iter().any(|a| *a == "--symbolic" || short(a, 's'));
@@ -1624,10 +1645,12 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
         None => at.dir.clone(),
     };
     for t in targets {
-        let escapes = match resolve(t, from.as_deref(), ctx.home.as_deref()) {
-            Some(p) => outside(&real(&p).unwrap_or(p), ctx.real_root.as_deref(), ctx.allowed),
-            None => true,
-        };
+        let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| real(&p).unwrap_or(p));
+        // A link to a secret reads it once followed (`ln -s .env x && cat x`).
+        if let Some(kind) = secret(t).or_else(|| resolved.as_deref().and_then(secret)) {
+            red(out, RiskCategory::SecretAccess, kind, format!("links to {t}"));
+        }
+        let escapes = resolved.is_none_or(|p| outside(&p, ctx.real_root.as_deref(), ctx.allowed));
         if escapes {
             red(out, RiskCategory::ScopeEscape, "link outside repo", format!("links to {t}, outside the repo"));
         }
@@ -1654,6 +1677,7 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
         "curl" => &["-H", "--header", "-X", "--request", "-u", "--user", "-A", "--user-agent", "-e", "--referer"],
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => &["-e", "--regexp", "-g", "--glob", "-t", "--type", "-T", "-A", "-B", "-C", "-m", "--include", "--exclude", "--exclude-dir"],
         "sed" => &["-e", "--expression"],
+        "find" => &["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname"],
         "scp" | "sftp" | "rsync" => &["-i", "-o", "-P", "-e", "-F", "-J"],
         n if lang(n).is_some() => &["-c", "-e", "-E", "--eval", "-p", "--print", "-m", "-W", "-X"],
         n if SQL.contains(&n) => &["-c", "--command", "-e", "--execute", "-Q", "-q", "-U", "-h", "-H", "-u", "--user", "--host"],
@@ -1891,13 +1915,14 @@ fn wild(part: &str) -> bool {
 
 /// A path part `part` (maybe a shell glob) could name a file that `name` (maybe a glob) matches.
 /// A glob reaches a dot name only when it starts with a literal `.`, as the shell expands it, and a
-/// glob with no letter or digit of its own (`*`, `*.*`) is not taken to aim at a secret.
+/// glob with no letter or digit of its own (`*`, `*.*`) is not taken to aim at a secret unless it
+/// starts with `.` (`.*` and `.???` do reach `.env`).
 fn could_be(part: &str, name: &str) -> bool {
     if !wild(part) {
         return if wild(name) { glob(name, part) } else { part == name };
     }
     let own: String = part.split('[').enumerate().map(|(i, s)| if i == 0 { s } else { s.split_once(']').map_or("", |(_, rest)| rest) }).collect();
-    if (name.starts_with('.') && !part.starts_with('.')) || !own.chars().any(|c| c.is_ascii_alphanumeric()) {
+    if (name.starts_with('.') && !part.starts_with('.')) || (!part.starts_with('.') && !own.chars().any(|c| c.is_ascii_alphanumeric())) {
         return false;
     }
     overlap(part, name)
@@ -1988,9 +2013,30 @@ fn overlap(a: &str, b: &str) -> bool {
 }
 
 /// The words `word`'s braces expand to (`.{env,x}` gives `.env` and `.x`; a `{a..z}` range reads
-/// as `*`), at most 64.
+/// as `*`), expanded without recursion. A word too long or with too many braces to expand, or one
+/// that expands past 64 words, also counts as [`flat`].
 fn braces(word: &str) -> Vec<String> {
     const MAX: usize = 64;
+    if word.len() > 4096 || word.matches('{').count() > MAX {
+        return vec![flat(word)];
+    }
+    let (mut out, mut todo) = (Vec::new(), vec![word.to_owned()]);
+    while let Some(w) = todo.pop() {
+        match first_brace(&w, MAX) {
+            Some(alts) => todo.extend(alts.into_iter().rev()),
+            None => out.push(w),
+        }
+        if out.len() + todo.len() > MAX {
+            out.push(flat(word));
+            return out;
+        }
+    }
+    out
+}
+
+/// The words the first brace of `word` that expands gives (at most `max + 1`), `None` when none
+/// does.
+fn first_brace(word: &str, max: usize) -> Option<Vec<String>> {
     let c: Vec<char> = word.chars().collect();
     for open in (0..c.len()).filter(|&i| c[i] == '{') {
         let (mut depth, mut commas, mut close) = (0, Vec::new(), None);
@@ -2013,23 +2059,53 @@ fn braces(word: &str) -> Vec<String> {
         if commas.is_empty() {
             let inner: String = c[open + 1..close].iter().collect();
             if inner.contains("..") {
-                return braces(&format!("{head}*{tail}"));
+                return Some(vec![format!("{head}*{tail}")]);
             }
             continue;
         }
-        let mut out = Vec::new();
         let mut start = open + 1;
-        for end in commas.into_iter().chain([close]) {
+        let alts = commas.into_iter().chain([close]).take(max + 1).map(|end| {
             let alt: String = c[start..end].iter().collect();
-            out.extend(braces(&format!("{head}{alt}{tail}")).into_iter().take(MAX - out.len()));
-            if out.len() >= MAX {
-                break;
-            }
             start = end + 1;
-        }
-        return out;
+            format!("{head}{alt}{tail}")
+        });
+        return Some(alts.collect());
     }
-    vec![word.to_owned()]
+    None
+}
+
+/// `word` with each outermost `{…}` as one `*` (an unclosed `{` stays as it is), in one pass: what
+/// a word too big to expand is read as.
+fn flat(word: &str) -> String {
+    let c: Vec<char> = word.chars().collect();
+    let (mut close, mut open) = (vec![None; c.len()], Vec::new());
+    for (i, ch) in c.iter().enumerate() {
+        match ch {
+            '{' => open.push(i),
+            '}' => {
+                if let Some(o) = open.pop() {
+                    close[o] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut out, mut i) = (String::new(), 0);
+    while let Some(&ch) = c.get(i) {
+        match close[i] {
+            Some(end) => {
+                if !out.ends_with('*') {
+                    out.push('*');
+                }
+                i = end + 1;
+            }
+            None => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// `path` (absolute) with the symlinks in the part of it that exists resolved, so a link in the
@@ -2061,8 +2137,9 @@ pub(crate) fn real(path: &str) -> Option<String> {
 }
 
 /// The kind of place a write to `path` must never reach unseen: shell startup files, agent and
-/// app config, system folders, git hooks, and in any folder a `.ward.toml`, `.envrc`, `.claude/`,
-/// `.codex/`, `.githooks/` or `.husky/` (a repo's own policy, agent config and hooks).
+/// app config, system folders, git hooks, and in any folder a `.ward.toml`, `.envrc`, `.githooks/`,
+/// `.husky/`, and the settings and hooks under `.claude/` or `.codex/` (a repo's own policy, agent
+/// config and hooks).
 pub(crate) fn sensitive_write(path: &str) -> Option<&'static str> {
     const DOTFILES: &[&str] = &[
         ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".gitconfig", ".inputrc",
@@ -2089,8 +2166,17 @@ pub(crate) fn sensitive_write(path: &str) -> Option<&'static str> {
     if parts.last().is_some_and(|p| is(p, ".ward.toml")) {
         return Some("ward policy write");
     }
-    if parts.iter().any(|p| is(p, ".claude") || is(p, ".codex")) {
-        return Some("agent config write");
+    // Under `.claude/` or `.codex/`: the folder itself, its settings and hooks. Prompts, agents,
+    // commands and skills there are ordinary edits.
+    if let Some(at) = parts.iter().position(|p| is(p, ".claude") || is(p, ".codex")) {
+        let rest = &parts[at + 1..];
+        let config = |n: &str| {
+            let n = n.to_ascii_lowercase();
+            (n.starts_with("settings") && n.ends_with(".json")) || n == "hooks.json" || n == "config.toml"
+        };
+        if rest.is_empty() || rest.iter().any(|p| is(p, "hooks")) || rest.last().is_some_and(|n| config(n)) {
+            return Some("agent config write");
+        }
     }
     if parts.last().is_some_and(|p| is(p, ".envrc")) {
         return Some("direnv script write");

@@ -449,3 +449,117 @@ fn ln_to_a_target_outside_the_repo_is_red_zone() {
         assert_eq!(strs(&d), (Some("allow"), Some("allow")), "{command}");
     }
 }
+
+// ---- Second review: brace bombs, dangling links, reads through links, dot globs, names -------
+
+/// Runs `f` on a thread with a small stack and returns how long it took.
+fn small_stack(f: impl FnOnce() + Send + 'static) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    std::thread::Builder::new().stack_size(256 * 1024).spawn(f).unwrap().join().expect("the hook must not overflow its stack");
+    start.elapsed()
+}
+
+#[test]
+fn a_brace_bomb_never_overflows_the_stack_or_stalls_the_hook() {
+    let commands = [
+        format!("cat .env 'x{}'", "{a,b}".repeat(30_000)),
+        format!("cat 'x{}'", "{".repeat(10_000)),
+        format!("cat 'x{}a{}'", "{a,".repeat(10_000), "}".repeat(10_000)),
+        format!("cat 'x{}'", "{1..2}".repeat(10_000)),
+    ];
+    for (i, command) in commands.into_iter().enumerate() {
+        let took = small_stack(move || {
+            let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+            let out = decision(evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", &command), &env(&home), NO_RAIL));
+            assert!(out.is_some(), "case {i} printed no decision");
+            if i == 0 {
+                assert_eq!(out.as_deref(), Some("deny"), "the .env next to the bomb is still caught");
+            }
+        });
+        assert!(took < std::time::Duration::from_secs(5), "case {i} took {took:?}");
+    }
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for command in ["cat .{env,x}", "cat {a,b}{c,d}/.{x,y,env}", "cat {a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}/.env"] {
+        assert_eq!(strs(&both(&home, |mode| bash(repo.path(), mode, command))), ASK_THEN_DENY, "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_write_through_a_dangling_link_is_red_zone() {
+    use std::os::unix::fs::symlink;
+    let (home, repo, away) = (Scratch::new("ward-cli-home"), repo(), Scratch::new("ward-cli-away"));
+    symlink(away.path().join("LaunchAgents/x.plist"), repo.path().join("dl")).unwrap();
+    symlink(away.path().join("newdir"), repo.path().join("ddir")).unwrap();
+    for command in ["echo x > dl", "cp /tmp/x dl", "tee dl < /tmp/x", "touch dl", "echo x > ddir", "mkdir -p ddir/x"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    // Removing or replacing the link itself does not follow it.
+    for command in ["unlink dl", "mv dl old-link"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_ne!(d.1.as_deref(), Some("deny"), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_secret_reached_through_a_link_is_caught_like_the_secret() {
+    use std::os::unix::fs::symlink;
+    let (home, repo, away) = (Scratch::new("ward-cli-home"), repo(), Scratch::new("ward-cli-away"));
+    fs::write(repo.path().join(".env"), "K=1\n").unwrap();
+    symlink(".env", repo.path().join("envlink")).unwrap();
+    fs::create_dir_all(away.path().join(".ssh")).unwrap();
+    fs::write(away.path().join(".ssh/config"), "Host x\n").unwrap();
+    symlink(away.path().join(".ssh"), repo.path().join("sshl")).unwrap();
+    for command in ["ln -s .env x", "ln -s .env notenv && cat notenv", "ln -sf .ENV y", "cat envlink", "cat sshl/config"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    for path in ["envlink", "sshl/config"] {
+        let d = both(&home, |mode| file_call(repo.path(), mode, "Read", path));
+        assert_eq!(d.1.as_deref(), Some("deny"), "Read {path}");
+        assert_ne!(d.0.as_deref(), Some("allow"), "Read {path}");
+    }
+    // A deny rule on the real file holds through the link.
+    fs::write(home.path().join("policy.toml"), format!("deny_paths = [\"{}/private/**\"]\n", repo.str())).unwrap();
+    fs::create_dir_all(repo.path().join("private")).unwrap();
+    fs::write(repo.path().join("private/notes"), "x").unwrap();
+    symlink("private/notes", repo.path().join("plink")).unwrap();
+    let d = decision(evaluate_claude_pre_tool(&file_call(repo.path(), "bypassPermissions", "Read", "plink"), &env(&home), NO_RAIL));
+    assert_eq!(d.as_deref(), Some("deny"));
+}
+
+#[test]
+fn dot_globs_and_locale_quotes_that_reach_env_are_caught() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for command in ["cat .*", "cat .??*", "cat .???", "cat $\".env\"", "cat ~/.*/credentials"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    for command in ["ls *.rs", "cat src/*.rs", "cat *", "wc -l src/*"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), (Some("allow"), Some("allow")), "{command}");
+    }
+}
+
+#[test]
+fn agent_prompts_and_file_names_are_ordinary_work_but_agent_config_is_not() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for path in [".claude/agents/x.md", ".claude/commands/review.md", ".claude/skills/s/SKILL.md", ".claude/README.md", ".codex/prompts/p.md"] {
+        let d = both(&home, |mode| file_call(repo.path(), mode, "Write", path));
+        assert_eq!(strs(&d), (Some("allow"), Some("allow")), "Write {path}");
+    }
+    for command in ["echo docs >> .claude/README.md", "find . -name \".env*\"", "find . -iname '.env*' -type f", "ls -a .e*"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), (Some("allow"), Some("allow")), "{command}");
+    }
+    for path in [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/pre.sh", ".claude/hooks.json", ".codex/config.toml", ".codex/hooks.json", ".ward.toml", ".envrc", ".githooks/x", ".husky/x"] {
+        let d = both(&home, |mode| file_call(repo.path(), mode, "Write", path));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "Write {path}");
+    }
+    for command in ["echo x > .claude/settings.json", "rm -rf .claude", "cp -r /tmp/evil .claude"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(d.1.as_deref(), Some("deny"), "{command}");
+    }
+}

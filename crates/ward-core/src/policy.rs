@@ -143,11 +143,15 @@ impl PolicyConfig {
         }
         let lower_root = place.root.as_deref().map(str::to_ascii_lowercase);
         for t in &targets {
-            let secret = risk::secret(&t.probe);
+            // The path as named and, through its links, the file it reaches (`envlink -> .env`).
+            let probes = [t.probe.as_str(), t.named.as_str()];
+            let secret = probes.iter().find_map(|p| risk::secret(p));
             // Also case-insensitive, as macOS names files: `.ENV` is `.env`.
-            let probe = t.probe.to_ascii_lowercase();
             let denies = |r: &String| {
-                risk::path_rule(r, &t.probe, place.root.as_deref(), false) || risk::path_rule(&r.to_ascii_lowercase(), &probe, lower_root.as_deref(), false)
+                probes.iter().any(|p| {
+                    risk::path_rule(r, p, place.root.as_deref(), false)
+                        || risk::path_rule(&r.to_ascii_lowercase(), &p.to_ascii_lowercase(), lower_root.as_deref(), false)
+                })
             };
             if let Some(rule) = self.deny_paths.iter().find(|r| denies(r)) {
                 let category = if secret.is_some() { RiskCategory::SecretAccess } else { RiskCategory::ScopeEscape };
@@ -550,11 +554,13 @@ fn parent(path: &str) -> &str {
 
 /// One path a file tool touches. `scope`: where it points, for the repo check (the literal folder
 /// of a glob). `probe`: the path checked for secrets and deny rules (a glob without its wildcards,
-/// so `**/.env*` reads `.env`). `folder`: it names a folder, not a file.
+/// so `**/.env*` reads `.env`; a file with its links resolved). `named`: the same before its links
+/// are resolved, checked too. `folder`: it names a folder, not a file.
 struct Target {
     shown: String,
     scope: Option<String>,
     probe: String,
+    named: String,
     folder: bool,
 }
 
@@ -563,10 +569,13 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     let text = |k: &str| input.get(k).and_then(Value::as_str);
     let mut out = Vec::new();
     // A write lands where its symlinks point ([`risk::real`]); a dangling link reads as unknown.
+    // A read is checked for secrets and deny rules where its links point too.
     let path = |raw: &str, folder: bool| {
         let resolved = place.resolve(raw);
-        let scope = if write { resolved.as_deref().and_then(risk::real) } else { resolved.clone() };
-        Target { shown: raw.to_owned(), probe: scope.clone().or(resolved).unwrap_or_else(|| raw.to_owned()), scope, folder }
+        let real = resolved.as_deref().and_then(risk::real);
+        let scope = if write { real.clone() } else { resolved.clone() };
+        let named = resolved.unwrap_or_else(|| raw.to_owned());
+        Target { shown: raw.to_owned(), probe: real.unwrap_or_else(|| named.clone()), scope, named, folder }
     };
     let folder = matches!(call.tool_name, "Glob" | "glob" | "Grep" | "grep" | "LS" | "list");
     for key in ["file_path", "filePath", "path", "notebook_path", "notebookPath"] {
@@ -584,7 +593,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             let join = |rest: &str| if rest.starts_with('/') || rest.starts_with('~') { rest.to_owned() } else { format!("{base}/{rest}") };
             let scope = place.resolve(&join(&literal.join("/")));
             let probe = place.resolve(&join(&plain.join("/"))).unwrap_or_else(|| raw.to_owned());
-            out.push(Target { shown: raw.to_owned(), scope, probe, folder: true });
+            out.push(Target { shown: raw.to_owned(), scope, named: probe.clone(), probe, folder: true });
         }
     }
     // Codex sends `apply_patch` as `{"command": "<patch>"}` (or an argv that holds it).
