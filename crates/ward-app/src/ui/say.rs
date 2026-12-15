@@ -9,6 +9,7 @@
 use ward_core::{Answer, Board, Health, Millis, Tool};
 
 use super::{AllowGate, ReplyStep, age};
+use crate::settings::LayoutMode;
 
 // ---- Owner switches: each is one line ------------------------------------------------
 
@@ -49,11 +50,25 @@ pub const DEMO: &str = "Show a demo ask";
 pub const OPEN_NEXT: &str = "Open next";
 pub const NEXT_KEYS: &str = "⌥⇧Space";
 
+/// What Option-Shift-Return does (`Rail::answer_oldest`): the answer card on the oldest ask.
+pub const ANSWER_OLDEST: &str = "Answer oldest";
+pub const ANSWER_KEYS: &str = "⌥⇧↩";
+
 /// `Open next`, or `Open next · {title}`: the footer names the row when it cannot be seen.
 pub fn open_next(title: Option<&str>) -> String {
     match title {
         Some(title) => format!("{OPEN_NEXT} · {title}"),
         None => OPEN_NEXT.to_owned(),
+    }
+}
+
+/// The footer's keys, its line and its tooltip, under a panel whose next decision is `title`
+/// (`out`: scrolled out of view). On the edge, ⌥⇧Space opens the next decision; in the HUD it
+/// hides the panel, so the footer offers the answer card's keys instead.
+pub fn footer(layout: LayoutMode, title: &str, out: bool) -> (&'static str, String, String) {
+    match layout {
+        LayoutMode::EdgeRail => (NEXT_KEYS, open_next(out.then_some(title)), open_next(Some(title))),
+        LayoutMode::Hud => (ANSWER_KEYS, ANSWER_OLDEST.to_owned(), format!("{ANSWER_OLDEST} request from the keyboard")),
     }
 }
 

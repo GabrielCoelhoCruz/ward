@@ -776,6 +776,13 @@ pub fn hero_rail(open: bool) -> Rail {
     r
 }
 
+/// The hero board as the HUD shows it: under the menu bar, or nothing at all when closed.
+pub fn hud_rail(open: bool) -> Rail {
+    let mut r = hero_rail(open);
+    r.layout = crate::settings::LayoutMode::Hud;
+    r
+}
+
 /// The question with more options than fit, and one that takes typed text.
 pub fn questions(r: &mut Rail) {
     r.board.upsert(question(

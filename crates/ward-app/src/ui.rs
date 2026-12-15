@@ -21,6 +21,7 @@ use rune_theme_opencode::{icons, provider_icons};
 
 use crate::fx;
 use crate::gfx::{self, shot};
+use crate::settings::LayoutMode;
 
 mod card;
 use card::{Answering, CardHost, card_on_edge, card_view};
@@ -47,6 +48,8 @@ const SHADOW_ROOM: f32 = 28.0;
 /// Gap between the screen edge and the rail. The window sits on the screen edge, so a shadow
 /// cut at this side is cut where the screen ends anyway.
 const EDGE_GAP: f32 = 6.0;
+/// The HUD's gap between the top of its window, which sits under the menu bar, and the panel.
+const HUD_TOP: f32 = 4.0;
 pub const SIZE: (f32, f32) = (PANEL_W + SHADOW_ROOM + EDGE_GAP, 680.0);
 /// The closed strip shows this many glyphs; the open panel scrolls through every row.
 const STRIP_MAX_ROWS: usize = 9;
@@ -73,8 +76,12 @@ pub struct Rail {
     pub open: bool,
     /// The pointer is over the open panel.
     pub hovered: bool,
-    /// The rail sits on the left screen edge; the panel opens to its right.
+    /// The rail sits on the left screen edge; the panel opens to its right. Always false in the
+    /// HUD, which hangs under the menu bar on the right.
     pub left: bool,
+    /// Where the rail lives. [`Rail::new`] draws the edge rail, as previews and tests expect; the
+    /// live app sets the saved layout. A closed HUD draws nothing.
+    pub layout: LayoutMode,
     /// Reduce motion whatever the system says (the `reduced` preview scenes).
     pub reduce_motion: bool,
     /// Opens a session. Tests swap in a recorder.
@@ -498,6 +505,7 @@ impl Rail {
             open: false,
             hovered: false,
             left: false,
+            layout: LayoutMode::EdgeRail,
             reduce_motion: false,
             opener,
             replier: Arc::new(|_| {}),
@@ -1079,6 +1087,15 @@ impl Rail {
             self.hold = None;
         } else {
             self.open = true;
+        }
+    }
+
+    /// Option-Shift-Space: in the HUD it shows or hides the panel, which has no strip to hover;
+    /// on the edge it opens the next decision's session.
+    pub fn space_shortcut(&mut self) {
+        match self.layout {
+            LayoutMode::Hud => self.toggle(),
+            LayoutMode::EdgeRail => self.jump_next(),
         }
     }
 
@@ -1693,17 +1710,20 @@ pub fn view(r: &Rail, cx: &mut Cx<Rail>) -> El {
     if r.card_link.is_none()
         && let Some(card) = r.card()
     {
-        return card_on_edge(card_view::<Rail>(p, k, &card, &r.preview), r.left);
+        return card_on_edge(card_view::<Rail>(p, k, &card, &r.preview), r.left, r.layout);
     }
+    let hud = r.layout == LayoutMode::Hud;
     let rows = r.board.rows(r.now);
-    let body = if r.open {
-        panel(r, p, k, &rows, reduced)
-    } else {
-        strip(r, p, k, &rows[..rows.len().min(STRIP_MAX_ROWS)], reduced)
-    };
-    let mut dock = row().key("rail").w(PANEL_W).h_full().child(body);
+    let mut dock = row().key("rail").w(PANEL_W).h_full();
+    // A closed HUD draws nothing: no strip holds a screen edge, and nothing animates at rest.
+    if r.open {
+        dock = dock.child(panel(r, p, k, &rows, reduced));
+    } else if !hud {
+        dock = dock.child(strip(r, p, k, &rows[..rows.len().min(STRIP_MAX_ROWS)], reduced));
+    }
     dock = match pinned_top(r, cx) {
         Some(top) => dock.items_start().pt(top),
+        None if hud => dock.items_start().pt(HUD_TOP),
         None => dock.center_y(),
     };
     if !r.left {
@@ -1711,7 +1731,8 @@ pub fn view(r: &Rail, cx: &mut Cx<Rail>) -> El {
     }
 
     // This layer stays mounted across hover. The first failure time stays fixed through retries.
-    if !reduced {
+    // It breaks the strip, so the HUD has none.
+    if !reduced && !hud {
         for (tool, since) in down_feeds(&r.board).filter(|(_, since)| r.now.saturating_sub(*since) < 700) {
             dock = dock.child(signal_loss(p, r.left, tool, since));
         }
@@ -1945,7 +1966,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
             .child(list),
     );
     if let Some(next) = next_live {
-        content = content.child(footer(p, &next.title, r.next_out));
+        content = content.child(footer(p, say::footer(r.layout, &next.title, r.next_out)));
     }
     // Quench: Deny on a destructive command sends a shockwave across the panel from the click.
     if let Some(data) = r.flares.iter().filter(|_| !reduced).rev().find_map(|f| match f.kind {
@@ -1954,7 +1975,11 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     }) {
         content = content.child(fill(gfx::slot(gfx::SHOCK, data)).key("shock").effect_backdrop(true));
     }
-    let anchor = if r.left { Vec2::new(0.0, 0.5) } else { Vec2::new(1.0, 0.5) };
+    let anchor = match (r.layout, r.left) {
+        (LayoutMode::Hud, _) => Vec2::new(1.0, 0.0),
+        (LayoutMode::EdgeRail, true) => Vec2::new(0.0, 0.5),
+        (LayoutMode::EdgeRail, false) => Vec2::new(1.0, 0.5),
+    };
     shell(p.surface, p.edge, "panel", 10.0, content)
         .w(PANEL_W)
         .hit()
@@ -2789,13 +2814,15 @@ pub struct Composer {
     pub press: CardPresser,
     /// The rail sits on the left edge, so the card does too.
     pub left: bool,
+    /// The rail is the HUD, so the card hangs under the menu bar as its panel does.
+    pub layout: LayoutMode,
     /// The overlay has had the keyboard since it opened, so a blur means a click elsewhere.
     focused: bool,
 }
 
 impl Composer {
     pub fn new(done: Done) -> Self {
-        Self { open: None, card: None, edit: TextEdit::default(), done, press: Arc::new(|_| {}), left: false, focused: false }
+        Self { open: None, card: None, edit: TextEdit::default(), done, press: Arc::new(|_| {}), left: false, layout: LayoutMode::EdgeRail, focused: false }
     }
 
     /// The rail's card. Another ask's card takes focus on its head and waits for the keys again;
@@ -2863,7 +2890,7 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
     let p = Palette::new(k);
     let mut root = el().key("composer").w_full().h_full().on_window_focus(|c: &mut Composer, focused, _| c.window_focus(focused));
     if let Some(card) = &c.card {
-        root = root.child(card_on_edge(card_view::<Composer>(p, k, card, &c.edit), c.left));
+        root = root.child(card_on_edge(card_view::<Composer>(p, k, card, &c.edit), c.left, c.layout));
     } else if let Some(open) = &c.open {
         let [x, y, w, _] = open.slot;
         let input = draft_input(p, k, &open.target, &c.edit, |c: &mut Composer| &mut c.edit, Composer::submit, Composer::cancel);
@@ -2872,21 +2899,19 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
     root
 }
 
-/// What ⌥⇧Space does, and the next decision's `title` when the list scrolled it out of view
-/// (`out`). The tooltip always names it.
-fn footer(p: Palette, title: &str, out: bool) -> El {
-    let line = say::open_next(out.then_some(title));
+/// A shortcut's keys and what it does, with its tooltip ([`say::footer`]).
+fn footer(p: Palette, (keys, line, help): (&'static str, String, String)) -> El {
     row()
         .key("footer")
-        .label(format!("{} {line}", say::NEXT_KEYS))
-        .help(say::open_next(Some(title)))
+        .label(format!("{keys} {line}"))
+        .help(help)
         .w_full()
         .px(16.0)
         .h(36.0)
         .gap(9.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(say::NEXT_KEYS).font(MONO).color(p.muted)))
+        .child(row().px(5.0).h(18.0).center().radius(4.0).fill(p.raised).child(text(keys).font(MONO).color(p.muted)))
         .child(text(line).font(META).color(p.muted).truncate().shrink())
 }
 
@@ -6168,5 +6193,81 @@ mod tests {
         click(&mut rt, "deny-demo");
         assert!(replied().is_empty());
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied. A real agent would stop and try another way."));
+    }
+
+    // ------------------------------------------------------------ the HUD
+    //
+    // Failure modes: a closed HUD leaves a strip on the screen edge, or animates at rest; the open
+    // HUD sits mid-edge instead of under the menu bar; Option-Shift-Space opens a session instead
+    // of the HUD, or the panel on the edge; the footer names a shortcut that does something else.
+
+    fn hud(open: bool) -> Runtime<Rail> {
+        let mut r = demo::stakes_rail();
+        r.layout = LayoutMode::Hud;
+        r.open = open;
+        runtime_of(r)
+    }
+
+    #[test]
+    fn a_closed_hud_draws_nothing_and_neither_it_nor_the_strip_animates_at_rest() {
+        let mut rt = hud(false);
+        assert!(rt.find("strip").is_none() && rt.find("panel").is_none(), "nothing holds a screen edge");
+        assert!(!rt.elements().iter().any(|e| e.label.is_some()), "nothing to point at or read out");
+        assert!(!rt.frame(1.0 / 60.0), "a closed HUD draws no frames at rest");
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        let mut rt = runtime_of(r);
+        assert!(rt.find("strip").is_some(), "the edge rail keeps its strip");
+        assert!(!rt.frame(1.0 / 60.0), "the closed strip draws no frames at rest");
+    }
+
+    #[test]
+    fn the_open_hud_hangs_from_the_top_right_and_the_edge_rail_centres_on_its_edge() {
+        let rt = hud(true);
+        let [x, y, w, _] = rect(&rt, "panel");
+        assert!((y - HUD_TOP).abs() < 0.5, "under the menu bar: y {y}");
+        assert!((x + w - (SIZE.0 - EDGE_GAP)).abs() < 0.5, "on the right: x {x} w {w}");
+        let rt = runtime_of(demo::stakes_rail());
+        let [_, y, _, h] = rect(&rt, "panel");
+        assert!((y + h / 2.0 - SIZE.1 / 2.0).abs() < 1.0, "the edge rail centres: y {y} h {h}");
+    }
+
+    #[test]
+    fn the_hud_answer_card_hangs_where_its_panel_does() {
+        let mut r = demo::stakes_rail();
+        r.layout = LayoutMode::Hud;
+        r.open = false;
+        r.answer_oldest();
+        let rt = runtime_of(r);
+        let [_, y, _, _] = rect(&rt, "card-oc1-a");
+        assert!((y - HUD_TOP).abs() < 0.5, "y {y}");
+    }
+
+    #[test]
+    fn option_shift_space_shows_and_hides_the_hud_and_on_the_edge_opens_the_next_session() {
+        let mut rt = hud(false);
+        rt.update(|r, _| r.space_shortcut());
+        assert!(rt.frame(1.0 / 60.0), "it animates in, so the still frames below are measured");
+        settle(&mut rt);
+        assert!(rt.find("panel").is_some(), "the HUD shows");
+        rt.update(|r, _| r.space_shortcut());
+        settle(&mut rt);
+        assert!(rt.find("panel").is_none(), "and hides");
+        assert!(!rt.frame(1.0 / 60.0), "hidden again, it is still");
+        assert!(opened().is_empty(), "no session opened");
+
+        let mut r = demo::stakes_rail();
+        r.open = false;
+        let mut rt = runtime_of(r);
+        rt.update(|r, _| r.space_shortcut());
+        settle(&mut rt);
+        assert_eq!(opened().len(), 1, "the next decision's session opens");
+        assert!(!rt.state.open, "the strip stays closed");
+    }
+
+    #[test]
+    fn the_footer_says_what_its_keys_do_in_each_layout() {
+        assert_eq!(label(&hud(true), "footer").as_deref(), Some("⌥⇧↩ Answer oldest"), "in the HUD, ⌥⇧Space would hide it");
+        assert_eq!(label(&runtime_of(demo::stakes_rail()), "footer").as_deref(), Some("⌥⇧Space Open next"));
     }
 }

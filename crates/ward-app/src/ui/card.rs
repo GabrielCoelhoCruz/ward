@@ -494,9 +494,10 @@ fn tab_stop(e: El) -> El {
     e.on_key_any(|_, _| false)
 }
 
-/// `card` on the screen edge, where the open panel sits.
-pub(super) fn card_on_edge(card: El, left: bool) -> El {
-    let root = row().key("card-root").w_full().h_full().center_y();
+/// `card` where the open panel sits: on the screen edge, or under the menu bar in the HUD.
+pub(super) fn card_on_edge(card: El, left: bool, layout: LayoutMode) -> El {
+    let root = row().key("card-root").w_full().h_full();
+    let root = if layout == LayoutMode::Hud { root.items_start().pt(HUD_TOP) } else { root.center_y() };
     if left { root.pl(EDGE_GAP).child(card).child(el().grow(1.0)) } else { root.pr(EDGE_GAP).child(el().grow(1.0)).child(card) }
 }
 

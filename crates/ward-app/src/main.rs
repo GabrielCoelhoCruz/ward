@@ -1,8 +1,8 @@
-//! ward: an edge rail that shows which coding agents need you.
+//! ward: a menu bar HUD, or a screen-edge rail, that shows which coding agents need you.
 //!
 //! ```sh
-//! cargo run -p ward-app --release                      # the live rail, right edge
-//! cargo run -p ward-app --release -- --edge left        # on the left edge
+//! cargo run -p ward-app --release                      # the live rail, as the menu chose
+//! cargo run -p ward-app --release -- --edge left        # the edge rail, left, for this run
 //! cargo run -p ward-app --release -- --feeds opencode,rex # only these feeds
 //! cargo run -p ward-app -- --scene open --snap out.png # headless render of a demo board
 //! ```
@@ -16,7 +16,7 @@ use rune::{
     Align, App, AppSpec, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
     OverlaySpec, PresentedOutcome, ScreenEdge, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, el,
 };
-use ward_app::settings::{self, Edge, Settings};
+use ward_app::settings::{self, Edge, LayoutMode, Settings};
 use ward_app::{alert, claude_hook, context_feed, demo, feeds, gfx, jump, ui};
 use ward_core::{Health, Outgoing, PromptTo, Reply, Tool, WaitLog, problem};
 use ui::Rail;
@@ -54,10 +54,11 @@ fn main() {
 }
 
 const USAGE: &str = "\
-ward: a screen-edge rail for the coding-agent sessions that need you.
+ward: a menu bar HUD for the coding-agent sessions that need you.
 
 usage:
-  ward [--edge left|right] [--feeds opencode,claude,rex,t3]   run the rail
+  ward [--edge left|right] [--feeds opencode,claude,rex,t3]   run the rail (--edge: the
+                                       screen-edge rail for this run, not the HUD)
   ward try                             show a demo ask on the running rail; it runs nothing
   ward doctor                          what the rail sees, and how to fix each gap
   ward audit [--days N] [--json] [--examples]   destructive commands your agents ran or asked for
@@ -71,7 +72,7 @@ usage:
 /// `ward try`: one demo ask on the running rail. Its answer goes to no tool.
 fn ward_try() {
     match claude_hook::try_demo(&claude_hook::socket_path()) {
-        Ok(()) => println!("A demo ask is on the rail. Point at the strip on the screen edge to answer it. It runs nothing."),
+        Ok(()) => println!("A demo ask is open on the rail. Answer it there. It runs nothing."),
         Err(e) => {
             eprintln!("ward: {e}");
             std::process::exit(1);
@@ -464,6 +465,10 @@ fn preview() {
             // The README hero: asks from Claude Code, Codex, OpenCode and T3 Code at once.
             ("hero", |r| *r = demo::hero_rail(true)),
             ("hero-closed", |r| *r = demo::hero_rail(false)),
+            // The default layout: the hero board in the HUD under the menu bar, and the closed
+            // HUD, which draws nothing.
+            ("hud", |r| *r = demo::hud_rail(true)),
+            ("hud-closed", |r| *r = demo::hud_rail(false)),
             // T3 Code threads: a command to approve, a one-question choice, a file change with no
             // buttons, a working thread and a finished one.
             ("t3", |r| *r = demo::t3_rail()),
@@ -560,9 +565,12 @@ fn live(start: Instant) {
         .windowless()
         .accessory()
         .keep_running()
-        .global_shortcut("alt+shift+space", |m, _| {
+        .global_shortcut(SPACE_SHORTCUT, |m, _| {
             if let Some(rail) = &m.rail {
-                rail.update(|r, _| r.jump_next());
+                rail.update(|r, tx| {
+                    r.space_shortcut();
+                    tx.unclipped_flights();
+                });
             }
         })
         .global_shortcut(ANSWER_SHORTCUT, |m, _| {
@@ -576,16 +584,16 @@ fn live(start: Instant) {
     }
     // The menu's choice, unless `--edge` names one for this run.
     let settings_path = settings::path();
-    let saved = settings_path.as_deref().map(Settings::load).unwrap_or_default();
-    let left = settings::edge_for_run(&args, saved.edge) == Edge::Left;
-    let alert_on = saved.alert;
-    if alert_on {
+    let chosen = settings::for_run(&args, settings_path.as_deref().map(Settings::load).unwrap_or_default());
+    let place = Place::of(&chosen);
+    if chosen.alert {
         alert::prepare();
     }
-    let spec = OverlaySpec::new("ward", ui::SIZE, ui::view).options(rail_options(left)).srgb_blend(true).poll(ui::poll).compositor(gfx::Gfx::default());
+    let spec = OverlaySpec::new("ward", ui::SIZE, ui::view).options(rail_options(place)).srgb_blend(true).poll(ui::poll).compositor(gfx::Gfx::default());
     let mut state = Rail::new(jump::open);
-    state.left = left;
-    state.alert = alert_on;
+    state.left = place.left;
+    state.layout = place.layout;
+    state.alert = chosen.alert;
     state.waits = load_waits();
     let rail = app.overlay(spec, state);
     // A click on a row that cannot open its session says why on that row for a moment.
@@ -625,8 +633,9 @@ fn live(start: Instant) {
     });
     let mut composing = ui::Composer::new(done);
     composing.press = presser;
-    composing.left = left;
-    let spec = OverlaySpec::new("ward-composer", ui::SIZE, ui::composer_view).options(composer_options(left)).srgb_blend(true);
+    composing.left = place.left;
+    composing.layout = place.layout;
+    let spec = OverlaySpec::new("ward-composer", ui::SIZE, ui::composer_view).options(composer_options(place)).srgb_blend(true);
     let composer = app.overlay(spec, composing);
     let edge_composer = composer.clone();
     // The answer card shows in the composer, which takes the keyboard while it shows; hiding it
@@ -688,12 +697,24 @@ fn live(start: Instant) {
         report_first_frame(&rail, start);
     }
 
+    let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
+    // The menu bar shows how many sessions need you, next to the icon, whatever the layout.
+    let count_tray = tray_slot.clone();
+    let counted = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
     let sink_rail = rail.clone();
     let sink: feeds::Sink = Arc::new(move |change| {
+        let (count_tray, counted) = (count_tray.clone(), counted.clone());
         sink_rail.update(move |r, _| {
             let now = feeds::now_ms();
             r.now = now;
             change(&mut r.board, now);
+            let count = r.board.attention();
+            if counted.swap(count, std::sync::atomic::Ordering::SeqCst) != count
+                && let Ok(guard) = count_tray.lock()
+                && let Some(tray) = guard.as_ref()
+            {
+                tray.set_title(tray_title(count));
+            }
             let asks = r.take_alerts();
             if !asks.is_empty() {
                 alert::ring(&asks);
@@ -741,10 +762,9 @@ fn live(start: Instant) {
 
     let tray_rail = rail.clone();
     let tray_app = app.handle();
-    let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let menu_tray = tray_slot.clone();
-    // What the menu chose; each change saves both choices.
-    let chosen = Mutex::new(Settings { edge: if left { Edge::Left } else { Edge::Right }, alert: alert_on });
+    // What the menu chose; each change saves every choice.
+    let chosen = Mutex::new(chosen);
     let spec = TraySpec::new("dev.ward", "ward", tray_icon()).tooltip(TRAY_TOOLTIP).menu(tray_menu(&chosen.lock().expect("not poisoned")));
     let tray = Tray::new(spec, move |event| match tray_action(&event) {
         Some(TrayAction::TogglePanel) => tray_rail.update(|r, tx| {
@@ -761,18 +781,25 @@ fn live(start: Instant) {
             ward_app::t3_feed::revoke();
             tray_app.quit()
         }
-        Some(TrayAction::Edge { left }) => {
+        Some(TrayAction::Place { layout, edge }) => {
             // Moves the rail and the composer live, and keeps the choice for the next launch.
-            tray_rail.set_placement(rail_options(left).placement);
-            edge_composer.set_placement(composer_options(left).placement);
-            edge_composer.update(move |c, _| c.left = left);
-            tray_rail.update(move |r, _| {
-                r.close_draft();
-                r.close_card();
-                r.left = left;
-            });
             if let Ok(mut chosen) = chosen.lock() {
-                chosen.edge = if left { Edge::Left } else { Edge::Right };
+                chosen.layout = layout;
+                chosen.edge = edge.unwrap_or(chosen.edge);
+                let place = Place::of(&chosen);
+                tray_rail.set_placement(rail_options(place).placement);
+                edge_composer.set_placement(composer_options(place).placement);
+                edge_composer.update(move |c, _| {
+                    c.left = place.left;
+                    c.layout = place.layout;
+                });
+                tray_rail.update(move |r, _| {
+                    r.close_draft();
+                    r.close_card();
+                    r.open = false;
+                    r.left = place.left;
+                    r.layout = place.layout;
+                });
                 keep(&chosen, settings_path.as_deref(), &menu_tray);
             }
         }
@@ -813,13 +840,19 @@ fn keep(chosen: &Settings, path: Option<&std::path::Path>, tray: &Mutex<Option<T
 /// `Activate`; it has no call that opens the menu from code, so a left click opens the panel.
 const TRAY_TOOLTIP: &str = "ward: click to open the rail. Right-click for the menu.";
 
+/// What the menu bar shows beside the icon: how many sessions need you, or nothing.
+fn tray_title(attention: usize) -> String {
+    if attention == 0 { String::new() } else { attention.to_string() }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum TrayAction {
     TogglePanel,
     Next,
     Answer,
     Quit,
-    Edge { left: bool },
+    /// A layout from the menu, and the edge when it names one.
+    Place { layout: LayoutMode, edge: Option<Edge> },
     ToggleAlert,
     Demo,
 }
@@ -828,11 +861,13 @@ fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
     match event {
         TrayEvent::Activate { .. } => Some(TrayAction::TogglePanel),
         TrayEvent::Menu(id) => match id.as_str() {
+            "panel" => Some(TrayAction::TogglePanel),
             "next" => Some(TrayAction::Next),
             "answer" => Some(TrayAction::Answer),
             "quit" => Some(TrayAction::Quit),
-            "edge-left" => Some(TrayAction::Edge { left: true }),
-            "edge-right" => Some(TrayAction::Edge { left: false }),
+            "layout-hud" => Some(TrayAction::Place { layout: LayoutMode::Hud, edge: None }),
+            "edge-left" => Some(TrayAction::Place { layout: LayoutMode::EdgeRail, edge: Some(Edge::Left) }),
+            "edge-right" => Some(TrayAction::Place { layout: LayoutMode::EdgeRail, edge: Some(Edge::Right) }),
             "alert" => Some(TrayAction::ToggleAlert),
             "demo" => Some(TrayAction::Demo),
             _ => None,
@@ -841,24 +876,54 @@ fn tray_action(event: &TrayEvent) -> Option<TrayAction> {
     }
 }
 
+/// In the HUD, shows or hides the panel; on the edge, opens the next decision: Option-Shift-Space.
+const SPACE_SHORTCUT: &str = "alt+shift+space";
 /// Opens the answer card from any app: Option-Shift-Return.
 const ANSWER_SHORTCUT: &str = "alt+shift+enter";
 
-/// The menu bar menu, with the rail's edge checked, and the alert when it is on.
+/// The menu bar menu, with the layout checked, and the alert when it is on. Option-Shift-Space
+/// shows the HUD, or opens the next decision on the edge, so the menu puts it beside that item.
 fn tray_menu(chosen: &Settings) -> Vec<TrayItem> {
-    let left = chosen.edge == Edge::Left;
-    vec![
-        TrayItem::action("answer", "Answer oldest request  ⌥⇧↩"),
-        TrayItem::action("next", format!("{}  {}", ui::say::OPEN_NEXT, ui::say::NEXT_KEYS)),
+    use ui::say::{ANSWER_KEYS, NEXT_KEYS, OPEN_NEXT};
+    let place = Place::of(chosen);
+    let hud = place.layout == LayoutMode::Hud;
+    let mut menu = vec![TrayItem::action("answer", format!("Answer oldest request  {ANSWER_KEYS}"))];
+    if hud {
+        menu.push(TrayItem::action("panel", format!("Show panel  {NEXT_KEYS}")));
+        menu.push(TrayItem::action("next", OPEN_NEXT));
+    } else {
+        menu.push(TrayItem::action("next", format!("{OPEN_NEXT}  {NEXT_KEYS}")));
+    }
+    menu.extend([
         TrayItem::check("alert", "Alert on new ask or finished run", chosen.alert),
         TrayItem::action("demo", ui::say::DEMO),
         TrayItem::Separator,
-        TrayItem::check("edge-right", "Right edge", !left),
-        TrayItem::check("edge-left", "Left edge", left),
+        TrayItem::check("layout-hud", "Floating HUD (menu bar + hotkey)", hud),
+        TrayItem::check("edge-right", "Screen-edge rail: right", !hud && !place.left),
+        TrayItem::check("edge-left", "Screen-edge rail: left", !hud && place.left),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit ward"),
-    ]
+    ]);
+    menu
 }
+
+/// Where the rail's windows go: the HUD under the menu bar, or the strip on the left or right
+/// edge. The HUD hangs on the right, under the menu bar's status icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    layout: LayoutMode,
+    left: bool,
+}
+
+impl Place {
+    fn of(chosen: &Settings) -> Place {
+        Place { layout: chosen.layout, left: chosen.layout == LayoutMode::EdgeRail && chosen.edge == Edge::Left }
+    }
+}
+
+/// How far below the top of the screen the HUD's window starts: clear of the menu bar, notch
+/// included.
+const HUD_INSET: f32 = 38.0;
 
 /// Today's wait log: `~/Library/Application Support/ward/waits.json`. Only the live rail
 /// reads and writes it; headless scenes never do.
@@ -880,18 +945,19 @@ fn save_waits(log: &WaitLog) {
     }
 }
 
-/// The rail: on the screen edge, clicks only on its own shapes, and never the keyboard, so a
-/// click on Allow leaves the keys with the editor the user types in.
-fn rail_options(left: bool) -> OverlayOptions {
+/// The rail: on the screen edge, or at the top right under the menu bar for the HUD, clicks
+/// only on its own shapes, and never the keyboard, so a click on Allow leaves the keys with the
+/// editor the user types in. A closed HUD draws no shapes, so every click passes through.
+fn rail_options(place: Place) -> OverlayOptions {
+    let (edge, align, inset) = match place {
+        Place { layout: LayoutMode::Hud, .. } => (ScreenEdge::Right, Align::Start, HUD_INSET),
+        Place { left: true, .. } => (ScreenEdge::Left, Align::Center, 0.0),
+        Place { left: false, .. } => (ScreenEdge::Right, Align::Center, 0.0),
+    };
     OverlayOptions {
         display: DisplayTarget::Primary,
-        placement: Some(OverlayPlacement::Edge {
-            edge: if left { ScreenEdge::Left } else { ScreenEdge::Right },
-            // The window touches the screen edge; `ui::EDGE_GAP` keeps the rail off it.
-            margin: 0.0,
-            align: Align::Center,
-            inset: 0.0,
-        }),
+        // The window touches the screen edge; `ui::EDGE_GAP` keeps the rail off it.
+        placement: Some(OverlayPlacement::Edge { edge, margin: 0.0, align, inset }),
         input: OverlayInput::Regions,
         keys: KeyPolicy::None,
         prewarm: true,
@@ -901,8 +967,8 @@ fn rail_options(left: bool) -> OverlayOptions {
 
 /// The composer: the rail's size and place, so the slot rects the rail reports are its own
 /// coordinates, a level above it, and the keyboard on demand without activating the app.
-fn composer_options(left: bool) -> OverlayOptions {
-    OverlayOptions { keys: KeyPolicy::OnDemand, level: OverlayLevel::AboveStatus, ..rail_options(left) }
+fn composer_options(place: Place) -> OverlayOptions {
+    OverlayOptions { keys: KeyPolicy::OnDemand, level: OverlayLevel::AboveStatus, ..rail_options(place) }
 }
 
 /// `WARD_TIMING=1`: one stderr line when the overlay's first frame reaches the screen.
@@ -976,52 +1042,67 @@ mod tests {
         assert!(feeds_arg(&args(&["ward", "--feeds", ""])).is_err());
     }
 
+    /// The ids the menu checks for `chosen`.
+    fn checked(chosen: &ward_app::settings::Settings) -> Vec<String> {
+        super::tray_menu(chosen)
+            .into_iter()
+            .filter_map(|item| match item {
+                rune::TrayItem::Check { id, checked: true, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_menu_checks_exactly_the_rail_s_edge_and_alerts_when_on() {
-        use ward_app::settings::{Edge, Settings};
-        use rune::TrayItem;
-        for left in [false, true] {
-            for alert in [false, true] {
-                let edge = if left { Edge::Left } else { Edge::Right };
-                let checked: Vec<String> = super::tray_menu(&Settings { edge, alert })
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        TrayItem::Check { id, checked: true, .. } => Some(id),
-                        _ => None,
-                    })
-                    .collect();
-                let edge = if left { "edge-left" } else { "edge-right" };
-                let mut want = Vec::new();
-                if alert {
-                    want.push("alert");
-                }
-                want.push(edge);
-                assert_eq!(checked, want);
+    fn the_menu_checks_exactly_the_layout_and_alerts_when_on() {
+        use ward_app::settings::{Edge, LayoutMode, Settings};
+        for alert in [false, true] {
+            for edge in [Edge::Left, Edge::Right] {
+                let mut want = if alert { vec!["alert"] } else { vec![] };
+                want.push("layout-hud");
+                assert_eq!(checked(&Settings { layout: LayoutMode::Hud, edge, alert }), want, "the HUD hides the saved edge");
+                want.pop();
+                want.push(if edge == Edge::Left { "edge-left" } else { "edge-right" });
+                assert_eq!(checked(&Settings { layout: LayoutMode::EdgeRail, edge, alert }), want);
             }
         }
-        let names: Vec<String> = super::tray_menu(&Settings::default()).into_iter().filter_map(|i| match i {
-            TrayItem::Check { id, label, .. } if id == "alert" => Some(label),
-            _ => None,
-        }).collect();
-        assert_eq!(names, ["Alert on new ask or finished run"]);
+        assert_eq!(checked(&Settings::default()), ["alert", "layout-hud"], "a new user: alerts on, the HUD");
+        let labels: Vec<String> = super::tray_menu(&Settings::default())
+            .into_iter()
+            .filter_map(|i| match i {
+                rune::TrayItem::Check { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["Alert on new ask or finished run", "Floating HUD (menu bar + hotkey)", "Screen-edge rail: right", "Screen-edge rail: left"]);
     }
 
     #[test]
     fn a_left_click_on_the_tray_icon_toggles_the_panel_and_each_menu_item_does_its_job() {
         use super::{TrayAction, tray_action};
         use rune::TrayEvent;
+        use ward_app::settings::{Edge, LayoutMode};
         // macOS sends a primary click as Activate; Rune opens the menu itself on a right-click.
         assert_eq!(tray_action(&TrayEvent::Activate { token: None }), Some(TrayAction::TogglePanel));
         let menu = |id: &str| tray_action(&TrayEvent::Menu(id.into()));
+        assert_eq!(menu("panel"), Some(TrayAction::TogglePanel));
         assert_eq!(menu("next"), Some(TrayAction::Next));
         assert_eq!(menu("answer"), Some(TrayAction::Answer));
         assert_eq!(menu("one-click"), None, "the one-click setting is gone: one press is the rule");
         assert_eq!(menu("quit"), Some(TrayAction::Quit));
-        assert_eq!(menu("edge-left"), Some(TrayAction::Edge { left: true }));
-        assert_eq!(menu("edge-right"), Some(TrayAction::Edge { left: false }));
+        assert_eq!(menu("layout-hud"), Some(TrayAction::Place { layout: LayoutMode::Hud, edge: None }), "the HUD keeps the saved edge");
+        assert_eq!(menu("edge-left"), Some(TrayAction::Place { layout: LayoutMode::EdgeRail, edge: Some(Edge::Left) }));
+        assert_eq!(menu("edge-right"), Some(TrayAction::Place { layout: LayoutMode::EdgeRail, edge: Some(Edge::Right) }));
         assert_eq!(menu("alert"), Some(TrayAction::ToggleAlert));
         assert_eq!(menu("demo"), Some(TrayAction::Demo));
         assert_eq!(menu("other"), None);
+    }
+
+    #[test]
+    fn the_menu_bar_shows_how_many_need_you_and_nothing_when_none_do() {
+        assert_eq!(super::tray_title(0), "");
+        assert_eq!(super::tray_title(1), "1");
+        assert_eq!(super::tray_title(12), "12");
     }
 
     #[test]
@@ -1035,18 +1116,25 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_says_what_the_next_shortcut_does_as_the_footer_does() {
+    fn the_menu_puts_option_shift_space_beside_what_it_does_in_each_layout() {
         use rune::TrayItem;
-        let next = super::tray_menu(&ward_app::settings::Settings::default()).into_iter().find_map(|i| match i {
-            TrayItem::Action { id, label, .. } if id == "next" => Some(label),
-            _ => None,
-        });
-        assert_eq!(next.as_deref(), Some("Open next  ⌥⇧Space"));
+        use ward_app::settings::{LayoutMode, Settings};
+        let action = |layout, id: &str| {
+            super::tray_menu(&Settings { layout, ..Settings::default() }).into_iter().find_map(|i| match i {
+                TrayItem::Action { id: at, label, .. } if at == id => Some(label),
+                _ => None,
+            })
+        };
+        assert_eq!(action(LayoutMode::EdgeRail, "next").as_deref(), Some("Open next  ⌥⇧Space"), "as the edge rail's footer says");
+        assert_eq!(action(LayoutMode::EdgeRail, "panel"), None, "hover opens the edge rail");
+        assert_eq!(action(LayoutMode::Hud, "panel").as_deref(), Some("Show panel  ⌥⇧Space"));
+        assert_eq!(action(LayoutMode::Hud, "next").as_deref(), Some("Open next"));
+        assert_eq!(action(LayoutMode::Hud, "answer").as_deref(), Some("Answer oldest request  ⌥⇧↩"));
     }
 
     #[test]
     fn both_shortcuts_parse() {
-        for chord in [super::ANSWER_SHORTCUT, "alt+shift+space"] {
+        for chord in [super::ANSWER_SHORTCUT, super::SPACE_SHORTCUT] {
             assert!(chord.parse::<rune::Chord>().is_ok(), "{chord}");
         }
     }
@@ -1058,8 +1146,9 @@ mod tests {
 
     #[test]
     fn the_rail_never_takes_the_keyboard_and_only_the_composer_does() {
-        for left in [false, true] {
-            let (rail, composer) = (rail_options(left), composer_options(left));
+        use ward_app::settings::LayoutMode;
+        for place in [(LayoutMode::Hud, false), (LayoutMode::EdgeRail, false), (LayoutMode::EdgeRail, true)].map(|(layout, left)| super::Place { layout, left }) {
+            let (rail, composer) = (rail_options(place), composer_options(place));
             assert_eq!(rail.keys, KeyPolicy::None, "a click on Allow must leave the keys with the editor");
             assert_eq!(composer.keys, KeyPolicy::OnDemand);
             assert_eq!(composer.input, OverlayInput::Regions, "clicks beside the box reach the rail");
@@ -1067,5 +1156,18 @@ mod tests {
             assert_eq!(composer.display, rail.display);
             assert_eq!((rail.level, composer.level), (OverlayLevel::Status, OverlayLevel::AboveStatus), "the composer draws above the rail");
         }
+    }
+
+    #[test]
+    fn the_hud_hangs_top_right_under_the_menu_bar_and_the_edge_rail_centres_on_its_edge() {
+        use rune::{Align, OverlayPlacement, ScreenEdge};
+        use ward_app::settings::{Edge, LayoutMode, Settings};
+        let placed = |layout, edge| rail_options(super::Place::of(&Settings { layout, edge, alert: true })).placement;
+        for edge in [Edge::Left, Edge::Right] {
+            assert_eq!(placed(LayoutMode::Hud, edge), Some(OverlayPlacement::Edge { edge: ScreenEdge::Right, margin: 0.0, align: Align::Start, inset: super::HUD_INSET }), "the HUD ignores the saved edge");
+        }
+        assert_eq!(placed(LayoutMode::EdgeRail, Edge::Left), Some(OverlayPlacement::Edge { edge: ScreenEdge::Left, margin: 0.0, align: Align::Center, inset: 0.0 }));
+        assert_eq!(placed(LayoutMode::EdgeRail, Edge::Right), Some(OverlayPlacement::Edge { edge: ScreenEdge::Right, margin: 0.0, align: Align::Center, inset: 0.0 }));
+        assert!(!super::Place::of(&Settings { layout: LayoutMode::Hud, edge: Edge::Left, alert: true }).left, "the HUD draws on the right");
     }
 }
