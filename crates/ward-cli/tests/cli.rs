@@ -106,7 +106,9 @@ fn the_pre_tool_hook_reads_stdin_and_prints_the_decision() {
     };
     assert_eq!(decision(ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call("bypassPermissions", "git status"))), "allow");
     assert_eq!(decision(ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call("bypassPermissions", "rm -rf src"))), "deny");
-    assert_eq!(checkpoints(repo.path()), 1, "the red-zone call saved the tree first; git status did not");
+    assert_eq!(checkpoints(repo.path()), 0, "neither read-only git status nor a denied call creates a checkpoint");
+    assert_eq!(decision(ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call("bypassPermissions", "touch x"))), "allow");
+    assert_eq!(checkpoints(repo.path()), 1, "an allowed mutating call saves the tree first");
 
     let codex = json!({ "hook_event_name": "PreToolUse", "session_id": "c1", "cwd": repo.str(), "tool_name": "Bash", "tool_input": { "command": "rm -rf src" } }).to_string();
     let out = ward_in(repo.path(), &["hook", "codex", "--pre-tool"], &codex);

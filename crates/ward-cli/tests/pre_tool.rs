@@ -272,3 +272,17 @@ fn the_repo_policy_and_mode_override_layer_over_the_global_file() {
     assert_eq!(policy.allow_commands, vec!["make deploy", "docker compose up"]);
     assert_eq!(policy.mode, ward_core::policy::PolicyMode::Strict);
 }
+
+#[test]
+fn a_denied_red_zone_call_never_takes_a_phantom_checkpoint() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let env = env(&home);
+    let edit = claude_input(repo.path(), "bypassPermissions", "Edit", json!({ "file_path": repo.path().join("src/a.rs") }));
+    assert_eq!(decision(evaluate_claude_pre_tool(&edit, &env, NO_RAIL)), Some("allow".into()));
+    assert_eq!(checkpoints(repo.path()), 1);
+
+    fs::write(repo.path().join("src/a.rs"), "BROKEN\n").unwrap();
+    let danger = bash(repo.path(), "bypassPermissions", "rm -rf src && git reset --hard");
+    assert_eq!(decision(evaluate_claude_pre_tool(&danger, &env, NO_RAIL)), Some("deny".into()));
+    assert_eq!(checkpoints(repo.path()), 1, "denied call must not add a phantom checkpoint on top of the clean one");
+}

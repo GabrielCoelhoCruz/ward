@@ -145,15 +145,20 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
     let (policy, repo_root) = load_effective_policy(&env.global_policy, cwd, env.policy_mode.as_deref());
     let call = ToolCall { tool_name: &req.tool_name, tool_input: &req.tool_input, cwd: &req.cwd, repo_root: repo_root.as_deref().and_then(Path::to_str) };
     let verdict = policy.evaluate(&call);
-    let save_first = policy.checkpoint
+    let save_if_runs = policy.checkpoint
         && match &verdict {
             Verdict::Allow { .. } => should_checkpoint_tool(&req.tool_name, &req.tool_input),
             Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
             Verdict::Deny { .. } => false,
         };
-    if save_first {
+    let reply = decide(req, env, cwd, verdict, escalate);
+    if save_if_runs && !matches!(reply, PreToolReply::Deny { .. }) {
         let _ = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms());
     }
+    reply
+}
+
+fn decide(req: &PreToolRequest, env: &HookEnv, cwd: &Path, verdict: Verdict, escalate: Option<Escalate>) -> PreToolReply {
     let (level, category, reason, rule) = match verdict {
         Verdict::Allow { reason } => return PreToolReply::Allow { reason: Some(reason) },
         Verdict::Deny { reason, .. } => return PreToolReply::Deny { reason: format!("ward blocked: {reason}") },

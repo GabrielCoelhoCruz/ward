@@ -2,13 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use ward_cli::commands;
+use ward_cli::{audit, commands};
 use ward_core::pre_tool::PreToolAgent;
 
 const USAGE: &str = "\
 ward-cli: a local firewall and shadow checkpoint engine for coding agents, without the HUD.
 
 usage:
+  ward-cli audit [--days N] [--json] [--examples]   measure approval friction and silent risks
   ward-cli run [--strict] claude|codex [args...]    guard one session with zero config edits
   ward-cli init [--force]                  write a starter .ward.toml in this repo
   ward-cli policy show|test <cmd>|allow <pattern>   inspect, test, or update .ward.toml policy
@@ -28,6 +29,7 @@ fn main() {
         // `ward run` also installs the `PermissionRequest` hook. With no rail to ask, it prints
         // nothing and the tool's own dialog decides.
         ["hook", "claude" | "codex"] => {}
+        ["audit", rest @ ..] => audit::run(rest),
         ["run", rest @ ..] => commands::run(rest, None),
         ["init", rest @ ..] => commands::init(rest),
         ["policy", rest @ ..] => commands::policy(rest),
