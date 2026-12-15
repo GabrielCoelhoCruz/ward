@@ -395,8 +395,8 @@ ditto "dist/Ward.app" "/Applications/Ward.app"
 Then follow install steps 3 to 7. Without the HUD, `cargo build -p ward-cli` builds the firewall
 and checkpoints alone, on macOS, Linux or Windows. A debug build renders demo scenes headless,
 with no screen: `cargo build -p ward-app && ./target/debug/ward --list-scenes`, then
-`./target/debug/ward --scene hud --snap out.png`. `scripts/media/render.sh` renders every still
-in `media/` this way.
+`./target/debug/ward --scene hud --snap out.png`. `scripts/media/render.sh` renders the hero
+and social preview in `media/` this way.
 
 ## Architecture
 
