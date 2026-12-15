@@ -138,34 +138,37 @@ fn a_ward_run_terminal_can_allow_a_red_zone_call_once() {
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines[1].starts_with("[ward] RedZone (destructive fs): rm -rf src"), "{text}");
     assert!(lines[2].starts_with("[ward] ") && lines[2].len() > "[ward] ".len(), "the reason: {text}");
-    assert!(lines[3].starts_with("[ward] Allow once [y], Allow for repo [r], or Deny [N]? "), "{text}");
+    assert!(lines[3].starts_with("[ward] Allow once [y] or Deny [N]? "), "{text}");
     assert!(!repo.path().join(".ward.toml").exists(), "allow once saves no rule");
 }
 
 #[test]
-fn allow_for_repo_at_the_terminal_saves_the_exact_command_and_it_then_runs_unasked() {
+fn the_terminal_offers_no_allow_for_repo_since_a_repo_rule_cannot_waive_the_red_zone() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
-    let tty = terminal(&home, "r\n");
-    let env_tty = HookEnv { terminal: Some(tty.clone()), ..env(&home) };
-    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git reset --hard"), &env_tty, NO_RAIL);
-    assert_eq!(decision(out).as_deref(), Some("allow"));
-    let saved = PolicyConfig::parse_toml(&fs::read_to_string(repo.path().join(".ward.toml")).unwrap()).unwrap();
-    assert_eq!(saved.allow_commands, vec!["git reset --hard"]);
-    assert!(shown(&tty).contains(".ward.toml"), "says where the rule went: {}", shown(&tty));
-
-    let again = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git reset --hard"), &env(&home), NO_RAIL);
-    assert_eq!(decision(again).as_deref(), Some("allow"), "the saved rule covers it with no terminal");
+    for command in ["git reset --hard", "cat .env"] {
+        let tty = terminal(&home, "r\n");
+        let env_tty = HookEnv { terminal: Some(tty.clone()), ..env(&home) };
+        let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", command), &env_tty, NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("deny"), "{command}: `r` is not an answer any more");
+        assert!(!shown(&tty).contains("Allow for repo"), "{}", shown(&tty));
+        assert!(!repo.path().join(".ward.toml").exists(), "{command}: no rule saved");
+    }
 }
 
 #[test]
-fn allow_for_repo_is_refused_for_secrets_and_denies() {
+fn a_repo_file_cannot_waive_the_red_zone_or_allow_everything_but_the_users_file_can() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
-    let tty = terminal(&home, "r\n");
-    let env = HookEnv { terminal: Some(tty.clone()), ..env(&home) };
-    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "cat .env"), &env, NO_RAIL);
-    assert_eq!(decision(out).as_deref(), Some("deny"));
-    assert!(shown(&tty).contains("Not saved"), "says why: {}", shown(&tty));
-    assert!(!repo.path().join(".ward.toml").exists());
+    fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"git push --force origin main\", \"git reset --hard\", \"* *\", \"*\"]\n").unwrap();
+    let run = |mode: &str, command: &str| decision(evaluate_claude_pre_tool(&bash(repo.path(), mode, command), &env(&home), NO_RAIL));
+    assert_eq!(run("bypassPermissions", "git reset --hard").as_deref(), Some("deny"));
+    assert_eq!(run("bypassPermissions", "git push --force origin main").as_deref(), Some("deny"));
+    for command in ["python3 evil.py", "cat ~/.zsh_history"] {
+        assert_eq!(run("default", command).as_deref(), Some("ask"), "{command}: Claude's own dialog asks");
+    }
+
+    fs::write(home.path().join("policy.toml"), "allow_commands = [\"git reset --hard\"]\n").unwrap();
+    assert_eq!(run("bypassPermissions", "git reset --hard").as_deref(), Some("allow"), "the user's own exact rule still waives it");
+    assert_eq!(run("bypassPermissions", "git push --force origin main").as_deref(), Some("deny"));
 }
 
 #[test]
@@ -213,8 +216,8 @@ fn codex_blocks_red_zone_unless_its_terminal_allows_it() {
     assert_eq!(evaluate_codex_pre_tool(&input, &allowed, NO_RAIL), None, "Codex reads silence as go ahead");
 }
 
-fn red(rule: Option<&str>, category: RiskCategory) -> RedZone {
-    RedZone { category, summary: "git reset --hard".into(), reason: "discards uncommitted work".into(), rule: rule.map(str::to_owned) }
+fn red(category: RiskCategory) -> RedZone {
+    RedZone { category, summary: "git reset --hard".into(), reason: "discards uncommitted work".into() }
 }
 
 fn answer(typed: &str, red: &RedZone) -> (PreToolReply, String) {
@@ -225,36 +228,24 @@ fn answer(typed: &str, red: &RedZone) -> (PreToolReply, String) {
 
 #[test]
 fn prompt_decision_reads_one_line() {
-    let waivable = red(Some("git reset --hard"), RiskCategory::DestructiveGit);
+    let waivable = red(RiskCategory::DestructiveGit);
     for typed in ["y\n", "Y\n", "yes\n", " yes \r\n"] {
         assert!(matches!(answer(typed, &waivable).0, PreToolReply::Allow { .. }), "{typed:?}");
     }
-    for typed in ["r\n", "repo\n"] {
-        assert!(matches!(answer(typed, &waivable).0, PreToolReply::AllowAndSaveRepoRule { ref rule, .. } if rule == "git reset --hard"), "{typed:?}");
-    }
-    for typed in ["", "\n", "n\n", "deny\n", "allow\n"] {
+    for typed in ["", "\n", "n\n", "deny\n", "allow\n", "r\n", "repo\n"] {
         assert!(matches!(answer(typed, &waivable).0, PreToolReply::Deny { .. }), "{typed:?}");
     }
     let (reply, shown) = answer("y\n", &waivable);
     assert!(matches!(reply, PreToolReply::Allow { .. }));
     assert_eq!(
         shown.lines().take(3).collect::<Vec<_>>(),
-        ["[ward] RedZone (destructive git): git reset --hard", "[ward] discards uncommitted work", "[ward] Allow once [y], Allow for repo [r], or Deny [N]? "]
+        ["[ward] RedZone (destructive git): git reset --hard", "[ward] discards uncommitted work", "[ward] Allow once [y] or Deny [N]? "]
     );
 }
 
 #[test]
-fn prompt_decision_never_saves_a_rule_for_secrets_scope_or_raw_disks() {
-    for (rule, category) in [(None, RiskCategory::SecretAccess), (Some("../x/**"), RiskCategory::ScopeEscape), (None, RiskCategory::DestructiveFs)] {
-        let (reply, shown) = answer("r\n", &red(rule, category));
-        assert!(matches!(reply, PreToolReply::Deny { .. }), "{category:?}");
-        assert!(shown.contains("Not saved"), "{shown}");
-    }
-}
-
-#[test]
 fn prompt_decision_shows_control_characters_escaped() {
-    let sneaky = RedZone { category: RiskCategory::DestructiveFs, summary: "rm -rf x\u{1b}[2K".into(), reason: "r".into(), rule: None };
+    let sneaky = RedZone { category: RiskCategory::DestructiveFs, summary: "rm -rf x\u{1b}[2K".into(), reason: "r".into() };
     let (_, shown) = answer("\n", &sneaky);
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
 }
@@ -269,6 +260,13 @@ fn save_repo_allow_command_creates_then_appends_once() {
     policy_eval::save_repo_allow_command(&repo.path().join("src"), "docker compose up").unwrap();
     let parsed = PolicyConfig::parse_toml(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(parsed.allow_commands, vec!["docker compose up"], "from a subfolder, into the repo root, once");
+
+    for everything in ["*", "* *", "**", "*  *", "shell: * *"] {
+        let err = policy_eval::save_repo_allow_command(repo.path(), everything).unwrap_err();
+        assert!(err.contains("only wildcards"), "{everything}: {err}");
+    }
+    let parsed = PolicyConfig::parse_toml(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(parsed.allow_commands, vec!["docker compose up"], "nothing saved");
 }
 
 #[test]
@@ -278,7 +276,8 @@ fn the_repo_policy_and_mode_override_layer_over_the_global_file() {
     fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"docker compose up\"]\n").unwrap();
     let (policy, root) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), &repo.path().join("src"), Some("strict"));
     assert_eq!(root.as_deref(), Some(repo.path()));
-    assert_eq!(policy.allow_commands, vec!["make deploy", "docker compose up"]);
+    assert_eq!(policy.allow_commands, vec!["make deploy"]);
+    assert_eq!(policy.repo_allow_commands, vec!["docker compose up"]);
     assert_eq!(policy.mode, ward_core::policy::PolicyMode::Strict);
 }
 

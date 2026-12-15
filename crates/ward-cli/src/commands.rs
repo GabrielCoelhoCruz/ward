@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ward_core::checkpoint;
 use ward_core::policy::{ToolCall, Verdict};
+use ward_core::risk::RiskLevel;
 use ward_core::pre_tool::PreToolAgent;
 use ward_core::runner;
 
@@ -107,9 +108,13 @@ pub fn policy(args: &[&str]) {
             println!("repo_root: {}", root.as_deref().map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()));
             println!("protected_branches: {:?}", cfg.protected_branches);
             println!("allow_commands: {:?}", cfg.allow_commands);
+            println!("repo_allow_commands: {:?} (never a Red Zone command)", cfg.repo_allow_commands);
             println!("deny_commands: {:?}", cfg.deny_commands);
             println!("allow_paths: {:?}", cfg.allow_paths);
             println!("deny_paths: {:?}", cfg.deny_paths);
+            for w in &cfg.warnings {
+                println!("warning: {w}");
+            }
         }
         ["test", rest @ ..] if !rest.is_empty() => {
             let (cfg, root) = load();
@@ -138,6 +143,15 @@ pub fn policy(args: &[&str]) {
             match policy_eval::save_repo_allow_command(&cwd, &pattern) {
                 Ok(path) => println!("Added `{pattern}` to {}", path.display()),
                 Err(e) => fail(format!("ward policy allow: {e}"), 1),
+            }
+            let (cfg, root) = load();
+            let (cwd_str, input) = (cwd.to_string_lossy(), serde_json::json!({ "command": pattern }));
+            let call = ToolCall { tool_name: "Bash", tool_input: &input, cwd: &cwd_str, repo_root: root.as_deref().and_then(Path::to_str) };
+            if matches!(cfg.evaluate(&call), Verdict::Escalate { level: RiskLevel::RedZone, .. }) {
+                println!(
+                    "Note: a rule in .ward.toml never allows a Red Zone command, so `{pattern}` still stops. To allow it, add the exact command to allow_commands in {}.",
+                    policy_eval::global_policy_path().display()
+                );
             }
         }
         _ => fail("usage: ward policy show | test <command> | allow <pattern>", 2),

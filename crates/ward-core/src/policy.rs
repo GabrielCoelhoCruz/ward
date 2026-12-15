@@ -6,8 +6,9 @@
 //!
 //! Rules live in TOML (a global file and one per repo, [`PolicyConfig::merge`]), read and written
 //! here without a TOML crate. A wildcard allow rule (`git push *`) covers everyday commands, never a
-//! red-zone one: only a rule that names the exact command allows that, and no rule allows `mkfs`,
-//! `dd of=`, a secret, or a write outside the repo.
+//! red-zone one: only a rule in the user's own file that names the exact command allows that, a
+//! repo's file never does, and no rule allows `mkfs`, `dd of=`, a secret, or a write outside the
+//! repo. A rule made only of wildcards (`* *`) is read as an error and ignored.
 
 use serde_json::Value;
 
@@ -32,11 +33,17 @@ pub struct PolicyConfig {
     /// Ask the caller to snapshot the work tree before an edit or a red-zone command runs.
     pub checkpoint: bool,
     pub protected_branches: Vec<String>,
+    /// The user's own rules: an exact one may waive a red-zone command.
     pub allow_commands: Vec<String>,
+    /// Rules from a repo's file ([`PolicyConfig::merge`]): they cover everyday commands only.
+    pub repo_allow_commands: Vec<String>,
     pub deny_commands: Vec<String>,
     pub allow_paths: Vec<String>,
     /// Always holds [`DEFAULT_DENY_PATHS`].
     pub deny_paths: Vec<String>,
+    /// What [`PolicyConfig::parse_toml`] read and ignored (`line 2: allow rule `* *` is only
+    /// wildcards and is ignored`), for the caller to show.
+    pub warnings: Vec<String>,
 }
 
 /// Paths no file tool may touch: env files (not their examples), git hooks, ssh and AWS keys.
@@ -51,9 +58,11 @@ impl Default for PolicyConfig {
             checkpoint: true,
             protected_branches: DEFAULT_BRANCHES.iter().map(|b| (*b).to_owned()).collect(),
             allow_commands: Vec::new(),
+            repo_allow_commands: Vec::new(),
             deny_commands: Vec::new(),
             allow_paths: Vec::new(),
             deny_paths: DEFAULT_DENY_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -212,7 +221,10 @@ impl PolicyConfig {
             }
         }
 
+        // Only the user's own exact rule waives the red zone; any rule covers what is left.
         let exact = |text: &str| self.allow_commands.iter().any(|r| risk::canonical(r) == text);
+        let any_exact = |text: &str| exact(text) || self.repo_allow_commands.iter().any(|r| risk::canonical(r) == text);
+        let covers = |words: &[String]| self.allow_commands.iter().chain(&self.repo_allow_commands).any(|r| matches_rule(r, words));
         for p in &pipes {
             let whole = !p.moved && exact(&p.text);
             for c in &p.commands {
@@ -230,9 +242,9 @@ impl PolicyConfig {
 
         let mut ask: Option<Verdict> = None;
         for p in &pipes {
-            let whole = !p.moved && exact(&p.text);
+            let whole = !p.moved && any_exact(&p.text);
             for c in &p.commands {
-                if whole || self.allow_commands.iter().any(|r| matches_rule(r, &c.words)) {
+                if whole || covers(&c.words) {
                     continue;
                 }
                 if c.findings.iter().any(|f| f.level == RiskLevel::RedZone) {
@@ -296,7 +308,11 @@ impl PolicyConfig {
                     _ => return Err(at("`checkpoint` must be true or false".into())),
                 },
                 "protected_branches" => c.protected_branches = strings()?,
-                "allow_commands" => c.allow_commands = strings()?,
+                "allow_commands" => {
+                    let (everything, rules): (Vec<String>, Vec<String>) = strings()?.into_iter().partition(|r| only_wildcards(r));
+                    c.warnings.extend(everything.iter().map(|r| at(format!("allow rule `{r}` is only wildcards and is ignored"))));
+                    c.allow_commands = rules;
+                }
                 "deny_commands" => c.deny_commands = strings()?,
                 "allow_paths" => c.allow_paths = strings()?,
                 "deny_paths" => union(&mut c.deny_paths, &strings()?),
@@ -314,7 +330,8 @@ impl PolicyConfig {
     /// A repo file is written by whoever wrote the repo, so it only narrows what reaches outside
     /// it: its `protected_branches` add to the base's, and its `allow_paths` stay inside
     /// `repo_root` (a rule that names a place outside it, `~`, or `..` is dropped; a bare name
-    /// such as `*.log` matches only under the repo).
+    /// such as `*.log` matches only under the repo), and its `allow_commands` land in
+    /// `repo_allow_commands`, where none waives a red-zone command.
     pub fn merge(base: &PolicyConfig, repo: &PolicyConfig, repo_root: &str) -> PolicyConfig {
         let mut m = base.clone();
         if repo.mode != PolicyMode::default() {
@@ -324,13 +341,21 @@ impl PolicyConfig {
             union(&mut m.protected_branches, &repo.protected_branches);
         }
         m.checkpoint &= repo.checkpoint;
-        union(&mut m.allow_commands, &repo.allow_commands);
+        let repo_rules: Vec<String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).cloned().collect();
+        union(&mut m.repo_allow_commands, &repo_rules);
+        m.warnings.extend(repo.warnings.iter().cloned());
         union(&mut m.deny_commands, &repo.deny_commands);
         let root = risk::normalize(repo_root);
         union(&mut m.allow_paths, &repo.allow_paths.iter().filter_map(|r| in_repo(r, &root)).collect::<Vec<_>>());
         union(&mut m.deny_paths, &repo.deny_paths);
         m
     }
+}
+
+/// `rule` is made only of wildcards and space (`*`, `* *`, `**`, `?*`): an allow rule that would
+/// cover every command.
+pub fn only_wildcards(rule: &str) -> bool {
+    rule.contains(['*', '?']) && rule.chars().all(|c| c == '*' || c == '?' || c.is_whitespace())
 }
 
 /// `existing_toml` with `pattern` added to `allow_commands`, keeping its comments, other keys and

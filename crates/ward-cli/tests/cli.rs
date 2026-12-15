@@ -71,10 +71,52 @@ fn policy_test_says_what_the_hook_would_do_and_allow_saves_a_rule() {
     let red = ward(repo.path(), &["policy", "test", "git reset --hard"]);
     assert!(stdout(&red).starts_with("ESCALATE (RedZone"), "{}", stdout(&red));
 
-    assert!(ward(repo.path(), &["policy", "allow", "git reset --hard"]).status.success());
-    let now = ward(repo.path(), &["policy", "test", "git reset --hard"]);
+    let unknown = ward(repo.path(), &["policy", "test", "docker compose up"]);
+    assert!(stdout(&unknown).starts_with("ESCALATE (Caution"), "{}", stdout(&unknown));
+    assert!(ward(repo.path(), &["policy", "allow", "docker compose *"]).status.success());
+    let now = ward(repo.path(), &["policy", "test", "docker compose up"]);
     assert!(stdout(&now).starts_with("ALLOW"), "{}", stdout(&now));
-    assert!(stdout(&ward(repo.path(), &["policy", "show"])).contains("git reset --hard"));
+    assert!(stdout(&ward(repo.path(), &["policy", "show"])).contains("docker compose *"));
+
+    // A repo rule never waives a Red Zone command, and saying so beats saving it silently.
+    let saved = ward(repo.path(), &["policy", "allow", "git reset --hard"]);
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(stdout(&saved).contains("never allows a Red Zone command"), "{}", stdout(&saved));
+    let still = ward(repo.path(), &["policy", "test", "git reset --hard"]);
+    assert!(stdout(&still).starts_with("ESCALATE (RedZone"), "{}", stdout(&still));
+
+    // The user's own file still can.
+    let config = repo.path().join(".test-config/ward");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policy.toml"), "allow_commands = [\"git reset --hard\"]\n").unwrap();
+    let mine = ward(repo.path(), &["policy", "test", "git reset --hard"]);
+    assert!(stdout(&mine).starts_with("ALLOW"), "{}", stdout(&mine));
+}
+
+#[test]
+fn policy_allow_refuses_a_rule_of_only_wildcards() {
+    let repo = repo();
+    for pattern in ["* *", "*", "**"] {
+        let out = ward(repo.path(), &["policy", "allow", pattern]);
+        assert_eq!(out.status.code(), Some(1), "{pattern}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("ward policy allow: `{pattern}` is only wildcards")), "{err}");
+    }
+    assert!(!repo.path().join(".ward.toml").exists(), "nothing saved");
+}
+
+#[test]
+fn a_policy_file_with_an_allow_everything_rule_says_so_and_ignores_it() {
+    let repo = repo();
+    fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"cargo run *\", \"* *\"]\n").unwrap();
+    let show = ward(repo.path(), &["policy", "show"]);
+    assert!(show.status.success(), "{show:?}");
+    let want = format!("{}: line 1: allow rule `* *` is only wildcards and is ignored", repo.path().join(".ward.toml").display());
+    assert!(stdout(&show).contains(&format!("warning: {want}")), "{}", stdout(&show));
+    assert!(String::from_utf8_lossy(&show.stderr).contains(&want), "{show:?}");
+    assert!(!stdout(&show).contains("\"* *\""), "the rule is not in effect: {}", stdout(&show));
+    let test = ward(repo.path(), &["policy", "test", "python3 evil.py"]);
+    assert!(stdout(&test).starts_with("ESCALATE (Caution"), "{}", stdout(&test));
 }
 
 #[test]

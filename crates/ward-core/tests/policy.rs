@@ -665,13 +665,45 @@ fn a_repo_policy_adds_rules_and_overrides_what_it_sets() {
     let m = PolicyConfig::merge(&base, &repo, ROOT);
     assert_eq!(m.mode, PolicyMode::Strict);
     assert_eq!(m.protected_branches, ["main", "master", "trunk"], "a repo adds protected branches, never removes one");
-    assert_eq!(m.allow_commands, ["cargo run *", "make *"]);
+    assert_eq!(m.allow_commands, ["cargo run *"]);
+    assert_eq!(m.repo_allow_commands, ["make *"], "the repo's own rules stay apart, as repo rules");
     assert_eq!(m.deny_commands, ["docker *"]);
     assert!(m.deny_paths.iter().any(|p| p == "data/*") && m.deny_paths.iter().any(|p| p == ".env"));
     // A repo file that sets nothing keeps the base.
     let strict_base = PolicyConfig { mode: PolicyMode::Strict, protected_branches: vec!["prod".into()], ..PolicyConfig::default() };
     let kept = PolicyConfig::merge(&strict_base, &PolicyConfig::parse_toml("allow_commands = [\"x\"]").unwrap(), ROOT);
     assert_eq!((kept.mode, kept.protected_branches), (PolicyMode::Strict, vec!["prod".to_owned()]));
+}
+
+#[test]
+fn a_repo_rule_never_waives_the_red_zone_but_the_users_own_rule_does() {
+    let rules = PolicyConfig::parse_toml("allow_commands = [\"git push --force origin main\", \"git reset --hard\", \"rm -rf dist\", \"docker compose *\"]").unwrap();
+    let from_repo = PolicyConfig::merge(&guard(), &rules, ROOT);
+    for cmd in ["git push --force origin main", "git reset --hard", "rm -rf dist", "npm run build && rm -rf dist"] {
+        assert!(matches!(bash(&from_repo, cmd), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "{cmd}: {:?}", bash(&from_repo, cmd));
+    }
+    // A repo rule still covers an everyday command.
+    allowed(&bash(&from_repo, "docker compose up -d"));
+
+    let from_user = PolicyConfig::merge(&rules, &guard(), ROOT);
+    for cmd in ["git push --force origin main", "git reset --hard", "rm -rf dist"] {
+        allowed(&bash(&from_user, cmd));
+    }
+    // The same rule in both files keeps the user's exception.
+    allowed(&bash(&PolicyConfig::merge(&rules, &rules, ROOT), "git reset --hard"));
+}
+
+#[test]
+fn an_allow_rule_of_only_wildcards_is_dropped_with_a_warning_that_names_it() {
+    let c = PolicyConfig::parse_toml("mode = \"guard\"\nallow_commands = [\"*\", \"* *\", \"**\", \"*  *\", \"cargo run *\"]\n").unwrap();
+    assert_eq!(c.allow_commands, ["cargo run *"]);
+    assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+    assert_eq!(c.warnings[1], "line 2: allow rule `* *` is only wildcards and is ignored");
+    escalated(&bash(&c, "python3 evil.py"), RiskLevel::Caution, RiskCategory::Unclassified);
+
+    let m = PolicyConfig::merge(&guard(), &c, ROOT);
+    assert_eq!(m.warnings, c.warnings, "a merge keeps the repo file's warnings");
+    escalated(&bash(&m, "python3 evil.py"), RiskLevel::Caution, RiskCategory::Unclassified);
 }
 
 #[test]

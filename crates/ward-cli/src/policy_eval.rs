@@ -6,6 +6,7 @@
 //! With no answer there, a RedZone call that the tool would run unseen (a bypass session, or
 //! Codex) is denied, unless it runs under `ward run` in a terminal: then the terminal asks
 //! ([`prompt_decision`]). `claude -p`, `dontAsk`, CI and a session with no terminal stay denied.
+//! A repo's `.ward.toml` never waives a RedZone call, so the terminal offers no "Allow for repo".
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use ward_core::claude_hook::HookReply;
-use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, ToolKind, Verdict, add_repo_allow_command, shell_command};
+use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, ToolKind, Verdict, add_repo_allow_command, only_wildcards, shell_command};
 use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply, PreToolRequest};
 use ward_core::risk::{self, RiskCategory, RiskLevel};
 use ward_core::{checkpoint, runner};
@@ -71,7 +72,8 @@ pub fn global_policy_path() -> PathBuf {
 
 /// The policy for `cwd`: `global` merged with `<repo_root>/.ward.toml` ([`PolicyConfig::merge`]:
 /// the repo file may not open paths outside the repo or drop a protected branch), then
-/// `mode_override` (`guard` | `strict`). Returns `(policy, repo_root)`.
+/// `mode_override` (`guard` | `strict`). Returns `(policy, repo_root)`. A rule either file had to
+/// ignore is in `warnings`, named `<file>: line N: …`, and printed on stderr.
 pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
     let repo_root = checkpoint::repo_root(cwd).ok();
     let global = load_policy_file(global);
@@ -89,14 +91,20 @@ pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&s
 
 fn load_policy_file(path: &Path) -> PolicyConfig {
     let Ok(text) = std::fs::read_to_string(path) else { return PolicyConfig::default() };
-    PolicyConfig::parse_toml(&text).unwrap_or_else(|e| {
+    let mut policy = PolicyConfig::parse_toml(&text).unwrap_or_else(|e| {
         eprintln!("ward: ignoring invalid policy {}: {e}", path.display());
         PolicyConfig::default()
-    })
+    });
+    for w in &mut policy.warnings {
+        *w = format!("{}: {w}", path.display());
+        eprintln!("ward: {w}");
+    }
+    policy
 }
 
 /// Adds `command` (a bare command, or a summary such as `shell: docker compose up`) to
-/// `allow_commands` in the repo's `.ward.toml`, writing a starter file when there is none.
+/// `allow_commands` in the repo's `.ward.toml`, writing a starter file when there is none. Refuses
+/// a rule made only of wildcards (`* *`), which would cover every command.
 pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, String> {
     let cmd = match command.split_once(": ") {
         Some((tool, rest)) if ToolKind::of(tool) == ToolKind::Shell => rest,
@@ -105,6 +113,9 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
     .trim();
     if cmd.is_empty() {
         return Err("empty command".to_owned());
+    }
+    if only_wildcards(cmd) {
+        return Err(format!("`{cmd}` is only wildcards and would allow every command; name the program, as in `docker compose *`"));
     }
     let root = checkpoint::repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let path = root.join(".ward.toml");
@@ -152,18 +163,18 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
             Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
             Verdict::Deny { .. } => false,
         };
-    let reply = decide(req, env, cwd, verdict, escalate);
+    let reply = decide(req, env, verdict, escalate);
     if save_if_runs && !matches!(reply, PreToolReply::Deny { .. }) {
         let _ = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms());
     }
     reply
 }
 
-fn decide(req: &PreToolRequest, env: &HookEnv, cwd: &Path, verdict: Verdict, escalate: Option<Escalate>) -> PreToolReply {
-    let (level, category, reason, rule) = match verdict {
+fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>) -> PreToolReply {
+    let (level, category, reason) = match verdict {
         Verdict::Allow { reason } => return PreToolReply::Allow { reason: Some(reason) },
         Verdict::Deny { reason, .. } => return PreToolReply::Deny { reason: format!("ward blocked: {reason}") },
-        Verdict::Escalate { level, category, reason, rule_suggestion, .. } => (level, category, reason, rule_suggestion),
+        Verdict::Escalate { level, category, reason, .. } => (level, category, reason),
     };
     // A Claude session outside a terminal (T3 Code, `claude -p`, the SDK) cannot be held for the
     // rail or a prompt: nothing tells when its ask ends.
@@ -176,9 +187,9 @@ fn decide(req: &PreToolRequest, env: &HookEnv, cwd: &Path, verdict: Verdict, esc
     let unseen = req.agent == PreToolAgent::Codex || req.is_autonomous();
     if level == RiskLevel::RedZone && unseen {
         let terminal = env.terminal.as_deref().filter(|_| interactive && req.mode() != PermissionMode::DontAsk);
-        let red = RedZone { category, summary: shown_call(req), reason, rule };
+        let red = RedZone { category, summary: shown_call(req), reason };
         return match terminal {
-            Some(tty) => ask_terminal(tty, cwd, red),
+            Some(tty) => ask_terminal(tty, red),
             None => blocked(&red.reason),
         };
     }
@@ -186,7 +197,7 @@ fn decide(req: &PreToolRequest, env: &HookEnv, cwd: &Path, verdict: Verdict, esc
 }
 
 fn blocked(reason: &str) -> PreToolReply {
-    PreToolReply::Deny { reason: format!("ward blocked ({reason}). Open Ward or add an allow rule in .ward.toml.") }
+    PreToolReply::Deny { reason: format!("ward blocked ({reason}). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.") }
 }
 
 /// The command for a shell call, else the call's summary.
@@ -202,44 +213,19 @@ pub struct RedZone {
     /// The command, or the call's summary.
     pub summary: String,
     pub reason: String,
-    /// The exact rule "Allow for repo" saves; `None` when no rule may cover this call.
-    pub rule: Option<String>,
-}
-
-impl RedZone {
-    /// The rule to save, or why none may be.
-    fn saveable(&self) -> Result<&str, &'static str> {
-        match (self.category, &self.rule) {
-            (RiskCategory::SecretAccess, _) => Err("no rule may allow reading or writing a secret"),
-            (RiskCategory::ScopeEscape, _) => Err("no command rule may allow writing outside the repo; add the folder to allow_paths"),
-            (_, Some(rule)) => Ok(rule),
-            (_, None) => Err("no rule may allow this command (formatting a disk, raw writes with dd, or a command after cd)"),
-        }
-    }
 }
 
 /// Shows `red` on `out` in three lines and reads one answer from `input`: `y` or `yes` allows
-/// once, `r` or `repo` allows and saves [`RedZone::rule`] (when one may be saved), anything else
-/// or end of input denies.
+/// once; anything else or end of input denies. There is no "Allow for repo": a rule in the repo's
+/// `.ward.toml` never waives a RedZone call.
 pub fn prompt_decision(input: &mut dyn BufRead, out: &mut dyn Write, red: &RedZone) -> PreToolReply {
-    let _ = write!(
-        out,
-        "[ward] RedZone ({}): {}\n[ward] {}\n[ward] Allow once [y], Allow for repo [r], or Deny [N]? ",
-        red.category.label(),
-        printable(&red.summary),
-        printable(&red.reason)
-    );
+    let _ = write!(out, "[ward] RedZone ({}): {}\n[ward] {}\n[ward] Allow once [y] or Deny [N]? ", red.category.label(), printable(&red.summary), printable(&red.reason));
     let _ = out.flush();
     let mut line = String::new();
     let _ = input.read_line(&mut line);
-    let denied = PreToolReply::Deny { reason: format!("ward blocked ({}): denied at the terminal.", red.reason) };
     let (reply, said) = match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => (PreToolReply::Allow { reason: Some("allowed once at the terminal".to_owned()) }, "Allowed once.".to_owned()),
-        "r" | "repo" => match red.saveable() {
-            Ok(rule) => (PreToolReply::AllowAndSaveRepoRule { rule: rule.to_owned(), reason: Some("allowed for this repo at the terminal".to_owned()) }, "Allowed.".to_owned()),
-            Err(why) => (denied, format!("Not saved: {why}. Denied; answer y to allow it once.")),
-        },
-        _ => (denied, "Denied.".to_owned()),
+        "y" | "yes" => (PreToolReply::Allow { reason: Some("allowed once at the terminal".to_owned()) }, "Allowed once."),
+        _ => (PreToolReply::Deny { reason: format!("ward blocked ({}): denied at the terminal.", red.reason) }, "Denied."),
     };
     let _ = writeln!(out, "\n[ward] {said}");
     reply
@@ -254,9 +240,9 @@ fn printable(text: &str) -> String {
 /// call never runs because the hook was killed.
 const TERMINAL_WAIT: Duration = Duration::from_secs(50);
 
-/// Asks at `tty` ([`prompt_decision`]) and saves the rule "Allow for repo" chose. Denies when the
-/// terminal cannot be opened or no answer comes within [`TERMINAL_WAIT`].
-fn ask_terminal(tty: &Path, cwd: &Path, red: RedZone) -> PreToolReply {
+/// Asks at `tty` ([`prompt_decision`]). Denies when the terminal cannot be opened or no answer
+/// comes within [`TERMINAL_WAIT`].
+fn ask_terminal(tty: &Path, red: RedZone) -> PreToolReply {
     let opened = std::fs::File::open(tty).and_then(|input| {
         let out = std::fs::OpenOptions::new().append(true).open(tty)?;
         Ok((input, out.try_clone()?, out))
@@ -267,17 +253,10 @@ fn ask_terminal(tty: &Path, cwd: &Path, red: RedZone) -> PreToolReply {
     std::thread::spawn(move || {
         let _ = tx.send(prompt_decision(&mut BufReader::new(Enter(input)), &mut prompt_out, &red));
     });
-    let reply = rx.recv_timeout(TERMINAL_WAIT).unwrap_or_else(|_| {
+    rx.recv_timeout(TERMINAL_WAIT).unwrap_or_else(|_| {
         let _ = writeln!(out, "\n[ward] No answer in {} s. Denied.", TERMINAL_WAIT.as_secs());
         blocked(&reason)
-    });
-    if let PreToolReply::AllowAndSaveRepoRule { rule, .. } = &reply {
-        let _ = match save_repo_allow_command(cwd, rule) {
-            Ok(path) => writeln!(out, "[ward] Saved `{rule}` to {}.", path.display()),
-            Err(e) => writeln!(out, "[ward] Could not save the rule ({e}); allowed once."),
-        };
-    }
-    reply
+    })
 }
 
 /// A terminal as `read_line` needs it: an agent's full-screen UI keeps the terminal raw, where
