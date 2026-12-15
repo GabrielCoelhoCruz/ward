@@ -245,7 +245,7 @@ fn preview() {
                 *r = demo::first_run();
                 r.show_demo(demo::NOW);
             }),
-            // The demo after Deny with a reason: what a real agent would do, and Copy receipt.
+            // The demo after Deny with a reason: what a real agent would do.
             ("demo-denied", |r| {
                 *r = demo::first_run();
                 demo::demo_denied(r);
@@ -689,26 +689,11 @@ fn live(start: Instant) {
             rail.update(move |r, _| r.context_loaded(&ask, context));
         });
     });
-    // A receipt renders off screen on its own thread, then goes on the clipboard from the rail.
-    let receipt_rail = rail.clone();
-    let receipt_maker: ui::ReceiptMaker = Arc::new(move |session: &str, receipt: &ui::Receipt, dark: bool| {
-        let (session, receipt, rail) = (session.to_owned(), receipt.clone(), receipt_rail.clone());
-        std::thread::spawn(move || {
-            let png = ui::render_png(&receipt, dark);
-            rail.update(move |r, tx| {
-                let result = png.and_then(|png| ui::to_clipboard(tx, png));
-                if let Some(until) = r.receipt_copied(&session, result, tx.clock()) {
-                    tx.wake_at(until);
-                }
-            });
-        });
-    });
     rail.update(move |r, _| {
         r.replier = replier;
         r.composer = Some(link);
         r.card_link = Some(card_link);
         r.context_loader = loader;
-        r.receipt_maker = receipt_maker;
     });
     rail.show();
     if std::env::var_os("WARD_TIMING").is_some_and(|v| v == "1") {

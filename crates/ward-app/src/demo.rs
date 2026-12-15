@@ -129,7 +129,7 @@ pub fn first_run() -> Rail {
 }
 
 /// The demo ask after a Deny with a reason, as `ward try` and the reason box leave it: the row
-/// says what a real agent would do and offers its receipt.
+/// says what a real agent would do.
 pub fn demo_denied(r: &mut Rail) {
     r.show_demo(r.now);
     let to = r.board.get(&ward_core::demo::key()).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the demo's ask");

@@ -25,9 +25,7 @@ use crate::gfx::{self, shot};
 mod card;
 use card::{Answering, CardHost, card_on_edge, card_view};
 pub use card::{CARD_HEAD, Card, CardAction, CardButton, CardLink, CardPress, CardPresser};
-mod receipt;
 pub mod say;
-pub use receipt::{Offer, RECEIPT_S, RECEIPT_SIZE, Receipt, ReceiptMaker, ReceiptStep, render_png, tilde, to_clipboard};
 
 /// Inter, the OpenCode theme's sans (`rune_theme_opencode::FONTS`), for UI text, and OpenMono
 /// (https://openmono.com, SIL OFL 1.1, `assets/fonts/openmono/OFL.txt`) in four weights for
@@ -174,13 +172,6 @@ pub struct Rail {
     /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
     /// run started.
     running: BTreeMap<Key, Millis>,
-    /// The home folder, written as `~` on a receipt.
-    pub home: String,
-    /// Each row's receipt on offer after a deny on a destructive ask, by session id.
-    pub receipts: BTreeMap<String, Offer>,
-    /// Renders a receipt and puts it on the clipboard, off the UI thread; the result comes back
-    /// through [`Rail::receipt_copied`]. Tests swap in a recorder.
-    pub receipt_maker: ReceiptMaker,
 }
 
 /// A run at least this long alerts when it stops ([`Rail::take_finished`]).
@@ -548,9 +539,6 @@ impl Rail {
             card_shown: None,
             one_click: false,
             running: BTreeMap::new(),
-            home: std::env::var("HOME").unwrap_or_default(),
-            receipts: BTreeMap::new(),
-            receipt_maker: Arc::new(|_, _, _| {}),
         }
     }
 
@@ -558,26 +546,6 @@ impl Rail {
     pub fn show_demo(&mut self, now: Millis) {
         ward_core::demo::show(&mut self.board, now);
         self.open = true;
-    }
-
-    /// A press on a row's "Copy receipt": renders its receipt in the rail's theme (`dark`) and
-    /// copies it, once at a time.
-    pub fn press_receipt(&mut self, session: &str, dark: bool) {
-        let Some(offer) = self.receipts.get_mut(session).filter(|o| o.step != ReceiptStep::Copying) else { return };
-        offer.step = ReceiptStep::Copying;
-        (self.receipt_maker)(session, &offer.receipt, dark);
-    }
-
-    /// The copy of `session`'s receipt ended. The row says so for at least [`SENT_S`]; returns
-    /// until when, for a wake.
-    pub fn receipt_copied(&mut self, session: &str, result: Result<(), String>, clock: f64) -> Option<f64> {
-        let offer = self.receipts.get_mut(session)?;
-        offer.step = match result {
-            Ok(()) => ReceiptStep::Copied,
-            Err(why) => ReceiptStep::Failed(why),
-        };
-        offer.until = offer.until.max(clock + SENT_S);
-        Some(offer.until)
     }
 
     /// The long runs that stopped since the last call, while the panel is closed and alerts are
@@ -1044,10 +1012,9 @@ impl Rail {
     /// Ends confirms whose time ran out and "Sent" notes past their time, and forgets asks,
     /// messages and a draft whose row is gone. True when something changed.
     pub fn expire_replies(&mut self, clock: f64) -> bool {
-        let (jump_errors, offers) = (self.jump_errors.len(), self.receipts.len());
+        let jump_errors = self.jump_errors.len();
         self.jump_errors.retain(|_, (_, until)| clock < *until);
-        self.receipts.retain(|_, o| clock < o.until);
-        let notes = jump_errors != self.jump_errors.len() || offers != self.receipts.len();
+        let notes = jump_errors != self.jump_errors.len();
         if self.replies.is_empty() && self.prompts.is_empty() && self.draft.is_none() {
             return notes;
         }
@@ -1056,8 +1023,7 @@ impl Rail {
         let live: BTreeSet<String> = rows.iter().filter(|s| self.messageable(s).is_some()).map(|s| s.key.id.clone()).collect();
         let before = (self.replies.len(), self.prompts.len());
         // An answer from the rail went through: its glyph dissolves on its row, and a deny is
-        // noted there with the reason the rail sent. A deny on a destructive command offers its
-        // receipt.
+        // noted there with the reason the rail sent.
         for (request, step) in &self.replies {
             if let ReplyStep::Sending(answer) = step
                 && !asks.contains(request)
@@ -1067,12 +1033,7 @@ impl Rail {
                 if let (Answer::Deny { reason }, Some(ask)) = (answer, ask)
                     && let Some(s) = self.board.get_mut(key)
                 {
-                    let denied = ward_core::Denied { reason: reason.clone(), ..ward_core::Denied::of(ask) };
-                    if ask.destructive() {
-                        let receipt = Receipt::of(s, &denied, self.now, &self.home);
-                        self.receipts.insert(key.id.clone(), Offer { receipt, until: clock + RECEIPT_S, step: ReceiptStep::Offered });
-                    }
-                    s.denied = Some(denied);
+                    s.denied = Some(ward_core::Denied { reason: reason.clone(), ..ward_core::Denied::of(ask) });
                 }
             }
         }
@@ -1096,7 +1057,7 @@ impl Rail {
         if draft_gone {
             self.close_draft();
         }
-        draft_gone || before != (self.replies.len(), self.prompts.len()) || notes || offers != self.receipts.len()
+        draft_gone || before != (self.replies.len(), self.prompts.len()) || notes
     }
 
     /// The clock's once-a-second tick. The open panel redraws each second for its ages; the
@@ -1414,9 +1375,6 @@ pub fn poll(r: &mut Rail, clock: f64, tx: &mut Tx) -> bool {
     changed |= r.flares.len() != before;
     for f in &r.flares {
         tx.wake_at(f.start + f.kind.seconds());
-    }
-    for o in r.receipts.values() {
-        tx.wake_at(o.until);
     }
     changed
 }
@@ -2378,9 +2336,6 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         let line = denied.line();
         detail = detail.child(text(line.clone()).key(format!("denied-{id}")).font(META).color(p.muted).max_lines(1).help(line).w_full());
     }
-    if let Some(offer) = r.receipts.get(id) {
-        detail = detail.child(receipt_button(p, k, id, offer));
-    }
     if let Some(message) = &s.detail {
         // The red mark says it failed; the message stays neutral, as in OpenCode's sidebar.
         detail = detail.child(text(message.clone()).font(CODE).color(p.muted).truncate().help(message.clone()).mt(2.0));
@@ -2600,24 +2555,6 @@ fn draft_button(k: &Kit, glyph: &'static Icon, label: &str, target: DraftTarget)
         .build(k)
         .help(label)
         .focusable(false)
-}
-
-/// "Copy receipt" under a denied destructive command, and what the copy did.
-fn receipt_button(p: Palette, k: &Kit, id: &str, offer: &Offer) -> El {
-    let label = match offer.step {
-        ReceiptStep::Offered | ReceiptStep::Failed(_) => "Copy receipt",
-        ReceiptStep::Copying => "Copying…",
-        ReceiptStep::Copied => "Copied",
-    };
-    let (session, dark) = (id.to_owned(), k.dark);
-    let button = kit_button(k, format!("receipt-{id}"), label, ButtonVariant::Neutral)
-        .help("Copy an image of this command and your reason, to paste where you choose")
-        .on_press(move |r: &mut Rail| r.press_receipt(&session, dark));
-    let mut line = row().key(format!("receipt-line-{id}")).w_full().mt(4.0).gap(8.0).center_y().child(button);
-    if let ReceiptStep::Failed(why) = &offer.step {
-        line = line.child(text(why.clone()).font(SMALL).color(p.danger).truncate().help(why.clone()).grow(1.0).min_w(0.0));
-    }
-    line
 }
 
 /// `Allow once`, `Always` (when the permission offers patterns to save), `Deny` and the
@@ -6261,11 +6198,10 @@ mod tests {
         assert!(replied().is_empty(), "the demo's answer goes to no tool");
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: allowed once. A real agent would run the command now."));
         assert!(rt.state.board.take_answered().is_empty(), "a demo is not one of today's waits");
-        assert!(rt.find("receipt-demo").is_none(), "an allow earns no receipt");
     }
 
     #[test]
-    fn a_demo_deny_with_a_reason_says_what_a_real_agent_would_do_and_offers_a_receipt() {
+    fn a_demo_deny_with_a_reason_says_what_a_real_agent_would_do() {
         let mut rt = empty();
         click(&mut rt, "demo-button");
         click(&mut rt, "reason-demo");
@@ -6275,7 +6211,6 @@ mod tests {
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied with your reason. A real agent would read it."));
         assert_eq!(shown_text(&rt, "denied-demo").as_deref(), Some("Denied: rm -rf target && git reset --hard · “use cargo clean, keep my changes”"));
         assert_eq!(shown_text(&rt, "demo-badge").as_deref(), Some("DEMO"), "the row stays labelled");
-        assert_eq!(label(&rt, "receipt-demo").as_deref(), Some("Copy receipt"));
     }
 
     #[test]
@@ -6285,118 +6220,5 @@ mod tests {
         click(&mut rt, "deny-demo");
         assert!(replied().is_empty());
         assert_eq!(shown_text(&rt, "summary-demo").as_deref(), Some("Demo: denied. A real agent would stop and try another way."));
-    }
-
-    // ------------------------------------------------------------ burn receipt
-    //
-    // Failure modes: a receipt is offered after an allow, a routine deny, or a deny that did not go
-    // through; the offer never leaves; the image names a path under home or any folder path; the
-    // press sends anything to a tool; the PNG is not 1200x630 or never reaches the clipboard.
-
-    thread_local! {
-        static RECEIPTS: RefCell<Vec<Receipt>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn receipts_made() -> Vec<Receipt> {
-        RECEIPTS.with(|r| r.borrow().clone())
-    }
-
-    fn stakes_with_receipts() -> Runtime<Rail> {
-        let mut r = demo::stakes_rail();
-        r.receipt_maker = Arc::new(|_, receipt, _| RECEIPTS.with(|r| r.borrow_mut().push(receipt.clone())));
-        r.home = "/Users/me".into();
-        runtime_of(r)
-    }
-
-    /// OpenCode reports the ask answered: it leaves its row.
-    fn answered_upstream(rt: &mut Runtime<Rail>, id: &str) {
-        rt.state.board.get_mut(&oc(id)).unwrap().asks.clear();
-        rt.invalidate();
-        settle(rt);
-    }
-
-    fn run_for(rt: &mut Runtime<Rail>, seconds: f64) {
-        for _ in 0..(seconds * 60.0).ceil() as usize {
-            rt.frame(1.0 / 60.0);
-        }
-    }
-
-    #[test]
-    fn a_deny_on_a_destructive_ask_offers_a_receipt_for_ten_seconds() {
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "deny-rm1");
-        assert!(rt.find("receipt-rm1").is_none(), "not before the deny went through");
-        answered_upstream(&mut rt, "rm1");
-        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copy receipt"));
-        run_for(&mut rt, RECEIPT_S + 0.2);
-        assert!(rt.find("receipt-rm1").is_none(), "the offer goes after about 10 s");
-    }
-
-    #[test]
-    fn a_routine_deny_and_an_allow_offer_no_receipt() {
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "deny-oc1");
-        answered_upstream(&mut rt, "oc1");
-        assert!(rt.find("receipt-oc1").is_none());
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "allow-rm1");
-        click(&mut rt, "allow-rm1");
-        answered_upstream(&mut rt, "rm1");
-        assert!(rt.find("receipt-rm1").is_none());
-    }
-
-    #[test]
-    fn copy_receipt_makes_the_receipt_of_what_was_denied_and_sends_nothing_to_the_tool() {
-        let mut rt = stakes_with_receipts();
-        click(&mut rt, "reason-rm1");
-        type_text(&mut rt, "keep /Users/me/code/ward/target");
-        press(&mut rt, rune::Key::Enter);
-        answered_upstream(&mut rt, "rm1");
-        let sent = replied().len();
-        click(&mut rt, "receipt-rm1");
-        assert_eq!(replied().len(), sent, "the receipt goes to no tool");
-        let made = receipts_made();
-        assert_eq!(made.len(), 1);
-        let r = &made[0];
-        assert_eq!(r.command, "rm -rf target && git reset --hard");
-        assert_eq!(r.reason.as_deref(), Some("keep ~/code/ward/target"), "home reads as ~");
-        assert_eq!((r.tool, r.project.as_str()), (Tool::OpenCode, "ward"), "the project's name, not its path");
-        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copying…"));
-        click(&mut rt, "receipt-rm1");
-        assert_eq!(receipts_made().len(), 1, "one copy at a time");
-        rt.update(|r, tx| {
-            r.receipt_copied("rm1", Ok(()), tx.clock());
-        });
-        settle(&mut rt);
-        assert_eq!(label(&rt, "receipt-rm1").as_deref(), Some("Copied"));
-    }
-
-    #[test]
-    fn a_receipt_shows_home_as_a_tilde_and_no_folder_path() {
-        assert_eq!(tilde("rm -rf /Users/me/code/app/target", "/Users/me"), "rm -rf ~/code/app/target");
-        assert_eq!(tilde("cd /Users/me && rm -rf .", "/Users/me/"), "cd ~ && rm -rf .");
-        assert_eq!(tilde("rm -rf /Users/meg/x", "/Users/me"), "rm -rf /Users/meg/x", "another user's home stays");
-        assert_eq!(tilde("rm -rf /tmp/x", ""), "rm -rf /tmp/x");
-        let s = Session::new(oc("x"), "t", "/Users/me/code/shop-api", Base::Running, 0, Jump::None);
-        let d = ward_core::Denied { command: "rm -rf /Users/me/.ssh".into(), reason: None };
-        let r = Receipt::of(&s, &d, 0, "/Users/me");
-        assert_eq!((r.command.as_str(), r.project.as_str()), ("rm -rf ~/.ssh", "shop-api"));
-        let home = Session::new(oc("x"), "t", "/Users/me", Base::Running, 0, Jump::None);
-        assert_eq!(Receipt::of(&home, &d, 0, "/Users/me").project, "~", "a session in home is not named by the user's name");
-    }
-
-    #[test]
-    fn the_receipt_png_is_1200_by_630_and_goes_on_the_clipboard() {
-        let receipt = Receipt { command: "rm -rf target && git reset --hard".into(), reason: Some("use cargo clean".into()), tool: Tool::Claude, project: "ward".into(), at: demo::NOW };
-        for dark in [true, false] {
-            let png = render_png(&receipt, dark).expect("renders off screen");
-            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-            let (w, h) = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
-            assert_eq!((w, h), (1200, 630));
-            let mut rt = stakes_with_receipts();
-            rt.update(|_, tx| to_clipboard(tx, png.clone()).expect("a PNG the clipboard takes"));
-            let image = rt.copy_request.as_ref().and_then(|c| c.content().image().cloned()).expect("an image on the clipboard");
-            assert_eq!(image.size(), (1200, 630));
-        }
     }
 }
