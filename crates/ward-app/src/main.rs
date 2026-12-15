@@ -303,6 +303,11 @@ fn preview() {
                 r.answer_oldest();
                 demo::not_sent(r, "oc1-a");
             }),
+            // Finished and failed runs with their diff stat and Undo, over a routine ask's Allow
+            // repo.
+            ("finished-diff", |r| *r = demo::finished_diff_rail()),
+            // The red zone: the destructive command armed, the only Allow that takes two presses.
+            ("red-zone", |r| *r = demo::red_zone_rail()),
             // The destructive row armed: Deny beside the armed Allow, in each theme.
             ("armed-rm", |r| {
                 *r = demo::stakes_rail();

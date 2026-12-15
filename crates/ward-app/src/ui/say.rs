@@ -35,6 +35,13 @@ pub const OPEN_SESSION: &str = "Open session";
 /// The help on an Allow that opens the session, on the row and on the card.
 pub const OPEN_SESSION_HELP: &str = "The rail cannot show this change whole. Answer it in the session.";
 pub const ALWAYS: &str = "Always";
+/// Allows this ask, and saves a rule for its repo so the next one like it never asks: on an ask
+/// whose Allow sends at once.
+pub const ALLOW_REPO: &str = "Allow repo";
+pub const ALLOW_REPO_HELP: &str = "Allow this, and save a rule so this repo never asks for it again";
+/// A finished row's Undo, which rolls its session back to its checkpoint, and its armed face.
+pub const UNDO: &str = "Undo";
+pub const CONFIRM_UNDO: &str = "Yes, undo";
 pub const DENY: &str = "Deny";
 /// Deny with a reason: the card's button text, and the row's speech-bubble label and tooltip.
 pub const DENY_REASON: &str = "Deny with reason…";
@@ -232,6 +239,11 @@ fn listed(board: &Board, now: Millis) -> Vec<FeedNote> {
         .collect()
 }
 
+/// `Roll back +142 -38 · 4f`: what Undo throws away, its help.
+pub fn undo_help(stat: &str) -> String {
+    format!("Roll back {stat} to before this run")
+}
+
 /// `Always allow cargo test *`: what Always saves, the Always button's help.
 pub fn always_rule(patterns: &[String]) -> String {
     format!("Always allow {}", patterns.join(", "))
@@ -280,6 +292,8 @@ mod tests {
         };
         distinct(&[ALLOW_ONCE, REVIEW, OPEN_SESSION, CONFIRM_ONCE, SENDING]);
         distinct(&[ALWAYS, SENDING]);
+        distinct(&[UNDO, CONFIRM_UNDO]);
+        distinct(&[ALLOW_ONCE, ALWAYS, ALLOW_REPO]);
         distinct(&[DENY, DENY_REASON, SENDING]);
     }
 
@@ -288,6 +302,7 @@ mod tests {
     fn the_phrases_read_right() {
         assert_eq!(not_sent(ANSWER_NOT_SENT, "already answered"), "Answer not sent: already answered");
         assert_eq!(always_rule(&["cargo test *".into(), "git status".into()]), "Always allow cargo test *, git status");
+        assert_eq!(undo_help("+142 -38 · 4f"), "Roll back +142 -38 · 4f to before this run");
         assert_eq!(Empty::live_line(&[Tool::OpenCode]), "OpenCode is live.");
         assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude]), "OpenCode and Claude Code are live.");
         assert_eq!(Empty::live_line(&[Tool::OpenCode, Tool::Claude, Tool::Rex]), "OpenCode, Claude Code and Rex are live.");

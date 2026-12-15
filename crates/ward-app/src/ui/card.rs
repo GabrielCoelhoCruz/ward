@@ -63,6 +63,7 @@ pub struct CardButton {
 pub enum CardPress {
     Allow,
     Always,
+    AllowRepo,
     Deny,
     Choose(String),
     /// Opens the box for a deny reason or a typed answer.
@@ -195,6 +196,9 @@ impl Rail {
                 }
                 buttons.push(button("card-deny", say::deny(step), CardPress::Deny));
                 buttons.push(button("card-reason", say::DENY_REASON, CardPress::Type));
+                if self.offers_repo(s) {
+                    buttons.push(CardButton { help: Some(say::ALLOW_REPO_HELP.into()), ..button("card-allow-repo", say::ALLOW_REPO, CardPress::AllowRepo) });
+                }
                 DraftTarget::Reason { to: reply.clone() }
             }
             Shape::Question { choices, custom, .. } => {
@@ -271,6 +275,7 @@ impl Rail {
         match press {
             CardPress::Allow => return self.press_allow(key, clock, None),
             CardPress::Always => return self.press_always(key, clock, None),
+            CardPress::AllowRepo => self.press_allow_repo(key, clock, None),
             CardPress::Deny => self.press_deny(key, clock, None),
             CardPress::Choose(value) => self.press_choice(key, &value, clock, None),
             CardPress::Type => {
@@ -432,7 +437,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     for b in &card.buttons {
         let review_face;
         let b = match (review, b.press.clone()) {
-            (Some(_), CardPress::Always) => continue,
+            (Some(_), CardPress::Always | CardPress::AllowRepo) => continue,
             (Some(from), CardPress::Allow) => {
                 let help = "Shows the rest of the request. Allow comes once all of it has shown.".to_owned();
                 review_face = CardButton { label: say::allow_rest(AllowGate::Review).into(), press: CardPress::Review { from }, armed: false, help: Some(help), ..b.clone() };
@@ -1149,13 +1154,13 @@ mod tests {
         let mut rt = rail(demo::stakes_rail());
         open_card(&mut rt);
         let mut order = vec![focus(&rt).unwrap()];
-        for _ in 0..4 {
+        for _ in 0..5 {
             key(&mut rt, K::Tab);
             order.push(focus(&rt).unwrap());
         }
-        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD]);
+        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", "card-allow-repo", CARD_HEAD]);
         shift_tab(&mut rt);
-        assert_eq!(focus(&rt).as_deref(), Some("card-reason"));
+        assert_eq!(focus(&rt).as_deref(), Some("card-allow-repo"));
     }
 
     #[test]
@@ -1318,11 +1323,11 @@ mod tests {
         let (mut rt, _) = composer_card();
         rt.set_full_keyboard_access(false);
         let mut order = vec![focus(&rt).unwrap()];
-        for _ in 0..4 {
+        for _ in 0..5 {
             key(&mut rt, K::Tab);
             order.push(focus(&rt).unwrap());
         }
-        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD]);
+        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", "card-allow-repo", CARD_HEAD]);
         enter_on(&mut rt, "card-allow");
         assert_eq!(pressed(), [on("oc1-a", CardPress::Allow)], "Return presses the focused button");
 
@@ -1331,5 +1336,23 @@ mod tests {
         open_card(&mut rt);
         key(&mut rt, K::Tab);
         assert_eq!(focus(&rt).as_deref(), Some("card-allow"));
+    }
+
+    #[test]
+    fn the_card_offers_allow_repo_only_where_allow_sends_at_once() {
+        thread_local! {
+            static REPO: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        let mut r = demo::stakes_rail();
+        r.repo_allower = Arc::new(|_, command| REPO.with(|c| c.borrow_mut().push(command.to_owned())));
+        let mut rt = rail(r);
+        open_card(&mut rt);
+        enter_on(&mut rt, "card-allow-repo");
+        assert_eq!(REPO.with(|c| c.borrow().clone()), ["shell: cargo test -p ward-core"]);
+        assert_eq!(sent(), [allow("oc1")]);
+
+        let mut rt = rail(rm1_only());
+        open_card(&mut rt);
+        assert!(rt.find("card-allow-repo").is_none(), "a destructive command offers none");
     }
 }

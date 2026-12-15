@@ -175,6 +175,17 @@ pub struct Rail {
     /// The sessions working on live feeds at the last [`Rail::take_finished`], each with when its
     /// run started.
     running: BTreeMap<Key, Millis>,
+    /// What each session's last run changed, as `+142 -38 · 4f`, from its checkpoint. A finished
+    /// or failed row with one shows it and offers Undo. The checkpoint's owner fills it.
+    pub diff_stats: BTreeMap<Key, String>,
+    /// Rolls a session back to its checkpoint, with the stat its row showed. The second press on
+    /// Undo calls it ([`Rail::press_undo`]); tests swap in a recorder.
+    pub undoer: Undoer,
+    /// Finished rows whose Undo is armed, until when (Rune clock).
+    undo_armed: BTreeMap<Key, f64>,
+    /// Saves a rule that allows a command in its session's repo (`.ward.toml`), with the command
+    /// the row showed. Allow repo calls it, then allows the ask ([`Rail::press_allow_repo`]).
+    pub repo_allower: RepoAllower,
 }
 
 /// A run at least this long alerts when it stops ([`Rail::take_finished`]).
@@ -417,6 +428,10 @@ pub struct Dissolve {
 pub const DISSOLVE_S: f64 = 0.56;
 
 pub type Replier = Arc<dyn Fn(&Outgoing) + Send + Sync>;
+/// Rolls `key`'s session back to its checkpoint; the text is the stat its row showed.
+pub type Undoer = Arc<dyn Fn(&Key, &str) + Send + Sync>;
+/// Allows the command (the text, as its row showed it) in `key`'s repo from now on.
+pub type RepoAllower = Arc<dyn Fn(&Key, &str) + Send + Sync>;
 /// `Some` shows the composer at the slot and gives it the keyboard; `None` hides it, which gives
 /// the keyboard back.
 pub type ComposerLink = Arc<dyn Fn(Option<Open>) + Send + Sync>;
@@ -544,6 +559,10 @@ impl Rail {
             card_link: None,
             card_shown: None,
             running: BTreeMap::new(),
+            diff_stats: BTreeMap::new(),
+            undoer: Arc::new(|_, _| {}),
+            undo_armed: BTreeMap::new(),
+            repo_allower: Arc::new(|_, _| {}),
         }
     }
 
@@ -701,6 +720,49 @@ impl Rail {
                 self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
                 self.answer(reply, answer);
                 None
+            }
+        }
+    }
+
+    /// A press on Allow repo at `at`: where Allow would send at once, it hands the command to
+    /// [`Rail::repo_allower`] and allows the ask, with a ripple. A destructive command, an ask
+    /// still to review and an answer on its way offer no Allow repo, and a file change counts it
+    /// only once all of its diff has shown, as Allow does.
+    pub fn press_allow_repo(&mut self, key: &Key, clock: f64, at: Option<[f32; 2]>) {
+        let Some(s) = self.board.get(key).filter(|s| self.offers_repo(s)) else { return };
+        let (Some(summary), Some(body)) = (s.top_ask().map(|a| a.summary.clone()), self.body(s)) else { return };
+        let watched = self.watched(s);
+        let Some(reply) = self.answerable(key).cloned().filter(|r| self.settled(r, clock)) else { return };
+        if watched && !self.seen_whole(reply.request(), body) {
+            return;
+        }
+        (self.repo_allower)(key, &summary);
+        self.flare(key, at.map(|at| FlareKind::Discharge { at }), clock);
+        self.answer(reply, Answer::Allow);
+    }
+
+    /// `s`'s ask offers Allow repo: a permission whose Allow sends at once, with no answer on its
+    /// way.
+    fn offers_repo(&self, s: &Session) -> bool {
+        let Some(reply) = self.answerable(&s.key).filter(|r| matches!(r.shape, Shape::Permission { .. })) else { return false };
+        self.allow_gate(s) == AllowGate::Send && !self.sending(reply)
+    }
+
+    /// A press on a finished row's Undo. The first arms it and returns until when, for a wake;
+    /// a second before then hands the row and its stat to [`Rail::undoer`] and drops the stat,
+    /// so the row offers no second Undo.
+    pub fn press_undo(&mut self, key: &Key, clock: f64) -> Option<f64> {
+        let stat = self.diff_stats.get(key)?.clone();
+        match self.undo_armed.remove(key) {
+            Some(until) if clock < until => {
+                self.diff_stats.remove(key);
+                (self.undoer)(key, &stat);
+                None
+            }
+            _ => {
+                let until = clock + CONFIRM_S;
+                self.undo_armed.insert(key.clone(), until);
+                Some(until)
             }
         }
     }
@@ -1011,9 +1073,10 @@ impl Rail {
     /// Ends confirms whose time ran out and "Sent" notes past their time, and forgets asks,
     /// messages and a draft whose row is gone. True when something changed.
     pub fn expire_replies(&mut self, clock: f64) -> bool {
-        let jump_errors = self.jump_errors.len();
+        let (jump_errors, undos) = (self.jump_errors.len(), self.undo_armed.len());
         self.jump_errors.retain(|_, (_, until)| clock < *until);
-        let notes = jump_errors != self.jump_errors.len();
+        self.undo_armed.retain(|_, until| clock < *until);
+        let notes = jump_errors != self.jump_errors.len() || undos != self.undo_armed.len();
         if self.replies.is_empty() && self.prompts.is_empty() && self.draft.is_none() {
             return notes;
         }
@@ -2365,6 +2428,12 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         // The red mark says it failed; the message stays neutral, as in OpenCode's sidebar.
         detail = detail.child(text(message.clone()).font(CODE).color(p.muted).truncate().help(message.clone()).mt(2.0));
     }
+    // What a finished or failed run changed, after what it said or why it failed.
+    if matches!(state, State::Done | State::Error)
+        && let Some(stat) = r.diff_stats.get(&s.key)
+    {
+        detail = detail.child(changes_line(p, k, s, stat, r.undo_armed.contains_key(&s.key)));
+    }
     if let Some(ask) = s.top_ask() {
         // The request as typed, indented under the title. Two lines at most, so a question reads
         // whole and a long command keeps its row short.
@@ -2423,7 +2492,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
             Some(reply @ Reply { shape: Shape::Permission { .. }, .. }) => {
                 let held = r.held.get(reply.request());
                 let gate = r.allow_gate(s);
-                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some()))));
+                let repo = review.is_none() && r.offers_repo(s);
+                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo))));
                 ask_block = with_draft(ask_block, r, p, k, &DraftTarget::Reason { to: reply.clone() });
             }
             Some(reply @ Reply { shape: Shape::Question { choices, custom, .. }, .. }) => {
@@ -2582,13 +2652,39 @@ fn draft_button(k: &Kit, glyph: &'static Icon, label: &str, target: DraftTarget)
         .focusable(false)
 }
 
+/// What a finished run changed, as a mono badge (`+142 -38 · 4f`: added lines in the diff's
+/// green, removed in its red, files muted), and Undo, which rolls it back on its second press.
+fn changes_line(p: Palette, k: &Kit, s: &Session, stat: &str, armed: bool) -> El {
+    let id = &s.key.id;
+    let mut badge = row().key(format!("diff-stat-{id}")).px(5.0).h(18.0).gap(5.0).center_y().radius(4.0).fill(p.raised).label(stat.to_owned()).help(stat.to_owned());
+    for word in stat.split_whitespace() {
+        let ink = match word.chars().next() {
+            Some('+') => p.success,
+            Some('-') => p.danger,
+            _ => p.muted,
+        };
+        badge = badge.child(text(word.to_owned()).font(MONO).color(ink).a11y_hidden());
+    }
+    let key = s.key.clone();
+    let variant = if armed { ButtonVariant::Submit } else { ButtonVariant::Neutral };
+    let undo = kit_button(k, format!("undo-{id}"), if armed { say::CONFIRM_UNDO } else { say::UNDO }, variant)
+        .help(say::undo_help(stat))
+        .on_press_tx(move |r: &mut Rail, tx: &mut Tx| {
+            if let Some(until) = r.press_undo(&key, tx.clock()) {
+                tx.wake_at(until);
+            }
+        });
+    row().key(format!("changes-{id}")).w_full().mt(4.0).gap(8.0).center_y().child(badge).child(el().grow(1.0)).child(undo)
+}
+
 /// `Allow once`, `Always` (when the permission offers patterns to save), `Deny` and the
 /// deny-with-a-reason button under a permission, and why the last send failed. `review`: part of the ask's body has not shown, from that point on, so
 /// Allow says Review, moves the list to show it, and Always waits.
 /// `held`: a Deny went out while an allow was armed, so that button keeps its armed face,
 /// dimmed, until the ask clears. `on_fire`: the row burns, so the buttons sit on a solid chip
-/// over the flames.
-fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire): (Option<&Answer>, bool)) -> El {
+/// over the flames. `repo`: the ask offers Allow repo, a quiet button after the others that
+/// wraps to its own line when they fill the row.
+fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire, repo): (Option<&Answer>, bool, bool)) -> El {
     let id = &s.key.id;
     let sending = matches!(step, Some(ReplyStep::Sending(_)));
     let held = held.filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
@@ -2664,7 +2760,14 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
     if on_fire {
         buttons = buttons.fill(p.surface).box_shadow(Shadow::core_animation(0.0, 0.0, 10.0, p.surface));
     }
-    let line = row().key(format!("reply-{id}")).w_full().center_y().child(buttons);
+    let mut line = row().key(format!("reply-{id}")).w_full().flex_wrap().gap(6.0).center_y().child(buttons);
+    if repo {
+        let key = s.key.clone();
+        let allow_repo = kit_button(k, format!("allow-repo-{id}"), say::ALLOW_REPO, ButtonVariant::GhostMuted)
+            .help(say::ALLOW_REPO_HELP)
+            .on_press_tx(move |r: &mut Rail, tx: &mut Tx| r.press_allow_repo(&key, tx.clock(), pressed_at(tx)));
+        line = line.child(allow_repo);
+    }
     with_failure(line, p, id, step)
 }
 
@@ -6269,5 +6372,118 @@ mod tests {
     fn the_footer_says_what_its_keys_do_in_each_layout() {
         assert_eq!(label(&hud(true), "footer").as_deref(), Some("⌥⇧↩ Answer oldest"), "in the HUD, ⌥⇧Space would hide it");
         assert_eq!(label(&runtime_of(demo::stakes_rail()), "footer").as_deref(), Some("⌥⇧Space Open next"));
+    }
+
+    // ------------------------------------------------------------ diff stats, Undo, Allow repo
+    //
+    // Failure modes: a finished run's changes go unsaid, or a working row offers Undo; one press
+    // throws work away, or a stale arm does; Undo calls the hook with another row or stat, or
+    // twice; Allow repo shows on a destructive command or an ask still to review, saves a rule
+    // without allowing the ask, or allows without saving it; its button leaves the panel.
+
+    thread_local! {
+        static HOOKED: RefCell<Vec<(Key, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn hooked() -> Vec<(Key, String)> {
+        HOOKED.with(|h| h.borrow().clone())
+    }
+
+    /// `r` with Undo and Allow repo recorded in one list, each as the row and the text it got.
+    fn hooks(mut r: Rail) -> Runtime<Rail> {
+        r.undoer = Arc::new(|key, stat| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("undo {stat}")))));
+        r.repo_allower = Arc::new(|key, command| HOOKED.with(|h| h.borrow_mut().push((key.clone(), format!("repo {command}")))));
+        runtime_of(r)
+    }
+
+    #[test]
+    fn a_finished_or_failed_row_shows_its_diff_stat_and_undo() {
+        let rt = hooks(demo::finished_diff_rail());
+        assert_eq!(label(&rt, "diff-stat-oc5").as_deref(), Some("+142 -38 · 4f"));
+        assert_eq!(label(&rt, "diff-stat-oc2").as_deref(), Some("+12 -3 · 1f"), "a failed run keeps its changes too");
+        assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::UNDO));
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("undo-oc5")).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Roll back +142 -38 · 4f to before this run"));
+        let panel = rect(&rt, "panel");
+        for key in ["changes-oc5", "undo-oc5", "diff-stat-oc5"] {
+            let r = rect(&rt, key);
+            assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{key} {r:?} inside the panel {panel:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_still_working_or_with_no_stat_offers_no_undo() {
+        let mut r = demo::finished_diff_rail();
+        r.diff_stats.insert(oc("oc3"), "+1 -1 · 1f".into());
+        r.diff_stats.remove(&oc("oc2"));
+        let rt = hooks(r);
+        assert!(rt.find("undo-oc3").is_none(), "oc3 still works");
+        assert!(rt.find("undo-oc2").is_none() && rt.find("diff-stat-oc2").is_none(), "no checkpoint, nothing to undo");
+    }
+
+    #[test]
+    fn undo_takes_two_presses_then_hands_its_row_and_stat_to_the_hook_once() {
+        let mut rt = hooks(demo::finished_diff_rail());
+        click(&mut rt, "undo-oc5");
+        assert!(hooked().is_empty(), "one press throws nothing away");
+        assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::CONFIRM_UNDO));
+        click(&mut rt, "undo-oc5");
+        assert_eq!(hooked(), [(oc("oc5"), "undo +142 -38 · 4f".to_owned())]);
+        assert!(rt.find("undo-oc5").is_none() && rt.find("diff-stat-oc5").is_none(), "nothing left to undo");
+        assert!(replied().is_empty() && opened().is_empty(), "Undo sends nothing to the tool and opens nothing");
+    }
+
+    #[test]
+    fn an_armed_undo_runs_out() {
+        let mut rt = hooks(demo::finished_diff_rail());
+        click(&mut rt, "undo-oc5");
+        for _ in 0..((CONFIRM_S + 0.2) * 60.0) as usize {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::UNDO));
+        click(&mut rt, "undo-oc5");
+        assert!(hooked().is_empty(), "a press after the time ran out arms again");
+    }
+
+    #[test]
+    fn allow_repo_saves_the_rule_and_allows_the_ask_in_one_press() {
+        let mut rt = hooks(demo::stakes_rail());
+        assert_eq!(label(&rt, "allow-repo-oc1").as_deref(), Some(say::ALLOW_REPO));
+        click(&mut rt, "allow-repo-oc1");
+        assert_eq!(hooked(), [(oc("oc1"), "repo shell: cargo test -p ward-core".to_owned())]);
+        assert_eq!(replied(), [oc1(Answer::Allow)]);
+        assert!(rt.find("allow-repo-oc1").is_none(), "an answer on its way offers it no more");
+    }
+
+    #[test]
+    fn a_destructive_command_never_offers_allow_repo() {
+        let mut rt = hooks(demo::stakes_rail());
+        assert!(rt.find("allow-repo-rm1").is_none());
+        rt.update(|r, tx| r.press_allow_repo(&oc("rm1"), tx.clock() + 10.0, None));
+        settle(&mut rt);
+        click(&mut rt, "allow-rm1");
+        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
+        assert!(rt.find("allow-repo-rm1").is_none(), "nor while armed");
+        assert!(hooked().is_empty() && replied().is_empty());
+    }
+
+    #[test]
+    fn a_file_edit_offers_allow_repo_only_once_its_diff_shows() {
+        let mut r = demo::edits_rail();
+        r.unfolded.clear();
+        let mut rt = hooks(r);
+        assert!(rt.find("allow-repo-ce-ok").is_none(), "its diff has not shown");
+        click(&mut rt, "allow-ce-ok");
+        assert_eq!(label(&rt, "allow-repo-ce-ok").as_deref(), Some(say::ALLOW_REPO));
+        assert!(rt.find("allow-repo-ce-none").is_none(), "an edit the rail cannot show opens the session instead");
+    }
+
+    #[test]
+    fn allow_repo_wraps_inside_the_panel_beside_always() {
+        let rt = hooks(demo::always_rail());
+        let panel = rect(&rt, "panel");
+        let r = rect(&rt, "allow-repo-oc1");
+        assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{r:?} inside the panel {panel:?}");
+        assert!(r[1] > rect(&rt, "deny-oc1")[1], "it wraps under Deny rather than leave the row");
     }
 }

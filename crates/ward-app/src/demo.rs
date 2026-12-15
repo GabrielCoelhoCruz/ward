@@ -578,6 +578,28 @@ pub fn stakes_rail() -> Rail {
     r
 }
 
+/// The stakes board after runs that changed files: oc5 finished with `+142 -38 · 4f` and oc2
+/// failed with `+12 -3 · 1f`, each with Undo, under oc1's routine command and its Allow repo.
+/// rm1 waits in [`red_zone_rail`], so the rows fit the panel.
+pub fn finished_diff_rail() -> Rail {
+    let mut r = stakes_rail();
+    r.board.remove(&Key::new(Tool::OpenCode, "rm1"));
+    let mut failed = s(Tool::OpenCode, "oc2", "Reconnect the event stream after sleep", "~/code/opencode", Base::Error, 420);
+    failed.detail = Some("provider error: 429 rate limited".into());
+    r.board.upsert(failed);
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc5"), "+142 -38 · 4f".into());
+    r.diff_stats.insert(Key::new(Tool::OpenCode, "oc2"), "+12 -3 · 1f".into());
+    r
+}
+
+/// The stakes board with the destructive command armed: Allow says Yes, allow over its fire,
+/// and only the routine command above it offers Allow repo.
+pub fn red_zone_rail() -> Rail {
+    let mut r = stakes_rail();
+    armed(&mut r);
+    r
+}
+
 /// How long the preview's OpenCode takes to answer a send.
 const ECHO_S: f64 = 0.45;
 
