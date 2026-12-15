@@ -64,7 +64,7 @@ mode = "guard"
 checkpoint = true
 protected_branches = ["main", "master"]
 
-# allow_commands = ["rm -rf dist", "docker compose *"]
+# allow_commands = ["make dist", "docker compose *"]
 # deny_commands = ["terraform destroy *"]
 # allow_paths = ["generated/**"]
 # deny_paths = ["secrets/**"]
@@ -94,7 +94,7 @@ ward parses shell commands, pipes, `sh -c`, wrappers (`sudo`, `env`, `xargs`), s
 - **Secrets & Exfiltration:** touching `.env` (excluding `.env.example`/`.sample`; also through a glob, brace, `$'…'` or `$"…"` such as `.env*`, `.*`, `.[e]nv`, `.{env,x}`, through a symlink, and in any letter case; listing names with `ls` or `find -name` does not count), `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, macOS Keychain (`security find-generic-password`), `gh auth token`; `curl -X POST`/`-d`/`-F`, `curl ... | sh`, `wget ... | sh`, `scp`, `nc`.
 - **Scope Escape:** writing outside the repo/worktree (e.g. `~/.zshrc`, `.git/hooks/*`, `../other-repo`, `/etc/*`), also through a symlink in the repo; `ln` to a target outside the repo or to a secret; and in the repo, writing `.ward.toml`, `.envrc`, `.githooks/`, `.husky/`, or the settings and hooks under `.claude/` or `.codex/` (`settings*.json`, `hooks.json`, `config.toml`, `hooks/`; prompts, agents, commands and skills there are ordinary edits). An edit whose files ward cannot tell (an unreadable patch, a dangling symlink) counts too.
 
-Wildcard `allow_commands` cover everyday commands, never Red Zone commands; `mkfs`, `dd of=`, secrets, and out-of-repo writes can never be bypassed by a command rule.
+Rules in a repo's `.ward.toml` cover everyday commands only: they never allow a Red Zone command, not even an exact rule. Only an exact rule in your own `~/.config/ward/policy.toml` does. `mkfs`, `dd of=`, secrets, and out-of-repo writes can never be allowed by a command rule. An allow rule made only of wildcards (`*`, `* *`) is ignored with a warning, and `ward policy allow` refuses it.
 
 ## Shadow checkpoints & instant undo
 
@@ -118,7 +118,8 @@ When you run several sessions at once, the HUD puts every ask that needs you in 
   in the menu) opens a card for the oldest ask: `⇥` moves, `↩` presses, `⎋` closes and gives the
   keys back. The rail never takes the keyboard from your editor.
 - **Safe asks allow in one press.** A command that destroys nothing sends on **Allow once**.
-- **Destructive commands catch fire.** On a destructive command, **Allow once** turns into
+- **Destructive commands catch fire.** On a destructive command, or a call the firewall calls Red
+  Zone where it runs (a write outside the repo, a push to a protected branch), **Allow once** turns into
   **Yes, allow** for 3 s and the row burns until you confirm. It never offers **Always** or
   **Allow repo**. Under Reduce Motion the row gets a still red border instead.
 - **Nothing destructive is allowed unseen.** When a destructive command is cut or a diff is
@@ -128,7 +129,10 @@ When you run several sessions at once, the HUD puts every ask that needs you in 
 - **Deny with a reason.** Click the speech bubble next to Deny, type what the agent should do
   instead, and press `↩`. The agent gets your text, and a shockwave puts the fire out.
 - **Allow repo and Undo on the row.** **Allow repo** saves the command to the repo's
-  `.ward.toml`. A finished row shows its diff stats (`+142 -38 · 4f`) and a two-press **Undo**.
+  `.ward.toml` (it never covers a Red Zone command). A Claude Code or Codex row that ward
+  checkpointed shows its run's diff stats (`+142 -38 · 4f`) and a two-press **Undo** that restores
+  that session's first checkpoint; the row then names the safety checkpoint (`Undone · safety
+  <id>`), and `ward undo <id>` puts back what Undo replaced.
 - **Open a session.** Click its row. ward focuses its terminal tab in Ghostty 1.4+, Rex, iTerm2
   or Terminal.app, or opens the thread in T3 Code or Capy.
 - **Message a session.** Hover a row, click the speech bubble, type, press `↩`.
@@ -270,7 +274,7 @@ ward doctor                # verify both hooks per tool, what ward can see, and 
 
 Without the HUD, `ward-cli` (`cargo build -p ward-cli`) runs the same firewall and checkpoints on
 macOS, Linux or Windows. Under `ward run` in a terminal, a Red Zone call that no HUD answers asks
-there instead (`Allow once [y], Allow for repo [r], or Deny [N]?`); `claude -p`, `dontAsk` and CI
+there instead (`Allow once [y] or Deny [N]?`); `claude -p`, `dontAsk` and CI
 runs stay blocked.
 
 Uninstall cleanly anytime:
@@ -296,7 +300,7 @@ ward login-item off
   Under `ward run` in a terminal, it asks there.
 - **Checkpoints stay out of your git.** They live under `refs/ward/checkpoints/*`. Taking one never
   changes your index, `git status`, `git log` or `git stash`. Every undo saves a checkpoint first,
-  then puts the files back and unstages them (your index matches `HEAD`).
+  then puts the files back. What you staged stays staged.
 - **Secrets stay in memory.** ward reads OpenCode's password from its `service.json` and never
   prints it. The T3 Code token lasts one hour and is revoked when you quit. The Capy key is in
   your login Keychain; ward holds it in memory only while it runs, and never prints it, logs it

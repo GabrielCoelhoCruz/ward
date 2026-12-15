@@ -426,7 +426,7 @@ protected_branches = ["main", "master"]
 # Rules for commands and paths. `*` inside a word matches any text; a trailing `*` matches
 # further words. Wildcard allow rules cover everyday commands, never red-zone commands.
 #
-# allow_commands = ["rm -rf dist", "docker compose *"]
+# allow_commands = ["make dist", "docker compose *"]
 # deny_commands = ["terraform destroy *"]
 # allow_paths = ["generated/**"]   # a repo file cannot open paths outside the repo
 # deny_paths = ["secrets/**"]

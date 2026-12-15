@@ -58,7 +58,12 @@ This file is the engineering contract for ward. `README.md` describes what users
   (`claude_hook::shows_as_is`) opens the session from any tool.
 - A press within `SETTLE_S` of its buttons moving does nothing, and the rail drops a card press
   taken for an earlier request.
-- **Undo** takes two presses (`Undo` → `Yes, undo`) and saves a safety checkpoint first.
+- The rail treats an ask the policy judges `RedZone` in its own folder (`HookRequest.red_zone`,
+  `Rail::dangerous`) like a destructive command, a superset of `risk::destructive`.
+- **Undo** takes two presses (`Undo` → `Yes, undo`), restores the row's own session's first
+  checkpoint of the run, keeps the index, saves a safety checkpoint first and shows its id.
+- A repo's `.ward.toml` never waives a `RedZone` call; only an exact rule in the user's
+  `~/.config/ward/policy.toml` does. All-wildcard allow rules are ignored with a warning.
 - **Shadow checkpoints never touch the user's git.** They live under `refs/ward/checkpoints/*`,
   built through a temporary `GIT_INDEX_FILE`; `git status`, `git log`, `git stash` and ignored
   directories never change. A call the policy denies takes no checkpoint.
