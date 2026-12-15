@@ -13,6 +13,7 @@ pub mod codex_hook;
 pub mod context;
 pub mod demo;
 pub mod opencode;
+pub mod policy;
 pub mod problem;
 pub mod rex;
 pub mod risk;
