@@ -69,13 +69,14 @@ pub fn global_policy_path() -> PathBuf {
     }
 }
 
-/// The policy for `cwd`: `global` merged with `<repo_root>/.ward.toml`, then `mode_override`
-/// (`guard` | `strict`). Returns `(policy, repo_root)`.
+/// The policy for `cwd`: `global` merged with `<repo_root>/.ward.toml` ([`PolicyConfig::merge`]:
+/// the repo file may not open paths outside the repo or drop a protected branch), then
+/// `mode_override` (`guard` | `strict`). Returns `(policy, repo_root)`.
 pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
     let repo_root = checkpoint::repo_root(cwd).ok();
     let global = load_policy_file(global);
     let mut effective = match repo_root.as_deref() {
-        Some(root) => PolicyConfig::merge(&global, &load_policy_file(&root.join(".ward.toml"))),
+        Some(root) => PolicyConfig::merge(&global, &load_policy_file(&root.join(".ward.toml")), &root.to_string_lossy()),
         None => global,
     };
     match mode_override {

@@ -662,15 +662,15 @@ fn toml_rejects_what_it_cannot_read_and_says_where() {
 fn a_repo_policy_adds_rules_and_overrides_what_it_sets() {
     let base = PolicyConfig::parse_toml("allow_commands = [\"cargo run *\"]\ndeny_commands = [\"docker *\"]").unwrap();
     let repo = PolicyConfig::parse_toml("mode = \"strict\"\nprotected_branches = [\"trunk\"]\nallow_commands = [\"make *\", \"cargo run *\"]\ndeny_paths = [\"data/*\"]").unwrap();
-    let m = PolicyConfig::merge(&base, &repo);
+    let m = PolicyConfig::merge(&base, &repo, ROOT);
     assert_eq!(m.mode, PolicyMode::Strict);
-    assert_eq!(m.protected_branches, ["trunk"]);
+    assert_eq!(m.protected_branches, ["main", "master", "trunk"], "a repo adds protected branches, never removes one");
     assert_eq!(m.allow_commands, ["cargo run *", "make *"]);
     assert_eq!(m.deny_commands, ["docker *"]);
     assert!(m.deny_paths.iter().any(|p| p == "data/*") && m.deny_paths.iter().any(|p| p == ".env"));
     // A repo file that sets nothing keeps the base.
     let strict_base = PolicyConfig { mode: PolicyMode::Strict, protected_branches: vec!["prod".into()], ..PolicyConfig::default() };
-    let kept = PolicyConfig::merge(&strict_base, &PolicyConfig::parse_toml("allow_commands = [\"x\"]").unwrap());
+    let kept = PolicyConfig::merge(&strict_base, &PolicyConfig::parse_toml("allow_commands = [\"x\"]").unwrap(), ROOT);
     assert_eq!((kept.mode, kept.protected_branches), (PolicyMode::Strict, vec!["prod".to_owned()]));
 }
 

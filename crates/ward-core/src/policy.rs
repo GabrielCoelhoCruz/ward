@@ -138,11 +138,18 @@ impl PolicyConfig {
         let place = Place::of(call);
         let targets = targets(call, &place, write);
         if write && targets.is_empty() {
-            return caution(RiskCategory::Unclassified, format!("cannot tell which file {} changes", call.tool_name), None, self.checkpoint);
+            // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
+            return red(RiskCategory::Unclassified, format!("cannot tell which file {} changes", call.tool_name), None, self.checkpoint);
         }
+        let lower_root = place.root.as_deref().map(str::to_ascii_lowercase);
         for t in &targets {
             let secret = risk::secret(&t.probe);
-            if let Some(rule) = self.deny_paths.iter().find(|r| risk::path_rule(r, &t.probe, place.root.as_deref(), false)) {
+            // Also case-insensitive, as macOS names files: `.ENV` is `.env`.
+            let probe = t.probe.to_ascii_lowercase();
+            let denies = |r: &String| {
+                risk::path_rule(r, &t.probe, place.root.as_deref(), false) || risk::path_rule(&r.to_ascii_lowercase(), &probe, lower_root.as_deref(), false)
+            };
+            if let Some(rule) = self.deny_paths.iter().find(|r| denies(r)) {
                 let category = if secret.is_some() { RiskCategory::SecretAccess } else { RiskCategory::ScopeEscape };
                 return Verdict::Deny { category, reason: format!("{} matches the deny rule `{rule}`", t.shown) };
             }
@@ -295,22 +302,28 @@ impl PolicyConfig {
         Ok(c)
     }
 
-    /// `base` (the user's file) with `repo` (the repo's file) on top: allow and deny rules from
-    /// both; `repo`'s mode, branches and checkpoint where it sets them. A repo file that does not
-    /// set a key reads as its default, so a repo can make the mode stricter but cannot loosen a
+    /// `base` (the user's file) with `repo` (the file in the repo at `repo_root`) on top: allow and
+    /// deny rules from both; `repo`'s mode and checkpoint where it sets them. A repo file that does
+    /// not set a key reads as its default, so a repo can make the mode stricter but cannot loosen a
     /// global `strict` back to `guard`.
-    pub fn merge(base: &PolicyConfig, repo: &PolicyConfig) -> PolicyConfig {
+    ///
+    /// A repo file is written by whoever wrote the repo, so it only narrows what reaches outside
+    /// it: its `protected_branches` add to the base's, and its `allow_paths` stay inside
+    /// `repo_root` (a rule that names a place outside it, `~`, or `..` is dropped; a bare name
+    /// such as `*.log` matches only under the repo).
+    pub fn merge(base: &PolicyConfig, repo: &PolicyConfig, repo_root: &str) -> PolicyConfig {
         let mut m = base.clone();
         if repo.mode != PolicyMode::default() {
             m.mode = repo.mode;
         }
         if repo.protected_branches.iter().map(String::as_str).ne(DEFAULT_BRANCHES.iter().copied()) {
-            m.protected_branches = repo.protected_branches.clone();
+            union(&mut m.protected_branches, &repo.protected_branches);
         }
         m.checkpoint &= repo.checkpoint;
         union(&mut m.allow_commands, &repo.allow_commands);
         union(&mut m.deny_commands, &repo.deny_commands);
-        union(&mut m.allow_paths, &repo.allow_paths);
+        let root = risk::normalize(repo_root);
+        union(&mut m.allow_paths, &repo.allow_paths.iter().filter_map(|r| in_repo(r, &root)).collect::<Vec<_>>());
         union(&mut m.deny_paths, &repo.deny_paths);
         m
     }
@@ -326,6 +339,25 @@ pub fn add_repo_allow_command(existing_toml: &str, pattern: &str) -> String {
 /// `existing_toml` with `pattern` added to `allow_paths`. See [`add_repo_allow_command`].
 pub fn add_repo_allow_path(existing_toml: &str, pattern: &str) -> String {
     add_to_list(existing_toml, "allow_paths", pattern)
+}
+
+/// A repo's `allow_paths` rule as it may stand: an absolute rule only when its literal folder is
+/// inside `root`, a bare name under the repo (`**/name`), a relative rule as is; `None` for `~`,
+/// `..` or an absolute rule that reaches outside.
+fn in_repo(rule: &str, root: &str) -> Option<String> {
+    let comps: Vec<&str> = rule.split('/').collect();
+    if rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
+        return None;
+    }
+    if rule.starts_with('/') {
+        let literal: Vec<&str> = comps.iter().take_while(|c| !c.contains(['*', '?', '[', '{'])).copied().collect();
+        let folder = risk::normalize(&literal.join("/"));
+        return (folder.starts_with('/') && root != "/" && risk::within(&folder, root)).then(|| rule.to_owned());
+    }
+    if !rule.trim_end_matches('/').contains('/') {
+        return Some(format!("**/{rule}"));
+    }
+    Some(rule.to_owned())
 }
 
 fn union(into: &mut Vec<String>, more: &[String]) {
@@ -489,7 +521,8 @@ struct Place {
 impl Place {
     fn of(call: &ToolCall<'_>) -> Self {
         let cwd = risk::normalize(call.cwd);
-        let root = Some(call.repo_root.map_or_else(|| cwd.clone(), risk::normalize));
+        let root = call.repo_root.map_or_else(|| cwd.clone(), risk::normalize);
+        let root = Some(risk::real(&root).unwrap_or(root));
         let home = root.as_deref().and_then(risk::home_of).or_else(|| risk::home_of(&cwd));
         Self { cwd, root, home }
     }
@@ -529,9 +562,11 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     let input = call.tool_input;
     let text = |k: &str| input.get(k).and_then(Value::as_str);
     let mut out = Vec::new();
+    // A write lands where its symlinks point ([`risk::real`]); a dangling link reads as unknown.
     let path = |raw: &str, folder: bool| {
-        let scope = place.resolve(raw);
-        Target { shown: raw.to_owned(), probe: scope.clone().unwrap_or_else(|| raw.to_owned()), scope, folder }
+        let resolved = place.resolve(raw);
+        let scope = if write { resolved.as_deref().and_then(risk::real) } else { resolved.clone() };
+        Target { shown: raw.to_owned(), probe: scope.clone().or(resolved).unwrap_or_else(|| raw.to_owned()), scope, folder }
     };
     let folder = matches!(call.tool_name, "Glob" | "glob" | "Grep" | "grep" | "LS" | "list");
     for key in ["file_path", "filePath", "path", "notebook_path", "notebookPath"] {
@@ -552,8 +587,14 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             out.push(Target { shown: raw.to_owned(), scope, probe, folder: true });
         }
     }
-    for key in ["input", "patch", "patchText", "patch_text"] {
-        for file in text(key).map(patch_files).unwrap_or_default() {
+    // Codex sends `apply_patch` as `{"command": "<patch>"}` (or an argv that holds it).
+    for key in ["input", "patch", "patchText", "patch_text", "command"] {
+        let patch = match input.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+            _ => continue,
+        };
+        for file in patch_files(&patch) {
             out.push(path(&file, false));
         }
     }

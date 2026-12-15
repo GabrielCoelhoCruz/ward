@@ -66,9 +66,14 @@ protected_branches = ["main", "master"]
 
 # allow_commands = ["rm -rf dist", "docker compose *"]
 # deny_commands = ["terraform destroy *"]
-# allow_paths = ["../shared/**"]
+# allow_paths = ["generated/**"]
 # deny_paths = ["secrets/**"]
 ```
+
+A repo's `.ward.toml` comes with the repo, so it can only narrow what reaches outside it: its
+`protected_branches` add to yours, and its `allow_paths` stay inside the repo (a rule for `~`,
+`..` or an absolute path outside the repo is ignored). Open a folder outside the repo in
+`~/.config/ward/policy.toml`, e.g. `allow_paths = ["~/code/shared/**"]`.
 
 Inspect, test, or update policy straight from the terminal:
 
@@ -86,8 +91,8 @@ ward parses shell commands, pipes, `sh -c`, wrappers (`sudo`, `env`, `xargs`), s
 - **Destructive Git:** `git reset --hard`, `git checkout --`, `git restore` (working tree), `git clean -f`, `git push --force` / `+refspec`, `git push` to protected branches, `git branch -D`, `git branch -f`, `git stash drop` / `clear`, `git reflog expire`.
 - **Scripting one-liners:** `python -c` (`shutil.rmtree`, `os.remove`, `os.unlink`), `node -e` (`rmSync`, `unlinkSync`, `rmdirSync`), `ruby -e` (`rm_rf`).
 - **Database & Infra/Prod:** `DROP TABLE`/`DATABASE`, `TRUNCATE`, unscoped `DELETE FROM`, `terraform apply`/`destroy`, `kubectl delete`/`apply`, `aws`/`gcloud` deletes, `fly destroy`/`deploy`, `vercel --prod`, `cargo publish`, `npm publish`, `gh repo delete`/`pr merge`.
-- **Secrets & Exfiltration:** touching `.env` (excluding `.env.example`/`.sample`), `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, macOS Keychain (`security find-generic-password`), `gh auth token`; `curl -X POST`/`-d`/`-F`, `curl ... | sh`, `wget ... | sh`, `scp`, `nc`.
-- **Scope Escape:** writing outside the repo/worktree (e.g. `~/.zshrc`, `.git/hooks/*`, `../other-repo`, `/etc/*`).
+- **Secrets & Exfiltration:** touching `.env` (excluding `.env.example`/`.sample`; also through a glob, brace or `$'…'` such as `.env*`, `.[e]nv`, `.{env,x}`, and in any letter case), `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, macOS Keychain (`security find-generic-password`), `gh auth token`; `curl -X POST`/`-d`/`-F`, `curl ... | sh`, `wget ... | sh`, `scp`, `nc`.
+- **Scope Escape:** writing outside the repo/worktree (e.g. `~/.zshrc`, `.git/hooks/*`, `../other-repo`, `/etc/*`), also through a symlink in the repo; `ln` to a target outside the repo; and in the repo, writing `.ward.toml`, `.envrc`, `.claude/`, `.codex/`, `.githooks/` or `.husky/`. An edit whose files ward cannot tell (an unreadable patch) counts too.
 
 Wildcard `allow_commands` cover everyday commands, never Red Zone commands; `mkfs`, `dd of=`, secrets, and out-of-repo writes can never be bypassed by a command rule.
 

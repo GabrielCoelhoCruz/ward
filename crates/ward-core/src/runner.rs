@@ -428,7 +428,7 @@ protected_branches = ["main", "master"]
 #
 # allow_commands = ["rm -rf dist", "docker compose *"]
 # deny_commands = ["terraform destroy *"]
-# allow_paths = ["../shared/**"]
+# allow_paths = ["generated/**"]   # a repo file cannot open paths outside the repo
 # deny_paths = ["secrets/**"]
 "#
     )

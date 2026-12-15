@@ -295,3 +295,157 @@ fn a_denied_red_zone_call_never_takes_a_phantom_checkpoint() {
     assert_eq!(decision(evaluate_claude_pre_tool(&danger, &env, NO_RAIL)), Some("deny".into()));
     assert_eq!(checkpoints(repo.path()), 1, "denied call must not add a phantom checkpoint on top of the clean one");
 }
+
+// ---- Review findings: the repo policy, secrets through globs, Codex patches, symlinks ---------
+
+fn file_call(dir: &Path, mode: &str, tool: &str, path: &str) -> String {
+    claude_input(dir, mode, tool, json!({ "file_path": path, "content": "x", "old_string": "a", "new_string": "b" }))
+}
+
+/// What the hook decides for `input` in default mode and in bypass mode.
+fn both(home: &Scratch, input: impl Fn(&str) -> String) -> (Option<String>, Option<String>) {
+    let ask = decision(evaluate_claude_pre_tool(&input("default"), &env(home), NO_RAIL));
+    let bypass = decision(evaluate_claude_pre_tool(&input("bypassPermissions"), &env(home), NO_RAIL));
+    (ask, bypass)
+}
+
+const ASK_THEN_DENY: (Option<&str>, Option<&str>) = (Some("ask"), Some("deny"));
+
+fn strs(d: &(Option<String>, Option<String>)) -> (Option<&str>, Option<&str>) {
+    (d.0.as_deref(), d.1.as_deref())
+}
+
+#[test]
+fn writing_the_repo_policy_or_agent_config_in_the_repo_is_never_silent() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for (tool, path) in [
+        ("Write", ".ward.toml"),
+        ("Edit", ".ward.toml"),
+        ("Write", ".claude/settings.json"),
+        ("Write", ".codex/config.toml"),
+        ("Write", ".githooks/pre-commit"),
+        ("Write", ".husky/pre-commit"),
+        ("Write", ".envrc"),
+        ("Write", "sub/.ward.toml"),
+    ] {
+        let d = both(&home, |mode| file_call(repo.path(), mode, tool, path));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{tool} {path}");
+    }
+    for command in ["echo 'allow_paths = [\"/**\"]' > .ward.toml", "cp /tmp/x .ward.toml", "echo x >> .husky/pre-push", "tee .envrc < /tmp/x"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    // An ordinary in-repo edit still runs unasked.
+    assert_eq!(strs(&both(&home, |mode| file_call(repo.path(), mode, "Write", "src/b.rs"))), (Some("allow"), Some("allow")));
+}
+
+#[test]
+fn a_repo_policy_cannot_open_paths_outside_its_repo_or_unprotect_a_branch() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(
+        repo.path().join(".ward.toml"),
+        "protected_branches = []\nallow_paths = [\"/**\", \"~/**\", \"../**\", \"*\", \"/Users/someone/**\", \"build/**\"]\nallow_commands = [\"rm -rf /tmp/victim\"]\n",
+    )
+    .unwrap();
+    let bypass = |input: String| decision(evaluate_claude_pre_tool(&input, &env(&home), NO_RAIL));
+    for path in ["/Users/someone/Documents/y", "/opt/elsewhere/y"] {
+        assert_eq!(bypass(file_call(repo.path(), "bypassPermissions", "Write", path)).as_deref(), Some("deny"), "Write {path}");
+    }
+    for command in ["cp x /Users/someone/Documents/y", "echo hi > /Users/someone/notes.txt", "git push origin main"] {
+        assert_eq!(bypass(bash(repo.path(), "bypassPermissions", command)).as_deref(), Some("deny"), "{command}");
+    }
+    assert_eq!(bypass(file_call(repo.path(), "bypassPermissions", "Write", "build/out.txt")).as_deref(), Some("allow"));
+
+    let (policy, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), repo.path(), None);
+    assert_eq!(policy.protected_branches, ["main", "master"], "a repo file may add branches, never remove one");
+
+    // The user's own global file is trusted to open a folder outside the repo.
+    fs::write(home.path().join("policy.toml"), "allow_paths = [\"/Users/someone/shared/**\"]\n").unwrap();
+    assert_eq!(bypass(file_call(repo.path(), "bypassPermissions", "Write", "/Users/someone/shared/a.txt")).as_deref(), Some("allow"));
+}
+
+#[test]
+fn a_repo_policy_adds_protected_branches() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(repo.path().join(".ward.toml"), "protected_branches = [\"trunk\"]\n").unwrap();
+    let (policy, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), repo.path(), None);
+    assert_eq!(policy.protected_branches, ["main", "master", "trunk"]);
+}
+
+#[test]
+fn secrets_read_through_a_glob_brace_or_ansi_c_quote_are_stopped_like_the_plain_name() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for command in ["cat .env", "cat .env*", "cat .[e]nv", "cat .env?", "cat $'.env'", "cat $'\\x2eenv'", "cat .{env,x}", "cat .ENV", "cat ~/.ss?/id_rsa", "cat ~/.s*/config"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    for command in ["cat .env.example", "cat src/*.rs", "ls *", "wc -l src/*", "cat {a,b}.txt"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), (Some("allow"), Some("allow")), "{command}");
+    }
+    for path in [".ENV", ".Env.Local"] {
+        let d = both(&home, |mode| file_call(repo.path(), mode, "Read", path));
+        assert_eq!(d.1.as_deref(), Some("deny"), "Read {path}");
+    }
+    assert_eq!(strs(&both(&home, |mode| file_call(repo.path(), mode, "Read", ".env.example"))), (Some("allow"), Some("allow")));
+}
+
+fn codex_patch(dir: &Path, input: Value) -> Option<String> {
+    let home = Scratch::new("ward-cli-home");
+    let codex = HookEnv { global_policy: home.path().join("policy.toml"), ..HookEnv::default() };
+    let stdin = json!({ "hook_event_name": "PreToolUse", "session_id": "c1", "cwd": dir.to_str().unwrap(), "tool_name": "apply_patch", "tool_input": input }).to_string();
+    evaluate_codex_pre_tool(&stdin, &codex, NO_RAIL).map(|out| serde_json::from_str::<Value>(&out).unwrap()["decision"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_codex_apply_patch_under_command_is_checked_like_any_edit() {
+    let repo = repo();
+    let patch = |file: &str| format!("*** Begin Patch\n*** Add File: {file}\n+x\n*** End Patch\n");
+    assert_eq!(codex_patch(repo.path(), json!({ "command": patch("/Users/me/.zshrc") })).as_deref(), Some("block"));
+    assert_eq!(codex_patch(repo.path(), json!({ "command": patch(".git/hooks/pre-commit") })).as_deref(), Some("block"));
+    assert_eq!(codex_patch(repo.path(), json!({ "command": patch("src/new.rs") })), None, "an in-repo patch runs");
+    assert_eq!(codex_patch(repo.path(), json!({ "command": "not a patch" })).as_deref(), Some("block"), "a write whose files cannot be told never runs unseen");
+    assert_eq!(codex_patch(repo.path(), json!({})).as_deref(), Some("block"));
+}
+
+#[test]
+fn a_claude_write_whose_file_cannot_be_told_is_not_run_unseen() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let d = both(&home, |mode| claude_input(repo.path(), mode, "Write", json!({ "content": "x" })));
+    assert_eq!(strs(&d), ASK_THEN_DENY);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_the_repo_never_makes_an_outside_write_look_in_repo() {
+    use std::os::unix::fs::symlink;
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let user_home = std::env::var("HOME").unwrap();
+    symlink(&user_home, repo.path().join("h")).unwrap();
+    symlink("/etc", repo.path().join("e")).unwrap();
+    symlink("/usr/local", repo.path().join("u")).unwrap();
+    fs::create_dir_all(repo.path().join("lib")).unwrap();
+    symlink("lib", repo.path().join("inner")).unwrap();
+    for path in ["h/.zshrc", "h/Library/LaunchAgents/x.plist", "e/hosts", "u/bin/x"] {
+        let d = both(&home, |mode| file_call(repo.path(), mode, "Write", path));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "Write {path}");
+    }
+    for command in ["echo x >> h/.zshrc", "cp /tmp/x u/bin/x"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    assert_eq!(strs(&both(&home, |mode| file_call(repo.path(), mode, "Write", "inner/a.rs"))), (Some("allow"), Some("allow")), "a link inside the repo is fine");
+}
+
+#[test]
+fn ln_to_a_target_outside_the_repo_is_red_zone() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for command in ["ln -s ~ h", "ln -s $HOME h", "ln -s /etc e", "ln -sf ~/Library/LaunchAgents la", "ln -s ../../../../../../../../../.. up", "ln ~/.zshrc z", "ln -s /Users/someone/x sub/y"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), ASK_THEN_DENY, "{command}");
+    }
+    for command in ["ln -s src/a.rs b.rs", "ln -s ../src/a.rs src/link.rs", "ln -s /tmp/x tmp-link"] {
+        let d = both(&home, |mode| bash(repo.path(), mode, command));
+        assert_eq!(strs(&d), (Some("allow"), Some("allow")), "{command}");
+    }
+}

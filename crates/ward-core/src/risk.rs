@@ -571,6 +571,10 @@ impl Lexer {
                     w.text.push_str(&format!("$({body})"));
                     w.subs.push(body);
                 }
+                '$' if self.at(1) == Some('\'') => {
+                    self.i += 2;
+                    self.ansi_c(&mut w);
+                }
                 '`' => {
                     self.i += 1;
                     let body = self.backtick();
@@ -618,6 +622,50 @@ impl Lexer {
                 }
                 c => w.text.push(c),
             }
+        }
+    }
+
+    /// The rest of a `$'…'` string, its backslash escapes applied as bash applies them, so
+    /// `$'\x2eenv'` reads `.env`.
+    fn ansi_c(&mut self, w: &mut Word) {
+        while let Some(c) = self.bump() {
+            let escaped = match c {
+                '\'' => return,
+                '\\' => self.bump(),
+                c => {
+                    w.text.push(c);
+                    continue;
+                }
+            };
+            let code = |lx: &mut Self, radix: u32, max: usize, first: u32| {
+                let mut n = first;
+                for _ in 0..max {
+                    match lx.peek().and_then(|d| d.to_digit(radix)) {
+                        Some(d) => {
+                            n = n * radix + d;
+                            lx.i += 1;
+                        }
+                        None => break,
+                    }
+                }
+                char::from_u32(n)
+            };
+            let out = match escaped {
+                Some('n') => Some('\n'),
+                Some('t') => Some('\t'),
+                Some('r') => Some('\r'),
+                Some('a') => Some('\u{7}'),
+                Some('b') => Some('\u{8}'),
+                Some('e' | 'E') => Some('\u{1b}'),
+                Some('f') => Some('\u{c}'),
+                Some('v') => Some('\u{b}'),
+                Some('x') => code(self, 16, 2, 0),
+                Some('u') => code(self, 16, 4, 0),
+                Some('U') => code(self, 16, 8, 0),
+                Some(d @ '0'..='7') => code(self, 8, 2, d.to_digit(8).unwrap_or_default()),
+                other => other,
+            };
+            w.text.extend(out);
         }
     }
 
@@ -759,6 +807,8 @@ pub(crate) struct Command {
 struct Ctx<'a> {
     /// The repo, or the working folder when there is none: writes outside it escape.
     root: Option<String>,
+    /// `root` with its symlinks resolved ([`real`]), which write targets are checked against.
+    real_root: Option<String>,
     home: Option<String>,
     protected: &'a [String],
     /// Path patterns outside `root` the user opened (`allow_paths`).
@@ -778,7 +828,8 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     let cwd = cwd.map(normalize);
     let root = repo_root.map(normalize).or_else(|| cwd.clone());
     let home = root.as_deref().and_then(home_of).or_else(|| cwd.as_deref().and_then(home_of));
-    let ctx = Ctx { root, home, protected, allowed, remote: false };
+    let real_root = root.as_deref().map(|r| real(r).unwrap_or_else(|| r.to_owned()));
+    let ctx = Ctx { root, real_root, home, protected, allowed, remote: false };
     let mut out = Vec::new();
     pipelines(command, &ctx, &mut Cwd { dir: cwd, moved: false }, &mut out, 0);
     out
@@ -864,7 +915,7 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
 
 /// The risks of `text` run on another machine: no local paths.
 fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
-    let far = Ctx { root: None, home: None, protected: ctx.protected, allowed: &[], remote: true };
+    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true };
     nested(text, &far, &Cwd { dir: None, moved: false }, depth, into);
 }
 
@@ -1057,6 +1108,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "dd" if args.iter().any(|a| a.starts_with("of=")) => red(out, C::DestructiveFs, "dd of=", "writes raw bytes over a file or disk"),
         p if p == "mkfs" || p.starts_with("mkfs.") || p == "newfs" => red(out, C::DestructiveFs, "mkfs", "formats a disk"),
         "git" => git(&args, ctx.protected, out),
+        "ln" if !ctx.remote => links(&args, &pos, ctx, at, out),
         p if SHELLS.contains(&p) => {
             // `sh -c -- 'cmd'`: the `--` ends the options, and the command is the word after it.
             if let Some(c) = args.iter().position(|a| short(a, 'c')).and_then(|i| args[i + 1..].iter().find(|a| **a != "--")) {
@@ -1538,22 +1590,53 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     if ctx.remote {
         return;
     }
-    let outside = |p: &str| {
-        ctx.root.as_deref().is_some_and(|r| !within(p, r)) && !is_temp(p) && !ctx.allowed.iter().any(|a| path_rule(a, p, ctx.root.as_deref(), true))
-    };
     for w in writes.iter().filter(|w| pathish(w)) {
-        let p = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
+        let p = resolve(w, at.dir.as_deref(), ctx.home.as_deref()).map(|p| real(&p).unwrap_or(p));
         if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
             red(out, C::ScopeEscape, kind, format!("writes {w}"));
-        } else if p.as_deref().is_some_and(outside) {
+        } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
             red(out, C::ScopeEscape, "write outside repo", format!("writes {w}, outside the repo"));
         }
     }
     for w in reads.iter().filter(|w| pathish(w)) {
-        if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(outside) {
+        if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
     }
+}
+
+/// `path` is outside `root`, not a scratch place, and not in a folder the user opened.
+fn outside(path: &str, root: Option<&str>, allowed: &[String]) -> bool {
+    root.is_some_and(|r| !within(path, r)) && !is_temp(path) && !allowed.iter().any(|a| path_rule(a, path, root, true))
+}
+
+/// `ln` whose target is outside the repo: a link in the repo that later writes reach through
+/// (`ln -s ~ h`, then a write to `h/.zshrc`). A symbolic target counts from the link's folder
+/// (its parent when the link names a folder, which is never further in); a hard one from `at`.
+fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    let symbolic = args.iter().any(|a| *a == "--symbolic" || short(a, 's'));
+    let (targets, link) = match pos.split_last() {
+        Some((link, targets)) if !targets.is_empty() => (targets, Some(*link)),
+        _ => (pos, None),
+    };
+    let from = match link.filter(|_| symbolic) {
+        Some(l) => resolve(l, at.dir.as_deref(), ctx.home.as_deref()).map(|p| parent_dir(&p).to_owned()),
+        None => at.dir.clone(),
+    };
+    for t in targets {
+        let escapes = match resolve(t, from.as_deref(), ctx.home.as_deref()) {
+            Some(p) => outside(&real(&p).unwrap_or(p), ctx.real_root.as_deref(), ctx.allowed),
+            None => true,
+        };
+        if escapes {
+            red(out, RiskCategory::ScopeEscape, "link outside repo", format!("links to {t}, outside the repo"));
+        }
+    }
+}
+
+/// The folder that holds `path`.
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(p, _)| if p.is_empty() { "/" } else { p })
 }
 
 /// Sorts the arguments of `name` into the files it reads and the files it writes. Flag values
@@ -1604,6 +1687,7 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
     let has = |w: &str| args.contains(&w);
     match name {
         "rm" | "unlink" | "rmdir" | "shred" | "mv" | "touch" | "mkdir" | "truncate" | "tee" => writes.extend(pos),
+        "ln" if args.iter().any(|a| *a == "--symbolic" || short(a, 's')) => writes.extend(pos.last()),
         "cp" | "ln" | "install" | "rsync" => {
             if let Some((last, rest)) = pos.split_last() {
                 writes.push(last);
@@ -1760,8 +1844,14 @@ pub(crate) fn env_example(name: &str) -> bool {
 }
 
 /// The kind of secret `word` names: an env file, ssh or cloud keys, credentials, private keys.
-/// `@file` (curl) and `name=value` name their file too.
+/// `@file` (curl) and `name=value` name their file too. Names compare ASCII case-insensitively
+/// (`.ENV` is `.env` on macOS). A brace (`.{env,x}`) counts as each word it expands to, and a part
+/// with `*`, `?` or `[…]` counts as every name the shell could expand it to (`.env*`, `.[e]nv`).
 pub(crate) fn secret(word: &str) -> Option<&'static str> {
+    braces(&word.to_ascii_lowercase()).iter().find_map(|w| secret_word(w))
+}
+
+fn secret_word(word: &str) -> Option<&'static str> {
     let w = word.trim_start_matches('@');
     let w = match w.split_once('=') {
         Some((_, v)) if assignment(w) => v.trim_start_matches('@'),
@@ -1773,26 +1863,206 @@ pub(crate) fn secret(word: &str) -> Option<&'static str> {
     };
     let parts: Vec<&str> = w.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let name = *parts.last()?;
-    let pair = |a: &str, b: &str| parts.windows(2).any(|p| p[0] == a && p[1] == b);
-    if name == ".env" || (name.starts_with(".env.") && !env_example(name)) {
+    let any = |names: &[&str]| names.iter().any(|n| could_be(name, n));
+    let has = |dir: &str| parts.iter().any(|p| could_be(p, dir));
+    let pair = |a: &str, b: &str| parts.windows(2).any(|p| could_be(p[0], a) && could_be(p[1], b));
+    let env = if wild(name) { could_be(name, ".env") || could_be(name, ".env.*") } else { name == ".env" || (name.starts_with(".env.") && !env_example(name)) };
+    if env {
         Some("env file")
-    } else if parts.contains(&".ssh") {
+    } else if has(".ssh") {
         Some("ssh keys")
-    } else if parts.contains(&".aws") || parts.contains(&".gnupg") {
+    } else if has(".aws") || has(".gnupg") {
         Some("cloud or gpg keys")
-    } else if matches!(name, ".netrc" | ".pgpass" | ".git-credentials" | ".pypirc") || pair(".kube", "config") || pair(".docker", "config.json") || pair("gh", "hosts.yml") {
+    } else if any(&[".netrc", ".pgpass", ".git-credentials", ".pypirc"]) || pair(".kube", "config") || pair(".docker", "config.json") || pair("gh", "hosts.yml") {
         Some("credentials file")
-    } else if w.starts_with('/') && matches!(parts.as_slice(), ["etc" | "private", ..]) && matches!(name, "shadow" | "sudoers" | "master.passwd") {
+    } else if w.starts_with('/') && matches!(parts.as_slice(), ["etc" | "private", ..]) && any(&["shadow", "sudoers", "master.passwd"]) {
         Some("system secrets")
-    } else if matches!(name, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519") || [".pem", ".key", ".p12", ".pfx"].iter().any(|e| name.ends_with(e)) {
+    } else if any(&["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key", "*.p12", "*.pfx"]) {
         Some("private key")
     } else {
         None
     }
 }
 
+/// The part holds a shell wildcard: `*`, `?` or `[`.
+fn wild(part: &str) -> bool {
+    part.contains(['*', '?', '['])
+}
+
+/// A path part `part` (maybe a shell glob) could name a file that `name` (maybe a glob) matches.
+/// A glob reaches a dot name only when it starts with a literal `.`, as the shell expands it, and a
+/// glob with no letter or digit of its own (`*`, `*.*`) is not taken to aim at a secret.
+fn could_be(part: &str, name: &str) -> bool {
+    if !wild(part) {
+        return if wild(name) { glob(name, part) } else { part == name };
+    }
+    let own: String = part.split('[').enumerate().map(|(i, s)| if i == 0 { s } else { s.split_once(']').map_or("", |(_, rest)| rest) }).collect();
+    if (name.starts_with('.') && !part.starts_with('.')) || !own.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    overlap(part, name)
+}
+
+/// One piece of a glob: a character, `?`, `*`, or a `[…]` class (its ranges, and whether `!` or
+/// `^` negates it).
+enum Tok {
+    Lit(char),
+    Any,
+    Star,
+    Class(Vec<(char, char)>, bool),
+}
+
+impl Tok {
+    fn takes(&self, c: char) -> bool {
+        match self {
+            Tok::Lit(l) => *l == c,
+            Tok::Any | Tok::Star => c != '/',
+            Tok::Class(ranges, negated) => ranges.iter().any(|(a, b)| (*a..=*b).contains(&c)) != *negated,
+        }
+    }
+}
+
+fn toks(pattern: &str) -> Vec<Tok> {
+    let c: Vec<char> = pattern.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '*' => out.push(Tok::Star),
+            '?' => out.push(Tok::Any),
+            '[' => {
+                let negated = matches!(c.get(i + 1), Some('!' | '^'));
+                let start = i + 1 + usize::from(negated);
+                match (start + 1..c.len()).find(|&j| c[j] == ']') {
+                    Some(end) => {
+                        let mut ranges = Vec::new();
+                        let mut k = start;
+                        while k < end {
+                            if k + 2 < end && c[k + 1] == '-' {
+                                ranges.push((c[k], c[k + 2]));
+                                k += 3;
+                            } else {
+                                ranges.push((c[k], c[k]));
+                                k += 1;
+                            }
+                        }
+                        out.push(Tok::Class(ranges, negated));
+                        i = end;
+                    }
+                    None => out.push(Tok::Lit('[')),
+                }
+            }
+            ch => out.push(Tok::Lit(ch)),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Some text matches both globs `a` and `b` (`*`, `?`, `[…]`).
+fn overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (toks(a), toks(b));
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(0, 0)];
+    while let Some((i, j)) = stack.pop() {
+        if !seen.insert((i, j)) {
+            continue;
+        }
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        let star = |t: Option<&Tok>| matches!(t, Some(Tok::Star));
+        if star(a.get(i)) {
+            stack.push((i + 1, j));
+        }
+        if star(b.get(j)) {
+            stack.push((i, j + 1));
+        }
+        if let (Some(x), Some(y)) = (a.get(i), b.get(j))
+            && (' '..='~').any(|c| x.takes(c) && y.takes(c))
+        {
+            stack.push((if star(Some(x)) { i } else { i + 1 }, if star(Some(y)) { j } else { j + 1 }));
+        }
+    }
+    false
+}
+
+/// The words `word`'s braces expand to (`.{env,x}` gives `.env` and `.x`; a `{a..z}` range reads
+/// as `*`), at most 64.
+fn braces(word: &str) -> Vec<String> {
+    const MAX: usize = 64;
+    let c: Vec<char> = word.chars().collect();
+    for open in (0..c.len()).filter(|&i| c[i] == '{') {
+        let (mut depth, mut commas, mut close) = (0, Vec::new(), None);
+        for (j, ch) in c.iter().enumerate().skip(open) {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => commas.push(j),
+                _ => {}
+            }
+        }
+        let Some(close) = close else { continue };
+        let (head, tail): (String, String) = (c[..open].iter().collect(), c[close + 1..].iter().collect());
+        if commas.is_empty() {
+            let inner: String = c[open + 1..close].iter().collect();
+            if inner.contains("..") {
+                return braces(&format!("{head}*{tail}"));
+            }
+            continue;
+        }
+        let mut out = Vec::new();
+        let mut start = open + 1;
+        for end in commas.into_iter().chain([close]) {
+            let alt: String = c[start..end].iter().collect();
+            out.extend(braces(&format!("{head}{alt}{tail}")).into_iter().take(MAX - out.len()));
+            if out.len() >= MAX {
+                break;
+            }
+            start = end + 1;
+        }
+        return out;
+    }
+    vec![word.to_owned()]
+}
+
+/// `path` (absolute) with the symlinks in the part of it that exists resolved, so a link in the
+/// repo (`h -> ~`) cannot make a write outside it (`h/.zshrc`) look inside. `None` when the path
+/// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
+/// stay as they are on Windows and for relative paths.
+pub(crate) fn real(path: &str) -> Option<String> {
+    if cfg!(windows) || !path.starts_with('/') {
+        return Some(path.to_owned());
+    }
+    let mut head = std::path::PathBuf::from(path);
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(&head) {
+            resolved.extend(rest.iter().rev());
+            return Some(resolved.to_str().map_or_else(|| path.to_owned(), normalize));
+        }
+        if std::fs::symlink_metadata(&head).is_ok() {
+            return None; // a dangling link, or one that cannot be followed
+        }
+        match (head.file_name().map(ToOwned::to_owned), head.parent()) {
+            (Some(name), Some(up)) => {
+                rest.push(name);
+                head = up.to_path_buf();
+            }
+            _ => return Some(path.to_owned()),
+        }
+    }
+}
+
 /// The kind of place a write to `path` must never reach unseen: shell startup files, agent and
-/// app config, system folders, git hooks.
+/// app config, system folders, git hooks, and in any folder a `.ward.toml`, `.envrc`, `.claude/`,
+/// `.codex/`, `.githooks/` or `.husky/` (a repo's own policy, agent config and hooks).
 pub(crate) fn sensitive_write(path: &str) -> Option<&'static str> {
     const DOTFILES: &[&str] = &[
         ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".gitconfig", ".inputrc",
@@ -1811,8 +2081,19 @@ pub(crate) fn sensitive_write(path: &str) -> Option<&'static str> {
     if path.starts_with('/') && matches!(parts.first(), Some(&("etc" | "usr" | "bin" | "sbin" | "System" | "Library"))) || path.starts_with("/private/etc") {
         return Some("system path write");
     }
-    if parts.windows(2).any(|p| p[0] == ".git" && (p[1] == "hooks" || p[1] == "config")) {
+    let is = |p: &str, name: &str| p.eq_ignore_ascii_case(name);
+    if parts.windows(2).any(|p| is(p[0], ".git") && (is(p[1], "hooks") || is(p[1], "config"))) || parts.iter().any(|p| is(p, ".githooks") || is(p, ".husky")) {
         return Some("git hook write");
+    }
+    // In any folder, the repo's own: its ward policy, its agents' config, direnv's script.
+    if parts.last().is_some_and(|p| is(p, ".ward.toml")) {
+        return Some("ward policy write");
+    }
+    if parts.iter().any(|p| is(p, ".claude") || is(p, ".codex")) {
+        return Some("agent config write");
+    }
+    if parts.last().is_some_and(|p| is(p, ".envrc")) {
+        return Some("direnv script write");
     }
     None
 }
