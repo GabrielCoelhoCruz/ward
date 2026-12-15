@@ -5236,6 +5236,14 @@ mod tests {
     fn a_cut_command_the_danger_check_passes_sends_on_one_click_with_no_review() {
         let mut rt = context_runtime();
         load_all(&mut rt);
+        // `long1` pipes curl into sh, which the expanded RedZone analyzer now flags: it must Review first.
+        assert!(clipped(&request_text(&rt.state.board.get(&oc("long1")).unwrap().asks[0].summary, "")));
+        assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::REVIEW));
+        // A long benign command that passes the danger check sends on one click with no Review.
+        rt.state.board.get_mut(&oc("long1")).unwrap().asks[0].summary =
+            "shell: cargo test --workspace --all-targets -- --nocapture --test-threads=1 --show-output".into();
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         assert!(clipped(&request_text(&rt.state.board.get(&oc("long1")).unwrap().asks[0].summary, "")));
         assert_eq!(label(&rt, "allow-long1").as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, "allow-long1");

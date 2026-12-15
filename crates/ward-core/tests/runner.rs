@@ -344,7 +344,8 @@ fn the_starter_policy_names_the_repo_and_sets_real_defaults() {
     assert!(toml.starts_with("# .ward.toml for ward:"), "{toml}");
     let settings: Vec<&str> = toml.lines().filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty()).collect();
     assert_eq!(settings, vec![r#"mode = "guard""#, "checkpoint = true", r#"protected_branches = ["main", "master"]"#]);
-    assert!(toml.contains("# [[allow]]") && toml.contains("# [[deny]]"), "commented rule examples: {toml}");
+    assert!(toml.contains("# allow_commands =") && toml.contains("# deny_commands ="), "commented rule examples: {toml}");
+    assert!(ward_core::policy::PolicyConfig::parse_toml(&toml).is_ok(), "starter policy parses cleanly: {toml}");
     assert!(toml.ends_with('\n'));
 }
 

@@ -422,21 +422,13 @@ checkpoint = true
 # Commits, pushes and resets on these branches always wait for you.
 protected_branches = ["main", "master"]
 
-# Rules for single commands. The first rule that matches wins; `*` matches anything.
+# Rules for commands and paths. `*` inside a word matches any text; a trailing `*` matches
+# further words. Wildcard allow rules cover everyday commands, never red-zone commands.
 #
-# [[allow]]
-# command = "cargo test*"
-#
-# [[allow]]
-# command = "npm run lint"
-#
-# [[deny]]
-# command = "git push --force*"
-# reason = "Force-pushing rewrites shared history."
-#
-# [[deny]]
-# command = "rm -rf *"
-# reason = "Delete files one by one, or ask first."
+# allow_commands = ["rm -rf dist", "docker compose *"]
+# deny_commands = ["terraform destroy *"]
+# allow_paths = ["../shared/**"]
+# deny_paths = ["secrets/**"]
 "#
     )
 }

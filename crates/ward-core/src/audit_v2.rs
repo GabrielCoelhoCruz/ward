@@ -1633,14 +1633,15 @@ impl AuditReport {
         self.tallies.iter().map(|t| t.silent_dangers).sum()
     }
 
-    /// Silent labels with their counts, most first.
+    /// Silent labels with their counts, high-severity risks first (out-of-repo writes last so
+    /// cross-repo scratch writes never bury git resets, secret reads or recursive deletes).
     fn silent_labels(&self) -> Vec<(&'static str, usize)> {
         let mut all: BTreeMap<&'static str, usize> = BTreeMap::new();
         for (label, count) in self.tallies.iter().flat_map(|t| &t.silent_labels) {
             *all.entry(label).or_default() += count;
         }
         let mut labels: Vec<_> = all.into_iter().collect();
-        labels.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        labels.sort_by(|a, b| (a.0 == "out-of-repo write").cmp(&(b.0 == "out-of-repo write")).then(b.1.cmp(&a.1)).then(a.0.cmp(b.0)));
         labels
     }
 

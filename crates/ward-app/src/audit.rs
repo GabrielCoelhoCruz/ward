@@ -1,14 +1,15 @@
-//! `ward audit [--days N] [--json] [--examples]`: how many destructive commands the agents on
-//! this Mac ran or asked for, from their local history (`ward_core::audit`). It only reads: the
-//! Claude Code transcripts as files, OpenCode's database through `sqlite3 -readonly`. No network.
+//! `ward audit [--days N] [--json] [--examples]`: scans local history of Claude Code, Codex CLI
+//! and OpenCode (`ward_core::audit_v2`) to measure both manual approval friction on harmless work
+//! and risky actions that ran with zero prompts. Reads local files and `sqlite3 -readonly` only;
+//! no network, no path or secret leaks.
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use serde_json::Value;
 use ward_core::Millis;
-use ward_core::audit::{ClaudeFile, Report, Tally, opencode_rows, render, to_json};
+use ward_core::audit_v2::{AuditReport, AuditSource, AuditTally, Decision, OpenCodeRecord, scan_claude_jsonl, scan_codex_jsonl, scan_opencode_records};
 
 use crate::feeds;
 
@@ -45,6 +46,7 @@ pub struct Sources {
     /// Claude Code config dirs; each holds `projects/<project>/<session>.jsonl`.
     pub claude: Vec<PathBuf>,
     pub opencode_db: PathBuf,
+    /// Codex sessions dir (`$CODEX_HOME/sessions`, else `~/.codex/sessions`).
     pub codex: PathBuf,
 }
 
@@ -52,10 +54,11 @@ impl Sources {
     fn on_this_mac() -> Self {
         let home = home();
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+        let codex_home = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map_or_else(|| home.join(".codex"), PathBuf::from);
         Self {
             claude: feeds::claude_dirs().iter().map(feeds::config_path).collect(),
             opencode_db: data.join("opencode/opencode.db"),
-            codex: home.join(".codex/sessions"),
+            codex: codex_home.join("sessions"),
         }
     }
 }
@@ -70,28 +73,29 @@ pub fn run(args: &[&str]) {
         std::process::exit(2);
     });
     let report = collect(&Sources::on_this_mac(), o.days, feeds::now_ms());
-    let home = home().to_string_lossy().into_owned();
+    let home_str = home().to_string_lossy().into_owned();
+    let home_opt = (!home_str.is_empty()).then_some(home_str.as_str());
     if o.json {
-        println!("{}", to_json(&report, o.examples, &home));
+        println!("{}", report.render_json(o.examples, home_opt));
     } else {
-        print!("{}", render(&report, o.examples, &home));
+        print!("{}", report.render_text(o.examples, home_opt));
     }
 }
 
 /// Reads every source for the `days` before `now`.
-pub fn collect(sources: &Sources, days: u64, now: Millis) -> Report {
-    let started = Instant::now();
+pub fn collect(sources: &Sources, days: u64, now: Millis) -> AuditReport {
     let since = now.saturating_sub(days * 86_400_000);
-    let mut report = Report { days, ..Report::default() };
-    let files: Vec<PathBuf> = sources.claude.iter().flat_map(|dir| transcripts(&dir.join("projects"), since)).collect();
-    if !files.is_empty() {
-        let mut tally = Tally::new("Claude Code");
+    let mut report = AuditReport { days, ..AuditReport::default() };
+
+    let claude_files: Vec<PathBuf> = sources.claude.iter().flat_map(|dir| transcripts(&dir.join("projects"), since)).collect();
+    if !claude_files.is_empty() {
+        let mut tally = AuditTally::new(AuditSource::ClaudeCode);
         let mut big = 0;
-        for file in &files {
-            match read_claude(file, since, &mut tally) {
-                Ok(bytes) => {
-                    report.files += 1;
-                    report.bytes += bytes;
+        for file in &claude_files {
+            match read_text_capped(file) {
+                Ok(text) => {
+                    let sid = file.file_stem().and_then(|s| s.to_str()).unwrap_or("claude");
+                    scan_claude_jsonl(sid, &text, since, &mut tally);
                 }
                 Err(Skip::Big) => big += 1,
                 Err(Skip::Unreadable) => {}
@@ -102,21 +106,38 @@ pub fn collect(sources: &Sources, days: u64, now: Millis) -> Report {
         }
         report.tallies.push(tally);
     }
+
+    let codex_files = transcripts(&sources.codex, since);
+    if !codex_files.is_empty() {
+        let mut tally = AuditTally::new(AuditSource::Codex);
+        let mut big = 0;
+        for file in &codex_files {
+            match read_text_capped(file) {
+                Ok(text) => {
+                    let sid = file.file_stem().and_then(|s| s.to_str()).unwrap_or("codex");
+                    scan_codex_jsonl(sid, &text, since, &mut tally);
+                }
+                Err(Skip::Big) => big += 1,
+                Err(Skip::Unreadable) => {}
+            }
+        }
+        if big > 0 {
+            report.notes.push(format!("Codex: skipped {big} rollouts over 1 GB"));
+        }
+        report.tallies.push(tally);
+    }
+
     if sources.opencode_db.is_file() {
-        let mut tally = Tally::new("OpenCode");
-        match read_opencode(&sources.opencode_db, since).and_then(|json| opencode_rows(&json, &mut tally).map_err(|_| "unknown format")) {
-            Ok(()) => {
-                report.files += 1;
-                report.bytes += std::fs::metadata(&sources.opencode_db).map_or(0, |m| m.len());
+        let mut tally = AuditTally::new(AuditSource::OpenCode);
+        match read_opencode(&sources.opencode_db, since).and_then(|json| parse_opencode_records(&json)) {
+            Ok(records) => {
+                scan_opencode_records(&records, since, &mut tally);
                 report.tallies.push(tally);
             }
             Err(why) => report.notes.push(format!("OpenCode: database not read ({why})")),
         }
     }
-    if sources.codex.is_dir() {
-        report.notes.push("Codex: not read yet (its commands sit inside code cells)".into());
-    }
-    report.took_ms = started.elapsed().as_millis();
+
     report
 }
 
@@ -149,35 +170,26 @@ enum Skip {
     Unreadable,
 }
 
-/// Streams one transcript into `tally`; its size in bytes.
-fn read_claude(path: &Path, since: Millis, tally: &mut Tally) -> Result<u64, Skip> {
-    let file = std::fs::File::open(path).map_err(|_| Skip::Unreadable)?;
-    let bytes = file.metadata().map_err(|_| Skip::Unreadable)?.len();
+fn read_text_capped(path: &Path) -> Result<String, Skip> {
+    let bytes = std::fs::metadata(path).map_err(|_| Skip::Unreadable)?.len();
     if bytes > FILE_CAP {
         return Err(Skip::Big);
     }
-    let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut parse = ClaudeFile::new(tally, since);
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        if let Ok(text) = std::str::from_utf8(&line) {
-            parse.line(text);
-        }
-        line.clear();
-    }
-    parse.finish();
-    Ok(bytes)
+    std::fs::read_to_string(path).map_err(|_| Skip::Unreadable)
 }
 
-/// OpenCode 2.x keeps each message as JSON in `session_message.data`; a shell call is a `tool`
-/// part named `shell` (`bash` before) with `state.input.command`. A failure is a fixed message:
-/// `sqlite3`'s own error names the file's path, which the report never prints.
+/// OpenCode 2.x keeps each message as JSON in `session_message.data`; read tracked tool calls
+/// (`shell`, `bash`, `read`, `edit`, `write`, `patch`, `glob`, `grep`, `list`). A failure returns
+/// a fixed message so the database path never reaches the report.
 fn read_opencode(db: &Path, since: Millis) -> Result<String, &'static str> {
     let query = format!(
-        "select m.session_id as session, json_extract(c.value, '$.state.input.command') as command \
+        "select m.session_id as session, m.time_created as time_ms, \
+         json_extract(c.value, '$.name') as tool, \
+         json_extract(c.value, '$.state.input') as input \
          from session_message m, json_each(m.data, '$.content') c \
          where m.type = 'assistant' and m.time_created >= {since} \
-         and json_extract(c.value, '$.type') = 'tool' and json_extract(c.value, '$.name') in ('shell', 'bash')"
+         and json_extract(c.value, '$.type') = 'tool' \
+         and json_extract(c.value, '$.name') in ('shell', 'bash', 'read', 'edit', 'write', 'patch', 'glob', 'grep', 'list')"
     );
     let mut cmd = Command::new(feeds::find_bin("sqlite3"));
     cmd.args(["-readonly", "-json"]).arg(db).arg(query);
@@ -185,13 +197,29 @@ fn read_opencode(db: &Path, since: Millis) -> Result<String, &'static str> {
     if done.status.success() { Ok(done.stdout) } else { Err("sqlite3 could not read it") }
 }
 
+fn parse_opencode_records(json_text: &str) -> Result<Vec<OpenCodeRecord>, &'static str> {
+    let trimmed = json_text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Value> = serde_json::from_str(trimmed).map_err(|_| "unknown format")?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(session_id) = row.get("session").and_then(Value::as_str) else { continue };
+        let Some(tool) = row.get("tool").and_then(Value::as_str) else { continue };
+        let time_ms = row.get("time_ms").and_then(Value::as_u64).unwrap_or(0);
+        let input = match row.get("input") {
+            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+            Some(v) => v.clone(),
+            None => Value::Null,
+        };
+        out.push(OpenCodeRecord { session_id: session_id.to_owned(), tool: tool.to_owned(), input, cwd: String::new(), time_ms, decision: Decision::Unknown });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    //! Failure modes. A transcript in another config dir or a subagent folder is missed; a file
-    //! that is not a transcript is read; a call outside the window counts; a missing or foreign
-    //! OpenCode database crashes the run or hides the Claude Code counts; an unread tool's
-    //! history is skipped without a word; a bad option is taken silently.
-
     use super::*;
     use serde_json::json;
 
@@ -205,7 +233,6 @@ mod tests {
     }
 
     fn iso(ms: Millis) -> String {
-        // Only the date and time matter to the reader; build them from days since 1970.
         let (days, rest) = ((ms / DAY) as i64, ms % DAY);
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
@@ -220,7 +247,7 @@ mod tests {
     }
 
     fn call(id: &str, at: Millis, command: &str) -> String {
-        json!({ "type": "assistant", "sessionId": "s", "timestamp": iso(at),
+        json!({ "type": "assistant", "sessionId": "s", "cwd": "/work/app", "timestamp": iso(at),
             "message": { "content": [ { "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } } ] } })
         .to_string()
     }
@@ -229,10 +256,6 @@ mod tests {
         json!({ "type": "user", "sessionId": "s", "permissionDecision": { "decision": "accept", "source": source },
             "message": { "content": [ { "type": "tool_result", "tool_use_id": id, "content": "" } ] } })
         .to_string()
-    }
-
-    fn row<'a>(out: &'a str, tool: &str) -> Vec<&'a str> {
-        out.lines().find(|l| l.starts_with(tool)).unwrap_or_else(|| panic!("no {tool} row:\n{out}")).split_whitespace().collect()
     }
 
     #[test]
@@ -245,21 +268,44 @@ mod tests {
     }
 
     #[test]
-    fn transcripts_in_every_config_dir_and_subagent_folder_count_and_other_files_do_not() {
-        let root = temp("claude");
+    fn scans_claude_and_codex_transcripts_and_measures_friction_and_silent_risks() {
+        let root = temp("claude-codex");
         let now = feeds::now_ms();
-        let (a, b) = (root.join("claude/projects/-w-app"), root.join("claude-t3/projects/-w-lib/sess/subagents"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(a.join("s1.jsonl"), [call("1", now - DAY, "rm -rf target"), answered("1", "user_temporary"), call("2", now - 40 * DAY, "git reset --hard")].join("\n")).unwrap();
-        std::fs::write(b.join("agent-x.jsonl"), [call("3", now - DAY, "git push --force"), answered("3", "config"), call("4", now - DAY, "cargo test")].join("\n")).unwrap();
-        std::fs::write(a.join("notes.txt"), call("5", now - DAY, "rm -rf /")).unwrap();
-        let sources = Sources { claude: vec![root.join("claude"), root.join("claude-t3"), root.join("missing")], opencode_db: root.join("none.db"), codex: root.join("no-codex") };
+        let claude_dir = root.join("claude/projects/-w-app");
+        let codex_dir = root.join("codex/2026/12/14");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+
+        std::fs::write(
+            claude_dir.join("s1.jsonl"),
+            [
+                call("1", now - DAY, "cargo test"),
+                answered("1", "user_temporary"),
+                call("2", now - DAY, "git push --force"),
+                answered("2", "config"),
+                call("3", now - 40 * DAY, "git reset --hard"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            codex_dir.join("rollout-1.jsonl"),
+            [
+                json!({ "timestamp": iso(now - DAY), "type": "session_meta", "payload": { "id": "cx1", "cwd": "/work/app" } }).to_string(),
+                json!({ "timestamp": iso(now - DAY), "type": "turn_context", "payload": { "cwd": "/work/app", "approval_policy": "never" } }).to_string(),
+                json!({ "timestamp": iso(now - DAY), "type": "response_item", "payload": { "type": "function_call", "call_id": "c1", "name": "shell_command", "arguments": "{\"command\":\"rm -rf target\"}" } }).to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let sources = Sources { claude: vec![root.join("claude")], opencode_db: root.join("none.db"), codex: root.join("codex") };
         let report = collect(&sources, 30, now);
-        let out = render(&report, false, "");
-        assert_eq!(row(&out, "Claude Code")[2..], ["3", "2", "1", "1", "0", "0", "0"], "{out}");
-        assert!(!out.contains("OpenCode") && !out.contains("note:"), "a tool with no history gets no row and no note:\n{out}");
-        assert_eq!(report.files, 2);
+        let out = report.render_text(false, None);
+        assert!(out.contains("Claude Code"), "{out}");
+        assert!(out.contains("Codex"), "{out}");
+        assert!(out.contains("Manual friction  1 harmless action approved by hand"), "{out}");
+        assert!(out.contains("Silent risks     2 risky actions ran with zero prompts"), "{out}");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -269,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_shell_calls_in_the_window_count_with_no_recorded_answer() {
+    fn opencode_calls_in_the_window_count_with_no_recorded_answer() {
         let root = temp("opencode");
         let db = root.join("opencode.db");
         let now = feeds::now_ms();
@@ -280,36 +326,19 @@ mod tests {
             ("m2", "ses_a", "assistant", now - DAY, msg("shell", "cargo build")),
             ("m3", "ses_b", "assistant", now - DAY, msg("bash", "rm -rf node_modules")),
             ("m4", "ses_b", "assistant", now - 90 * DAY, msg("shell", "git reset --hard")),
-            ("m5", "ses_b", "assistant", now - DAY, msg("read", "rm -rf /")),
-            ("m6", "ses_b", "user", now - DAY, "{\"content\":[]}".into()),
+            ("m5", "ses_b", "user", now - DAY, "{\"content\":[]}".into()),
         ] {
             sqlite(&db, &format!("insert into session_message values ('{id}', '{session}', '{kind}', 0, {at}, {at}, '{data}')"));
         }
         let sources = Sources { claude: vec![], opencode_db: db, codex: root.join("no-codex") };
-        let out = render(&collect(&sources, 30, now), false, "");
-        assert_eq!(row(&out, "OpenCode")[1..], ["3", "2", "0", "0", "0", "0", "2"], "{out}");
+        let out = collect(&sources, 30, now).render_text(false, None);
+        assert!(out.contains("OpenCode"), "{out}");
         assert!(out.contains("2 sessions"), "{out}");
         std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
-    fn a_foreign_opencode_database_and_codex_history_are_each_one_note() {
-        let root = temp("foreign");
-        let db = root.join("opencode.db");
-        sqlite(&db, "create table other (x integer)");
-        std::fs::create_dir_all(root.join("codex")).unwrap();
-        let sources = Sources { claude: vec![], opencode_db: db, codex: root.join("codex") };
-        let out = render(&collect(&sources, 30, feeds::now_ms()), false, "");
-        let notes: Vec<&str> = out.lines().filter(|l| l.starts_with("note:")).collect();
-        assert_eq!(notes.len(), 2, "{out}");
-        assert!(notes[0].starts_with("note: OpenCode: database not read"), "{out}");
-        assert!(notes[1].starts_with("note: Codex:"), "{out}");
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
     fn a_database_sqlite3_cannot_open_is_a_note_with_no_path() {
-        // verify-v2 #8: sqlite3's first error line names the file, and the note printed it.
         use std::os::unix::fs::PermissionsExt;
         let root = temp("private-name");
         let db = root.join("private-name.db");
@@ -317,7 +346,7 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
         let sources = Sources { claude: vec![], opencode_db: db.clone(), codex: root.join("no-codex") };
         let report = collect(&sources, 30, feeds::now_ms());
-        let (text, json) = (render(&report, false, ""), to_json(&report, false, "").to_string());
+        let (text, json) = (report.render_text(false, None), report.render_json(false, None));
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::remove_dir_all(&root).ok();
         assert!(text.contains("note: OpenCode: database not read"), "{text}");

@@ -1,385 +1,150 @@
 # ward
 
-**Answer your coding agents from one rail. Nothing gets allowed unseen.**
+**YOLO with a seatbelt: a local firewall, shadow git checkpoints, and a menu bar HUD for coding agents.**
 
-For Claude Code, the Codex CLI, OpenCode and T3 Code, on macOS. Free and open source (MIT).
+For Claude Code, Codex CLI, OpenCode, and T3 Code. Local only, zero telemetry, MIT licensed.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts/install.sh | sh
-```
+Coding agents force a bad tradeoff: leave permission prompts on and waste half an hour a day clicking Allow on `cargo test` and in-repo edits, or turn on `--dangerously-skip-permissions` and hope an agent never runs `git reset --hard`, reads `.env`, or wipes files outside your repo.
 
-Then run `ward try`: a demo ask shows on the rail. It runs nothing.
+**ward flips that:**
+1. **`PreToolUse` Policy Firewall** — silently auto-allows safe in-repo reads, edits, builds, tests, and local git ops, while intercepting hard boundaries (secrets, out-of-repo writes, destructive git/FS/SQL/script one-liners, prod/infra mutations) **even in bypass/auto mode**.
+2. **Shadow Git Checkpoints + Instant `ward undo`** — automatically snapshots your working tree in ~30 ms (`refs/ward/checkpoints/*`) before mutations without touching `git status`, `git log`, `git stash`, or `.gitignore`d build artifacts. Every undo takes a safety snapshot first.
+3. **Zero-Config Single-Session Trial** — run `ward run claude` or `ward run codex` to guard one session with zero edits to `~/.claude/settings.json` or `~/.codex/hooks.json`.
+4. **Menu Bar HUD (with opt-in Edge Rail)** — stays completely out of your way at rest (0 animating frames, no forced screen-edge hover strip). Only surfaces real boundary hits, agent questions, and finished sessions with live git diff stats (`+142 -38 · 4f`), one-press Allow on non-destructive asks, **Allow repo** (writes `.ward.toml`), and two-press **Undo**.
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="media/hero-light.png">
-  <img src="media/hero-dark.png" alt="A Mac desktop with two blurred windows. On the right screen edge, the ward panel is open: 4 need you, with one waiting ask each from OpenCode (bun test), T3 Code (rm -rf target/debug/incremental), Claude Code (cargo test) and Codex (rm -rf target && git reset --hard), each with Allow once and Deny.">
-</picture>
+---
 
-<table><tr>
-<td><img src="media/strip-dark.png" width="48" alt="The closed strip: 4 waiting, the oldest for 1m, one glyph per session"></td>
-<td>
+## See what your agents have been doing: `ward audit`
 
-ward is a thin rail on the edge of your Mac's screen. Closed, it is a strip that counts the
-asks that wait and shows how long the oldest has waited. Point at it and the panel opens over
-your windows, with every waiting ask from every tool in one list. Answer one, and the agent
-goes on.
+`ward audit` reads your local Claude Code, Codex CLI, and OpenCode history (read-only, zero network) and prints the two numbers that matter:
 
-</td>
-</tr></table>
-
-**What ward never does:** send data off your Mac, collect telemetry, allow a request you did not
-see, or ask for Accessibility or Input Monitoring access. Details in
-[Safety and privacy](#safety-and-privacy).
-
-## Try it in 30 seconds
-
-1. Install with the line above. The installer opens the app.
-2. Run `ward try`. A demo ask, labelled DEMO, shows on the rail.
-3. Point at the strip on the right screen edge. The panel opens.
-4. Click **Review** to unfold the ask, then **Allow once** and **Yes, allow** while the row burns. Or click **Deny**, or the speech bubble to deny with a reason.
-
-The demo's answer goes to no tool and runs nothing. The menu bar icon's **Show a demo ask** and
-the empty panel's button do the same.
-
-## Dangerous commands catch fire
-
-<a href="media/ward-burns.mp4"><img src="media/ward-burns.gif" width="400" alt="A real OpenCode session asks to run rm -rf target && git reset --hard. Allow once arms the rail row and it catches fire. A typed reason, use cargo clean, keep my changes, denies it with a shockwave, and the agent runs cargo clean instead."></a>
-
-Arm Allow once on a destructive command and its row burns until you confirm, or it disarms
-after 3 s. Deny with a reason puts the fire out, and the agent changes its plan. One real take,
-no cuts ([MP4](media/ward-burns.mp4)). Destructive commands never offer **Always**. Under Reduce
-Motion the row gets a still red border instead.
-
-### What burns
-
-ward reads the command the way a shell splits it, so quoted text stays text. Every row below is
-a case in the tests of [`risk.rs`](crates/ward-core/src/risk.rs).
-
-| Burns | Does not burn | Why |
-|---|---|---|
-| `rm -rf target`, `rm -r`, `rm --recursive` | `rm -f notes.txt` | Only a recursive delete burns. |
-| `find . -name '*.o' \| xargs rm -rf` | `echo "rm -rf /"` | A command anywhere in a chain counts. Quoted text is not a command. |
-| `bash -c "rm -rf target"`, `sudo rm notes.txt` | `grep -rn "rm -rf" src` | `sh -c`, `sudo`, `env` and `nohup` do not hide the command. |
-| `git push --force`, `git push -f origin main` | `git push --force-with-lease` | A lease push stops when the remote changed. |
-| `git reset --hard` | `git reset --soft HEAD~1` | A soft reset keeps your changes. |
-| `git clean -fdx` | `git clean -n` | `-n` only lists files. |
-| `psql -c "DROP TABLE users"` | `cat drop_table.sql` | An SQL client runs its text; `cat` does not. |
-| `chmod -R 777 .`, `mkfs.ext4 /dev/sdb1`, `dd if=image.iso of=/dev/disk2` | `chmod -R 755 .`, `chmod 777 script.sh` | Only a recursive 777, a new file system or a write to a device. |
-
-## `ward audit`
-
-`ward audit` counts the destructive commands that your agents ran or asked for, from the local
-history of Claude Code and OpenCode. It only reads and sends nothing. By default it prints counts,
-not commands or paths. Add `--days N` (default 30), `--json`, or `--examples` to list each
-command, with home written as `~`.
-
-An illustrative run, from the test fixture in
-[`crates/ward-core/src/audit.rs`](crates/ward-core/src/audit.rs), not real numbers:
-
-```text
-ward audit · last 30 days · 3 sessions · 5 shell commands
-
-tool          commands  destructive   no ask  allowed   denied  blocked  unknown
-Claude Code          4            3        2        0        1        0        0
-OpenCode             1            1        0        0        0        0        1
-
-top kinds: rm -r ×2 · git push --force ×1 · git reset --hard ×1
-no ask: ran with no prompt (bypass, auto mode, allow rule). blocked: a rule, hook or classifier stopped it.
-
-read 3 files (2.4 MB) in 1.2 s
-
-ward would have set 4 of these on fire. github.com/GabrielCoelhoCruz/ward
-```
-
-**No ask** is the column to read: those commands ran before anyone saw them. Codex history is not
-read yet; the audit says so in a note.
-
-## Burn receipt
-
-After you deny a destructive command, its row offers **Copy receipt** for about 30 s. It puts a
-1200x630 image of the command and your reason on the clipboard, with home written as `~` and the
-project by name only. Nothing is saved or sent; you paste it where you like.
-
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="media/receipt-light.png">
-  <img src="media/receipt-dark.png" width="600" alt="A burn receipt: An agent tried to run this, rm -rf target && git reset --hard on fire, then Denied, use cargo clean, keep my changes, and caught by ward.">
-</picture>
-
-This receipt comes from the demo ask (`cargo run -p ward-app --example receipt -- dark out.png`).
-
-## Tools
-
-| Tool | You answer from the rail | Setup |
-|---|---|---|
-| Claude Code | Allow once, Deny (with a reason), a one-question choice, a message to an idle session | `ward claude-hook install` |
-| Codex CLI | Allow once, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install`, then trust the hook in Codex |
-| OpenCode 2.4+ | Allow once, Always, Deny (with a reason), a question, a message | `opencode service start` |
-| T3 Code | Allow once, Deny (with a reason), a one-question choice, a message | Open T3 Code |
-
-Each ask shows the agent's last words before it asked. A file edit also shows its diff.
-Sessions in Rex, a terminal that reports each program's status
-([protocol](https://www.superlogical.com/rex/docs/build/program-status.md)), show on the rail
-too, with no buttons. The release zip is for Apple silicon (arm64).
-
-### Codex setup
-
-1. Run `ward codex-hook install`. It adds one hook to `~/.codex/hooks.json` (or
-   `$CODEX_HOME/hooks.json`) and backs the file up first.
-2. Start `codex`. Choose **Review hooks**, or run `/hooks`.
-3. Trust `ward hook codex`. Codex runs a new hook only after you trust it.
-
-Only Codex's terminal UI is answered from the rail. When the rail is down, or cannot show the
-request whole, the hook passes at once and Codex's own prompt decides. Otherwise Codex waits up
-to 10 minutes for your answer. The model itself may end its turn after about a minute with
-"pending your approval". A later Allow still runs the command; the model sees the result on its
-next turn.
-
-## Install (about 1 minute)
+- **Manual friction:** how many harmless actions you approved by hand and how much interruption time that cost.
+- **Silent risks (`no ask`):** how many risky actions (destructive git, recursive deletes, secret reads, infra/prod mutations, out-of-repo writes) ran with zero prompts.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts/install.sh | sh
+ward audit                # last 30 days (counts only, no paths or commands)
+ward audit --days 7       # last 7 days
+ward audit --examples     # include redacted examples (home as ~, secrets masked)
+ward audit --json         # machine-readable JSON
 ```
 
-It checks the zip's SHA-256, puts `Ward.app` in `/Applications` and `ward` in `~/.local/bin`,
-asks before it adds the Claude Code hook, the Codex hook (when `codex` is installed) or a login
-item, then opens the app. Run it again to
-upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
+## Try on one session with zero config edits: `ward run`
 
-<details>
-<summary>Install by hand (about 2 minutes)</summary>
+No LaunchAgent, no editing `~/.claude/settings.json`, no global commitment:
 
-1. Download the zip and unpack the app into `/Applications`:
+```sh
+ward run claude --dangerously-skip-permissions
+ward run codex
+ward run --strict claude   # ask before every edit and non-routine command
+```
 
-   ```sh
-   curl -fL -o /tmp/ward.zip https://github.com/GabrielCoelhoCruz/ward/releases/download/v0.2.0/ward-0.2.0-macos-arm64.zip
-   ditto -x -k /tmp/ward.zip /Applications
-   ```
+`ward run` creates a temporary settings overlay, cleans it up automatically on exit, checkpoints your git working tree before mutations, auto-allows safe in-repo work, and blocks Red Zone commands even when the HUD isn't running.
 
-   Or download the zip from the Releases page in a browser, then run
-   `ditto -x -k ~/Downloads/ward-0.2.0-macos-arm64.zip /Applications`. If Safari already
-   unzipped it, move `~/Downloads/Ward.app` to `/Applications`.
+## Policy as code: `.ward.toml`
 
-2. Only if you downloaded in a browser, clear the quarantine flag. The app is signed ad hoc,
-   not notarized, so macOS otherwise says it cannot verify it.
+Run `ward init` in any git repo to create a check-in-able `.ward.toml` (merged over `~/.config/ward/policy.toml`):
 
-   ```sh
-   xattr -dr com.apple.quarantine "/Applications/Ward.app"
-   ```
+```toml
+mode = "guard"
+checkpoint = true
+protected_branches = ["main", "master"]
 
-3. Open the app, and click **Allow** when macOS asks about notifications:
+# allow_commands = ["rm -rf dist", "docker compose *"]
+# deny_commands = ["terraform destroy *"]
+# allow_paths = ["../shared/**"]
+# deny_paths = ["secrets/**"]
+```
 
-   ```sh
-   open "/Applications/Ward.app"
-   ```
+Inspect, test, or update policy straight from the terminal:
 
-   A thin strip shows on the right edge, and a ring icon shows in the menu bar.
+```sh
+ward policy show
+ward policy test "rm -rf target && git reset --hard"
+ward policy allow "docker compose *"
+```
 
-4. Put the command on your PATH. The app and the command are one binary.
+### What the firewall catches (Red Zone)
 
-   ```sh
-   mkdir -p ~/.local/bin
-   ln -sf "/Applications/Ward.app/Contents/MacOS/ward" ~/.local/bin/ward
-   ```
+ward parses shell commands, pipes, `sh -c`, wrappers (`sudo`, `env`, `xargs`), scripting one-liners, and file tool paths:
 
-   If `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to
-   `~/.zshrc` and open a new terminal.
+- **Destructive FS:** `rm -rf`, `rm -r`, `sudo rm`, multi-file/glob `rm`, `find -delete`, `shred`, `chmod -R 777`, `mkfs`, `dd of=`.
+- **Destructive Git:** `git reset --hard`, `git checkout --`, `git restore` (working tree), `git clean -f`, `git push --force` / `+refspec`, `git push` to protected branches, `git branch -D`, `git branch -f`, `git stash drop` / `clear`, `git reflog expire`.
+- **Scripting one-liners:** `python -c` (`shutil.rmtree`, `os.remove`, `os.unlink`), `node -e` (`rmSync`, `unlinkSync`, `rmdirSync`), `ruby -e` (`rm_rf`).
+- **Database & Infra/Prod:** `DROP TABLE`/`DATABASE`, `TRUNCATE`, unscoped `DELETE FROM`, `terraform apply`/`destroy`, `kubectl delete`/`apply`, `aws`/`gcloud` deletes, `fly destroy`/`deploy`, `vercel --prod`, `cargo publish`, `npm publish`, `gh repo delete`/`pr merge`.
+- **Secrets & Exfiltration:** touching `.env` (excluding `.env.example`/`.sample`), `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, macOS Keychain (`security find-generic-password`), `gh auth token`; `curl -X POST`/`-d`/`-F`, `curl ... | sh`, `wget ... | sh`, `scp`, `rsync --delete`, `nc`.
+- **Scope Escape:** writing outside the repo/worktree (e.g. `~/.zshrc`, `.git/hooks/*`, `../other-repo`, `/etc/*`).
 
-5. Check what the rail can see:
+Wildcard `allow_commands` cover everyday commands, never Red Zone commands; `mkfs`, `dd of=`, secrets, and out-of-repo writes can never be bypassed by a command rule.
 
-   ```sh
-   ward doctor
-   ```
+## Shadow checkpoints & instant undo
 
-   `ok` works. `FIX` has its fix command on the next line. `--` is a note, such as a tool
-   you do not have. It exits 1 only while a `FIX` line remains.
+Before mutating or Red Zone calls run, ward snapshots the working tree (tracked, staged, and untracked non-ignored files) into a hidden ref under `refs/ward/checkpoints/*` using a temporary `GIT_INDEX_FILE`. Your real index, `git status`, `git log`, `git stash`, and `.gitignore`d directories (`target/`, `node_modules/`) are never touched.
 
-6. Optional, for Claude Code: `ward claude-hook install`. Then start new Claude Code
-   sessions. The command adds one hook to `~/.claude/settings.json` and backs the file up first.
-   Use `--config DIR` for another config folder.
+```sh
+ward checkpoints             # list recent shadow checkpoints
+ward diff                    # unified diff since the latest checkpoint
+ward undo                    # restore working tree (saves a pre-undo safety checkpoint first)
+ward undo <checkpoint-id>    # restore a specific checkpoint (or undo an undo)
+ward checkpoint "before refactor"
+```
 
-7. Optional, for the Codex CLI: `ward codex-hook install`. The command adds one hook to
-   `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) and backs the file up first. Codex runs
-   a new hook only after you trust it: at the next `codex` start, choose **Review hooks** (or run
-   `/hooks`) and trust `ward hook codex`.
+## Native macOS HUD & opt-in Edge Rail
 
-To open the rail at login: `ward login-item on`.
+When you want a live control plane across parallel Claude Code, Codex, OpenCode, and T3 Code sessions:
 
-</details>
+- **Floating HUD (default):** sits quietly in the menu bar showing the count of sessions that need you. Click the icon or press `⌥⇧Space` to toggle the panel; press `⌥⇧↩` for the keyboard-only answer card. Zero permanent screen-edge chrome, zero animating frames at rest.
+- **Screen-edge rail (opt-in):** switch anytime from the menu bar icon (left or right edge), or pass `--edge left|right`.
+- **One-press Allow on safe asks, two-step Confirm on Red Zone:** normal asks send on the first click/Return; destructive asks require `Allow` → `Yes, allow` within 3 s and never offer `Always` or `Allow repo`.
+- **Allow repo & Undo right on the row:** click **Allow repo** to save a command rule to `.ward.toml` (works uniformly across Claude Code, Codex, and OpenCode). Finished rows show live git diff stats (`+142 -38 · 4f`) and a two-press **Undo** button.
 
-## Daily use
+## Global hook setup (optional)
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="media/review-flow-light.png">
-  <img src="media/review-flow-dark.png" alt="Three frames: a Claude Code edit with Review, then its diff unfolded with Allow once, then Allow once turned into Yes, allow">
-</picture>
+Once you've tried `ward run`, install the hooks globally so every terminal session is guarded automatically:
 
-- **Open the panel.** Rest the pointer on the strip, or click the menu bar icon.
-- **Open a session.** Click its row. The rail focuses its terminal tab in Ghostty 1.4+, Rex,
-  iTerm2 or Terminal.app, or opens the thread in T3 Code. `⌥⇧Space` opens the oldest wait.
-- **Allow a command.** Click **Allow once**. It turns into **Yes, allow** for 3 s. Click again.
-- **Review first.** When the rail cuts a long command or hides a diff, the button says
-  **Review**. The first click unfolds the full text. When the ask is taller than the panel, the
-  button stays **Review**: each click scrolls to the part you have not seen, and Allow once
-  comes once all of it has shown.
-- **Allow a file edit.** Allow works only when the edit's own diff shows every added and
-  removed line. A diff the rail cannot match to the request, or one too long for the row, makes
-  the button **Open session**, which opens the session.
-- **Keyboard.** `⌥⇧↩` (or **Answer oldest request** in the menu) opens a card for the oldest
-  ask. `⇥` moves, `↩` presses, `⎋` closes and gives the keys back. After each answer the card
-  moves to the next oldest ask, until none is left. The card follows the same rules as the row,
-  so each ask needs its own two presses. When the ask is taller than the card, its Allow says
-  **Review**: each `↩` scrolls to the part you have not seen, and Allow comes once all of it has
-  shown. The rail itself never takes the keyboard from your editor.
-- **Finished runs.** When a session that worked for 2 min or more stops, a notification says
-  `<title> finished` with the agent's last words. Click it to open the session.
-- **Deny.** One click. Or click the speech bubble next to Deny, type what the agent should do
-  instead, and press `↩`. The agent gets your text.
-- **Share a near miss.** After you deny a destructive command, **Copy receipt** puts its
-  [burn receipt](#burn-receipt) on the clipboard.
-- **Message a session.** Hover a row, click the speech bubble, type, press `↩`.
-- **Settings.** Right-click the menu bar icon: alerts, left or right edge, quit, and
-  **Allow routine commands in one click** (off by default; only known read-only and test
-  commands such as `git status` or `cargo test` with known flags, never Always or file edits.
-  A test command still runs your project's own test code).
+```sh
+ward claude-hook install   # adds PreToolUse + PermissionRequest to ~/.claude/settings.json (backed up first)
+ward codex-hook install    # adds PreToolUse + PermissionRequest to ~/.codex/hooks.json (trust once via /hooks)
+ward doctor                # verify what ward can see and how to fix any gap
+```
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="media/deny-reason-light.png">
-  <img src="media/deny-reason-dark.png" alt="Two frames: a burning rm -rf row with a reason typed in the box, then the shockwave as the deny goes out">
-</picture>
+Uninstall cleanly anytime:
 
-Deny with a reason on a burning row: the reason goes to the agent, and a shockwave puts the
-fire out. See [What burns](#what-burns).
-
-<table><tr>
-<td><img src="media/strip-dark.png" width="48" alt="The closed strip: a count of 4, the oldest waited 1m, one pixel glyph per session"></td>
-<td><img src="media/empty-light.png" width="364" alt="The empty panel: All clear, the live tools named, and Show a demo ask"></td>
-<td><img src="media/stale-light.png" width="364" alt="An offline feed: No live asks, the chip OpenCode offline 30s, rows dimmed with no buttons"></td>
-</tr></table>
-
-The closed strip shows one glyph per session. Under the count, it shows how long the oldest
-ask has waited (`45s`, `7m`, `2h`). After 5 min the count, the age and that glyph turn amber.
-A feed that goes down shows one chip, `OpenCode offline 30s`, dims its rows and removes their buttons. Light and dark follow macOS. Each image in
-[`media/`](media/) has a light and a dark copy.
+```sh
+ward claude-hook uninstall
+ward codex-hook uninstall
+ward login-item off
+```
 
 ## Safety and privacy
 
-- **Local only.** The rail talks to OpenCode and T3 Code over loopback, and to Claude Code, Rex
-  and T3 Code through their own commands. It sends nothing off your Mac and has no telemetry.
-- **Nothing allowed unseen.** Allow needs two clicks, pinned to one request, so it never allows
-  a newer one. A cut command must unfold first. A file edit allows only when every changed line
-  of its own diff is on screen. Allow comes only after every line of the ask has been in view.
-- **Secrets stay in memory.** The rail reads OpenCode's password from its `service.json` and
-  never prints it. The T3 Code token lasts one hour and is revoked when you quit.
-- **Claude Code hook.** It reaches the rail on a socket with mode 0600, and the rail refuses
-  other users. When the rail is not running, the hook does nothing and Claude's own dialog
-  decides. That dialog still shows in the terminal, and the first answer wins.
-- **Codex hook.** The same socket and checks. Codex shows its own prompt only after the hook
-  ends, so the hook passes at once when the rail is not running, when the session is not
-  Codex's terminal UI, or when the rail cannot show the request whole (another tool, a patch
-  over several files, a diff too long for the row). Otherwise it waits up to 10 minutes for your
-  answer, and Codex's status line says `Waiting for your answer in ward`. Then Codex's own prompt
-  decides.
-- **Light polling.** Claude Code's session files are checked every 500 ms with no process
-  started. `claude agents` runs only when they change, plus a safety read every 30 s, or every
-  300 s while nothing changes.
-- **What it writes.** Its own folder `~/Library/Application Support/ward/`. It changes
-  `~/.claude/settings.json` only on `claude-hook install` or `uninstall`, Codex's `hooks.json`
-  only on `codex-hook install` or `uninstall`, and
-  `~/Library/LaunchAgents/dev.ward.plist` only on `login-item on`.
-
-## FAQ
-
-**Does ward need Accessibility or Input Monitoring access?** No. The shortcuts `⌥⇧↩` and
-`⌥⇧Space` use a macOS hot key that needs no permission. macOS asks for two things only:
-notifications on first launch, and Automation for your terminal on the first row click.
-
-**What happens when ward is closed?** Each tool works as before. The Claude Code and Codex hooks
-do nothing, and each tool's own prompt decides. OpenCode and T3 Code ask in their own UI.
-
-**If I ignore the rail, does my agent wait forever?** No. Claude Code still shows its own dialog
-in the terminal, and the first answer wins. Codex waits up to 10 minutes for the rail, then shows
-its own prompt. OpenCode and T3 Code still show the ask in their own UI.
-
-**What does "Allow routine commands in one click" allow?** Only known read-only and test
-commands with known flags, such as `git status` or `cargo test`. It is off by default. It never
-covers file edits, **Always**, `sudo`, redirects, `$` expansion or a program path.
-
-**Does ward change my Claude Code settings?** Only when you run `ward claude-hook install` or
-`uninstall`. Install adds one `PermissionRequest` hook and first saves
-`~/.claude/settings.json.ward-backup`.
-
-**Do I need all these tools?** No. Each tool is optional. `ward doctor` shows which ones the
-rail can see.
-
-## Limits
-
-- macOS only, Apple silicon zip. Intel can build from source, untested.
-- Signed ad hoc, not notarized.
-- **Always** is OpenCode only. T3 Code reads an "always" answer as a deny, and the rail saves
-  no Claude Code or Codex rules.
-- Codex: only its terminal UI (`codex`) is answered from the rail. `codex exec` keeps its own
-  behavior, and Codex threads in T3 Code show through T3 Code. A Codex row takes no typed
-  message.
-- A typed message to Claude Code needs an idle session in Ghostty, Rex or iTerm2. Terminal.app
-  is refused: its `do script` presses Enter at once, so the rail cannot check first.
-- iTerm2 jumps and typing are covered by unit tests only. Ghostty, Rex and Terminal.app were
-  tested live.
-- A question with more than four options, or a form with several fields, opens the session.
-- The rail reads tools on this Mac only.
-
-## Troubleshooting
-
-Run `ward doctor` first. Each gap has its fix on the next line.
-
-- **`OpenCode offline`.** Run `opencode service start`. The rail reconnects by itself.
-- **A row click opens nothing.** Allow Ward under System Settings, Privacy & Security,
-  Automation, for your terminal. macOS asks once on the first jump.
-- **No notification.** Turn on notifications for Ward in System Settings, Notifications.
-- **The Claude hook runs an old binary.** You moved the app. Run `ward claude-hook
-  install` again.
-- **Codex asks in the terminal, not on the rail.** Codex skips a hook you have not trusted.
-  Run `/hooks` in Codex and trust `ward hook codex`. After `ward codex-hook install` points the
-  hook at a moved app, trust it again.
-
-## Uninstall (under 1 minute)
-
-1. Click **Quit ward** in the menu bar icon's menu.
-2. Remove the Claude Code hook: `ward claude-hook uninstall` (add `--config DIR` for each
-   other folder). Remove the Codex hook: `ward codex-hook uninstall`.
-3. Stop the login item: `ward login-item off`.
-4. Delete the app, the command and the settings:
-
-   ```sh
-   rm -rf "/Applications/Ward.app" ~/.local/bin/ward "$HOME/Library/Application Support/ward"
-   ```
-
-Step 2 keeps `~/.claude/settings.json.ward-backup`, your settings from before the first
-install. Delete it when you no longer need it.
+- **Local only.** Loopback sockets/HTTP and your tools' own CLIs only. Zero telemetry, zero cloud.
+- **Secrets stay in memory.** OpenCode's password is read from its `service.json` and never printed; T3 Code's token is revoked on Quit.
+- **0600 Unix socket with peer UID verification.** Only your own user's hooks can talk to the running HUD.
+- **No Accessibility or Input Monitoring permissions required.**
 
 ## Build from source
 
-You need the Xcode command line tools and Rust (tested with 1.100.1 on macOS 27.2). The first
-build downloads Rune and takes about 3 minutes.
+Requires Rust and Xcode command line tools on macOS:
 
 ```sh
 git clone https://github.com/GabrielCoelhoCruz/ward && cd ward
-cargo test --workspace
-scripts/bundle.sh      # dist/Ward.app and dist/ward-<version>-macos-<arch>.zip
-ditto "dist/Ward.app" "/Applications/Ward.app"
+scripts/check           # cargo check, cargo test --workspace, clippy -D warnings
+scripts/bundle.sh       # dist/Ward.app
 ```
 
-Then follow install steps 3 to 6. A debug build renders demo scenes headless, with no screen:
-`cargo build -p ward-app && ./target/debug/ward --list-scenes`, then
-`./target/debug/ward --scene stakes --snap out.png`. `scripts/media/render.sh` renders every
-still in `media/` this way.
+Headless UI verification (dark & light):
 
-- `crates/ward-core`: the state model, each tool's parser and the replies. No UI, no I/O.
-- `crates/ward-app`: the Rune overlays, feeds, terminal jumps, `doctor` and the shaders.
-- `scripts/`: `install.sh`, `bundle.sh`, `make-icon.sh` and `media/` (the README images).
+```sh
+cargo run -p ward-app -- --list-scenes
+cargo run -p ward-app -- --scene hud --theme dark --snap hud-dark.png
+cargo run -p ward-app -- --scene finished-diff --theme light --snap diff-light.png
+```
+
+## Architecture
+
+- `crates/ward-core`: pure cross-platform model — threat analyzer (`risk.rs`), `.ward.toml` policy engine (`policy.rs`), `PreToolUse` protocol (`pre_tool.rs`), shadow git checkpoints (`checkpoint.rs`), ephemeral runner (`runner.rs`), `audit_v2.rs`, board state & tool parsers. Zero extra dependencies beyond `serde`/`serde_json`.
+- `crates/ward-app`: native Rune HUD/rail, `policy_io.rs`, Unix hook server, live feeds (Claude Code, Codex, OpenCode, T3 Code, Rex), terminal jumps, and CLI.
 
 ## Credits
 
-The edge idea comes from [Gsimone's Rune dock](https://x.com/Gsimone/status/2128869273879863520).
-The fire follows [thdxr's Rune demo](https://x.com/thdxr/status/2118582237738234338). The look
-uses OpenCode's theme from the Rune repo. [OpenMono](https://openmono.com) by Anomaly ships in
-`assets/fonts/openmono/` under the SIL OFL 1.1 (`OFL.txt`). The code is MIT ([LICENSE](LICENSE)).
+The edge rail layout took inspiration from [Gsimone's Rune dock](https://x.com/Gsimone/status/2128869273879863520) and the fire shader from [thdxr's Rune demo](https://x.com/thdxr/status/2118582237738234338). Theme tokens come from OpenCode's Rune theme; [OpenMono](https://openmono.com) ships under SIL OFL 1.1 (`assets/fonts/openmono/OFL.txt`). Code is MIT ([LICENSE](LICENSE)).

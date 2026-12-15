@@ -84,6 +84,15 @@ pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
     claude_hook::decision(&req.tool_input, &reply)
 }
 
+/// Sends a prepared [`HookRequest`] to the running rail at `socket` and waits up to `hold`
+/// (forever when `None`) for a [`HookReply`]. Returns `None` when the rail is not listening or
+/// closes without replying.
+pub fn ask_rail(req: &HookRequest, socket: &Path, hold: Option<Duration>) -> Option<HookReply> {
+    let deadline = hold.map(|h| Instant::now() + h);
+    let stream = UnixStream::connect(socket).ok()?;
+    exchange(&stream, req, deadline, &Instant::now)
+}
+
 /// Sends `req` as one line and reads the rail's one reply: a line that ends in a newline (a rail
 /// that closes first gave no answer), by `deadline` when there is one. The deadline covers the
 /// send and every read, so a rail that stalls or answers in parts cannot run past it. `now` is
@@ -528,23 +537,35 @@ fn remove_ours(settings: &mut Value, agent: &str) -> bool {
     removed
 }
 
-/// Puts `entry` in `file`'s `PermissionRequest` list in place of the rail's own. `None` when it
-/// is there already, unchanged; else what changed, and whether it replaced an older entry.
-fn put_entry(file: &HookFile, entry: Value) -> Result<Option<(Vec<String>, bool)>, String> {
+/// Puts `entry` in `file`'s `PermissionRequest` list and `pre_tool_cmd` in its `PreToolUse` list
+/// in place of the rail's own. `None` when both are there already, unchanged; else what changed,
+/// and whether it replaced an older entry.
+fn put_entry(file: &HookFile, entry: Value, pre_tool_cmd: &str, pre_tool_timeout_s: u64) -> Result<Option<(Vec<String>, bool)>, String> {
     let (mut settings, existed) = read_settings(&file.path)?;
     let current = settings.pointer("/hooks/PermissionRequest").and_then(Value::as_array).map(|groups| {
         groups.iter().filter(|g| g.get("hooks").and_then(Value::as_array).is_some_and(|l| l.iter().any(|h| ours(h, file.agent)))).collect::<Vec<_>>()
     });
-    if current.as_deref() == Some(&[&entry]) {
-        return Ok(None);
-    }
     if settings.pointer("/hooks").is_some_and(|h| !h.is_object()) || settings.pointer("/hooks/PermissionRequest").is_some_and(|p| !p.is_array()) {
         return Err(format!("{}: `hooks.PermissionRequest` is not a list; left unchanged", file.path.display()));
     }
-    let replaced = remove_ours(&mut settings, file.agent);
-    let hooks = settings.as_object_mut().expect("read_settings checks").entry("hooks").or_insert_with(|| json!({}));
-    let groups = hooks.as_object_mut().expect("checked above").entry("PermissionRequest").or_insert_with(|| json!([]));
-    groups.as_array_mut().expect("checked above").push(entry);
+    let perm_same = current.as_deref() == Some(&[&entry]);
+    let pre_changed = match file.agent {
+        "claude" => ward_core::pre_tool::install_claude_pre_tool(&mut settings, pre_tool_cmd, pre_tool_timeout_s),
+        _ => ward_core::pre_tool::install_codex_pre_tool(&mut settings, pre_tool_cmd, pre_tool_timeout_s),
+    }
+    .map_err(|e| format!("{}: {e}", file.path.display()))?;
+    if perm_same && !pre_changed {
+        return Ok(None);
+    }
+    let replaced = if perm_same {
+        true
+    } else {
+        let had = remove_ours(&mut settings, file.agent);
+        let hooks = settings.as_object_mut().expect("read_settings checks").entry("hooks").or_insert_with(|| json!({}));
+        let groups = hooks.as_object_mut().expect("checked above").entry("PermissionRequest").or_insert_with(|| json!([]));
+        groups.as_array_mut().expect("checked above").push(entry);
+        had
+    };
     let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let mut changes = Vec::new();
     if existed && !file.backup.exists() {
@@ -559,11 +580,18 @@ fn put_entry(file: &HookFile, entry: Value) -> Result<Option<(Vec<String>, bool)
     Ok(Some((changes, replaced)))
 }
 
-/// Removes the rail's hook from `file`, and nothing else; a file the rail made goes too when the
-/// hook was all it held. It never saves a backup: the file now holds the rail's own hook.
+/// Removes the rail's hooks (`PermissionRequest` and `PreToolUse`) from `file`, and nothing else;
+/// a file the rail made goes too when the hook was all it held. It never saves a backup: the file
+/// now holds the rail's own hook.
 fn remove_entry(file: &HookFile) -> Result<Vec<String>, String> {
     let (mut settings, existed) = read_settings(&file.path)?;
-    if !existed || !remove_ours(&mut settings, file.agent) {
+    let removed_perm = existed && remove_ours(&mut settings, file.agent);
+    let removed_pre = existed
+        && match file.agent {
+            "claude" => ward_core::pre_tool::remove_claude_pre_tool(&mut settings),
+            _ => ward_core::pre_tool::remove_codex_pre_tool(&mut settings),
+        };
+    if !existed || (!removed_perm && !removed_pre) {
         return Ok(vec![format!("{}: no ward hook to remove", file.path.display())]);
     }
     let made = file.made.exists();
@@ -573,7 +601,7 @@ fn remove_entry(file: &HookFile) -> Result<Vec<String>, String> {
         changes.push(format!("{}: removed the file, which ward made", file.path.display()));
     } else {
         write_settings(&file.path, &settings, existed)?;
-        changes.push(format!("{}: removed the ward PermissionRequest hook", file.path.display()));
+        changes.push(format!("{}: removed the ward hooks (PreToolUse and PermissionRequest)", file.path.display()));
     }
     if made {
         // Anything left in the file is the user's now.
@@ -582,39 +610,42 @@ fn remove_entry(file: &HookFile) -> Result<Vec<String>, String> {
     Ok(changes)
 }
 
-/// Adds the rail's `PermissionRequest` hook to `config`'s settings, or updates its command.
-/// Returns what changed, one line each.
+/// Adds the rail's `PreToolUse` and `PermissionRequest` hooks to `config`'s settings, or updates
+/// their commands. Returns what changed, one line each.
 pub fn install(config: &Path, command: &str) -> Result<Vec<String>, String> {
     let file = HookFile::claude(config);
     let entry = json!({ "matcher": "*", "hooks": [{ "type": "command", "command": command, "timeout": HOOK_TIMEOUT_S }] });
-    let Some((mut changes, replaced)) = put_entry(&file, entry)? else {
+    let pre_cmd = format!("{command} --pre-tool");
+    let Some((mut changes, replaced)) = put_entry(&file, entry, &pre_cmd, HOOK_TIMEOUT_S)? else {
         return Ok(vec![format!("{}: the ward hook is already installed", file.path.display())]);
     };
     changes.push(if replaced {
-        format!("{}: updated the ward PermissionRequest hook to `{command}`", file.path.display())
+        format!("{}: updated the ward hooks to `{command}` (and `--pre-tool`)", file.path.display())
     } else {
-        format!("{}: added a PermissionRequest hook (matcher `*`, timeout {HOOK_TIMEOUT_S} s) that runs `{command}`", file.path.display())
+        format!("{}: added PreToolUse and PermissionRequest hooks (matcher `*`, timeout {HOOK_TIMEOUT_S} s) for `{command}`", file.path.display())
     });
     Ok(changes)
 }
 
-/// Removes the rail's hook from `config`'s settings, and nothing else.
+/// Removes the rail's hooks from `config`'s settings, and nothing else.
 pub fn uninstall(config: &Path) -> Result<Vec<String>, String> {
     remove_entry(&HookFile::claude(config))
 }
 
-/// Adds the rail's `PermissionRequest` hook to Codex's `dir/hooks.json`, or updates its command.
-/// Codex runs a new or changed hook only once the user trusts it, so the last line says how.
+/// Adds the rail's `PreToolUse` and `PermissionRequest` hooks to Codex's `dir/hooks.json`, or
+/// updates their commands. Codex runs a new or changed hook only once the user trusts it, so the
+/// last line says how.
 pub fn codex_install(dir: &Path, command: &str) -> Result<Vec<String>, String> {
     let file = HookFile::codex(dir);
     let entry = json!({ "matcher": CODEX_MATCHER, "hooks": [{ "type": "command", "command": command, "timeout": CODEX_HOOK_TIMEOUT_S, "statusMessage": CODEX_STATUS }] });
-    let Some((mut changes, replaced)) = put_entry(&file, entry)? else {
+    let pre_cmd = format!("{command} --pre-tool");
+    let Some((mut changes, replaced)) = put_entry(&file, entry, &pre_cmd, CODEX_HOOK_TIMEOUT_S)? else {
         return Ok(vec![format!("{}: the ward hook is already installed", file.path.display())]);
     };
     changes.push(if replaced {
-        format!("{}: updated the ward PermissionRequest hook to `{command}`", file.path.display())
+        format!("{}: updated the ward hooks to `{command}` (and `--pre-tool`)", file.path.display())
     } else {
-        format!("{}: added a PermissionRequest hook (shell commands and patches) that runs `{command}`", file.path.display())
+        format!("{}: added PreToolUse and PermissionRequest hooks for `{command}`", file.path.display())
     });
     changes.push("Codex skips a new or changed hook until you trust it: start codex and choose \"Review hooks\", or run /hooks".to_owned());
     Ok(changes)
