@@ -81,6 +81,34 @@ pub enum Verdict {
     Deny { category: RiskCategory, reason: String },
 }
 
+/// What a tool does, by its name in Claude Code, Codex or OpenCode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    /// Reads or lists files.
+    Read,
+    /// Writes files.
+    Edit,
+    /// Runs a shell command ([`shell_command`]).
+    Shell,
+    Web,
+    /// Updates the agent's own todo list.
+    Todo,
+    Other,
+}
+
+impl ToolKind {
+    pub fn of(tool_name: &str) -> Self {
+        match tool_name {
+            "Read" | "Glob" | "Grep" | "LS" | "read" | "glob" | "grep" | "list" => ToolKind::Read,
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "patch" | "apply_patch" | "multiedit" => ToolKind::Edit,
+            "Bash" | "bash" | "shell" | "command" | "local_shell" => ToolKind::Shell,
+            "WebFetch" | "WebSearch" | "webfetch" | "websearch" => ToolKind::Web,
+            "TodoWrite" | "TodoRead" | "todowrite" | "todoread" => ToolKind::Todo,
+            _ => ToolKind::Other,
+        }
+    }
+}
+
 fn allow(reason: impl Into<String>) -> Verdict {
     Verdict::Allow { reason: reason.into() }
 }
@@ -88,16 +116,16 @@ fn allow(reason: impl Into<String>) -> Verdict {
 impl PolicyConfig {
     /// The verdict for `call`. See the module docs.
     pub fn evaluate(&self, call: &ToolCall<'_>) -> Verdict {
-        match call.tool_name {
-            "Read" | "Glob" | "Grep" | "LS" | "read" | "glob" | "grep" | "list" => self.files(call, false),
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "patch" | "apply_patch" | "multiedit" => self.files(call, true),
-            "Bash" | "bash" | "shell" | "command" | "local_shell" => self.shell(call),
-            "WebFetch" | "WebSearch" | "webfetch" | "websearch" => self.web(call),
-            "TodoWrite" | "TodoRead" | "todowrite" | "todoread" => allow("only updates the agent's todo list"),
-            tool => Verdict::Escalate {
+        match ToolKind::of(call.tool_name) {
+            ToolKind::Read => self.files(call, false),
+            ToolKind::Edit => self.files(call, true),
+            ToolKind::Shell => self.shell(call),
+            ToolKind::Web => self.web(call),
+            ToolKind::Todo => allow("only updates the agent's todo list"),
+            ToolKind::Other => Verdict::Escalate {
                 level: RiskLevel::Caution,
                 category: RiskCategory::Unclassified,
-                reason: format!("{tool} is a tool the policy does not know"),
+                reason: format!("{} is a tool the policy does not know", call.tool_name),
                 rule_suggestion: None,
                 should_checkpoint: false,
             },
@@ -435,7 +463,7 @@ fn sed_safe(pos: &[&str]) -> bool {
 
 /// The command line of a shell tool call: a string, or an argv array (`["bash", "-lc", "…"]`
 /// gives the string it runs).
-fn shell_command(input: &Value) -> Option<String> {
+pub fn shell_command(input: &Value) -> Option<String> {
     match input.get("command").or_else(|| input.get("cmd"))? {
         Value::String(s) => Some(s.clone()),
         Value::Array(items) => {

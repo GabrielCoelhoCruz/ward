@@ -15,7 +15,6 @@ pub mod fx;
 pub mod gfx;
 pub mod jump;
 pub mod login_item;
-pub mod policy_io;
 pub mod rex_cli;
 pub mod settings;
 pub mod t3_feed;

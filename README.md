@@ -104,8 +104,13 @@ Once you've tried `ward run`, install the hooks globally so every terminal sessi
 ```sh
 ward claude-hook install   # adds PreToolUse + PermissionRequest to ~/.claude/settings.json (backed up first)
 ward codex-hook install    # adds PreToolUse + PermissionRequest to ~/.codex/hooks.json (trust once via /hooks)
-ward doctor                # verify what ward can see and how to fix any gap
+ward doctor                # verify both hooks per tool, what ward can see, and how to fix any gap
 ```
+
+Without the HUD, `ward-cli` (`cargo build -p ward-cli`) runs the same firewall and checkpoints on
+macOS, Linux or Windows. Under `ward run` in a terminal, a Red Zone call that no HUD answers asks
+there instead (`Allow once [y], Allow for repo [r], or Deny [N]?`); `claude -p`, `dontAsk` and CI
+runs stay blocked.
 
 Uninstall cleanly anytime:
 
@@ -143,7 +148,8 @@ cargo run -p ward-app -- --scene finished-diff --theme light --snap diff-light.p
 ## Architecture
 
 - `crates/ward-core`: pure cross-platform model — threat analyzer (`risk.rs`), `.ward.toml` policy engine (`policy.rs`), `PreToolUse` protocol (`pre_tool.rs`), shadow git checkpoints (`checkpoint.rs`), ephemeral runner (`runner.rs`), `audit_v2.rs`, board state & tool parsers. Zero extra dependencies beyond `serde`/`serde_json`.
-- `crates/ward-app`: native Rune HUD/rail, `policy_io.rs`, Unix hook server, live feeds (Claude Code, Codex, OpenCode, T3 Code, Rex), terminal jumps, and CLI.
+- `crates/ward-cli`: the `PreToolUse` firewall (`policy_eval.rs`) and the shared commands (`run`, `init`, `policy`, `checkpoint(s)`, `undo`, `diff`), plus a standalone `ward-cli` binary with no HUD. Depends only on `ward-core` and `serde_json`, so it builds on macOS, Linux and Windows.
+- `crates/ward-app`: native Rune HUD/rail, Unix hook server (plugged into `ward-cli` as the escalation), live feeds (Claude Code, Codex, OpenCode, T3 Code, Rex), terminal jumps, and CLI.
 
 ## Credits
 

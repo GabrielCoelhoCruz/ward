@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ward_core::claude_hook::{self, Agent, Arrival, Control, HookReply, HookRequest};
+use ward_cli::policy_eval::HookEnv;
+use ward_core::pre_tool::{PreToolAgent, PreToolRequest};
 use ward_core::{Answer, Board, PromptTo, Reply, Route, claude, codex_hook};
 use serde_json::{Value, json};
 
@@ -46,26 +48,6 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------- the hook
 
-/// What the hook reads from its environment.
-#[derive(Clone, Debug, Default)]
-pub struct HookEnv {
-    /// `CLAUDE_CODE_ENTRYPOINT`: `cli` in a terminal, `t3-code` for T3 Code, `sdk-cli` for `claude -p`.
-    pub entrypoint: Option<String>,
-    /// `CLAUDE_CONFIG_DIR`, unless it is the default `~/.claude`.
-    pub config: Option<String>,
-    /// `CLAUDE_PID`.
-    pub pid: Option<u32>,
-}
-
-impl HookEnv {
-    pub fn from_env() -> Self {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let default = home().join(".claude");
-        let config = var("CLAUDE_CONFIG_DIR").filter(|c| Path::new(c.trim_end_matches('/')) != default);
-        Self { entrypoint: var("CLAUDE_CODE_ENTRYPOINT"), config, pid: var("CLAUDE_PID").and_then(|p| p.parse().ok()) }
-    }
-}
-
 /// `ward hook claude`: sends Claude's hook input to the rail at `socket` and waits for its
 /// answer. Returns what to print, or `None` to print nothing, which leaves the ask to Claude's
 /// own dialog: a session not run in a terminal (`CLAUDE_CODE_ENTRYPOINT` other than `cli`: T3
@@ -84,13 +66,28 @@ pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
     claude_hook::decision(&req.tool_input, &reply)
 }
 
-/// Sends a prepared [`HookRequest`] to the running rail at `socket` and waits up to `hold`
-/// (forever when `None`) for a [`HookReply`]. Returns `None` when the rail is not listening or
-/// closes without replying.
-pub fn ask_rail(req: &HookRequest, socket: &Path, hold: Option<Duration>) -> Option<HookReply> {
+/// Asks the running rail at `socket` about a call the `PreToolUse` policy escalated: the
+/// escalation `ward hook claude|codex --pre-tool` plugs into [`ward_cli::policy_eval`]. Waits as
+/// long as Claude Code lets the hook run, and [`HOLD`] for Codex. `None` when no rail answers.
+pub fn escalate_pre_tool(req: &PreToolRequest, socket: &Path) -> Option<HookReply> {
+    let (agent, hold) = match req.agent {
+        PreToolAgent::Claude => (Agent::Claude, None),
+        PreToolAgent::Codex => (Agent::Codex, Some(HOLD)),
+    };
+    let ask = HookRequest {
+        agent,
+        session_id: req.session_id.clone(),
+        cwd: req.cwd.clone(),
+        tool_name: req.tool_name.clone(),
+        tool_input: req.tool_input.clone(),
+        config: req.config.clone(),
+        pid: req.pid,
+        transcript_path: req.transcript_path.clone(),
+        title: req.title.clone(),
+    };
     let deadline = hold.map(|h| Instant::now() + h);
     let stream = UnixStream::connect(socket).ok()?;
-    exchange(&stream, req, deadline, &Instant::now)
+    exchange(&stream, &ask, deadline, &Instant::now)
 }
 
 /// Sends `req` as one line and reads the rail's one reply: a line that ends in a newline (a rail
@@ -166,8 +163,7 @@ const INDEX_TAIL: u64 = 256 << 10;
 /// Codex's name for thread `session`, from `$CODEX_HOME/session_index.jsonl` (else `~/.codex`).
 /// Codex names a thread after its first prompt, so a first ask can come before its name.
 fn codex_thread_name(session: &str) -> Option<String> {
-    let dir = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map_or_else(|| home().join(".codex"), PathBuf::from);
-    let mut file = std::fs::File::open(dir.join("session_index.jsonl")).ok()?;
+    let mut file = std::fs::File::open(ward_cli::commands::codex_home().join("session_index.jsonl")).ok()?;
     let len = file.metadata().ok()?.len();
     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len.saturating_sub(INDEX_TAIL))).ok()?;
     let mut bytes = Vec::new();
@@ -760,7 +756,7 @@ mod tests {
     }
 
     fn env() -> HookEnv {
-        HookEnv { entrypoint: Some("cli".into()), config: None, pid: Some(4242) }
+        HookEnv { entrypoint: Some("cli".into()), pid: Some(4242), ..HookEnv::default() }
     }
 
     /// Runs the hook on its own thread, as Claude would.

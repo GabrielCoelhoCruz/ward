@@ -17,6 +17,7 @@ tooling = ["rune/tooling", "rune/keys-overlay"]
 base64 = "0.22"
 libc = "0.2"
 ward-core.workspace = true
+ward-cli.workspace = true
 rune.workspace = true
 rune-fx.workspace = true
 rune-kit.workspace = true
