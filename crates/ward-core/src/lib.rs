@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod audit;
+pub mod checkpoint;
 pub mod claude;
 pub mod claude_hook;
 pub mod codex_hook;
