@@ -94,7 +94,7 @@ fn claude_runs_with_a_temp_settings_file_that_holds_both_hooks() {
     assert_eq!(
         file(&plan, &settings),
         json!({ "hooks": {
-            "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/usr/local/bin/ward hook claude --pre-tool" }] }],
+            "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/usr/local/bin/ward hook claude --pre-tool", "timeout": 3600 }] }],
             "PermissionRequest": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/usr/local/bin/ward hook claude", "timeout": 3600 }] }],
         } })
     );
@@ -200,7 +200,7 @@ fn codex_gets_its_own_codex_home_that_links_everything_but_hooks_json() {
     assert_eq!(
         file(&plan, &home.join("hooks.json")),
         json!({ "hooks": {
-            "PreToolUse": [{ "matcher": matcher, "hooks": [{ "type": "command", "command": "/usr/local/bin/ward hook codex --pre-tool" }] }],
+            "PreToolUse": [{ "matcher": matcher, "hooks": [{ "type": "command", "command": "/usr/local/bin/ward hook codex --pre-tool", "timeout": 660 }] }],
             "PermissionRequest": [{ "matcher": matcher, "hooks": [{ "type": "command", "command": "/usr/local/bin/ward hook codex", "timeout": 660, "statusMessage": "Waiting for your answer in ward" }] }],
         } })
     );

@@ -67,12 +67,13 @@ pub fn hook(stdin: &str, env: &HookEnv, socket: &Path) -> Option<String> {
 }
 
 /// Asks the running rail at `socket` about a call the `PreToolUse` policy escalated: the
-/// escalation `ward hook claude|codex --pre-tool` plugs into [`ward_cli::policy_eval`]. Waits as
-/// long as Claude Code lets the hook run, and [`HOLD`] for Codex. `None` when no rail answers.
+/// escalation `ward hook claude|codex --pre-tool` plugs into [`ward_cli::policy_eval`]. Waits at
+/// most [`HOLD`], well inside the hook's timeout, so the policy decides (a Red Zone call in bypass
+/// is denied) before the tool could kill the hook and run the call. `None` when no rail answers.
 pub fn escalate_pre_tool(req: &PreToolRequest, socket: &Path) -> Option<HookReply> {
-    let (agent, hold) = match req.agent {
-        PreToolAgent::Claude => (Agent::Claude, None),
-        PreToolAgent::Codex => (Agent::Codex, Some(HOLD)),
+    let agent = match req.agent {
+        PreToolAgent::Claude => Agent::Claude,
+        PreToolAgent::Codex => Agent::Codex,
     };
     let ask = HookRequest {
         agent,
@@ -85,9 +86,12 @@ pub fn escalate_pre_tool(req: &PreToolRequest, socket: &Path) -> Option<HookRepl
         transcript_path: req.transcript_path.clone(),
         title: req.title.clone(),
     };
-    let deadline = hold.map(|h| Instant::now() + h);
+    escalate_within(&ask, socket, HOLD)
+}
+
+fn escalate_within(ask: &HookRequest, socket: &Path, hold: Duration) -> Option<HookReply> {
     let stream = UnixStream::connect(socket).ok()?;
-    exchange(&stream, &ask, deadline, &Instant::now)
+    exchange(&stream, ask, Some(Instant::now() + hold), &Instant::now)
 }
 
 /// Sends `req` as one line and reads the rail's one reply: a line that ends in a newline (a rail
@@ -1201,6 +1205,30 @@ mod tests {
         std::thread::spawn(move || tx.send(hook_codex(&stdin, &path, Some(77), Duration::from_millis(200))));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None), "the hold covers the send");
         deaf.join().unwrap();
+    }
+
+    #[test]
+    fn a_claude_pre_tool_escalation_the_rail_never_answers_ends_by_its_hold() {
+        let dir = temp_dir("pre-tool-hold");
+        let socket = dir.join("w.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let deaf = std::thread::spawn(move || {
+            let conn = listener.accept().unwrap().0;
+            std::thread::sleep(Duration::from_secs(3));
+            drop(conn);
+        });
+        let ask = HookRequest { agent: Agent::Claude, session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "git push --force" }), ..Default::default() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = socket.to_path_buf();
+        std::thread::spawn(move || tx.send(escalate_within(&ask, &path, Duration::from_millis(200))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None), "no answer by the hold leaves the decision to the policy");
+        deaf.join().unwrap();
+    }
+
+    #[test]
+    fn the_pre_tool_hook_decides_before_either_tool_kills_it() {
+        let wait = HOLD.as_secs() + 50 + 5;
+        assert!(wait <= CODEX_HOOK_TIMEOUT_S && wait <= HOOK_TIMEOUT_S, "rail hold plus the terminal ask end before the hook timeout");
     }
 
     #[test]

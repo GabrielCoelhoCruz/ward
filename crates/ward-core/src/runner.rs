@@ -99,11 +99,12 @@ pub struct RunPlan {
 /// The env var `ward hook` reads for the rail's socket (`claude_hook::SOCKET_ENV` in ward-app).
 pub const SOCKET_ENV: &str = "WARD_CLAUDE_SOCKET";
 
-/// How long Claude lets the `PermissionRequest` hook wait for the rail, as `ward claude-hook
-/// install` sets it.
+/// How long Claude lets each ward hook run, as `ward claude-hook install` sets it. Left unset,
+/// Claude's shorter default would kill a `PreToolUse` hook that waits on the rail, and the call
+/// would run.
 const CLAUDE_HOOK_TIMEOUT_S: u64 = 3600;
 
-/// How long Codex lets the `PermissionRequest` hook run, as `ward codex-hook install` sets it.
+/// How long Codex lets each ward hook run, as `ward codex-hook install` sets it.
 const CODEX_HOOK_TIMEOUT_S: u64 = 660;
 const CODEX_STATUS: &str = "Waiting for your answer in ward";
 /// The Codex tools the rail can show.
@@ -121,7 +122,7 @@ pub fn plan_claude_run(ward_bin: &Path, user_args: &[String], scratch_dir: &Path
     };
     let ward = hook_command(ward_bin, "claude");
     let ours = [
-        ("PreToolUse", json!({ "matcher": "*", "hooks": [{ "type": "command", "command": format!("{ward} --pre-tool") }] })),
+        ("PreToolUse", json!({ "matcher": "*", "hooks": [{ "type": "command", "command": format!("{ward} --pre-tool"), "timeout": CLAUDE_HOOK_TIMEOUT_S }] })),
         ("PermissionRequest", json!({ "matcher": "*", "hooks": [{ "type": "command", "command": ward, "timeout": CLAUDE_HOOK_TIMEOUT_S }] })),
     ];
     add_hooks(&mut settings, ours).map_err(|e| format!("ward run: --settings {}: {e}", theirs.as_deref().unwrap_or_default()))?;
@@ -154,7 +155,7 @@ pub fn plan_codex_run(ward_bin: &Path, user_args: &[String], real_codex_home: &P
 
     let ward = hook_command(ward_bin, "codex");
     let hooks = json!({ "hooks": {
-        "PreToolUse": [{ "matcher": CODEX_MATCHER, "hooks": [{ "type": "command", "command": format!("{ward} --pre-tool") }] }],
+        "PreToolUse": [{ "matcher": CODEX_MATCHER, "hooks": [{ "type": "command", "command": format!("{ward} --pre-tool"), "timeout": CODEX_HOOK_TIMEOUT_S }] }],
         "PermissionRequest": [{ "matcher": CODEX_MATCHER, "hooks": [{ "type": "command", "command": ward, "timeout": CODEX_HOOK_TIMEOUT_S, "statusMessage": CODEX_STATUS }] }],
     } });
     let mut env = ward_env(socket, mode);
