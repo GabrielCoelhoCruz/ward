@@ -614,6 +614,12 @@ impl Rail {
     /// done. A failed run, a removed session, and one whose feed went down meanwhile (its end
     /// came at a time the rail never saw) do not count.
     pub fn take_finished(&mut self) -> Vec<Session> {
+        self.take_finished_runs().into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// [`Rail::take_finished`], each session with when its run began: how far back its Undo
+    /// may reach.
+    pub fn take_finished_runs(&mut self) -> Vec<(Session, Millis)> {
         let mut finished = Vec::new();
         for (key, started) in std::mem::take(&mut self.running) {
             if let Some(s) = self.board.get(&key)
@@ -621,7 +627,7 @@ impl Rail {
                 && matches!(s.base, Base::Idle | Base::Done)
                 && s.since.saturating_sub(started) >= LONG_RUN_MS
             {
-                finished.push(s.clone());
+                finished.push((s.clone(), started));
             }
         }
         self.running = self.board.rows(self.now).into_iter().filter(|s| !s.stale && s.base == Base::Running && s.key.tool != Tool::Demo).map(|s| (s.key.clone(), s.since)).collect();
@@ -3805,6 +3811,16 @@ mod tests {
         finish(&mut r, &short, ward_core::Base::Done);
         assert_eq!(titles(r.take_finished()), ["Run idle", "Run long"], "a 30 s run is not worth a ping");
         assert!(r.take_finished().is_empty(), "once each");
+    }
+
+    #[test]
+    fn a_finished_run_says_when_it_started_so_its_undo_reaches_back_only_that_far() {
+        let mut r = demo::idle_strip();
+        let long = working(&mut r, "long", 180);
+        assert!(r.take_finished_runs().is_empty());
+        finish(&mut r, &long, ward_core::Base::Done);
+        let runs: Vec<(String, Millis)> = r.take_finished_runs().into_iter().map(|(s, started)| (s.title, started)).collect();
+        assert_eq!(runs, [("Run long".to_owned(), demo::NOW - 180_000)], "the run began when the row went Running, not when the rail started");
     }
 
     #[test]

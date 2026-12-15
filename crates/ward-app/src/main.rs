@@ -789,8 +789,6 @@ fn live(start: Instant) {
     // The menu bar shows how many sessions need you, next to the icon, whatever the layout.
     let count_tray = tray_slot.clone();
     let counted = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
-    // A row's Undo restores a checkpoint ward took for its session since the rail started.
-    let run_started = feeds::now_ms();
     let sink_rail = rail.clone();
     let sink: feeds::Sink = Arc::new(move |change| {
         let (count_tray, counted, diff_handle) = (count_tray.clone(), counted.clone(), sink_rail.clone());
@@ -810,7 +808,7 @@ fn live(start: Instant) {
                 alert::ring(&asks);
             }
             // The agent's last words and git diff stats come from disk, read off the UI thread.
-            for s in r.take_finished() {
+            for (s, run_started) in r.take_finished_runs() {
                 let diff_rail = diff_handle.clone();
                 std::thread::spawn(move || {
                     // What the session changed since the first checkpoint ward took for it in
