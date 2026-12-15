@@ -11,8 +11,10 @@
 //!
 //! A [`PreToolReply::Pass`] prints nothing. Under `PermissionRequest` that leaves the decision to
 //! the tool's own dialog; under `PreToolUse` in a bypass session there is no dialog, so the call
-//! runs. A hook that must not let a bypass call through unseen sends [`PreToolReply::Ask`] to
-//! Claude Code (its dialog then shows even in bypass mode) or [`PreToolReply::Deny`].
+//! runs. A hook that must not let a bypass call through unseen sends [`PreToolReply::Deny`], which
+//! Claude Code documents as blocking in every mode, `bypassPermissions` included.
+//! [`PreToolReply::Ask`] asks Claude Code to prompt; its docs do not say the prompt shows in
+//! bypass mode, and in `dontAsk` or a `-p` run no one can answer it, so the call is denied.
 //!
 //! Codex takes less from a `PreToolUse` hook than Claude Code: it rejects `allow` without an
 //! `updatedInput` and rejects `ask` outright, so the only decision it reads there is a block.
