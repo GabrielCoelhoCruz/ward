@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn the_pre_tool_hook_decides_before_either_tool_kills_it() {
         let wait = HOLD.as_secs() + 50 + 5;
-        assert!(wait <= CODEX_HOOK_TIMEOUT_S && wait <= HOOK_TIMEOUT_S, "rail hold plus the terminal ask end before the hook timeout");
+        assert!(wait <= CODEX_HOOK_TIMEOUT_S.min(HOOK_TIMEOUT_S), "rail hold plus the terminal ask end before the hook timeout");
     }
 
     #[test]
