@@ -135,7 +135,6 @@ const ROUTINE: &[Routine] = &[
     r("tree", &[]),
     r("which", &[]),
     r("echo", &[]),
-    only("env", &[]),
     r("git", &["status"]),
     r("git", &["diff"]),
     r("git", &["log"]),
@@ -237,7 +236,6 @@ const FLAGS: &[(&str, &[&str])] = &[
     ("tree", &["-L", "-a", "-d", "-f", "-I", "-P", "-C", "-h", "-s", "-D", "-F", "-i", "-J", "--gitignore", "--dirsfirst", "--noreport", "--charset"]),
     ("which", &["-a", "-s"]),
     ("echo", &["-n", "-e", "-E"]),
-    ("env", &[]),
     (
         "git",
         &[
@@ -356,19 +354,52 @@ fn commands(line: &str) -> Vec<Vec<String>> {
 // ---- Lexing ----------------------------------------------------------------------------------
 
 /// One word as the shell sees it: its text with quotes removed, the commands substituted into it
-/// (`$(…)`, backticks, `<(…)`), and whether an unquoted `*`, `?` or `[` makes it a glob.
+/// (`$(…)`, backticks, `<(…)`), whether an unquoted `*`, `?` or `[` makes it a glob, the variables
+/// the shell expands in it (`$X`, `"${X}"`; never one in single quotes), and whether any of it was
+/// quoted or escaped.
 #[derive(Clone, Debug, Default)]
 struct Word {
     text: String,
     subs: Vec<String>,
     glob: bool,
+    vars: Vec<String>,
+    quoted: bool,
+    /// What the shell does with the word: its literal characters, with each expansion, glob,
+    /// tilde, brace and substitution marked by how it is quoted. Two words with the same shape
+    /// expand the same way ([`same_command`]).
+    shape: String,
 }
 
 impl Word {
     fn plain(text: &str) -> Self {
         Self { text: text.to_owned(), ..Self::default() }
     }
+
+    /// A character the shell takes as it is.
+    fn lit(&mut self, c: char) {
+        self.text.push(c);
+        if c <= '\u{8}' {
+            self.shape.push('\u{0}');
+        }
+        self.shape.push(c);
+    }
+
+    /// Text the shell expands, marked in the shape by `marker`.
+    fn special(&mut self, marker: char, text: &str) {
+        self.text.push_str(text);
+        self.shape.push(marker);
+        self.shape.push_str(text);
+    }
 }
+
+/// Shape markers: an unquoted `$`, a `$` in double quotes, an unquoted glob character, an unquoted
+/// `~`, `{` or `}`, an unquoted substitution, a substitution in double quotes.
+const BARE_VAR: char = '\u{1}';
+const QUOTED_VAR: char = '\u{2}';
+const GLOB: char = '\u{3}';
+const TILDE_BRACE: char = '\u{4}';
+const BARE_SUB: char = '\u{5}';
+const QUOTED_SUB: char = '\u{6}';
 
 /// One simple command: its words, its redirections (`2>&1`, `> out`, `<<EOF`), what a heredoc or
 /// `<<<` feeds it, and whether a `|` feeds it the previous command's output.
@@ -377,7 +408,11 @@ struct Simple {
     words: Vec<Word>,
     redirects: Vec<(String, Word)>,
     stdin: Option<String>,
+    /// The variables a heredoc with an unquoted delimiter expands.
+    stdin_vars: Vec<String>,
     piped: bool,
+    /// The operators and block keywords before it (`&&`, `;`, `(`, `then`).
+    sep: String,
 }
 
 impl Simple {
@@ -427,6 +462,8 @@ pub(crate) fn canonical(line: &str) -> String {
 struct Lexer {
     c: Vec<char>,
     i: usize,
+    /// A quote, substitution or heredoc ran to the end unclosed.
+    broken: bool,
 }
 
 /// Splits `line` into simple commands as a shell would. `;`, `&`, `&&`, `||`, `|`, parentheses and
@@ -434,19 +471,35 @@ struct Lexer {
 /// a backslash before a newline joins the lines; a heredoc's body is read after its line ends. An
 /// unclosed quote or substitution runs to the end.
 fn lex(line: &str) -> Vec<Simple> {
-    let mut lx = Lexer { c: line.chars().collect(), i: 0 };
+    lex_full(line).simples
+}
+
+/// A line split as [`lex`] splits it, with the operators after its last command and whether
+/// anything in it ran to the end unclosed.
+struct Lexed {
+    simples: Vec<Simple>,
+    tail: String,
+    broken: bool,
+}
+
+fn lex_full(line: &str) -> Lexed {
+    let mut lx = Lexer { c: line.chars().collect(), i: 0, broken: false };
     let mut out = vec![Simple::default()];
-    let mut heredocs: Vec<(usize, String, bool)> = Vec::new();
+    let mut heredocs: Vec<Heredoc> = Vec::new();
     while let Some(c) = lx.peek() {
         match c {
             ' ' | '\t' | '\r' => lx.i += 1,
             '\\' if lx.at(1) == Some('\n') => lx.i += 2,
             '\n' => {
                 lx.i += 1;
-                for (at, delim, tabs) in std::mem::take(&mut heredocs) {
-                    out[at].stdin = Some(lx.heredoc(&delim, tabs));
+                for h in std::mem::take(&mut heredocs) {
+                    let body = lx.heredoc(&h.delim, h.tabs);
+                    if h.expands {
+                        out[h.at].stdin_vars.extend(var_names(&body));
+                    }
+                    out[h.at].stdin = Some(body);
                 }
-                cut(&mut out, false);
+                cut(&mut out, false, ";");
             }
             '#' => {
                 while lx.peek().is_some_and(|c| c != '\n') {
@@ -455,25 +508,26 @@ fn lex(line: &str) -> Vec<Simple> {
             }
             ';' | '(' | ')' => {
                 lx.i += 1;
-                cut(&mut out, false);
+                cut(&mut out, false, &c.to_string());
             }
             '&' if lx.at(1) == Some('>') => lx.redirect(&mut out, &mut heredocs),
             '&' => {
-                lx.i += if lx.at(1) == Some('&') { 2 } else { 1 };
-                cut(&mut out, false);
+                let both = lx.at(1) == Some('&');
+                lx.i += if both { 2 } else { 1 };
+                cut(&mut out, false, if both { "&&" } else { "&" });
             }
             '|' => match lx.at(1) {
                 Some('|') => {
                     lx.i += 2;
-                    cut(&mut out, false);
+                    cut(&mut out, false, "||");
                 }
                 Some('&') => {
                     lx.i += 2;
-                    cut(&mut out, true);
+                    cut(&mut out, true, "|&");
                 }
                 _ => {
                     lx.i += 1;
-                    cut(&mut out, true);
+                    cut(&mut out, true, "|");
                 }
             },
             '<' | '>' if lx.at(1) != Some('(') => lx.redirect(&mut out, &mut heredocs),
@@ -484,24 +538,94 @@ fn lex(line: &str) -> Vec<Simple> {
             }
         }
     }
-    for s in &mut out {
-        let keywords = s.words.iter().take_while(|w| KEYWORDS.contains(&w.text.as_str())).count();
-        s.words.drain(..keywords);
+    if !heredocs.is_empty() {
+        lx.broken = true;
     }
-    out.retain(|s| !s.is_empty());
-    out
+    let mut simples = Vec::with_capacity(out.len());
+    let mut carry = String::new();
+    for mut s in out {
+        let keywords = s.words.iter().take_while(|w| KEYWORDS.contains(&w.text.as_str())).count();
+        for k in s.words.drain(..keywords) {
+            s.sep.push(' ');
+            s.sep.push_str(&k.shape);
+        }
+        carry.push_str(&s.sep);
+        if !s.is_empty() {
+            s.sep = std::mem::take(&mut carry);
+            simples.push(s);
+        }
+    }
+    Lexed { simples, tail: carry, broken: lx.broken }
+}
+
+/// True when shell lines `a` and `b` run the same commands with the same words, expanded the same
+/// way: the same operators between them, each word with the same literal text and the same
+/// variables, globs, tildes, braces and substitutions quoted the same way (`'$OUT'`, `$OUT` and
+/// `"$OUT"` all differ), the same redirections, and the same heredocs. Spacing, quotes around
+/// plain text (`'dist'` is `dist`) and comments do not count. A line with an unclosed quote,
+/// substitution or heredoc is never the same as another. Nothing is expanded to compare them.
+pub fn same_command(a: &str, b: &str) -> bool {
+    let (a, b) = (lex_full(a), lex_full(b));
+    let same_word = |x: &Word, y: &Word| x.shape == y.shape;
+    let same_redirect = |(xo, xt): &(String, Word), (yo, yt): &(String, Word)| xo == yo && same_word(xt, yt) && (!xo.ends_with("<<") && !xo.ends_with("<<-") || xt.quoted == yt.quoted);
+    !a.broken
+        && !b.broken
+        && a.tail == b.tail
+        && a.simples.len() == b.simples.len()
+        && a.simples.iter().zip(&b.simples).all(|(x, y)| {
+            x.sep == y.sep
+                && x.piped == y.piped
+                && x.stdin == y.stdin
+                && x.words.len() == y.words.len()
+                && x.words.iter().zip(&y.words).all(|(p, q)| same_word(p, q))
+                && x.redirects.len() == y.redirects.len()
+                && x.redirects.iter().zip(&y.redirects).all(|(p, q)| same_redirect(p, q))
+        })
+}
+
+/// A heredoc waiting for its line to end: the command it feeds, its delimiter, whether `<<-`
+/// strips tabs, and whether the shell expands its body (an unquoted delimiter).
+struct Heredoc {
+    at: usize,
+    delim: String,
+    tabs: bool,
+    expands: bool,
+}
+
+/// The variable a `$` at `c[at]` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`.
+fn var_at(c: &[char], at: usize) -> Option<String> {
+    let mut j = at + 1;
+    if c.get(j) == Some(&'{') {
+        j += 1;
+        if matches!(c.get(j), Some('#' | '!')) {
+            j += 1;
+        }
+    } else if !c.get(j).is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_') {
+        return None;
+    }
+    let name: String = c[j.min(c.len())..].iter().take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The variables an expanding heredoc body names (`$X`, `${X}`, not `\$X`).
+fn var_names(text: &str) -> Vec<String> {
+    let c: Vec<char> = text.chars().collect();
+    (0..c.len()).filter(|&i| c[i] == '$' && (i == 0 || c[i - 1] != '\\')).filter_map(|i| var_at(&c, i)).collect()
 }
 
 /// Shell words that open or close a block (`{ …; }`, `if …; then …; fi`) and run nothing.
 const KEYWORDS: &[&str] = &["{", "}", "!", "then", "else", "elif", "do", "if", "while", "until", "fi", "done", "esac"];
 
-/// Ends the current command; the next one reads the pipe when `piped`.
-fn cut(out: &mut Vec<Simple>, piped: bool) {
+/// Ends the current command at the operator `op`; the next one reads the pipe when `piped`.
+fn cut(out: &mut Vec<Simple>, piped: bool, op: &str) {
     let n = out.len();
     match out.last_mut() {
-        Some(last) if !last.is_empty() => out.push(Simple { piped, ..Simple::default() }),
-        Some(last) => last.piped = piped && n > 1,
-        None => out.push(Simple::default()),
+        Some(last) if !last.is_empty() => out.push(Simple { piped, sep: op.to_owned(), ..Simple::default() }),
+        Some(last) => {
+            last.piped = piped && n > 1;
+            last.sep.push_str(op);
+        }
+        None => out.push(Simple { sep: op.to_owned(), ..Simple::default() }),
     }
 }
 
@@ -541,58 +665,76 @@ impl Lexer {
                 '<' | '>' if self.at(1) == Some('(') && w.text.is_empty() => {
                     self.i += 2;
                     let body = self.balanced();
-                    w.text = format!("{c}({body})");
+                    w.special(BARE_SUB, &format!("{c}({body})"));
                     w.subs.push(body);
                 }
                 '<' | '>' => break,
                 '\'' => {
                     self.i += 1;
-                    while let Some(c) = self.bump() {
-                        if c == '\'' {
-                            break;
+                    w.quoted = true;
+                    loop {
+                        match self.bump() {
+                            Some('\'') => break,
+                            Some(c) => w.lit(c),
+                            None => {
+                                self.broken = true;
+                                break;
+                            }
                         }
-                        w.text.push(c);
                     }
                 }
                 '"' => {
                     self.i += 1;
+                    w.quoted = true;
                     self.dquote(&mut w);
                 }
                 '\\' => {
                     self.i += 1;
+                    w.quoted = true;
                     match self.bump() {
                         Some('\n') | None => {}
-                        Some(c) => w.text.push(c),
+                        Some(c) => w.lit(c),
                     }
                 }
                 '$' if self.at(1) == Some('(') => {
                     self.i += 2;
                     let body = self.balanced();
-                    w.text.push_str(&format!("$({body})"));
+                    w.special(BARE_SUB, &format!("$({body})"));
                     w.subs.push(body);
                 }
                 '$' if self.at(1) == Some('\'') => {
                     self.i += 2;
+                    w.quoted = true;
                     self.ansi_c(&mut w);
                 }
                 // `$"…"`, bash's locale string, reads as `"…"`.
                 '$' if self.at(1) == Some('"') => {
                     self.i += 2;
+                    w.quoted = true;
                     self.dquote(&mut w);
+                }
+                '$' => {
+                    w.vars.extend(var_at(&self.c, self.i));
+                    w.special(BARE_VAR, "$");
+                    self.i += 1;
                 }
                 '`' => {
                     self.i += 1;
                     let body = self.backtick();
-                    w.text.push_str(&format!("`{body}`"));
+                    w.special(BARE_SUB, &format!("`{body}`"));
                     w.subs.push(body);
                 }
                 '*' | '?' | '[' => {
                     w.glob = true;
-                    w.text.push(c);
+                    w.special(GLOB, &c.to_string());
+                    self.i += 1;
+                }
+                '~' | '{' | '}' => {
+                    w.special(TILDE_BRACE, &c.to_string());
                     self.i += 1;
                 }
                 c => {
-                    w.text.push(c);
+                    w.lit(c);
                     self.i += 1;
                 }
             }
@@ -609,25 +751,30 @@ impl Lexer {
                 '\\' => match self.peek() {
                     Some('\n') => self.i += 1,
                     Some(n @ ('"' | '\\' | '$' | '`')) => {
-                        w.text.push(n);
+                        w.lit(n);
                         self.i += 1;
                     }
-                    _ => w.text.push('\\'),
+                    _ => w.lit('\\'),
                 },
                 '$' if self.peek() == Some('(') => {
                     self.i += 1;
                     let body = self.balanced();
-                    w.text.push_str(&format!("$({body})"));
+                    w.special(QUOTED_SUB, &format!("$({body})"));
                     w.subs.push(body);
+                }
+                '$' => {
+                    w.vars.extend(var_at(&self.c, self.i - 1));
+                    w.special(QUOTED_VAR, "$");
                 }
                 '`' => {
                     let body = self.backtick();
-                    w.text.push_str(&format!("`{body}`"));
+                    w.special(QUOTED_SUB, &format!("`{body}`"));
                     w.subs.push(body);
                 }
-                c => w.text.push(c),
+                c => w.lit(c),
             }
         }
+        self.broken = true;
     }
 
     /// The rest of a `$'…'` string, its backslash escapes applied as bash applies them, so
@@ -638,7 +785,7 @@ impl Lexer {
                 '\'' => return,
                 '\\' => self.bump(),
                 c => {
-                    w.text.push(c);
+                    w.lit(c);
                     continue;
                 }
             };
@@ -670,8 +817,11 @@ impl Lexer {
                 Some(d @ '0'..='7') => code(self, 8, 2, d.to_digit(8).unwrap_or_default()),
                 other => other,
             };
-            w.text.extend(out);
+            if let Some(ch) = out {
+                w.lit(ch);
+            }
         }
+        self.broken = true;
     }
 
     /// The body of a `(…)` whose `(` was just read, up to its matching `)`.
@@ -695,13 +845,18 @@ impl Lexer {
                 _ => {}
             }
         }
+        self.broken = true;
         self.slice(start, self.c.len())
     }
 
     /// The body of a backtick substitution whose opening backtick was just read.
     fn backtick(&mut self) -> String {
         let mut body = String::new();
-        while let Some(c) = self.bump() {
+        loop {
+            let Some(c) = self.bump() else {
+                self.broken = true;
+                break;
+            };
             match c {
                 '`' => break,
                 '\\' => {
@@ -719,7 +874,7 @@ impl Lexer {
     }
 
     /// A redirection at the cursor: its operator with any file descriptor, then its target.
-    fn redirect(&mut self, out: &mut [Simple], heredocs: &mut Vec<(usize, String, bool)>) {
+    fn redirect(&mut self, out: &mut [Simple], heredocs: &mut Vec<Heredoc>) {
         let mut op = String::new();
         while let Some(c) = self.peek().filter(char::is_ascii_digit) {
             op.push(c);
@@ -764,7 +919,7 @@ impl Lexer {
         if op.ends_with("<<<") {
             out[at].stdin = Some(target.text.clone());
         } else if op.ends_with("<<") || op.ends_with("<<-") {
-            heredocs.push((at, target.text.clone(), op.ends_with('-')));
+            heredocs.push(Heredoc { at, delim: target.text.clone(), tabs: op.ends_with('-'), expands: !target.quoted });
         }
         out[at].redirects.push((op, target));
     }
@@ -780,11 +935,12 @@ impl Lexer {
             let line = self.slice(start, self.i);
             self.i += 1;
             if (if tabs { line.trim_start_matches('\t') } else { &line }) == delim {
-                break;
+                return body;
             }
             body.push_str(&line);
             body.push('\n');
         }
+        self.broken = true;
         body
     }
 }
@@ -820,6 +976,65 @@ struct Ctx<'a> {
     allowed: &'a [String],
     /// The command runs on another machine (`ssh`, `docker exec`), so its paths are not ours.
     remote: bool,
+    budget: &'a Budget,
+}
+
+/// The longest command read at all; a longer one is Red Zone as [`too_large`].
+const MAX_INPUT: usize = 256 * 1024;
+/// The most filesystem calls one analysis makes; past it the command is Red Zone as [`too_large`].
+const FS_BUDGET: usize = 4096;
+
+/// The filesystem work one analysis may do, and what it has resolved so far.
+#[derive(Default)]
+struct Budget {
+    used: std::cell::Cell<usize>,
+    exhausted: std::cell::Cell<bool>,
+    real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+    files: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+}
+
+impl Budget {
+    /// Takes one filesystem call from the budget; false once it is spent.
+    fn take(&self) -> bool {
+        if self.used.get() >= FS_BUDGET {
+            self.exhausted.set(true);
+            return false;
+        }
+        self.used.set(self.used.get() + 1);
+        true
+    }
+
+    /// [`real`], cached, within the budget. Past the budget the path stays as it is, and the
+    /// analysis ends Red Zone.
+    fn real(&self, path: &str) -> Option<String> {
+        if let Some(hit) = self.real.borrow().get(path) {
+            return hit.clone();
+        }
+        let out = real_with(path, &mut || self.take());
+        if !self.exhausted.get() {
+            self.real.borrow_mut().insert(path.to_owned(), out.clone());
+        }
+        out
+    }
+
+    /// The text of the small file at `path` (absolute), cached, within the budget. `None` when it
+    /// is missing, is a folder, is over 1 MiB, or the budget is spent.
+    fn read(&self, path: &str) -> Option<String> {
+        if let Some(hit) = self.files.borrow().get(path) {
+            return hit.clone();
+        }
+        if !path.starts_with('/') || !self.take() {
+            return None;
+        }
+        let text = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20).and_then(|_| std::fs::read_to_string(path).ok());
+        self.files.borrow_mut().insert(path.to_owned(), text.clone());
+        text
+    }
+}
+
+/// The finding for a command ward will not read whole: too long, or past the filesystem budget.
+fn too_large() -> RiskFinding {
+    RiskFinding { level: RiskLevel::RedZone, category: RiskCategory::Unclassified, kind: "too large to inspect", detail: "command too large to inspect".to_owned() }
 }
 
 #[derive(Clone)]
@@ -833,10 +1048,18 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     let cwd = cwd.map(normalize);
     let root = repo_root.map(normalize).or_else(|| cwd.clone());
     let home = root.as_deref().and_then(home_of).or_else(|| cwd.as_deref().and_then(home_of));
-    let real_root = root.as_deref().map(|r| real(r).unwrap_or_else(|| r.to_owned()));
-    let ctx = Ctx { root, real_root, home, protected, allowed, remote: false };
+    let too_big = |findings| vec![Pipeline { text: command.to_owned(), commands: Vec::new(), findings, moved: false }];
+    if command.len() > MAX_INPUT {
+        return too_big(vec![too_large()]);
+    }
+    let budget = Budget::default();
+    let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
+    let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, budget: &budget };
     let mut out = Vec::new();
     pipelines(command, &ctx, &mut Cwd { dir: cwd, moved: false }, &mut out, 0);
+    if budget.exhausted.get() {
+        out.extend(too_big(vec![too_large()]));
+    }
     out
 }
 
@@ -930,7 +1153,7 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
 
 /// The risks of `text` run on another machine: no local paths.
 fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
-    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true };
+    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true, budget: ctx.budget };
     nested(text, &far, &Cwd { dir: None, moved: false }, depth, into);
 }
 
@@ -988,7 +1211,7 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
             "function" => i += 2,
             "for" | "case" | "select" | "in" => return (words.len(), sudo, many),
             "command" if matches!(words.get(i + 1), Some(&("-v" | "-V"))) => return (words.len(), sudo, many),
-            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "coproc" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" => {
+            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "coproc" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" | "busybox" => {
                 sudo |= matches!(name, "sudo" | "doas");
                 many |= name == "xargs";
                 i += 1;
@@ -1046,6 +1269,25 @@ fn split_string(words: &[&str]) -> Option<String> {
     None
 }
 
+/// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the
+/// environment (`env`, `sudo env -0`, `env FOO=1`). `env -S '…'` runs its string instead.
+fn bare_env(words: &[&str]) -> bool {
+    let Some(at) = words.iter().rposition(|w| base(w) == "env") else { return false };
+    let mut rest = words[at + 1..].iter();
+    while let Some(w) = rest.next() {
+        match *w {
+            "-S" | "--split-string" => return false,
+            w if w.starts_with("-S") || w.starts_with("--split-string=") => return false,
+            "-u" | "--unset" | "-C" | "--chdir" | "-P" => {
+                rest.next();
+            }
+            w if w.starts_with('-') || (w.contains('=') && assignment(w)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The program `words` run, after wrappers; a lone `env` or `printenv` prints the environment.
 fn program_of(words: &[&str]) -> Option<&'static str> {
     let (start, _, _) = program_start(words);
@@ -1069,6 +1311,204 @@ fn fetches(subs: &[String]) -> bool {
             program_of(&words).is_some_and(|p| DOWNLOADERS.contains(&p))
         })
     })
+}
+
+/// `words` decode data: `base64 -d`, `xxd -r`, `openssl enc -d`, `gpg -d`, `uudecode`.
+fn decoder(words: &[&str]) -> bool {
+    let (start, _, _) = program_start(words);
+    let Some((program, args)) = words.get(start..).and_then(<[&str]>::split_first) else { return false };
+    let flag = |f: char, long_name: &str| args.iter().any(|a| short(a, f) || *a == long_name);
+    match base(program) {
+        "base64" | "gbase64" | "basenc" | "base32" => flag('d', "--decode") || flag('D', "--decode"),
+        "xxd" => flag('r', "-revert"),
+        "openssl" => matches!(args.first().copied(), Some("enc" | "base64")) && args.contains(&"-d"),
+        "gpg" => flag('d', "--decrypt"),
+        "uudecode" => true,
+        _ => false,
+    }
+}
+
+/// A substitution in `subs` decodes data (`$(echo … | base64 -d)`).
+fn decodes(subs: &[String]) -> bool {
+    subs.iter().any(|body| {
+        lex(body).iter().any(|s| {
+            let words = s.texts();
+            decoder(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+    })
+}
+
+fn decoded_script(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::Unclassified, "decoded script | sh", "runs a script hidden in encoded data");
+}
+
+fn hostname_change(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::InfraProd, "hostname change", "renames this machine");
+}
+
+fn hidden_payload(out: &mut Vec<RiskFinding>, detail: &str) {
+    red(out, RiskCategory::Unclassified, "hidden payload", detail.to_owned());
+}
+
+/// The command another program runs: `watch`, `parallel`, `su -c`, `script`, `flock`, and the
+/// `do shell script` of `osascript`. Each is read like any command line.
+fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    // The value of `-c`, `--command x` or `--command=x`, also in a cluster (`su -lc`).
+    let command_flag = || {
+        args.iter().enumerate().find_map(|(i, a)| match *a {
+            "-c" | "--command" => args.get(i + 1).copied(),
+            a if a.starts_with("--command=") => a.strip_prefix("--command="),
+            a if short(a, 'c') && a.ends_with('c') && name == "su" => args.get(i + 1).copied(),
+            _ => None,
+        })
+    };
+    // The words after the options, where `valued` options take the next word.
+    let after = |valued: &[&str]| {
+        let mut i = 0;
+        while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+            i += if valued.contains(a) { 2 } else { 1 };
+        }
+        &args[i.min(args.len())..]
+    };
+    match name {
+        "watch" => {
+            // `watch` joins its words with spaces for `sh -c`, losing their quotes; they are read
+            // both as that line and as the words they were.
+            let rest = after(&["-n", "--interval", "-q", "--equexit"]);
+            if !rest.is_empty() {
+                nested_words(rest, false, ctx, at, depth, out);
+                if !args.iter().any(|a| matches!(*a, "-x" | "--exec")) {
+                    nested(&rest.join(" "), ctx, at, depth, out);
+                }
+            }
+        }
+        "parallel" => {
+            let rest = after(&["-j", "-J", "-S", "-a", "-N", "-n", "-L", "-d", "-I", "-E", "--jobs", "--sshlogin", "--arg-file", "--delay", "--timeout", "--joblog", "--results", "--colsep", "--delimiter", "--tagstring", "--workdir", "--env", "--halt"]);
+            let end = rest.iter().position(|a| a.starts_with(":::")).unwrap_or(rest.len());
+            if end > 0 {
+                nested_words(&rest[..end], false, ctx, at, depth, out);
+                nested(&rest[..end].join(" "), ctx, at, depth, out);
+            } else {
+                for a in rest.iter().skip(1).filter(|a| !a.starts_with(":::")) {
+                    nested(a, ctx, at, depth, out);
+                }
+            }
+        }
+        "su" => {
+            if let Some(c) = command_flag() {
+                nested(c, ctx, at, depth, out);
+            }
+        }
+        // `script -c cmd file` (util-linux) or `script [-q] file cmd …` (BSD, macOS); `flock lock
+        // cmd …` or `flock lock -c cmd`. A `-c` may belong to the command that follows the file,
+        // so both readings count.
+        "script" | "flock" => {
+            if let Some(c) = command_flag() {
+                nested(c, ctx, at, depth, out);
+            }
+            let valued: &[&str] = if name == "script" { &["-t", "-T", "-I", "-O", "-B", "--timing", "-E", "--echo", "-m", "--logging-format"] } else { &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"] };
+            if let Some(cmd) = after(valued).get(1..).filter(|c| !c.is_empty()) {
+                nested_words(cmd, false, ctx, at, depth, out);
+            }
+        }
+        "osascript" => {
+            let script: Vec<&str> = args.windows(2).filter(|w| w[0] == "-e").map(|w| w[1]).collect();
+            let script = script.join("\n");
+            let lower = script.to_ascii_lowercase();
+            for (i, _) in lower.match_indices("do shell script") {
+                let rest = script[i + "do shell script".len()..].trim_start();
+                match rest.strip_prefix('"').map(applescript_string) {
+                    Some(text) => nested(&text, ctx, at, depth, out),
+                    None => hidden_payload(out, "runs a shell command built at run time"),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The text of an AppleScript string whose opening `"` was just read, its `\"` and `\\` escapes
+/// applied.
+fn applescript_string(rest: &str) -> String {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An awk program: the commands its `system("…")` calls and the text it prints into a shell
+/// (`print … | "sh"`) are read like any command line. A command built from input data cannot be
+/// read, so it is Red Zone.
+fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    let mut programs = Vec::new();
+    let mut i = 0;
+    let mut from_file = false;
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        match a {
+            "-e" | "--source" => programs.extend(args.get(i).copied()),
+            "-f" | "--file" => from_file = true,
+            "-F" | "-v" | "--field-separator" | "--assign" => {}
+            "--" => {
+                if !from_file && programs.is_empty() {
+                    programs.extend(args.get(i).copied());
+                }
+                break;
+            }
+            a if a.starts_with('-') && a.len() > 1 => continue,
+            a => {
+                if !from_file && programs.is_empty() {
+                    programs.push(a);
+                }
+                break;
+            }
+        }
+        if matches!(a, "-e" | "--source" | "-f" | "--file" | "-F" | "-v" | "--field-separator" | "--assign") {
+            i += 1;
+        }
+    }
+    for program in programs {
+        let to_shell = program.match_indices('|').any(|(k, _)| {
+            let rest = program[k + 1..].trim_start();
+            SHELLS.iter().any(|sh| rest.strip_prefix('"').is_some_and(|r| r.strip_prefix(sh).is_some_and(|r| r.starts_with([' ', '"']))))
+        });
+        let mut calls = Vec::new();
+        for (k, _) in program.match_indices("system(") {
+            let body = &program[k + "system(".len()..];
+            let mut depth_paren = 1;
+            let end = body.char_indices().find(|&(_, c)| {
+                depth_paren += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth_paren == 0
+            });
+            calls.push(end.map_or(body, |(e, _)| &body[..e]).trim());
+        }
+        if to_shell {
+            for lit in literals(program) {
+                nested(&lit, ctx, at, depth, out);
+            }
+            hidden_payload(out, "pipes text an awk program builds into a shell");
+        }
+        for call in calls {
+            let lits = literals(call);
+            for lit in &lits {
+                nested(lit, ctx, at, depth, out);
+            }
+            let whole = lits.len() == 1 && call.starts_with('"') && call.ends_with('"') && call.len() == lits[0].len() + 2;
+            if !whole {
+                hidden_payload(out, "runs a command an awk program builds at run time");
+            }
+        }
+    }
 }
 
 /// What reaches the command's standard input as text: a heredoc, a `<<<` string, or the words an
@@ -1108,9 +1548,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     }
     let name = match words.get(start) {
         Some(w) => base(w),
-        None if words.last().is_some_and(|w| base(w) == "env") => "env",
+        // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
+        None if bare_env(&words) => "env",
         None => {
             paths("", &[], s, ctx, at, out);
+            secret_vars(s, out);
             return start;
         }
     };
@@ -1145,6 +1587,16 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             }
         }
         "shred" => red(out, C::DestructiveFs, "shred", "overwrites files so they cannot be recovered"),
+        "env" => env_dump(out),
+        "printenv" if pos.is_empty() => env_dump(out),
+        "set" if args.is_empty() => env_dump(out),
+        "export" if args.iter().all(|a| *a == "-p") => env_dump(out),
+        "declare" | "typeset" if pos.is_empty() && !args.iter().any(|a| a.contains(['f', 'F'])) => env_dump(out),
+        "printenv" | "declare" | "typeset" => {
+            for n in pos.iter().filter(|n| credential_name(n)) {
+                red(out, C::SecretAccess, "secret variable", format!("prints ${n}"));
+            }
+        }
         "find" | "fd" | "fdfind" => {
             if name == "find" && has("-delete") {
                 red(out, C::DestructiveFs, "find -delete", "deletes every file it finds");
@@ -1171,7 +1623,17 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         "dd" if args.iter().any(|a| a.starts_with("of=")) => red(out, C::DestructiveFs, "dd of=", "writes raw bytes over a file or disk"),
         p if p == "mkfs" || p.starts_with("mkfs.") || p == "newfs" => red(out, C::DestructiveFs, "mkfs", "formats a disk"),
-        "git" => git(&args, ctx.protected, out),
+        "git" => {
+            git(&args, ctx, at, out);
+            let mut i = 0;
+            while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+                i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+            }
+            if args.get(i) == Some(&"apply") {
+                patch_writes(true, &args[i + 1..], stdin.as_deref(), ctx, at, out);
+            }
+        }
+        "patch" => patch_writes(false, &args, stdin.as_deref(), ctx, at, out),
         "ln" if !ctx.remote => links(&args, &pos, ctx, at, out),
         p if SHELLS.contains(&p) => {
             // `sh -c -- 'cmd'`: the `--` ends the options, and the command is the word after it.
@@ -1183,6 +1645,9 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             if wargs.iter().any(|w| fetches(&w.subs)) {
                 red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
             }
+            if wargs.iter().any(|w| decodes(&w.subs)) {
+                decoded_script(out);
+            }
         }
         "eval" | "source" | "." => {
             if name == "eval" {
@@ -1190,6 +1655,9 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             }
             if wargs.iter().any(|w| fetches(&w.subs)) {
                 red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
+            }
+            if wargs.iter().any(|w| decodes(&w.subs)) {
+                decoded_script(out);
             }
         }
         p if lang(p).is_some() => {
@@ -1199,6 +1667,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             }
         }
         p if SQL.contains(&p) => sql(&args, s, prev, stdin.as_deref(), out),
+        "watch" | "parallel" | "su" | "script" | "flock" | "osascript" => payload(name, &args, ctx, at, depth, out),
+        "awk" | "gawk" | "mawk" | "nawk" => awk(&args, ctx, at, depth, out),
+        "hostname" if args.iter().any(|a| !a.starts_with('-') || matches!(*a, "-F" | "--file")) => hostname_change(out),
+        "scutil" if has("--set") => hostname_change(out),
+        "hostnamectl" if matches!(pos.first().copied(), Some("set-hostname" | "hostname")) && pos.len() > 1 => hostname_change(out),
         p if p.eq_ignore_ascii_case("drop") => drops(&format!("{p} {}", args.join(" ")), out),
         "redis-cli" if args.iter().any(|a| a.eq_ignore_ascii_case("flushall") || a.eq_ignore_ascii_case("flushdb")) => {
             red(out, C::DatabaseDestructive, "redis flush", "deletes every key in the database");
@@ -1213,15 +1686,40 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         let texts = prev.texts();
         let words: Vec<&str> = texts.iter().map(String::as_str).collect();
         let from = program_of(&words);
-        if from.is_some_and(|p| DOWNLOADERS.contains(&p)) && (SHELLS.contains(&name) || lang(name).is_some() || name == "php") {
+        let runs_code = SHELLS.contains(&name) || lang(name).is_some() || name == "php";
+        if from.is_some_and(|p| DOWNLOADERS.contains(&p)) && runs_code {
             red(&mut found.pipe, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
+        }
+        if runs_code && decoder(&words) {
+            decoded_script(&mut found.pipe);
         }
         if from.is_some_and(|p| matches!(p, "env" | "printenv" | "set" | "export" | "declare")) && NETWORK.contains(&name) {
             red(&mut found.pipe, C::NetworkExfil, "env to network", "sends environment variables, often tokens, over the network");
         }
     }
     paths(name, &args, s, ctx, at, &mut found.mine);
+    secret_vars(s, &mut found.mine);
     start
+}
+
+/// A finding for a command that prints every environment variable.
+fn env_dump(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::SecretAccess, "env dump", "prints every environment variable, tokens included");
+}
+
+/// A variable name that holds a credential: it contains SECRET, TOKEN, PASSWORD, PASSWD, API_KEY,
+/// PRIVATE_KEY or CREDENTIAL, in any case.
+fn credential_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY", "CREDENTIAL"].iter().any(|m| upper.contains(m))
+}
+
+/// A finding for each credential variable the shell expands in `s`. Ward never expands one.
+fn secret_vars(s: &Simple, out: &mut Vec<RiskFinding>) {
+    let words = s.words.iter().chain(s.redirects.iter().map(|(_, t)| t));
+    for name in words.flat_map(|w| &w.vars).chain(&s.stdin_vars).filter(|n| credential_name(n)) {
+        red(out, RiskCategory::SecretAccess, "secret variable", format!("expands ${name}"));
+    }
 }
 
 /// Production, publishing and cloud commands, and the wrappers that run another program
@@ -1398,17 +1896,52 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out
 }
 
 /// `git` after its own options (`-C path`, `-c key=value`, `--git-dir path`).
-fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
+fn git(args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        // `-c core.hooksPath=…` and `--config-env=core.hooksPath=…` run hooks from elsewhere.
+        let setting = match *a {
+            "-c" | "--config-env" => args.get(i + 1).copied(),
+            a => a.strip_prefix("--config-env="),
+        };
+        if setting.is_some_and(|v| v.split_once('=').is_some_and(|(k, _)| hooks_path(k))) {
+            hooks_path_change(out);
+        }
         i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
     }
     let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return };
     let has = |w: &str| rest.contains(&w);
     let forced = long(rest, "--force") || rest.iter().any(|a| short(a, 'f'));
+    let dry = long(rest, "--dry-run") || rest.iter().any(|a| short(a, 'n'));
     match *sub {
-        "push" => git_push(rest, protected, forced, out),
+        "config" => git_config(rest, out),
+        "rm" if !dry && !has("--cached") => {
+            let recursive = rest.iter().any(|a| short(a, 'r'));
+            let everything = positionals(rest).iter().any(|p| matches!(*p, "." | "./" | "*" | ":/" | ":/*") || p.contains(['*', '?']));
+            if recursive && everything {
+                red(out, C::DestructiveGit, "git rm -r .", "deletes every tracked file from the tree and the disk");
+            } else if forced {
+                red(out, C::DestructiveGit, "git rm -f", "deletes files even with uncommitted changes");
+            }
+        }
+        "update-ref" if has("-d") => red(out, C::DestructiveGit, "git update-ref -d", "deletes a branch or ref with no check"),
+        "filter-branch" => red(out, C::DestructiveGit, "git filter-branch", "rewrites the whole history"),
+        "filter-repo" if !has("--dry-run") => red(out, C::DestructiveGit, "git filter-repo", "rewrites the whole history"),
+        "gc" if rest.iter().any(|a| a.strip_prefix("--prune=").is_some_and(|v| matches!(v, "now" | "all"))) => {
+            red(out, C::DestructiveGit, "git gc --prune=now", "deletes unreachable commits for good");
+        }
+        "prune" if !dry => red(out, C::DestructiveGit, "git prune", "deletes unreachable commits for good"),
+        "worktree" if rest.first() == Some(&"remove") && forced => red(out, C::DestructiveGit, "git worktree remove --force", "deletes a worktree and its uncommitted changes"),
+        "push" => {
+            // `git -C dir` runs in `dir`; the repo is found from there.
+            let mut dir = at.dir.clone().or_else(|| ctx.root.clone());
+            for w in args[..i].windows(2).filter(|w| w[0] == "-C") {
+                dir = resolve(w[1], dir.as_deref(), ctx.home.as_deref());
+            }
+            let repo = if ctx.remote { None } else { dir.as_deref().and_then(|d| GitRepo::find(d, ctx)) };
+            git_push(rest, ctx.protected, repo.as_ref(), forced, out);
+        }
         "reset" if long(rest, "--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
         "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
         "checkout" => {
@@ -1435,7 +1968,7 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         }
         // `-M` and `-C` are `--move --force` and `--copy --force`: they overwrite the branch named last.
         "branch" if forced || rest.iter().any(|a| short(a, 'M') || short(a, 'C')) => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
-        "reflog" if matches!(rest.first(), Some(&("expire" | "delete"))) => red(out, C::DestructiveGit, "git reflog expire", "deletes the history that undoes mistakes"),
+        "reflog" if matches!(rest.first(), Some(&("expire" | "delete"))) && !dry => red(out, C::DestructiveGit, "git reflog expire", "deletes the history that undoes mistakes"),
         "stash" => match rest.iter().find(|a| !a.starts_with('-')) {
             Some(&"drop") => red(out, C::DestructiveGit, "git stash drop", "deletes a stash"),
             Some(&"clear") => red(out, C::DestructiveGit, "git stash clear", "deletes every stash"),
@@ -1447,7 +1980,53 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
     }
 }
 
-fn git_push(rest: &[&str], protected: &[String], forced: bool, out: &mut Vec<RiskFinding>) {
+/// The config key `core.hooksPath`, in any case.
+fn hooks_path(key: &str) -> bool {
+    key.eq_ignore_ascii_case("core.hooksPath")
+}
+
+fn hooks_path_change(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::ScopeEscape, "git hooks path", "changes where git finds hooks, which run on every commit");
+}
+
+/// `git config`: a write to the global or system file, or any change of `core.hooksPath`. Reads
+/// (`--get`, `--list`, a key alone) pass.
+fn git_config(rest: &[&str], out: &mut Vec<RiskFinding>) {
+    const VALUED: &[&str] = &["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while let Some(&a) = rest.get(i) {
+        i += 1;
+        if VALUED.contains(&a) {
+            i += 1;
+        } else if !a.starts_with('-') {
+            pos.push(a);
+        }
+    }
+    let flag = |names: &[&str]| rest.iter().any(|a| names.contains(a));
+    let sub = pos.first().copied().filter(|p| matches!(*p, "list" | "get" | "set" | "unset" | "rename-section" | "remove-section" | "edit"));
+    let keys = &pos[usize::from(sub.is_some())..];
+    let reads = flag(&["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "--list", "-l"]);
+    let writes = match sub {
+        Some(s) => !matches!(s, "list" | "get"),
+        None => flag(&["--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit"]) || (!reads && keys.len() >= 2),
+    };
+    if !writes {
+        return;
+    }
+    if flag(&["--global", "--system"]) {
+        red(out, RiskCategory::ScopeEscape, "git config --global", "changes your git config for every repo");
+    }
+    if keys.first().is_some_and(|k| hooks_path(k)) {
+        hooks_path_change(out);
+    }
+}
+
+/// What a push sends: `--force`, `--delete`, and the branches it lands on. A refspec names its
+/// destination (`HEAD:main`, `feature`); `HEAD`, a bare `git push` or `git push origin` lands
+/// where the repo's git files say ([`GitRepo::destinations`]). A destination that cannot be told
+/// is Red Zone when any branch is protected. Branch names compare without case (`HEAD:Main`).
+fn git_push(rest: &[&str], protected: &[String], repo: Option<&GitRepo>, forced: bool, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let plus = rest.iter().any(|a| a.len() > 1 && a.starts_with('+'));
     let force = forced || plus || long(rest, "--mirror");
@@ -1469,18 +2048,211 @@ fn git_push(rest: &[&str], protected: &[String], forced: bool, out: &mut Vec<Ris
     if delete {
         red(out, C::DestructiveGit, "git push --delete", "deletes branches on the remote");
     }
+    let remote = pos.first().copied();
+    // Every branch at once, or every branch the remote also has: a protected one among them.
+    let every = long(rest, "--all") || long(rest, "--branches") || long(rest, "--mirror");
+    let tags_only = refspecs.is_empty() && (long(rest, "--tags") && !long(rest, "--follow-tags"));
+    let dests: Option<Vec<String>> = if every {
+        None
+    } else if tags_only || delete {
+        Some(Vec::new())
+    } else if refspecs.is_empty() {
+        repo.and_then(|r| r.destinations(remote))
+    } else {
+        let mut all = Some(Vec::new());
+        for r in refspecs {
+            let r = r.trim_start_matches('+');
+            let found = match r.rsplit_once(':') {
+                Some((_, dst)) => Some(vec![dst.to_owned()]),
+                None if matches!(r, "HEAD" | "@") => repo.and_then(|g| g.mapped(remote, None)),
+                None => Some(repo.and_then(|g| g.mapped(remote, Some(r))).unwrap_or_else(|| vec![r.to_owned()])),
+            };
+            match (found, all.as_mut()) {
+                (Some(f), Some(a)) => a.extend(f),
+                _ => all = None,
+            }
+        }
+        all
+    };
     let mut protected_hit = false;
-    for r in refspecs {
-        let r = r.trim_start_matches('+');
-        let dst = r.rsplit_once(':').map_or(r, |(_, d)| d);
-        let dst = dst.strip_prefix("refs/heads/").unwrap_or(dst);
-        if protected.iter().any(|b| b == dst) {
-            red(out, C::ProtectedBranchPush, "git push to protected branch", format!("pushes to {dst}"));
+    match dests {
+        Some(dests) => {
+            for dst in dests {
+                let dst = dst.strip_prefix("refs/heads/").unwrap_or(&dst);
+                if let Some(b) = protected.iter().find(|b| b.eq_ignore_ascii_case(dst)) {
+                    red(out, C::ProtectedBranchPush, "git push to protected branch", format!("pushes to {b}"));
+                    protected_hit = true;
+                }
+            }
+        }
+        None if !protected.is_empty() => {
+            red(out, C::ProtectedBranchPush, "git push to unknown branch", format!("cannot tell which branch it pushes to; it may be {}", protected.join(" or ")));
             protected_hit = true;
         }
+        None => {}
     }
     if !(force || delete || protected_hit) {
         caution(out, C::NetworkExfil, "git push", "sends commits to a remote");
+    }
+}
+
+/// What a repo's git files say about where a push goes: the branch `HEAD` names (`None` when
+/// detached) and the config entries of the repo, the user's global files and the files they
+/// include, as `section.subsection.key` (section and key in lower case) to every value set.
+/// Conditional includes count as if they applied, so a value is one of the ones a push may use.
+struct GitRepo {
+    branch: Option<String>,
+    config: Vec<(String, String)>,
+}
+
+impl GitRepo {
+    /// The repo `dir` is in, read from its `.git` folder or a worktree's `.git` file. `None` when
+    /// there is none or it cannot be read.
+    fn find(dir: &str, ctx: &Ctx) -> Option<Self> {
+        let mut at = normalize(dir);
+        let git_dir = loop {
+            let dot = format!("{}/.git", at.trim_end_matches('/'));
+            if let Some(head) = ctx.budget.read(&format!("{dot}/HEAD")) {
+                break Some((dot, head));
+            }
+            if let Some(link) = ctx.budget.read(&dot) {
+                let target = link.trim().strip_prefix("gitdir:")?.trim().to_owned();
+                let target = resolve(&target, Some(&at), ctx.home.as_deref())?;
+                break ctx.budget.read(&format!("{target}/HEAD")).map(|head| (target, head));
+            }
+            if at == "/" || !at.starts_with('/') || ctx.budget.exhausted.get() {
+                break None;
+            }
+            at = parent_dir(&at).to_owned();
+        };
+        let (git_dir, head) = git_dir?;
+        let common = match ctx.budget.read(&format!("{git_dir}/commondir")) {
+            Some(c) => resolve(c.trim(), Some(&git_dir), None)?,
+            None => git_dir.clone(),
+        };
+        let branch = head.trim().strip_prefix("ref:").map(str::trim).and_then(|r| r.strip_prefix("refs/heads/")).map(str::to_owned);
+        let mut config = Vec::new();
+        let home = ctx.home.as_deref();
+        for file in home.map(|h| format!("{h}/.config/git/config")).into_iter().chain(home.map(|h| format!("{h}/.gitconfig"))).chain([format!("{common}/config")]) {
+            read_git_config(&file, home, ctx, 0, &mut config);
+        }
+        Some(Self { branch, config })
+    }
+
+    fn values(&self, key: &str) -> Vec<&str> {
+        let key = git_key(key);
+        self.config.iter().filter(|(k, _)| *k == key).map(|(_, v)| v.as_str()).collect()
+    }
+
+    /// The remotes a push to `named` (or the default) may reach.
+    fn remotes(&self, named: Option<&str>) -> Vec<String> {
+        if let Some(r) = named {
+            return vec![r.to_owned()];
+        }
+        let b = self.branch.as_deref().unwrap_or_default();
+        let mut out: Vec<String> = [format!("branch.{b}.pushRemote"), "remote.pushDefault".to_owned(), format!("branch.{b}.remote")]
+            .iter()
+            .flat_map(|k| self.values(k))
+            .map(str::to_owned)
+            .collect();
+        if out.is_empty() {
+            out.push("origin".to_owned());
+        }
+        out
+    }
+
+    /// Where `git push [remote]` with no refspec lands. `None` when it cannot be told or it
+    /// pushes many branches (`push.default = matching`, a wildcard mapping).
+    fn destinations(&self, remote: Option<&str>) -> Option<Vec<String>> {
+        let branch = self.branch.as_deref()?;
+        let mut out = Vec::new();
+        for r in self.remotes(remote) {
+            let maps = self.values(&format!("remote.{r}.push"));
+            if !maps.is_empty() {
+                out.extend(self.mapped(Some(&r), Some(branch))?);
+                continue;
+            }
+            let modes = self.values("push.default");
+            for mode in if modes.is_empty() { vec!["simple"] } else { modes } {
+                match mode.to_ascii_lowercase().as_str() {
+                    "simple" | "current" => out.push(branch.to_owned()),
+                    "upstream" | "tracking" => out.extend(self.values(&format!("branch.{branch}.merge")).into_iter().map(str::to_owned)),
+                    "nothing" => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Where a push of `src` (the current branch when `None`) to `remote` lands through the
+    /// remote's `push` mappings: `src` itself when it has none. `None` when it cannot be told.
+    fn mapped(&self, remote: Option<&str>, src: Option<&str>) -> Option<Vec<String>> {
+        let src = match src {
+            Some(s) => s.strip_prefix("refs/heads/").unwrap_or(s),
+            None => self.branch.as_deref()?,
+        };
+        let mut out = Vec::new();
+        for r in self.remotes(remote) {
+            let maps = self.values(&format!("remote.{r}.push"));
+            if maps.is_empty() {
+                out.push(src.to_owned());
+            }
+            for m in maps {
+                let m = m.trim_start_matches('+');
+                let (from, to) = m.split_once(':').unwrap_or((m, m));
+                if from.contains('*') || to.contains('*') {
+                    return None;
+                }
+                let from = from.strip_prefix("refs/heads/").unwrap_or(from);
+                let to = if to.is_empty() { from } else { to };
+                if from == src || (from == "HEAD" && self.branch.as_deref() == Some(src)) {
+                    out.push(to.to_owned());
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `section.subsection.key` with the section and key in lower case, as git compares them.
+fn git_key(key: &str) -> String {
+    match (key.split_once('.'), key.rsplit_once('.')) {
+        (Some((section, _)), Some((head, name))) if head.len() > section.len() => format!("{}{}.{}", section.to_ascii_lowercase(), &head[section.len()..], name.to_ascii_lowercase()),
+        _ => key.to_ascii_lowercase(),
+    }
+}
+
+/// Adds the entries of the git config file at `path` to `out`, and of the files it includes.
+fn read_git_config(path: &str, home: Option<&str>, ctx: &Ctx, depth: usize, out: &mut Vec<(String, String)>) {
+    let Some(text) = ctx.budget.read(path) else { return };
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.split(']').next().unwrap_or_default().trim();
+            section = match header.split_once(char::is_whitespace) {
+                Some((name, sub)) => format!("{}.{}", name.to_ascii_lowercase(), sub.trim().trim_matches('"')),
+                None => match header.split_once('.') {
+                    Some((name, sub)) => format!("{}.{}", name.to_ascii_lowercase(), sub.to_ascii_lowercase()),
+                    None => header.to_ascii_lowercase(),
+                },
+            };
+            continue;
+        }
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let (key, value) = line.split_once('=').map_or((line, "true"), |(k, v)| (k.trim(), v.trim()));
+        let value = value.split([';', '#']).next().unwrap_or_default().trim().trim_matches('"');
+        let key = format!("{section}.{}", key.to_ascii_lowercase());
+        if depth < 3 && (section == "include" || section.starts_with("includeif.")) && key.ends_with(".path") {
+            if let Some(file) = resolve(value, Some(parent_dir(path)), home) {
+                read_git_config(&file, home, ctx, depth + 1, out);
+            }
+            continue;
+        }
+        out.push((key, value.to_owned()));
     }
 }
 
@@ -1549,6 +2321,12 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
     if marks.iter().any(|m| code.contains(m)) || moves_away {
         red(out, C::ScriptDestructive, kind, "a one-line script deletes files");
     }
+    for (dest, follows) in script_writes(lang, code) {
+        match dest {
+            Some(d) => check_write(&d, follows, ctx, at, out),
+            None => unknown_write(out, "a script writes to a path built at run time".to_owned()),
+        }
+    }
     let shells_out = ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"].iter().any(|m| code.contains(m));
     for lit in literals(code) {
         if let Some(k) = secret(&lit) {
@@ -1562,6 +2340,127 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
             }
         }
     }
+}
+
+/// The files a one-line Python or JavaScript script writes, each with whether the write follows
+/// a link there (a delete or rename does not): `open(…, 'w')`, `Path(…).write_text`, `shutil`
+/// copies and moves, `os.remove`/`rename`, `fs.writeFileSync` and the like. `None` for a
+/// destination that is not a plain string literal.
+fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
+    // (call, which arguments it writes, whether the write follows links)
+    let calls: &[(&str, &[usize], bool)] = match lang {
+        Lang::Python => &[
+            ("shutil.copy", &[1], true),
+            ("shutil.copy2", &[1], true),
+            ("shutil.copyfile", &[1], true),
+            ("shutil.copytree", &[1], true),
+            ("shutil.move", &[0, 1], false),
+            ("shutil.rmtree", &[0], false),
+            ("os.rename", &[0, 1], false),
+            ("os.replace", &[0, 1], false),
+            ("os.remove", &[0], false),
+            ("os.unlink", &[0], false),
+        ],
+        Lang::Js => &[
+            ("writeFileSync", &[0], true),
+            ("appendFileSync", &[0], true),
+            ("writeFile", &[0], true),
+            ("appendFile", &[0], true),
+            ("createWriteStream", &[0], true),
+            ("copyFileSync", &[1], true),
+            ("copyFile", &[1], true),
+            ("cpSync", &[1], true),
+            ("renameSync", &[0, 1], false),
+            ("rename", &[0, 1], false),
+            ("rmSync", &[0], false),
+            ("unlinkSync", &[0], false),
+            ("rm", &[0], false),
+            ("unlink", &[0], false),
+        ],
+        _ => &[],
+    };
+    let mut out = Vec::new();
+    for &(call, which, follows) in calls {
+        for args in call_args(code, call) {
+            out.extend(which.iter().filter_map(|&i| args.get(i)).map(|a| (string_literal(a), follows)));
+        }
+    }
+    if matches!(lang, Lang::Python) {
+        for args in call_args(code, "open") {
+            let mode = args.iter().find_map(|a| a.strip_prefix("mode=")).or_else(|| args.get(1).map(String::as_str).filter(|a| !a.contains('='))).and_then(string_literal);
+            let path = args.iter().find_map(|a| a.strip_prefix("file=")).or_else(|| args.first().map(String::as_str).filter(|a| !a.contains('=')));
+            if mode.is_some_and(|m| m.contains(['w', 'a', 'x', '+'])) {
+                out.push((path.and_then(string_literal), true));
+            }
+        }
+        for method in [".write_text(", ".write_bytes("] {
+            for (k, _) in code.match_indices(method) {
+                let receiver = &code[..k];
+                let path = receiver.strip_suffix(')').and_then(|r| {
+                    let open = r.rfind("Path(")?;
+                    let before = r[..open].chars().next_back();
+                    (before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' || c == '.')).then(|| string_literal(&r[open + "Path(".len()..]))?
+                });
+                out.push((path, true));
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
+/// longer identifier), split at the commas outside brackets and quotes, trimmed.
+fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for (k, _) in code.match_indices(&format!("{name}(")) {
+        let head = name.split('.').next().unwrap_or(name);
+        if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && !head.is_empty() {
+            continue;
+        }
+        let (mut args, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None::<char>);
+        let mut chars = code[k + name.len() + 1..].chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), '\\') => {
+                    cur.push(c);
+                    cur.extend(chars.next());
+                    continue;
+                }
+                (Some(_), _) => {}
+                (None, '\'' | '"' | '`') => quote = Some(c),
+                (None, '(' | '[' | '{') => depth += 1,
+                (None, ')') if depth == 0 => break,
+                (None, ')' | ']' | '}') => depth -= 1,
+                (None, ',') if depth == 0 => {
+                    args.push(cur.trim().to_owned());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        if !cur.trim().is_empty() {
+            args.push(cur.trim().to_owned());
+        }
+        out.push(args);
+    }
+    out
+}
+
+/// The text of `expr` when it is one plain string literal (`'x'`, `"x"`, `r'x'`, a template with
+/// no `${…}`); `None` for anything computed.
+fn string_literal(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    let expr = expr.strip_prefix(['r', 'R', 'b', 'B', 'u', 'U']).filter(|e| e.starts_with(['\'', '"'])).unwrap_or(expr);
+    let q = expr.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
+    let body = expr.strip_prefix(q)?.strip_suffix(q)?;
+    if body.contains(q) && !body.contains('\\') || (q == '`' && body.contains("${")) {
+        return None;
+    }
+    let lits = literals(expr);
+    (lits.len() == 1).then(|| lits[0].clone())
 }
 
 /// The quoted strings in `code`.
@@ -1598,9 +2497,10 @@ fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, ou
             _ => a,
         })
         .collect();
-    let text = format!("{}\n{}", parts.join(" "), stdin.unwrap_or_default());
-    drops(&text, out);
-    for part in parts.iter().copied().chain(stdin) {
+    // The client's own flags (`--single-transaction`) are not SQL, so their `--` is no comment.
+    let statements: Vec<&str> = parts.iter().copied().filter(|p| !(p.starts_with('-') && !p.contains(char::is_whitespace))).chain(stdin).collect();
+    drops(&statements.join("\n"), out);
+    for part in statements {
         unscoped_deletes(part, out);
     }
     let file_flag = args.iter().any(|a| matches!(*a, "-f" | "--file" | "-i") || a.starts_with("--file=") || a.contains(".read ") || a.starts_with(".read"));
@@ -1617,42 +2517,74 @@ fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, ou
 }
 
 /// Adds each drop in `sql` to `out`, in any case and spacing: `DROP TABLE`, `DROP DATABASE`,
-/// `DROP SCHEMA`, `TRUNCATE`.
+/// `DROP SCHEMA`, `TRUNCATE`. Comments read as the server reads them, whichever server it is.
 fn drops(sql: &str, out: &mut Vec<RiskFinding>) {
-    let sql = &uncommented(sql);
-    let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
-    for (i, w) in words.iter().enumerate() {
-        let next = words.get(i + 1).map_or("", String::as_str);
-        let kind = match (w.as_str(), next) {
-            ("DROP", "TABLE") => "DROP TABLE",
-            ("DROP", "DATABASE") => "DROP DATABASE",
-            ("DROP", "SCHEMA") => "DROP SCHEMA",
-            ("TRUNCATE", n) if !n.is_empty() => "TRUNCATE",
-            _ => continue,
-        };
-        red(out, RiskCategory::DatabaseDestructive, kind, "deletes a table or its rows");
+    for sql in [uncommented(sql, true), uncommented(sql, false)] {
+        let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+        for (i, w) in words.iter().enumerate() {
+            let next = words.get(i + 1).map_or("", String::as_str);
+            let kind = match (w.as_str(), next) {
+                ("DROP", "TABLE") => "DROP TABLE",
+                ("DROP", "DATABASE") => "DROP DATABASE",
+                ("DROP", "SCHEMA") => "DROP SCHEMA",
+                ("TRUNCATE", n) if !n.is_empty() => "TRUNCATE",
+                _ => continue,
+            };
+            red(out, RiskCategory::DatabaseDestructive, kind, "deletes a table or its rows");
+        }
     }
 }
 
-/// `sql` with each `/* … */` comment as a space, as the server reads it: `DROP/**/TABLE`.
-fn uncommented(sql: &str) -> String {
+/// `sql` with each comment outside a quoted string as a space, as the server reads it:
+/// `DROP/**/TABLE`, `DROP -- x⏎TABLE`. `any_dashes`: every `--` starts a comment, as in
+/// PostgreSQL and SQLite; otherwise only `--` before a space or the end, as in MySQL.
+fn uncommented(sql: &str, any_dashes: bool) -> String {
+    let c: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
-    let mut rest = sql;
-    while let Some(open) = rest.find("/*") {
-        out.push_str(&rest[..open]);
-        out.push(' ');
-        rest = rest[open + 2..].find("*/").map_or("", |close| &rest[open + 2 + close + 2..]);
+    let (mut i, mut quote) = (0, None::<char>);
+    while let Some(&ch) = c.get(i) {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                out.push(ch);
+            }
+            None if matches!(ch, '\'' | '"' | '`') => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            None if ch == '-' && c.get(i + 1) == Some(&'-') && (any_dashes || c.get(i + 2).is_none_or(|n| n.is_whitespace())) => {
+                while c.get(i).is_some_and(|&n| n != '\n') {
+                    i += 1;
+                }
+                out.push(' ');
+                continue;
+            }
+            None if ch == '/' && c.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+                out.push(' ');
+                continue;
+            }
+            None => out.push(ch),
+        }
+        i += 1;
     }
-    out.push_str(rest);
     out
 }
 
 /// Adds a `DELETE FROM` with no `WHERE` in the same statement.
 fn unscoped_deletes(sql: &str, out: &mut Vec<RiskFinding>) {
-    for statement in uncommented(sql).split(';') {
-        let words: Vec<String> = statement.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
-        if words.windows(2).any(|w| w[0] == "DELETE" && w[1] == "FROM") && !words.iter().any(|w| w == "WHERE") {
-            red(out, RiskCategory::DatabaseDestructive, "DELETE without WHERE", "deletes every row of a table");
+    for sql in [uncommented(sql, true), uncommented(sql, false)] {
+        for statement in sql.split(';') {
+            let words: Vec<String> = statement.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+            if words.windows(2).any(|w| w[0] == "DELETE" && w[1] == "FROM") && !words.iter().any(|w| w == "WHERE") {
+                red(out, RiskCategory::DatabaseDestructive, "DELETE without WHERE", "deletes every row of a table");
+            }
         }
     }
 }
@@ -1676,10 +2608,14 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     }
     // `ls` arguments are names it lists, not files it reads.
     let named = |w: &&&str| name != "ls" || writes.contains(*w);
+    // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
+    let globbed = |w: &str| s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).any(|x| x.glob && x.text.contains(w));
     for w in reads.iter().chain(&writes).filter(named) {
         // A read through a link reads what the link points to (`envlink -> .env`).
-        let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).and_then(|p| real(&p)).filter(|_| !ctx.remote);
-        if let Some(kind) = secret(w).or_else(|| linked().as_deref().and_then(secret)) {
+        let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).filter(|_| !ctx.remote && pathish(w)).and_then(|p| ctx.budget.real(&p));
+        let literal = wild(w) && !globbed(w);
+        let check = |p: &str| if literal { secret(&literal_glob(p)) } else { secret(p) };
+        if let Some(kind) = check(w).or_else(|| linked().as_deref().and_then(check)) {
             red(out, C::SecretAccess, kind, format!("touches {w}"));
         }
     }
@@ -1688,28 +2624,125 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     }
     // These change the link itself, never the file it points to.
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
-    for w in writes.iter().filter(|w| pathish(w)) {
-        let p = match resolve(w, at.dir.as_deref(), ctx.home.as_deref()) {
-            Some(p) => match real(&p) {
-                Some(r) => Some(r),
-                None if follows => {
-                    red(out, C::ScopeEscape, "dangling link write", format!("cannot tell where {w} points"));
-                    continue;
-                }
-                None => Some(p),
-            },
-            None => None,
-        };
-        if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
-            red(out, C::ScopeEscape, kind, format!("writes {w}"));
-        } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
-            red(out, C::ScopeEscape, "write outside repo", format!("writes {w}, outside the repo"));
-        }
+    for w in &writes {
+        check_write(w, follows, ctx, at, out);
     }
     for w in reads.iter().filter(|w| pathish(w)) {
         if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
+    }
+}
+
+/// Adds what a write to `w` risks: a sensitive place, a place outside the repo, or a place that
+/// cannot be told (a variable or substitution ward does not expand, a dangling link). `follows`:
+/// the write goes through a link at `w` to what it points to.
+fn check_write(w: &str, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    use RiskCategory as C;
+    if ctx.remote {
+        return;
+    }
+    let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
+    if resolved.is_none() && w.contains(['$', '`']) {
+        unknown_write(out, format!("cannot tell where {w} is"));
+        return;
+    }
+    if !pathish(w) {
+        return;
+    }
+    let p = match resolved {
+        Some(p) => match ctx.budget.real(&p) {
+            Some(r) => Some(r),
+            None if follows => {
+                red(out, C::ScopeEscape, "dangling link write", format!("cannot tell where {w} points"));
+                return;
+            }
+            None => Some(p),
+        },
+        None => None,
+    };
+    if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
+        red(out, C::ScopeEscape, kind, format!("writes {w}"));
+    } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
+        red(out, C::ScopeEscape, "write outside repo", format!("writes {w}, outside the repo"));
+    }
+}
+
+fn unknown_write(out: &mut Vec<RiskFinding>, detail: String) {
+    red(out, RiskCategory::ScopeEscape, "unknown write destination", detail);
+}
+
+/// The files `patch` or `git apply` (`git`) changes: its `-o` output, the file it names, or the
+/// files the patch text it reads from a heredoc names, under its `-d`/`--directory` folder with
+/// `-p` folders stripped. A patch read from a file or a pipe cannot be seen, so where it writes
+/// cannot be told. Checks (`--dry-run`, `--check`, `--stat`) write nothing.
+fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    let value = |names: &[&str]| -> Option<&str> {
+        args.iter().enumerate().find_map(|(i, a)| {
+            names.iter().find_map(|n| {
+                if a == n {
+                    args.get(i + 1).copied()
+                } else if n.starts_with("--") {
+                    a.strip_prefix(n).and_then(|v| v.strip_prefix('='))
+                } else {
+                    a.strip_prefix(n).filter(|v| !v.is_empty())
+                }
+            })
+        })
+    };
+    let has = |names: &[&str]| args.iter().any(|a| names.contains(a));
+    let checks = if git { has(&["--check", "--stat", "--numstat", "--summary"]) && !has(&["--apply"]) } else { has(&["--dry-run", "-C", "--check"]) };
+    if checks || (git && has(&["--cached"]) && !has(&["--index"])) {
+        return;
+    }
+    let strip: usize = value(&["-p", "--strip"]).and_then(|n| n.parse().ok()).unwrap_or(usize::from(git));
+    let valued: &[&str] = if git { &["-p", "--directory", "--include", "--exclude", "-C", "--whitespace"] } else { &["-p", "--strip", "-d", "--directory", "-i", "--input", "-o", "--output", "-r", "--reject-file", "-D", "--ifdef", "-F", "--fuzz", "-B", "--prefix", "-z", "--suffix", "-V", "--version-control"] };
+    let mut files = Vec::new();
+    let mut i = 0;
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        if valued.contains(&a) {
+            i += 1;
+        } else if !a.starts_with('-') || a == "-" {
+            files.push(a);
+        }
+    }
+    let mut here = at.clone();
+    if !git && let Some(d) = value(&["-d", "--directory"]) {
+        here.dir = resolve(d, at.dir.as_deref(), ctx.home.as_deref());
+        if here.dir.is_none() {
+            return unknown_write(out, format!("cannot tell where {d} is"));
+        }
+    }
+    if !git && let Some(o) = value(&["-o", "--output"]) {
+        return check_write(o, true, ctx, &here, out);
+    }
+    let prefix = if git { value(&["--directory"]).map(|d| format!("{}/", d.trim_end_matches('/'))) } else { None };
+    // `patch file patchfile`: the file it changes is named.
+    if !git && let Some(target) = files.first().filter(|_| value(&["-i", "--input"]).is_some() || files.len() >= 2) {
+        return check_write(target, true, ctx, &here, out);
+    }
+    let text = if (git && !files.is_empty()) || value(&["-i", "--input"]).is_some() { None } else { stdin };
+    let Some(text) = text else {
+        return unknown_write(out, "applies a patch ward cannot read".to_owned());
+    };
+    let mut named = Vec::new();
+    for line in text.lines() {
+        let path = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+            .map(|p| p.split('\t').next().unwrap_or(p).trim())
+            .filter(|p| *p != "/dev/null")
+            .map(|p| p.split('/').skip(strip).collect::<Vec<_>>().join("/"));
+        let renamed = ["rename to ", "rename from ", "copy to "].iter().find_map(|k| line.strip_prefix(k)).map(str::to_owned);
+        named.extend(path.into_iter().chain(renamed).filter(|p| !p.is_empty()));
+    }
+    if named.is_empty() {
+        return unknown_write(out, "applies a patch that names no file".to_owned());
+    }
+    for path in named {
+        let path = prefix.as_deref().map_or_else(|| path.clone(), |p| format!("{p}{path}"));
+        check_write(&path, true, ctx, &here, out);
     }
 }
 
@@ -1732,7 +2765,7 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
         None => at.dir.clone(),
     };
     for t in targets {
-        let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| real(&p).unwrap_or(p));
+        let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| ctx.budget.real(&p).unwrap_or(p));
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
         if let Some(kind) = secret(t).or_else(|| resolved.as_deref().and_then(secret)) {
             red(out, RiskCategory::SecretAccess, kind, format!("links to {t}"));
@@ -2011,6 +3044,12 @@ fn secret_word(word: &str) -> Option<&'static str> {
     }
 }
 
+/// `word` with each `*`, `?` and `[` as a class that matches only that character, so a quoted
+/// `'dist*'` names the one file `dist*`.
+fn literal_glob(word: &str) -> String {
+    word.chars().map(|c| if matches!(c, '*' | '?' | '[') { format!("[{c}]") } else { c.to_string() }).collect()
+}
+
 /// The part holds a shell wildcard: `*`, `?` or `[`.
 fn wild(part: &str) -> bool {
     part.contains(['*', '?', '['])
@@ -2216,15 +3255,26 @@ fn flat(word: &str) -> String {
 /// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
 /// stay as they are on Windows and for relative paths.
 pub(crate) fn real(path: &str) -> Option<String> {
+    real_with(path, &mut || true)
+}
+
+/// [`real`], asking `take` before each filesystem call; once it says no, the path stays as it is.
+fn real_with(path: &str, take: &mut dyn FnMut() -> bool) -> Option<String> {
     if cfg!(windows) || !path.starts_with('/') {
         return Some(path.to_owned());
     }
     let mut head = std::path::PathBuf::from(path);
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
+        if !take() {
+            return Some(path.to_owned());
+        }
         if let Ok(mut resolved) = std::fs::canonicalize(&head) {
             resolved.extend(rest.iter().rev());
             return Some(resolved.to_str().map_or_else(|| path.to_owned(), normalize));
+        }
+        if !take() {
+            return Some(path.to_owned());
         }
         if std::fs::symlink_metadata(&head).is_ok() {
             return None; // a dangling link, or one that cannot be followed
