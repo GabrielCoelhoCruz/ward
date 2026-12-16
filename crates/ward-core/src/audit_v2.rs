@@ -557,6 +557,21 @@ fn segments(line: &str) -> Vec<Segment> {
         let c = chars[i];
         let next = at(i + 1);
         if let Some(q) = quote {
+            // `$(…)` and backticks inside double quotes still run: their commands are judged too.
+            let sub = match (q, c, next) {
+                ('"', '$', Some('(')) => {
+                    let end = close_paren(&chars, i + 2);
+                    Some((chars[i + 2..end].iter().collect(), end))
+                }
+                ('"', '`', _) => Some(backtick(&chars, i + 1)),
+                _ => None,
+            };
+            if let Some((body, end)) = sub {
+                lx.out.extend(segments(&body));
+                lx.word.get_or_insert_with(String::new).extend(&chars[i..(end + 1).min(chars.len())]);
+                i = end + 1;
+                continue;
+            }
             if c == q {
                 quote = None;
             } else if q == '"' && c == '\\' && next.is_some_and(|n| escapes(n, true)) {
@@ -612,7 +627,13 @@ fn segments(line: &str) -> Vec<Segment> {
                     }
                 }
             }
-            ';' | '(' | ')' | '`' => lx.end(false),
+            '`' => {
+                let (body, end) = backtick(&chars, i + 1);
+                lx.end(false);
+                lx.out.extend(segments(&body));
+                i = end;
+            }
+            ';' | '(' | ')' => lx.end(false),
             '&' if next == Some('>') => {
                 lx.finish_word();
                 i += 1;
@@ -689,6 +710,47 @@ fn segments(line: &str) -> Vec<Segment> {
     }
     lx.end(false);
     lx.out
+}
+
+/// The index of the `)` that closes a `$(` whose body starts at `start`, past nested parentheses
+/// and quoted text; the end of `chars` when it never closes.
+fn close_paren(chars: &[char], start: usize) -> usize {
+    let (mut depth, mut quote, mut i) = (0usize, None::<char>, start);
+    while let Some(&c) = chars.get(i) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => i += 1,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => i += 1,
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return i,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// The command inside backticks whose body starts at `start`, with `` \` ``, `\\` and `\$`
+/// unescaped as the shell does (so a nested `` \`…\` `` runs too), and the index of the closing
+/// backtick; the end of `chars` when it never closes.
+fn backtick(chars: &[char], start: usize) -> (String, usize) {
+    let mut body = String::new();
+    let mut i = start;
+    while let Some(&c) = chars.get(i) {
+        match (c, chars.get(i + 1)) {
+            ('`', _) => return (body, i),
+            ('\\', Some(&n)) if matches!(n, '`' | '\\' | '$') => {
+                body.push(n);
+                i += 1;
+            }
+            (c, _) => body.push(c),
+        }
+        i += 1;
+    }
+    (body, chars.len())
 }
 
 /// A program's name without its folder or `.exe`, lower case.

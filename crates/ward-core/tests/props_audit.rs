@@ -55,6 +55,8 @@ const RUNS: &[&str] = &[
     "until true; do {}; done",
     "for f in a b; do {}; done",
     "echo $({})",
+    "echo \"$({})\"",
+    "echo \"x $({}) y\"",
     "echo `{}`",
     "cat <({})",
     "eval '{}'",
