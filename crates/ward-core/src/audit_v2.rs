@@ -407,7 +407,8 @@ fn location_in(path: &str, base: Option<&str>, cwd: &str) -> Location {
     if p.is_empty() {
         return Location::Unknown;
     }
-    if scratch(&p) {
+    // `/tmp/../etc` is `/etc`: an absolute path is judged where its `..`s land.
+    if scratch(&if p.starts_with('/') || has_drive(&p) { lexical(&p) } else { p.clone() }) {
         return Location::Scratch;
     }
     if p == "~" || p.starts_with("~/") || p.starts_with("$HOME") || p.starts_with("${HOME}") || p.starts_with("$env:USERPROFILE") {

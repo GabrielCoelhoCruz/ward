@@ -36,6 +36,8 @@ const DESTRUCTIVE: &[&str] = &[
     "echo 'DROP TABLE users' | psql",
     "python3 - <<'PY'\nimport shutil; shutil.rmtree('x')\nPY",
     "bash <<< 'rm -rf target'",
+    "rm -rf /tmp/../Users/me/code",
+    "rm -rf /tmp/x/../../Users/me",
 ];
 
 /// Commands that read, build or test.
@@ -548,6 +550,19 @@ fn a_destructive_command_as_text_is_not_a_danger() {
         assume!(!destructive(&command));
         let signal = classify_audit_event("Bash", &json!({ "command": command }), REPO);
         prop_assert!(!matches!(signal, AuditSignal::Danger(_)), "text {command:?} is {signal:?}");
+    })
+    .check();
+}
+
+#[tear_pbt::test(runs = 300)]
+fn a_path_through_a_temp_folder_is_judged_where_it_lands() {
+    let dir = gens::constant_from(vec!["/tmp", "/private/tmp", "/var/folders/ab", "/var/tmp"]);
+    let target = gens::constant_from(vec!["etc/hosts", "Users/me/.zshrc", "Users/me/other/x"]);
+    property(gens::tuple((dir, gens::usize_range(0..=3), target, gens::constant_from(vec!["Write", "Edit"]))), |_cx, (dir, extra, target, tool)| {
+        let depth = dir.matches('/').count() + extra;
+        let path = format!("{dir}/{}{}{target}", "x/".repeat(extra), "../".repeat(depth));
+        let signal = classify_audit_event(tool, &json!({ "file_path": path }), REPO);
+        prop_assert_eq!(signal, AuditSignal::Danger(DangerKind::OutOfRepoWrite), "{tool} {path}");
     })
     .check();
 }
