@@ -881,18 +881,22 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
     let sub = |i: usize| pos.get(i).copied().unwrap_or("");
 
     // Secrets named anywhere in the arguments, except text that is not a path: what `echo`
-    // prints, a search pattern, a commit message.
-    let text_only = matches!(prog.as_str(), "echo" | "printf" | "write-output" | "write-host") || (prog == "git" && matches!(git_sub(args).0, "commit" | "tag" | "grep" | "log"));
+    // prints, a search pattern, a commit message. A path a git command names (`git log .env`)
+    // reads that file's history, so it counts, as in `risk`.
+    let text_only = matches!(prog.as_str(), "echo" | "printf" | "write-output" | "write-host");
     if !text_only {
-        let pattern_first = matches!(prog.as_str(), "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "select-string") && !has("-e") && !has("-f");
-        let skip = if pattern_first { pos.first().copied() } else { None };
+        let git_grep = prog == "git" && git_sub(args).0 == "grep";
+        let pattern_first = (git_grep || matches!(prog.as_str(), "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "select-string")) && !has("-e") && !has("-f");
+        let skip = if pattern_first { pos.get(usize::from(git_grep)).copied() } else { None };
+        // The values of git's message, search and identity flags are text.
+        let text_flags: &[&str] = if prog == "git" { &["-c", "-m", "--message", "--author", "--committer", "--grep", "-S", "-G", "--date", "-b", "-B"] } else { &[] };
         let mut skipped = false;
         for (i, arg) in args.iter().enumerate() {
             if !skipped && Some(*arg) == skip {
                 skipped = true;
                 continue;
             }
-            let pattern_flag = |flag: &str| PATTERN_FLAGS.iter().any(|f| flag.eq_ignore_ascii_case(f));
+            let pattern_flag = |flag: &str| PATTERN_FLAGS.iter().any(|f| flag.eq_ignore_ascii_case(f)) || text_flags.contains(&flag);
             if i > 0 && pattern_flag(args[i - 1]) {
                 continue;
             }

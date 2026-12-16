@@ -256,7 +256,12 @@ fn preflight(root: &Path, target: &Checkpoint, current: &Snapshot, changes: &[Ch
     let saved: HashSet<&[u8]> = listed.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
     let mut lost = BTreeSet::new();
     for change in changes.iter().filter(|c| !c.removed) {
-        lost.extend(in_the_way(root, &change.path).into_iter().filter(|p| !saved.contains(p.as_bytes())));
+        for p in in_the_way(root, &change.path).into_iter().filter(|p| !saved.contains(p.as_bytes())) {
+            // Writing a file over the same bytes and mode loses nothing.
+            if p != change.path || !already_there(root, change)? {
+                lost.insert(p);
+            }
+        }
     }
     if !lost.is_empty() {
         let why = "undo would overwrite or delete these, and no checkpoint holds them (ignored files, or files inside a folder in the way); move them out of the way first";
@@ -294,6 +299,34 @@ fn in_the_way(root: &Path, rel: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Whether the file or link at `change.path` already is what the undo would write there.
+fn already_there(root: &Path, change: &Change) -> Result<bool> {
+    let path = root.join(&change.path);
+    let Ok(meta) = fs::symlink_metadata(&path) else { return Ok(false) };
+    let (mode, bytes) = if meta.file_type().is_symlink() {
+        ("120000", fs::read_link(&path)?.into_os_string().into_encoded_bytes())
+    } else if meta.is_file() {
+        (if executable(&meta) { "100755" } else { "100644" }, fs::read(&path)?)
+    } else {
+        return Ok(false);
+    };
+    if mode != change.mode {
+        return Ok(false);
+    }
+    Ok(text(run_with_input(git(root).args(["hash-object", "--no-filters", "--stdin"]), &bytes)?) == change.oid)
+}
+
+#[cfg(unix)]
+fn executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &fs::Metadata) -> bool {
+    false
 }
 
 /// Whether `path` is `top` or inside it.
@@ -508,15 +541,19 @@ fn raw(root: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Whether git may have converted files on their way into the real index: a tracked
-/// `.gitattributes`, an attributes file in the config or `$GIT_DIR/info`, or `core.autocrlf`.
+/// Whether git may have converted files on their way into the real index: a `.gitattributes` in
+/// the work tree (tracked or not: git reads both when it stages), an attributes file in the
+/// config or `$GIT_DIR/info`, or `core.autocrlf`.
 fn may_convert(root: &Path) -> Result<bool> {
-    let tracked = run(git(root).args(["ls-files", "-z", "--", ":(glob)**/.gitattributes"]))?;
+    let tracked = run(git(root).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]))?;
+    if !tracked.stdout.is_empty() || root.join(".gitattributes").exists() {
+        return Ok(true);
+    }
     let autocrlf = text(git(root).args(["config", "--type=bool-or-str", "core.autocrlf"]).output()?);
     let info = root.join(text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?));
     let user_file = !text(git(root).args(["config", "core.attributesFile"]).output()?).is_empty()
         || std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| std::env::home_dir().map(|h| h.join(".config")), |x| Some(x.into())).is_some_and(|c| c.join("git/attributes").is_file());
-    Ok(!tracked.stdout.is_empty() || matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
+    Ok(matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
 }
 
 /// Commits `tree` as a checkpoint on top of `HEAD`, unless the newest checkpoint has that tree.
@@ -605,11 +642,14 @@ fn delete(root: &Path, gone: &[Checkpoint]) -> Result<usize> {
 }
 
 /// A path that differs between two trees: `removed` when the second tree lacks it, `gitlink`
-/// when either tree has a nested repository's commit pointer there.
+/// when either tree has a nested repository's commit pointer there, and the second tree's
+/// `mode` and blob `oid` there.
 struct Change {
     path: String,
     removed: bool,
     gitlink: bool,
+    mode: String,
+    oid: String,
 }
 
 fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
@@ -624,7 +664,8 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
         .map(|[head, path]| {
             let words: Vec<&str> = head.trim_start_matches(':').split(' ').collect();
             let gitlink = words.iter().take(2).any(|m| *m == "160000");
-            Change { path: (*path).to_owned(), removed: words.get(4) == Some(&"D"), gitlink }
+            let word = |i: usize| words.get(i).copied().unwrap_or_default().to_owned();
+            Change { path: (*path).to_owned(), removed: words.get(4) == Some(&"D"), gitlink, mode: word(1), oid: word(3) }
         })
         .collect())
 }

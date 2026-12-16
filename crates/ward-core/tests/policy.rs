@@ -729,6 +729,19 @@ fn adding_a_rule_keeps_the_file_and_is_idempotent() {
     assert!(tables.find("allow_paths").unwrap() < tables.find("[ui]").unwrap(), "the key stays at the top level: {tables}");
 }
 
+/// An editor may start `.ward.toml` with a byte order mark; `ward policy allow` keeps it first,
+/// and the rule lands in the top-level list, not after it where the file stops parsing.
+#[test]
+fn adding_a_rule_to_a_file_with_a_byte_order_mark_keeps_the_mark_first() {
+    for text in ["\u{feff}[ui]", "\u{feff}[ui]\ntheme = \"dark\"\n", "\u{feff}", "\u{feff}mode = \"guard\"\n[ui]\n"] {
+        let out = add_repo_allow_command(text, "npm install *");
+        assert!(out.starts_with('\u{feff}') && out.matches('\u{feff}').count() == 1, "the mark stays first, once: {out:?}");
+        let parsed = PolicyConfig::parse_toml(&out).unwrap_or_else(|e| panic!("{text:?} -> {out:?}: {e}"));
+        assert_eq!(parsed.allow_commands, ["npm install *"], "{out:?}");
+        assert_eq!(add_repo_allow_command(&out, "npm install *"), out);
+    }
+}
+
 #[test]
 fn a_repo_wildcard_rule_for_an_interpreter_or_wrapper_is_ignored_with_a_warning() {
     let unsafe_rules = ["python *", "python3.12 *", "bash -c *", "sh *", "zsh -c *", "node scripts/*.js", "ruby *", "perl -e *", "sudo *", "env *", "eval *", "xargs *", "/usr/bin/python3 *", "py* run.py"];
@@ -805,8 +818,11 @@ fn an_exact_exception_never_covers_another_expansion_of_its_words() {
         let c = PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() };
         assert!(matches!(bash(&c, cmd), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "rule {rule} let `{cmd}` run: {:?}", bash(&c, cmd));
     };
-    let ok = |rule: &str, cmd: &str| allowed(&bash(&PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() }, cmd));
-    for cmd in ["rm -rf $OUT", "rm -rf \"$OUT\"", "rm -rf ${OUT}", "rm -rf $(echo $OUT)", "rm -rf `echo x`", "rm -rf \\$OUT"] {
+    let ok = |rule: &str, cmd: &str| {
+        let v = bash(&PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() }, cmd);
+        assert!(matches!(v, Verdict::Allow { .. }), "rule {rule} did not allow `{cmd}`: {v:?}");
+    };
+    for cmd in ["rm -rf $OUT", "rm -rf \"$OUT\"", "rm -rf ${OUT}", "rm -rf $(echo $OUT)", "rm -rf `echo x`"] {
         red("rm -rf '$OUT'", cmd);
     }
     red("rm -rf \"$OUT\"", "rm -rf '$OUT'");
@@ -814,10 +830,17 @@ fn an_exact_exception_never_covers_another_expansion_of_its_words() {
     red("rm -rf '~/build'", "rm -rf ~/build");
     red("rm -rf 'dist*'", "rm -rf dist*");
     red("git reset --hard '$REV'", "git reset --hard $REV");
-    // The same text, and plain words however they are quoted, still match.
-    ok("rm -rf '$OUT'", "rm -rf '$OUT'");
-    // An expanding target is an unknown write destination, which no rule waives.
+    red("git reset --hard \"$REV\"", "git reset --hard $REV");
+    red("git reset --hard \"$REV\"", "git reset --hard '$REV'");
+    red("git reset --hard \"$REV\"", "git reset --hard $\"REV\"");
+    // An expanding write target is an unknown destination, which no rule waives, even its own.
     red("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
+    // The same text, and plain words however they are quoted, still match; so do spacing and a
+    // comment around an expansion quoted the same way. A single-quoted `$` is a letter.
+    ok("rm -rf '$OUT'", "rm -rf '$OUT'");
+    ok("rm -rf '$OUT'", "rm -rf \\$OUT");
+    ok("git reset --hard \"$REV\"", "git reset --hard \"$REV\"");
+    ok("git reset --hard \"$REV\"", "git reset  --hard \"$REV\"  # back");
     ok("rm -rf dist", "rm -rf 'dist'");
     ok("rm -rf \"dist\"", "rm  -rf dist");
     ok("git reset --hard", "git reset --hard");

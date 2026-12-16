@@ -393,13 +393,15 @@ impl Word {
 }
 
 /// Shape markers: an unquoted `$`, a `$` in double quotes, an unquoted glob character, an unquoted
-/// `~`, `{` or `}`, an unquoted substitution, a substitution in double quotes.
+/// `~`, `{` or `}`, an unquoted substitution, a substitution in double quotes, a `$"…"` locale
+/// string (which bash may translate).
 const BARE_VAR: char = '\u{1}';
 const QUOTED_VAR: char = '\u{2}';
 const GLOB: char = '\u{3}';
 const TILDE_BRACE: char = '\u{4}';
 const BARE_SUB: char = '\u{5}';
 const QUOTED_SUB: char = '\u{6}';
+const LOCALE: char = '\u{7}';
 
 /// One simple command: its words, its redirections (`2>&1`, `> out`, `<<EOF`), what a heredoc or
 /// `<<<` feeds it, and whether a `|` feeds it the previous command's output.
@@ -707,11 +709,13 @@ impl Lexer {
                     w.quoted = true;
                     self.ansi_c(&mut w);
                 }
-                // `$"…"`, bash's locale string, reads as `"…"`.
+                // `$"…"`, bash's locale string, reads as `"…"`; its shape says it may be translated.
                 '$' if self.at(1) == Some('"') => {
                     self.i += 2;
                     w.quoted = true;
+                    w.shape.push(LOCALE);
                     self.dquote(&mut w);
+                    w.shape.push(LOCALE);
                 }
                 '$' => {
                     w.vars.extend(var_at(&self.c, self.i));

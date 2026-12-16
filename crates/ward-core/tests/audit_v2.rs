@@ -138,6 +138,18 @@ fn each_danger_kind_is_found_in_its_common_spellings() {
     }
 }
 
+/// Reading a secret file's git history reads the secret, as `risk` says; a search pattern or a
+/// commit message that only spells the name does not.
+#[test]
+fn git_history_of_a_secret_file_is_a_secret_touch_and_a_pattern_is_not() {
+    for command in ["git log .env", "git log -- .env", "git log -n 3 .env", "git log -p ~/.ssh/id_rsa", "git grep foo .env", "git shortlog .env"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Danger(DangerKind::SecretTouch), "{command}");
+    }
+    for command in ["git log --grep=.env", "git log --grep .env", "git log -S .env", "git log --author=.env", "git grep .env", "git commit -m .env", "git tag -m .env v1"] {
+        assert!(findings("Bash", &bash(command), REPO).is_empty(), "{command}: {:?}", findings("Bash", &bash(command), REPO));
+    }
+}
+
 #[test]
 fn quoted_text_and_safe_modes_are_not_dangers() {
     for command in [

@@ -555,14 +555,14 @@ fn waivable(f: &RiskFinding) -> bool {
 /// call's command line `raw`. Canonical text drops quoting, so `'$OUT'`, `"$OUT"` and `$OUT` read
 /// alike though a shell expands them differently. When `text` holds anything an expansion,
 /// quoting or a redirection could change (`$`, a backtick, a glob, `~`, a quote, a backslash,
-/// braces, `>`), the rule must be the whole command line as written, byte for byte; otherwise
-/// the call needs review. (A stand-in for an expansion-aware `risk::same_command`.)
+/// braces, `>`), the rule must be the whole command line, quoted and expanded the same way
+/// ([`risk::same_command`]); otherwise the call needs review.
 fn same_command(rule: &str, text: &str, raw: &str) -> bool {
     if risk::canonical(rule) != text {
         return false;
     }
     let plain = text.chars().all(|c| c.is_ascii_alphanumeric() || " -_./:=@%+,|;".contains(c));
-    plain || rule.trim() == raw.trim()
+    plain || risk::same_command(rule, raw)
 }
 
 /// `rule` covers the command `words`: word by word, `*` inside a word is any text, and a last word
@@ -1116,6 +1116,10 @@ fn toml_string(value: &str) -> String {
 }
 
 fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
+    // A byte order mark stays first; the edit works on the text after it.
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        return format!("\u{feff}{}", add_to_list(rest, key, pattern));
+    }
     let Ok(doc) = parse_doc(text) else { return text.to_owned() };
     let item = toml_string(pattern);
     let Some(e) = doc.entries.iter().find(|e| !e.table && e.key == key) else {
