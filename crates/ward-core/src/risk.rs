@@ -1568,9 +1568,18 @@ fn literals(code: &str) -> Vec<String> {
 /// An SQL client: the statements in its arguments and standard input, and scripts it runs from
 /// a file the rail cannot read.
 fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, out: &mut Vec<RiskFinding>) {
-    let text = format!("{}\n{}", args.join(" "), stdin.unwrap_or_default());
+    // A statement may sit in its flag's word: `-c'DROP …'`, `--command=DROP …`.
+    let parts: Vec<&str> = args
+        .iter()
+        .map(|a| match a.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => value,
+            _ if a.len() > 2 && (a.starts_with("-c") || a.starts_with("-e") || a.starts_with("-Q")) => &a[2..],
+            _ => a,
+        })
+        .collect();
+    let text = format!("{}\n{}", parts.join(" "), stdin.unwrap_or_default());
     drops(&text, out);
-    for part in args.iter().copied().chain(stdin) {
+    for part in parts.iter().copied().chain(stdin) {
         unscoped_deletes(part, out);
     }
     let file_flag = args.iter().any(|a| matches!(*a, "-f" | "--file" | "-i") || a.starts_with("--file=") || a.contains(".read ") || a.starts_with(".read"));
@@ -1589,6 +1598,7 @@ fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, ou
 /// Adds each drop in `sql` to `out`, in any case and spacing: `DROP TABLE`, `DROP DATABASE`,
 /// `DROP SCHEMA`, `TRUNCATE`.
 fn drops(sql: &str, out: &mut Vec<RiskFinding>) {
+    let sql = &uncommented(sql);
     let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
     for (i, w) in words.iter().enumerate() {
         let next = words.get(i + 1).map_or("", String::as_str);
@@ -1603,9 +1613,22 @@ fn drops(sql: &str, out: &mut Vec<RiskFinding>) {
     }
 }
 
+/// `sql` with each `/* … */` comment as a space, as the server reads it: `DROP/**/TABLE`.
+fn uncommented(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(open) = rest.find("/*") {
+        out.push_str(&rest[..open]);
+        out.push(' ');
+        rest = rest[open + 2..].find("*/").map_or("", |close| &rest[open + 2 + close + 2..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Adds a `DELETE FROM` with no `WHERE` in the same statement.
 fn unscoped_deletes(sql: &str, out: &mut Vec<RiskFinding>) {
-    for statement in sql.split(';') {
+    for statement in uncommented(sql).split(';') {
         let words: Vec<String> = statement.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
         if words.windows(2).any(|w| w[0] == "DELETE" && w[1] == "FROM") && !words.iter().any(|w| w == "WHERE") {
             red(out, RiskCategory::DatabaseDestructive, "DELETE without WHERE", "deletes every row of a table");

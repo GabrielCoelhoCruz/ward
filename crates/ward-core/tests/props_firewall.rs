@@ -266,3 +266,36 @@ fn an_abbreviated_long_option_is_read_as_the_option() {
     })
     .check();
 }
+
+/// SQL that deletes data.
+const SQL: &[&[&str]] = &[&["drop", "table", "users"], &["drop", "database", "prod"], &["drop", "schema", "app"], &["truncate", "users"], &["delete", "from", "users"]];
+
+/// The ways an SQL client gets a statement `{}`.
+const CLIENTS: &[&str] = &[
+    "psql -c '{}'",
+    "psql -c'{}'",
+    "psql --command='{}'",
+    "psql --command '{}'",
+    "psql -X -q -c '{}'",
+    "mysql -e '{}'",
+    "mysql -e'{}'",
+    "mysql --execute='{}'",
+    "sqlite3 app.db '{}'",
+    "echo '{}' | psql",
+    "psql <<< '{}'",
+    "psql <<'SQL'\n{}\nSQL",
+];
+
+#[tear_pbt::test(runs = 500)]
+fn a_destructive_sql_statement_is_red_zone_in_any_case_spacing_or_client() {
+    let sep = gens::constant_from(vec![" ", "  ", "\t", "\n", "/**/", " /* x */ "]);
+    let g = gens::tuple((gens::constant_from(SQL.to_vec()), gens::vec(gens::bool(), 3), sep, gens::constant_from(CLIENTS.to_vec())));
+    property(g, |cx, (words, upper, sep, client)| {
+        let statement = words.iter().zip(upper.iter().cycle()).map(|(w, u)| if *u { w.to_ascii_uppercase() } else { (*w).to_owned() }).collect::<Vec<_>>().join(sep);
+        cx.collect(sep);
+        let command = client.replace("{}", &statement);
+        prop_assert!(red_shell(&command), "not Red Zone: {command:?}");
+    })
+    .check();
+}
+
