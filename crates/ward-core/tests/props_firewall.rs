@@ -299,3 +299,19 @@ fn a_destructive_sql_statement_is_red_zone_in_any_case_spacing_or_client() {
     .check();
 }
 
+
+/// The ways a shell command writes into the folder `{}`.
+const SHELL_DIR_WRITES: &[&str] = &["cp -t {} a.txt", "cp --target-directory={} a.txt", "mv -t {} a.txt", "tar xf a.tar -C {}", "tar xf a.tar --directory {}", "tar xf a.tar --directory={}", "unzip a.zip -d {}", "git clone https://example.com/r.git {}"];
+
+#[tear_pbt::test(runs = 400)]
+fn a_shell_write_outside_the_repo_is_red_zone() {
+    let g = gens::tuple((gens::constant_from(OUTSIDE.to_vec()), gens::bool(), gens::constant_from(SHELL_WRITES.to_vec()), gens::constant_from(SHELL_DIR_WRITES.to_vec())));
+    property(g, |cx, (path, dir, file_write, dir_write)| {
+        let shape = if dir { dir_write } else { file_write };
+        cx.collect(if dir { "folder" } else { "file" });
+        let command = shape.replace("{}", path);
+        prop_assert!(red_shell(&command), "not Red Zone: {command}");
+    })
+    .check();
+}
+

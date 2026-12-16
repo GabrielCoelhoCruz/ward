@@ -1735,7 +1735,9 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
         "curl" => &["-o", "--output", "-c", "--cookie-jar"],
         "wget" => &["-O", "--output-document", "-o", "--output-file", "-P", "--directory-prefix"],
         "sort" | "cc" | "gcc" | "clang" | "rustc" | "go" => &["-o"],
-        "tar" => &["-C"],
+        "tar" => &["-C", "--directory"],
+        "cp" | "mv" | "install" | "ln" => &["-t", "--target-directory"],
+        "unzip" => &["-d"],
         _ => &[],
     };
     let skip_flags: &[&str] = match name {
@@ -1814,6 +1816,11 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
             }
             let skip = 1 + usize::from(pos.first() == Some(&"grep"));
             reads.extend(pos.iter().skip(skip));
+            // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
+            match pos.as_slice() {
+                ["clone", _, dir, ..] | ["worktree", "add", dir, ..] => writes.push(dir),
+                _ => {}
+            }
         }
         _ => reads.extend(pos),
     }
@@ -1878,8 +1885,15 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
             None => normalize(&w),
         });
     }
-    if w.starts_with('~') {
-        return None;
+    // `~+` is the working folder, `~name` the home of user `name`, beside the user's own.
+    if let Some(named) = w.strip_prefix('~') {
+        let (user, rest) = named.split_once('/').unwrap_or((named, ""));
+        let base = match user {
+            "+" => cwd?.to_owned(),
+            "-" | "" => return None,
+            user => format!("{}/{user}", parent_dir(home?)),
+        };
+        return Some(normalize(&format!("{base}/{rest}")));
     }
     if w.starts_with('/') {
         return Some(normalize(&w));
