@@ -656,3 +656,28 @@ fn deny_commands_star_blocks_every_shell_command_even_one_the_user_allowed() {
         assert!(reason(&out).contains("deny rule `*`"), "{}", reason(&out));
     }
 }
+
+#[test]
+fn a_mutating_call_whose_checkpoint_fails_is_blocked_with_why() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    // A file where the checkpoint refs go: git cannot save one.
+    fs::write(repo.path().join(".git/refs/ward"), "not a folder\n").unwrap();
+    for (mode, tool, input) in [
+        ("bypassPermissions", "Bash", json!({ "command": "touch x" })),
+        ("default", "Edit", json!({ "file_path": "src/a.rs", "old_string": "a", "new_string": "b" })),
+    ] {
+        let out = evaluate_claude_pre_tool(&claude_input(repo.path(), mode, tool, input), &env(&home), NO_RAIL);
+        assert_eq!(decision(out.clone()).as_deref(), Some("deny"), "{tool}");
+        assert!(reason(&out).contains("Undo unavailable: "), "{}", reason(&out));
+    }
+    let read = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
+    assert_eq!(decision(read).as_deref(), Some("allow"), "a read needs no checkpoint");
+
+    fs::write(home.path().join("policy.toml"), "checkpoint = false\n").unwrap();
+    let off = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "touch x"), &env(&home), NO_RAIL);
+    assert_eq!(decision(off).as_deref(), Some("allow"), "checkpoints turned off in the user's file");
+
+    let (home, plain) = (Scratch::new("ward-cli-home"), Scratch::new("ward-cli-plain"));
+    let outside = evaluate_claude_pre_tool(&bash(plain.path(), "bypassPermissions", "touch x"), &env(&home), NO_RAIL);
+    assert_eq!(decision(outside).as_deref(), Some("allow"), "work outside git takes no checkpoint");
+}

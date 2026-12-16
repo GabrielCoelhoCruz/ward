@@ -1,6 +1,7 @@
 //! The `PreToolUse` firewall that `ward hook claude|codex --pre-tool` runs: the effective policy
 //! (`~/.config/ward/policy.toml` merged with `<repo>/.ward.toml`), a shadow checkpoint before a
-//! call that may write, and the answer for a call the policy escalates.
+//! call that may write (in a git repo, a call whose checkpoint fails is denied: "Undo
+//! unavailable"), and the answer for a call the policy escalates.
 //!
 //! An escalated call goes to the `escalate` callback first (the app's rail; `ward-cli` has none).
 //! With no answer there, a RedZone call that the tool would run unseen (a bypass session, or
@@ -210,8 +211,16 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
             Verdict::Deny { .. } => false,
         };
     let reply = decide(req, env, verdict, escalate, policy.broken.is_none());
-    if save_if_runs && !matches!(reply, PreToolReply::Deny { .. }) {
-        let _ = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms());
+    // A call that may change files runs only once undo can put them back. Outside git there is
+    // nothing to snapshot.
+    if save_if_runs
+        && !matches!(reply, PreToolReply::Deny { .. })
+        && let Err(e) = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms())
+        && repo_root.is_some()
+    {
+        return PreToolReply::Deny {
+            reason: format!("ward blocked: Undo unavailable: {e}. Fix the repository so ward can snapshot it, or turn checkpoints off in {}.", env.global_policy.display()),
+        };
     }
     reply
 }
