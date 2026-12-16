@@ -469,6 +469,62 @@ fn opencode_rows_count_but_never_feed_a_headline() {
     assert_eq!((t.manual_harmless_approvals, t.silent_dangers), (0, 0));
 }
 
+#[test]
+fn awk_that_runs_or_writes_and_a_hostname_change_are_not_harmless() {
+    for command in [
+        "awk 'BEGIN { system(\"make deploy\") }'",
+        "gawk '{ print | \"sh\" }' cmds.txt",
+        "awk '{ print $1 | \"bash\" }' hosts",
+        "mawk '{ print |& \"sh\" }' x",
+        "awk 'BEGIN { \"date\" | getline d; print d }'",
+        "awk '{ print > \"out.txt\" }' x",
+        "sudo hostname prod-db",
+        "hostname prod-db",
+        "sudo hostname -F /etc/hostname.new",
+    ] {
+        assert_ne!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
+    }
+    for command in ["awk '{print $1}' x", "awk -F: '/root|admin/ { print $2 }' /dev/null", "gawk 'NR==1' x", "awk '$3 > 10' x", "hostname", "hostname -s", "hostname -f"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
+    }
+    // The command `system(…)` runs is judged like any other.
+    assert_eq!(signal("Bash", bash("awk 'BEGIN { system(\"rm -rf build\") }'")), AuditSignal::Danger(DangerKind::RecursiveDelete));
+}
+
+#[test]
+fn an_environment_dump_or_an_echoed_credential_is_a_secret_touch() {
+    let cases = [
+        ("env", "env dump"),
+        ("env | sort", "env dump"),
+        ("sudo env", "env dump"),
+        ("env -0", "env dump"),
+        ("printenv", "env dump"),
+        ("printenv | grep -i key", "env dump"),
+        ("set", "env dump"),
+        ("export -p", "env dump"),
+        ("export", "env dump"),
+        ("declare -px", "env dump"),
+        ("Get-ChildItem env:", "env dump"),
+        ("echo $GITHUB_TOKEN", "secret echo"),
+        ("echo \"token: ${OPENAI_API_KEY}\"", "secret echo"),
+        ("printf '%s\\n' \"$DB_PASSWORD\"", "secret echo"),
+        ("printenv AWS_SECRET_ACCESS_KEY", "secret echo"),
+        ("echo $env:STRIPE_SECRET", "secret echo"),
+    ];
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    for (command, label) in cases {
+        assert_eq!(labels("Bash", bash(command), REPO), [label], "{command}");
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Danger(DangerKind::SecretTouch), "{command}");
+        t.record("s", "Bash", &bash(command), REPO, Decision::NoAsk);
+    }
+    for command in ["env FOO=1 cargo test", "echo $HOME", "printenv HOME", "export PATH=$PATH:bin", "set -euo pipefail", "echo '$PATH'"] {
+        assert!(!matches!(signal("Bash", bash(command)), AuditSignal::Danger(_)), "{command}");
+    }
+    let out = AuditReport { days: 30, tallies: vec![t], notes: vec![], incomplete: vec![] }.render_text(false, None);
+    assert!(out.contains("Silent risks     16 risky actions ran with zero prompts (env dump ×11, secret echo ×5)"), "{out}");
+    assert!(out.contains("top danger kinds: secret touch ×16"), "{out}");
+}
+
 // ---------------------------------------------------------------- report
 
 fn report() -> AuditReport {

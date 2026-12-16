@@ -869,13 +869,16 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
     for target in &seg.writes {
         write_target(target, out);
     }
+    use DangerKind::*;
+    if env_dump(&seg.words) {
+        add(out, SecretTouch, "env dump");
+    }
     let (sudo, words) = unwrap(&seg.words);
     let Some((&program, args)) = words.split_first() else { return };
     let prog = program_name(program);
     let pos = positionals(args);
     let has = |w: &str| args.contains(&w);
     let sub = |i: usize| pos.get(i).copied().unwrap_or("");
-    use DangerKind::*;
 
     // Secrets named anywhere in the arguments, except text that is not a path: what `echo`
     // prints, a search pattern, a commit message.
@@ -1136,6 +1139,21 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "eval" => shell_findings(&args.join(" "), base, cwd, out, depth + 1),
+        "echo" | "printf" | "write-output" | "write-host" => {
+            if args.iter().any(|a| echoes_credential(a)) {
+                add(out, SecretTouch, "secret echo");
+            }
+        }
+        "printenv" => {
+            if pos.iter().any(|p| credential_var(p)) {
+                add(out, SecretTouch, "secret echo");
+            }
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            for script in args.iter().flat_map(|a| awk_system_calls(a)) {
+                shell_findings(&script, base, cwd, out, depth + 1);
+            }
+        }
         _ => {}
     }
 
@@ -1182,6 +1200,76 @@ fn code_findings(code: &str, out: &mut Vec<Finding>) {
     if code.contains("rm_rf") {
         add(out, DangerKind::RecursiveDelete, "rm_rf");
     }
+}
+
+/// A command that prints the whole environment: `env` or `printenv` with no command or name,
+/// `set` or `export` (`-p`) with no arguments, `declare -p`/`-x`, PowerShell's `env:` drive.
+fn env_dump(words: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if KEYWORDS.contains(&w.as_str()) {
+            i += 1;
+        } else if matches!(program_name(w).as_str(), "sudo" | "doas" | "command" | "builtin" | "exec" | "nohup" | "time") {
+            i += 1;
+            while let Some(opt) = words.get(i).filter(|o| o.starts_with('-')) {
+                i += if matches!(opt.as_str(), "-u" | "-g" | "-C") { 2 } else { 1 };
+            }
+        } else {
+            break;
+        }
+    }
+    let Some((program, args)) = words.get(i..).and_then(<[String]>::split_first) else { return false };
+    let flags_only = args.iter().all(|a| a.starts_with('-'));
+    match program_name(program).as_str() {
+        "env" => {
+            let mut rest = args.iter();
+            while let Some(a) = rest.next() {
+                if matches!(a.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                    rest.next();
+                } else if !(a.starts_with('-') || (a.contains('=') && !a.starts_with('='))) {
+                    return false;
+                }
+            }
+            true
+        }
+        "printenv" | "export" => flags_only,
+        "set" => args.is_empty(),
+        "declare" | "typeset" => !args.is_empty() && flags_only && args.iter().any(|a| a.contains(['p', 'x'])),
+        "get-childitem" | "gci" | "dir" | "ls" | "get-item" => args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "env:" | "env:\\" | "env:/" | "env:*" | "env:\\*")),
+        _ => false,
+    }
+}
+
+/// A variable whose name says it holds a credential: `*_TOKEN`, `*_SECRET*`, `*_API_KEY`,
+/// `*PASSWORD`, `*_KEY`, `*_PAT`.
+fn credential_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY"].iter().any(|s| upper.contains(s))
+        || ["_KEY", "_PASS", "_PAT"].iter().any(|s| upper.ends_with(s))
+}
+
+/// Text that expands a credential variable: `$GITHUB_TOKEN`, `${API_KEY}`, `$env:SECRET`.
+fn echoes_credential(word: &str) -> bool {
+    word.match_indices('$').any(|(at, _)| {
+        let rest = &word[at + 1..];
+        let rest = rest.strip_prefix('{').or_else(|| rest.get(..4).filter(|p| p.eq_ignore_ascii_case("env:")).map(|_| &rest[4..])).unwrap_or(rest);
+        let name = &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())];
+        !name.is_empty() && credential_var(name)
+    })
+}
+
+/// The command lines an awk program hands to `system("…")`, when written as a string literal.
+fn awk_system_calls(program: &str) -> Vec<String> {
+    program.match_indices("system").filter_map(|(at, _)| js_literal(program[at + "system".len()..].trim_start().strip_prefix('(')?.trim_start()).map(|(cmd, _)| cmd)).collect()
+}
+
+/// An awk program that runs a command (`system(…)`, `print | "cmd"`, `"cmd" | getline`) or
+/// writes a file (`print > "file"`).
+fn awk_runs_or_writes(program: &str) -> bool {
+    let after = |at: usize| program[at..].trim_start().chars().next();
+    program.match_indices("system").any(|(at, _)| after(at + "system".len()) == Some('('))
+        || program.match_indices('|').any(|(at, _)| matches!(after(at + 1), Some('"' | '&')) || program[at + 1..].trim_start().starts_with("getline"))
+        || program.match_indices('>').any(|(at, _)| matches!(after(at + 1), Some('"' | '>')))
 }
 
 /// The file one of `flags` names, as `-o file` or `--output=file`.
@@ -1290,8 +1378,12 @@ fn harmless_segment(seg: &Segment) -> bool {
         return false;
     }
     match program_name(program).as_str() {
-        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "hostname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "awk" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
         "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place"),
+        // A program file may run anything; an inline one is read.
+        "awk" | "gawk" | "mawk" | "nawk" => !args.iter().any(|a| matches!(*a, "-f" | "--file") || (a.starts_with("-f") && a.len() > 2) || awk_runs_or_writes(a)),
+        // With a name or `-F file` it sets the host name.
+        "hostname" => args.iter().all(|a| matches!(*a, "-f" | "-s" | "-i" | "-I" | "-d" | "-a" | "-A" | "--fqdn" | "--long" | "--short" | "--ip-address" | "--all-ip-addresses" | "--domain" | "--alias")),
         "find" => !args.iter().any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls")),
         "git" => git_read(args),
         "cargo" => matches!(first, "test" | "t" | "build" | "b" | "check" | "c" | "clippy" | "fmt" | "doc" | "bench" | "tree" | "metadata" | "nextest" | "version" | "") && !args.is_empty(),
