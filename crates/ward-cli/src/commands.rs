@@ -201,7 +201,7 @@ pub fn checkpoint(args: &[&str]) {
     }
 }
 
-/// `ward checkpoints [--limit N]`: this repo's checkpoints, newest first.
+/// `ward checkpoints [--limit N]`: this worktree's checkpoints, newest first.
 pub fn checkpoints(args: &[&str]) {
     let usage = "usage: ward checkpoints [--limit N]";
     let limit = match args {
@@ -210,14 +210,14 @@ pub fn checkpoints(args: &[&str]) {
         _ => fail(usage, 2),
     };
     match checkpoint::list(&cwd(), limit) {
-        Ok(list) if list.is_empty() => println!("No checkpoints in this repo yet."),
+        Ok(list) if list.is_empty() => println!("No checkpoints in this worktree yet."),
         Ok(list) => list.iter().for_each(|cp| println!("{}  {:<10} {}", cp.id, cp.tool, cp.summary)),
         Err(e) => fail(format!("ward checkpoints: {e}"), 1),
     }
 }
 
-/// `ward undo [checkpoint-id]`: the work tree as a checkpoint (the latest by default) saved it,
-/// after a safety checkpoint of the tree as it is now.
+/// `ward undo [checkpoint-id]`: the work tree as a checkpoint saved it (this worktree's latest by
+/// default; another worktree's only by its id), after a safety checkpoint of the tree as it is now.
 pub fn undo(args: &[&str]) {
     let id = match args {
         [] => None,
@@ -241,7 +241,7 @@ pub fn diff(args: &[&str]) {
     let cwd = cwd();
     let id = match args {
         [] => match checkpoint::list(&cwd, 1) {
-            Ok(list) => list.into_iter().next().map(|cp| cp.id).unwrap_or_else(|| fail("ward diff: no checkpoints in this repo", 1)),
+            Ok(list) => list.into_iter().next().map(|cp| cp.id).unwrap_or_else(|| fail("ward diff: no checkpoints in this worktree", 1)),
             Err(e) => fail(format!("ward diff: {e}"), 1),
         },
         [id] => (*id).to_owned(),

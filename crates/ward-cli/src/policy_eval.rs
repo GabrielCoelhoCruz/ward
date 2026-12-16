@@ -215,7 +215,7 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
     // nothing to snapshot.
     if save_if_runs
         && !matches!(reply, PreToolReply::Deny { .. })
-        && let Err(e) = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms())
+        && let Err(e) = checkpoint::create(cwd, &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms())
         && repo_root.is_some()
     {
         return PreToolReply::Deny {

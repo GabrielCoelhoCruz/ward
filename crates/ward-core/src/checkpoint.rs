@@ -6,6 +6,12 @@
 //! in a throwaway index (`GIT_INDEX_FILE` in the temp folder), so the real index, `HEAD` and the
 //! branch never move. The commit message carries the metadata as one JSON line.
 //!
+//! Linked worktrees share `refs/ward/checkpoints/*` through git's common dir, so each checkpoint
+//! names the worktree that took it ([`Checkpoint::worktree`], its top folder). Everything that
+//! picks a checkpoint without an id ([`list`], [`first_for_session`], [`restore`] with `None`),
+//! the dedup and the retention see only the current worktree's; a checkpoint from before this
+//! field belongs to no worktree and restores only by its id.
+//!
 //! What a checkpoint cannot hold byte for byte it leaves out and names in
 //! [`Checkpoint::uncovered`]: a nested git repository, for one, would be saved as a bare commit
 //! pointer with none of its files. An undo leaves such paths alone, and refuses to run where it
@@ -20,11 +26,15 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::policy::{ToolKind, shell_command};
 
 /// Where checkpoint refs live.
 pub const REF_PREFIX: &str = "refs/ward/checkpoints/";
 
-/// How many checkpoints [`create`] keeps; older ones are pruned.
+/// How many checkpoints [`create`] keeps for each worktree; older ones are pruned, except each
+/// live session's starting checkpoints ([`prune`]). Removed worktrees keep this many between them.
 pub const DEFAULT_KEEP: usize = 50;
 
 /// The `tool` of the snapshot [`restore`] takes before it changes anything.
@@ -42,7 +52,12 @@ pub struct Checkpoint {
     pub created_ms: u64,
     pub session: String,
     pub tool: String,
+    /// A short label: the tool and its file paths or program name, never a command's arguments
+    /// ([`label`]).
     pub summary: String,
+    /// The top folder of the worktree that took it. `None` for a checkpoint written before ward
+    /// recorded it: never picked without its id.
+    pub worktree: Option<String>,
     /// Paths the checkpoint does not hold, so an undo leaves them as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered: Vec<Uncovered>,
@@ -147,11 +162,40 @@ pub fn create(cwd: &Path, session: &str, tool: &str, summary: &str, now_ms: u64)
     record(&root, &snap, session, tool, summary, now_ms)
 }
 
-/// Up to `limit` checkpoints, newest first.
+/// What a checkpoint taken before `tool_name` runs says about the call: the tool, then the file
+/// paths an edit names, or a shell command's program name alone (`Bash: curl`), so no argument,
+/// token or file content lands in git. Just the tool when neither can be told safely.
+pub fn label(tool_name: &str, tool_input: &Value) -> String {
+    let what = match ToolKind::of(tool_name) {
+        ToolKind::Shell => shell_command(tool_input).and_then(|c| program(&c)),
+        ToolKind::Edit => {
+            let arg = |k: &str| tool_input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
+            ["file_path", "notebook_path", "path"].into_iter().find_map(arg).or_else(|| {
+                let patch = ["command", "input", "patch"].into_iter().find_map(|k| tool_input.get(k).and_then(Value::as_str))?;
+                Some(crate::pre_tool::patch_files(patch).join(", ")).filter(|f| !f.is_empty())
+            })
+        }
+        ToolKind::Read | ToolKind::Web | ToolKind::Todo | ToolKind::Other => None,
+    };
+    match what {
+        Some(what) => format!("{tool_name}: {what}"),
+        None => tool_name.to_owned(),
+    }
+}
+
+/// The program a shell command runs first, past `VAR=value` prefixes and without its folder.
+/// `None` when that word is anything but a plain name.
+fn program(command: &str) -> Option<String> {
+    let word = command.split_whitespace().find(|w| !w.contains('='))?;
+    let name = word.rsplit('/').next()?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))).then(|| name.to_owned())
+}
+
+/// Up to `limit` of this worktree's checkpoints, newest first.
 pub fn list(cwd: &Path, limit: usize) -> Result<Vec<Checkpoint>> {
-    let mut all = all(&repo_root(cwd)?)?;
-    all.truncate(limit);
-    Ok(all)
+    let mut mine = mine(&repo_root(cwd)?)?;
+    mine.truncate(limit);
+    Ok(mine)
 }
 
 /// A unified diff from checkpoint `id` to the working tree as it is now, untracked files included.
@@ -163,12 +207,12 @@ pub fn diff_against_worktree(cwd: &Path, id: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The first checkpoint ward took for `session` at or after `since_ms`: the work tree before that
-/// session's first change in the span, which a row's Undo puts back. An undo's safety snapshot
-/// belongs to no session. `None` when the session has none.
+/// The first checkpoint ward took for `session` in this worktree at or after `since_ms`: the work
+/// tree before that session's first change in the span, which a row's Undo puts back. An undo's
+/// safety snapshot belongs to no session. `None` when the session has none.
 pub fn first_for_session(cwd: &Path, session: &str, since_ms: u64) -> Result<Option<Checkpoint>> {
-    let all = all(&repo_root(cwd)?)?;
-    Ok(all.into_iter().rev().find(|c| c.session == session && c.tool != UNDO_TOOL && c.created_ms >= since_ms))
+    let mine = mine(&repo_root(cwd)?)?;
+    Ok(mine.into_iter().rev().find(|c| c.session == session && c.tool != UNDO_TOOL && c.created_ms >= since_ms))
 }
 
 /// How the working tree differs from checkpoint `id`: what restoring it would roll back. New
@@ -182,7 +226,8 @@ pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
     Ok(stats)
 }
 
-/// Puts checkpoint `id` (else the newest one not taken by an undo) back into the working tree:
+/// Puts checkpoint `id` (any worktree's) or else this worktree's newest one not taken by an undo
+/// back into the working tree:
 /// its files are written, and files it did not have are removed, but ignored files stay. `HEAD`,
 /// the branch and the index do not move, so what the user staged stays staged. The state it
 /// replaces is checkpointed first. Paths neither checkpoint holds stay as they are; where the undo
@@ -192,8 +237,8 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     let target = match id {
         Some(id) => find(&root, id)?,
         None => {
-            let all = all(&root)?;
-            all.iter().find(|c| c.tool != UNDO_TOOL).or(all.first()).cloned().ok_or_else(|| CheckpointError::NotFound("latest".into()))?
+            let mine = mine(&root)?;
+            mine.iter().find(|c| c.tool != UNDO_TOOL).or(mine.first()).cloned().ok_or_else(|| CheckpointError::NotFound("in this worktree".into()))?
         }
     };
     let current = snapshot(&root)?;
@@ -342,11 +387,41 @@ fn merged(a: &[Uncovered], b: &[Uncovered]) -> Vec<Uncovered> {
     all
 }
 
-/// Deletes all but the newest `keep` checkpoints, and says how many it deleted.
+/// Deletes all but this worktree's newest `keep` checkpoints, and says how many it deleted. A
+/// live session (one with a checkpoint among those `keep`) also keeps its oldest checkpoint and
+/// its latest run's first, the starts an Undo puts back. Other worktrees' checkpoints, and those
+/// that name none, stay.
 pub fn prune(cwd: &Path, keep: usize) -> Result<usize> {
     let root = repo_root(cwd)?;
-    let all = all(&root)?;
-    delete(&root, all.get(keep..).unwrap_or_default())
+    prune_mine(&root, &mine(&root)?, keep)
+}
+
+/// A session that takes no checkpoint for this long has ended a run; its next checkpoint starts
+/// another.
+const RUN_GAP_MS: u64 = 60 * 1000;
+
+/// [`prune`] over `mine`, this worktree's checkpoints newest first. Each live session keeps its
+/// oldest checkpoint and the start of its latest run (its first after a [`RUN_GAP_MS`] pause), so
+/// both a whole-session and a this-run Undo still reach their start.
+fn prune_mine(root: &Path, mine: &[Checkpoint], keep: usize) -> Result<usize> {
+    let (kept, older) = mine.split_at(keep.min(mine.len()));
+    let live: std::collections::BTreeSet<&str> = kept.iter().filter(|c| c.tool != UNDO_TOOL).map(|c| c.session.as_str()).collect();
+    let mut stays = std::collections::BTreeSet::new();
+    for session in live {
+        // Oldest first.
+        let theirs: Vec<&Checkpoint> = mine.iter().rev().filter(|c| c.session == session && c.tool != UNDO_TOOL).collect();
+        let latest_run = theirs.windows(2).filter(|w| w[1].created_ms.saturating_sub(w[0].created_ms) >= RUN_GAP_MS).map(|w| w[1]).next_back();
+        stays.extend(theirs.first().copied().into_iter().chain(latest_run).map(|c| c.id.as_str()));
+    }
+    let gone: Vec<Checkpoint> = older.iter().filter(|c| !stays.contains(c.id.as_str())).cloned().collect();
+    delete(root, &gone)
+}
+
+/// Deletes all but the newest `keep` checkpoints of worktrees whose folder is gone, which no
+/// worktree's own retention sees.
+fn prune_orphans(root: &Path, all: &[Checkpoint], keep: usize) -> Result<usize> {
+    let orphans: Vec<Checkpoint> = all.iter().filter(|c| c.worktree.as_deref().is_some_and(|w| !Path::new(w).is_dir())).cloned().collect();
+    delete(root, orphans.get(keep..).unwrap_or_default())
 }
 
 /// How the working tree differs from `HEAD` (from nothing, before the first commit). Reads only.
@@ -387,6 +462,8 @@ struct Meta {
     session: String,
     tool: String,
     summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     uncovered: Vec<Uncovered>,
 }
@@ -556,15 +633,19 @@ fn may_convert(root: &Path) -> Result<bool> {
     Ok(matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
 }
 
-/// Commits `tree` as a checkpoint on top of `HEAD`, unless the newest checkpoint has that tree.
+/// Commits the snapshot's tree as a checkpoint on top of `HEAD`, unless this worktree's newest
+/// checkpoint has that tree and was taken for the same session (an undo's safety snapshot: for
+/// any session), so each session's run keeps its own starting point.
 fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
     let tree = snap.tree.as_str();
     let existing = all(root)?;
-    if existing.first().is_some_and(|c| c.tree_oid == tree) {
+    let worktree = worktree_name(root);
+    let mine: Vec<Checkpoint> = existing.iter().filter(|c| c.worktree.as_deref() == Some(worktree.as_str())).cloned().collect();
+    if mine.first().is_some_and(|c| c.tree_oid == tree && (tool == UNDO_TOOL || c.session == session)) {
         return Ok(None);
     }
     let summary = noted(&redact(summary), &snap.uncovered);
-    let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.clone(), uncovered: snap.uncovered.clone() };
+    let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.clone(), worktree: Some(worktree), uncovered: snap.uncovered.clone() };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
     let subject = summary.lines().next().unwrap_or_default();
     let message = format!("ward checkpoint: {subject}\n\n{json}\n");
@@ -591,13 +672,27 @@ fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str
         }
     };
 
-    let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, uncovered: meta.uncovered };
+    let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, worktree: meta.worktree, uncovered: meta.uncovered };
     // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
-    let _ = delete(root, existing.get(DEFAULT_KEEP.saturating_sub(1)..).unwrap_or_default());
+    let mine: Vec<Checkpoint> = std::iter::once(cp.clone()).chain(mine).collect();
+    let _ = prune_mine(root, &mine, DEFAULT_KEEP);
+    let _ = prune_orphans(root, &existing, DEFAULT_KEEP);
     Ok(Some(cp))
 }
 
-/// Every checkpoint, newest first. Refs whose message is not checkpoint metadata are skipped.
+/// How a checkpoint names the worktree at `root`.
+fn worktree_name(root: &Path) -> String {
+    root.to_string_lossy().into_owned()
+}
+
+/// This worktree's checkpoints, newest first.
+fn mine(root: &Path) -> Result<Vec<Checkpoint>> {
+    let worktree = worktree_name(root);
+    Ok(all(root)?.into_iter().filter(|c| c.worktree.as_deref() == Some(worktree.as_str())).collect())
+}
+
+/// Every worktree's checkpoints, newest first. Refs whose message is not checkpoint metadata are
+/// skipped.
 fn all(root: &Path) -> Result<Vec<Checkpoint>> {
     let format = "--format=%(objectname)%00%(tree)%00%(refname)%00%(contents:body)%00";
     let out = run(git(root).args(["for-each-ref", format, REF_PREFIX]))?;
@@ -619,6 +714,7 @@ fn all(root: &Path) -> Result<Vec<Checkpoint>> {
                 session: meta.session,
                 tool: meta.tool,
                 summary: meta.summary,
+                worktree: meta.worktree,
                 uncovered: meta.uncovered,
             })
         })

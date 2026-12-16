@@ -198,6 +198,16 @@ pub struct Rail {
     pub repo_allower: RepoAllower,
 }
 
+/// A long run that stopped ([`Rail::take_finished_runs`]).
+#[derive(Clone, Debug)]
+pub struct Finished {
+    pub session: Session,
+    /// When the run began: its Undo reaches back no further.
+    pub started: Millis,
+    /// The panel is closed and alerts are on, so it also rings.
+    pub alert: bool,
+}
+
 /// A run at least this long alerts when it stops ([`Rail::take_finished`]).
 pub const LONG_RUN_MS: Millis = 2 * 60 * 1000;
 /// A wait at least this long turns the closed strip's count and age to the warning colour.
@@ -637,12 +647,13 @@ impl Rail {
     /// done. A failed run, a removed session, and one whose feed went down meanwhile (its end
     /// came at a time the rail never saw) do not count.
     pub fn take_finished(&mut self) -> Vec<Session> {
-        self.take_finished_runs().into_iter().map(|(s, _)| s).collect()
+        self.take_finished_runs().into_iter().filter(|f| f.alert).map(|f| f.session).collect()
     }
 
-    /// [`Rail::take_finished`], each session with when its run began: how far back its Undo
-    /// may reach.
-    pub fn take_finished_runs(&mut self) -> Vec<(Session, Millis)> {
+    /// The long runs that stopped since the last call, each with when it began (how far back
+    /// its Undo may reach), whether or not the panel is open or alerts are on: each one's row
+    /// offers Undo. `alert` says whether it also rings ([`Rail::take_finished`]).
+    pub fn take_finished_runs(&mut self) -> Vec<Finished> {
         let mut finished = Vec::new();
         for (key, started) in std::mem::take(&mut self.running) {
             if let Some(s) = self.board.get(&key)
@@ -650,11 +661,11 @@ impl Rail {
                 && matches!(s.base, Base::Idle | Base::Done)
                 && s.since.saturating_sub(started) >= LONG_RUN_MS
             {
-                finished.push((s.clone(), started));
+                finished.push(Finished { session: s.clone(), started, alert: !self.open && self.alert });
             }
         }
         self.running = self.board.rows(self.now).into_iter().filter(|s| !s.stale && s.base == Base::Running && s.key.tool != Tool::Demo).map(|s| (s.key.clone(), s.since)).collect();
-        if self.open || !self.alert { Vec::new() } else { finished }
+        finished
     }
 
     /// Opens `key`'s session, as a click on its row does: a click on its finished-run alert.
@@ -3983,7 +3994,7 @@ mod tests {
         let long = working(&mut r, "long", 180);
         assert!(r.take_finished_runs().is_empty());
         finish(&mut r, &long, ward_core::Base::Done);
-        let runs: Vec<(String, Millis)> = r.take_finished_runs().into_iter().map(|(s, started)| (s.title, started)).collect();
+        let runs: Vec<(String, Millis)> = r.take_finished_runs().into_iter().map(|f| (f.session.title, f.started)).collect();
         assert_eq!(runs, [("Run long".to_owned(), demo::NOW - 180_000)], "the run began when the row went Running, not when the rail started");
     }
 
@@ -4011,6 +4022,27 @@ mod tests {
             r.take_finished();
             finish(&mut r, &key, ward_core::Base::Done);
             assert!(r.take_finished().is_empty(), "open={open} alert={alert}");
+        }
+    }
+
+    #[test]
+    fn a_finished_run_offers_undo_with_alerts_off_or_the_panel_open() {
+        for (open, alert) in [(true, true), (false, false), (true, false)] {
+            let mut r = demo::idle_strip();
+            r.open = open;
+            r.alert = alert;
+            let key = working(&mut r, "long", 600);
+            r.take_finished_runs();
+            finish(&mut r, &key, ward_core::Base::Done);
+            let runs = r.take_finished_runs();
+            let shown: Vec<(String, bool)> = runs.iter().map(|f| (f.session.title.clone(), f.alert)).collect();
+            assert_eq!(shown, [("Run long".to_owned(), false)], "open={open} alert={alert}: its row still gets Undo, silently");
+            // The checkpoint's owner fills the stat for each finished run: the row offers Undo.
+            r.set_changes(key.clone(), Some(Changes { stat: "+2 -1 · 1f".into(), checkpoint: "1-0".into() }));
+            r.open = true;
+            let rt = runtime_of(r);
+            assert_eq!(label(&rt, "undo-long").as_deref(), Some(say::UNDO), "open={open} alert={alert}");
+            assert_eq!(label(&rt, "diff-stat-long").as_deref(), Some("+2 -1 · 1f"));
         }
     }
 

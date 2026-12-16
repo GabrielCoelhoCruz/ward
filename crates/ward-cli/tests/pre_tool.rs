@@ -585,6 +585,48 @@ fn reason(out: &Option<String>) -> String {
     v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap_or_default().to_owned()
 }
 
+/// Makes every new checkpoint in `dir` fail: a file stands where git keeps ward's refs.
+fn break_checkpoints(dir: &Path) {
+    fs::write(dir.join(".git/refs/ward"), "not a folder\n").unwrap();
+}
+
+#[test]
+fn checkpoints_turned_off_say_nothing_about_checkpoints() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    break_checkpoints(repo.path());
+    fs::write(home.path().join("policy.toml"), "checkpoint = false\n").unwrap();
+    let out = evaluate_claude_pre_tool(&file_call(repo.path(), "default", "Edit", "src/a.rs"), &env(&home), NO_RAIL);
+    assert_eq!(decision(out.clone()).as_deref(), Some("allow"));
+    assert!(!reason(&out).contains("checkpoint"), "{out:?}");
+    let asked = evaluate_claude_pre_tool(&bash(repo.path(), "default", "rm -rf src"), &env(&home), NO_RAIL);
+    assert!(!reason(&asked).contains("checkpoint"), "{asked:?}");
+}
+
+#[test]
+fn a_checkpoint_keeps_the_program_name_never_the_command_line() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let command = "curl -H 'Authorization: Bearer sk-xyz' -o out.txt https://example.com";
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "default", command), &env(&home), NO_RAIL);
+    assert_ne!(decision(out).as_deref(), Some("deny"));
+    assert_eq!(checkpoints(repo.path()), 1);
+    let log = common::git(repo.path(), &["log", "--format=%B", "--glob=refs/ward/checkpoints/*"]);
+    assert!(log.contains("Bash: curl"), "{log}");
+    assert!(!log.contains("sk-xyz") && !log.contains("Authorization"), "{log}");
+    let listed = ward_core::checkpoint::list(repo.path(), 10).unwrap();
+    assert_eq!(listed[0].summary, "Bash: curl");
+}
+
+#[test]
+fn outside_a_git_repo_there_is_no_checkpoint_to_fail_so_nothing_changes() {
+    let (home, dir) = (Scratch::new("ward-cli-home"), Scratch::new("ward-cli-nogit"));
+    let edit = evaluate_claude_pre_tool(&file_call(dir.path(), "default", "Edit", "a.rs"), &env(&home), NO_RAIL);
+    assert!(!reason(&edit).contains("checkpoint"), "{edit:?}");
+    let allow = |_: &ward_core::pre_tool::PreToolRequest| Some(HookReply::Allow);
+    let out = evaluate_claude_pre_tool(&bash(dir.path(), "default", "rm -rf build"), &env(&home), Some(&allow));
+    assert_eq!(decision(out.clone()).as_deref(), Some("allow"), "the rail's allow stands: {out:?}");
+    assert!(!reason(&out).contains("checkpoint"), "{out:?}");
+}
+
 #[test]
 fn a_broken_global_policy_blocks_what_it_would_allow_until_repaired() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
