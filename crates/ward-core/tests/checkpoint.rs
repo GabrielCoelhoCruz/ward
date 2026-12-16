@@ -519,3 +519,111 @@ fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
     assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
     assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
 }
+
+impl Repo {
+    /// A git repository of its own at `rel`, holding `f.txt`; with `commit`, `f.txt` is committed.
+    fn nested(&self, rel: &str, commit: bool) {
+        let dir = self.dir.join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        git_in(&dir, &["init", "-q"]);
+        fs::write(dir.join("f.txt"), "nested work\n").unwrap();
+        if commit {
+            git_in(&dir, &["add", "f.txt"]);
+            git_in(&dir, &["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "n"]);
+        }
+    }
+
+    /// The refs under `refs/ward/`, to see whether anything was saved.
+    fn ward_refs(&self) -> String {
+        self.git(&["for-each-ref", "refs/ward/"])
+    }
+}
+
+fn paths_of(uncovered: &[checkpoint::Uncovered]) -> Vec<&str> {
+    uncovered.iter().map(|u| u.path.as_str()).collect()
+}
+
+#[test]
+fn a_nested_repository_is_named_as_not_covered_and_the_rest_is_saved() {
+    let repo = Repo::seeded();
+    repo.write("notes.txt", "scratch\n");
+    repo.nested("vendor/unborn", false);
+    repo.nested("vendor/done", true);
+    let before = repo.observable();
+
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "cargo build", 1_000).unwrap().expect("the rest of the tree is saved");
+
+    assert_eq!(repo.files_in(&cp.commit_oid), [".gitignore", "README.md", "notes.txt", "src/lib.rs", "src/main.rs"]);
+    assert_eq!(paths_of(&cp.uncovered), ["vendor/done", "vendor/unborn"]);
+    assert!(cp.uncovered.iter().all(|u| u.why.contains("nested git repository")), "{:?}", cp.uncovered);
+    assert!(cp.summary.starts_with("cargo build"), "{}", cp.summary);
+    assert!(cp.summary.contains("not covered") && cp.summary.contains("vendor/done") && cp.summary.contains("vendor/unborn"), "{}", cp.summary);
+    assert_eq!(checkpoint::list(repo.path(), 1).unwrap()[0], cp);
+    assert_eq!(repo.observable(), before);
+}
+
+#[test]
+fn undo_leaves_a_nested_repository_alone_and_names_it() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "git clone", 1_000).unwrap().unwrap();
+    repo.nested("vendor/lib", true);
+    repo.write("README.md", "agent\n");
+
+    let res = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read("README.md").as_deref(), Some("# demo\n"));
+    assert_eq!(repo.read("vendor/lib/f.txt").as_deref(), Some("nested work\n"));
+    assert_eq!(paths_of(&res.uncovered), ["vendor/lib"]);
+}
+
+#[test]
+fn undo_refuses_to_restore_a_nested_repository_saved_only_as_a_pointer() {
+    let repo = Repo::seeded();
+    repo.nested("vendor/lib", true);
+    // What ward before 0.3.1 saved: the nested repository as a bare commit pointer.
+    let index = repo.path().join(".git/ward-test-index");
+    let index_env = |args: &[&str]| {
+        let out = Command::new("git").current_dir(repo.path()).env("GIT_INDEX_FILE", &index).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    index_env(&["add", "-A"]);
+    let tree = index_env(&["write-tree"]);
+    fs::remove_file(&index).unwrap();
+    assert!(repo.git(&["ls-tree", "-r", &tree]).contains("160000 commit"), "the old pointer");
+    let meta = r#"{"created_ms":1000,"session":"s","tool":"Bash","summary":"old"}"#;
+    let commit = repo.git(&["commit-tree", &tree, "-p", "HEAD", "-m", &format!("ward checkpoint: old\n\n{meta}")]);
+    repo.git(&["update-ref", "refs/ward/checkpoints/1000-0", commit.trim()]);
+
+    fs::remove_dir_all(repo.path().join("vendor")).unwrap();
+    repo.write("README.md", "agent\n");
+    let (before, refs) = (repo.observable(), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some("1000-0"), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["vendor/lib"]);
+    let shown = err.to_string();
+    assert!(shown.starts_with("Undo unavailable until safe") && shown.contains("vendor/lib") && shown.contains("nested git repository"), "{shown}");
+    assert!(!repo.path().join("vendor").exists(), "no empty folder claims to be the repository");
+    assert_eq!(repo.read("README.md").as_deref(), Some("agent\n"), "nothing else changed either");
+    assert_eq!((repo.observable(), repo.ward_refs()), (before, refs));
+}
+
+#[test]
+fn undo_refuses_to_write_into_a_nested_repository_it_cannot_snapshot() {
+    let repo = Repo::seeded();
+    repo.write("d/x", "saved\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "git init d", 1_000).unwrap().unwrap();
+    fs::remove_dir_all(repo.path().join("d")).unwrap();
+    repo.nested("d", false);
+    let refs = repo.ward_refs();
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["d"]);
+    assert!(!repo.path().join("d/x").exists());
+    assert_eq!(repo.read("d/f.txt").as_deref(), Some("nested work\n"));
+    assert_eq!(repo.ward_refs(), refs);
+}

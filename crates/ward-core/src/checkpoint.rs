@@ -5,6 +5,11 @@
 //! tracked edits, staged edits and untracked files that `.gitignore` does not exclude. It is built
 //! in a throwaway index (`GIT_INDEX_FILE` in the temp folder), so the real index, `HEAD` and the
 //! branch never move. The commit message carries the metadata as one JSON line.
+//!
+//! What a checkpoint cannot hold byte for byte it leaves out and names in
+//! [`Checkpoint::uncovered`]: a nested git repository, for one, would be saved as a bare commit
+//! pointer with none of its files. An undo leaves such paths alone, and refuses to run where it
+//! would have to change one.
 
 use std::fmt;
 use std::fs;
@@ -37,6 +42,17 @@ pub struct Checkpoint {
     pub session: String,
     pub tool: String,
     pub summary: String,
+    /// Paths the checkpoint does not hold, so an undo leaves them as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<Uncovered>,
+}
+
+/// A path a checkpoint cannot hold byte for byte, and why.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Uncovered {
+    pub path: String,
+    /// Plain words, e.g. `nested git repository`.
+    pub why: String,
 }
 
 /// How the working tree differs from `HEAD`.
@@ -74,6 +90,8 @@ pub struct RestoreResult {
     pub safety_checkpoint: Option<Checkpoint>,
     /// Files written or removed.
     pub files_restored: usize,
+    /// Paths neither checkpoint holds (nested repositories, for one); the undo left them alone.
+    pub uncovered: Vec<Uncovered>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +100,8 @@ pub enum CheckpointError {
     NotFound(String),
     GitFailed(String),
     Io(String),
+    /// The undo would lose or misstate what is at `paths`, so it changed nothing.
+    Unsafe { why: String, paths: Vec<String> },
 }
 
 impl fmt::Display for CheckpointError {
@@ -91,6 +111,7 @@ impl fmt::Display for CheckpointError {
             CheckpointError::NotFound(id) => write!(f, "no checkpoint {id}"),
             CheckpointError::GitFailed(why) => write!(f, "git failed: {why}"),
             CheckpointError::Io(why) => write!(f, "{why}"),
+            CheckpointError::Unsafe { why, paths } => write!(f, "Undo unavailable until safe: {why}: {}. Nothing was changed.", paths.join(", ")),
         }
     }
 }
@@ -121,8 +142,8 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf> {
 /// Snapshots the working tree. `Ok(None)` when it is the same as the newest checkpoint.
 pub fn create(cwd: &Path, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
     let root = repo_root(cwd)?;
-    let tree = snapshot_tree(&root)?;
-    record(&root, &tree, session, tool, summary, now_ms)
+    let snap = snapshot(&root)?;
+    record(&root, &snap, session, tool, summary, now_ms)
 }
 
 /// Up to `limit` checkpoints, newest first.
@@ -136,7 +157,7 @@ pub fn list(cwd: &Path, limit: usize) -> Result<Vec<Checkpoint>> {
 pub fn diff_against_worktree(cwd: &Path, id: &str) -> Result<String> {
     let root = repo_root(cwd)?;
     let cp = find(&root, id)?;
-    let now = snapshot_tree(&root)?;
+    let now = snapshot(&root)?.tree;
     let out = run(git(&root).args(["diff", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -154,7 +175,7 @@ pub fn first_for_session(cwd: &Path, session: &str, since_ms: u64) -> Result<Opt
 pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
     let root = repo_root(cwd)?;
     let cp = find(&root, id)?;
-    let now = snapshot_tree(&root)?;
+    let now = snapshot(&root)?.tree;
     let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
     add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?);
     Ok(stats)
@@ -163,7 +184,8 @@ pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
 /// Puts checkpoint `id` (else the newest one not taken by an undo) back into the working tree:
 /// its files are written, and files it did not have are removed, but ignored files stay. `HEAD`,
 /// the branch and the index do not move, so what the user staged stays staged. The state it
-/// replaces is checkpointed first.
+/// replaces is checkpointed first. Paths neither checkpoint holds stay as they are; where the undo
+/// would have to change one, it changes nothing and says which ([`CheckpointError::Unsafe`]).
 pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResult> {
     let root = repo_root(cwd)?;
     let target = match id {
@@ -173,10 +195,10 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
             all.iter().find(|c| c.tool != UNDO_TOOL).or(all.first()).cloned().ok_or_else(|| CheckpointError::NotFound("latest".into()))?
         }
     };
-    let current = snapshot_tree(&root)?;
+    let current = snapshot(&root)?;
+    let changes = changed_paths(&root, &current.tree, &target.tree_oid)?;
+    preflight(&target, &current, &changes)?;
     let safety_checkpoint = record(&root, &current, "ward", UNDO_TOOL, UNDO_SUMMARY, now_ms)?;
-
-    let changes = changed_paths(&root, &current, &target.tree_oid)?;
     let (removed, written): (Vec<&Change>, Vec<&Change>) = changes.iter().partition(|c| c.removed);
     if !written.is_empty() {
         let index = TempIndex::new();
@@ -195,7 +217,42 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     for change in &removed {
         remove_with_empty_parents(&root, &change.path)?;
     }
-    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len() })
+    let uncovered = merged(&target.uncovered, &current.uncovered);
+    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len(), uncovered })
+}
+
+/// Refuses an undo that would put an empty folder where a nested repository was, or change files
+/// inside one that the safety checkpoint cannot hold.
+fn preflight(target: &Checkpoint, current: &Snapshot, changes: &[Change]) -> Result<()> {
+    let pointers: Vec<String> = changes.iter().filter(|c| c.gitlink).map(|c| c.path.clone()).collect();
+    if !pointers.is_empty() {
+        let why = format!("checkpoint {} saved each nested git repository here only as a commit pointer, not its files, so undo cannot put them back", target.id);
+        return Err(CheckpointError::Unsafe { why, paths: pointers });
+    }
+    let nested: Vec<String> = current
+        .uncovered
+        .iter()
+        .filter(|u| u.why == NESTED_REPO && changes.iter().any(|c| !c.removed && under(&c.path, &u.path)))
+        .map(|u| u.path.clone())
+        .collect();
+    if !nested.is_empty() {
+        let why = "undo would write into these nested git repositories, which no checkpoint can hold, so the undo could not itself be undone";
+        return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: nested });
+    }
+    Ok(())
+}
+
+/// Whether `path` is `top` or inside it.
+fn under(path: &str, top: &str) -> bool {
+    path == top || path.strip_prefix(top).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `a` and `b` by path, each path once, sorted.
+fn merged(a: &[Uncovered], b: &[Uncovered]) -> Vec<Uncovered> {
+    let mut all: Vec<Uncovered> = a.iter().chain(b).cloned().collect();
+    all.sort_by(|x, y| x.path.cmp(&y.path));
+    all.dedup_by(|x, y| x.path == y.path);
+    all
 }
 
 /// Deletes all but the newest `keep` checkpoints, and says how many it deleted.
@@ -243,7 +300,18 @@ struct Meta {
     session: String,
     tool: String,
     summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uncovered: Vec<Uncovered>,
 }
+
+/// The working tree as a tree object, and what it leaves out.
+struct Snapshot {
+    tree: String,
+    uncovered: Vec<Uncovered>,
+}
+
+const NESTED_REPO: &str = "nested git repository: its files are not saved";
+const SUBMODULE: &str = "submodule: only its commit is saved, not its files";
 
 /// A temp index file, removed with its lock file when dropped.
 struct TempIndex(PathBuf);
@@ -268,19 +336,66 @@ impl Drop for TempIndex {
 
 /// The working tree as a tree object, written through a copy of the real index so the real one
 /// is never touched and unchanged files are not hashed again. Files are stored byte for byte
-/// ([`raw`]); where the real index may hold converted blobs, every file is hashed again.
-fn snapshot_tree(root: &Path) -> Result<String> {
+/// ([`raw`]); where the real index may hold converted blobs, every file is hashed again. An
+/// untracked nested repository is left out (git would store an empty pointer, or fail on one with
+/// no commit); a submodule git tracks stays a pointer. Both are named in `uncovered`.
+fn snapshot(root: &Path) -> Result<Snapshot> {
     let index = TempIndex::new();
     let real = root.join(text(run(git(root).args(["rev-parse", "--git-path", "index"]))?));
     if real.is_file() {
         fs::copy(&real, &index.0)?;
     }
-    run(raw(root)?.env("GIT_INDEX_FILE", &index.0).args(["add", "-A"]))?;
+    let mut uncovered = nested_repos(root)?;
+    let excludes: Vec<u8> = uncovered.iter().flat_map(|u| format!(":(exclude,literal){}", u.path).into_bytes().into_iter().chain([0])).collect();
+    let add = |args: &[&str]| -> Result<()> {
+        let mut cmd = raw(root)?;
+        cmd.env("GIT_INDEX_FILE", &index.0).args(args);
+        if excludes.is_empty() {
+            run(&mut cmd)?;
+        } else {
+            run_with_input(cmd.args(["--pathspec-from-file=-", "--pathspec-file-nul"]), &excludes)?;
+        }
+        Ok(())
+    };
+    add(&["add", "-A"])?;
     if may_convert(root)? {
         // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
-        run(raw(root)?.env("GIT_INDEX_FILE", &index.0).args(["add", "-u", "--renormalize"]))?;
+        add(&["add", "-u", "--renormalize"])?;
     }
-    Ok(text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?))
+    let staged = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-s", "-z"]))?;
+    for entry in staged.stdout.split(|&b| b == 0).filter_map(|e| e.strip_prefix(b"160000 ")) {
+        if let Some(path) = String::from_utf8_lossy(entry).split_once('\t').map(|(_, p)| p.to_owned()) {
+            uncovered.push(Uncovered { path, why: SUBMODULE.to_owned() });
+        }
+    }
+    uncovered.sort_by(|a, b| a.path.cmp(&b.path));
+    let tree = text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?);
+    Ok(Snapshot { tree, uncovered })
+}
+
+/// Untracked git repositories inside the working tree that `.gitignore` does not exclude; git
+/// lists each as one entry ending in `/`.
+fn nested_repos(root: &Path) -> Result<Vec<Uncovered>> {
+    let out = run(git(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|p| p.strip_suffix(b"/"))
+        .map(|p| Uncovered { path: String::from_utf8_lossy(p).into_owned(), why: NESTED_REPO.to_owned() })
+        .collect())
+}
+
+/// `summary`, then the paths the checkpoint does not hold.
+fn noted(summary: &str, uncovered: &[Uncovered]) -> String {
+    const SHOWN: usize = 5;
+    if uncovered.is_empty() {
+        return summary.to_owned();
+    }
+    let mut parts: Vec<String> = uncovered.iter().take(SHOWN).map(|u| format!("{} ({})", u.path, u.why.split(':').next().unwrap_or_default())).collect();
+    if uncovered.len() > SHOWN {
+        parts.push(format!("{} more", uncovered.len() - SHOWN));
+    }
+    format!("{summary} [not covered: {}]", parts.join(", "))
 }
 
 /// `git` in `root` with no `.gitattributes` and no `core.autocrlf`, so a file goes into a
@@ -305,12 +420,14 @@ fn may_convert(root: &Path) -> Result<bool> {
 }
 
 /// Commits `tree` as a checkpoint on top of `HEAD`, unless the newest checkpoint has that tree.
-fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
+fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
+    let tree = snap.tree.as_str();
     let existing = all(root)?;
     if existing.first().is_some_and(|c| c.tree_oid == tree) {
         return Ok(None);
     }
-    let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.to_owned() };
+    let summary = noted(summary, &snap.uncovered);
+    let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.clone(), uncovered: snap.uncovered.clone() };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
     let subject = summary.lines().next().unwrap_or_default();
     let message = format!("ward checkpoint: {subject}\n\n{json}\n");
@@ -337,7 +454,7 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
         }
     };
 
-    let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary };
+    let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, uncovered: meta.uncovered };
     // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
     let _ = delete(root, existing.get(DEFAULT_KEEP.saturating_sub(1)..).unwrap_or_default());
     Ok(Some(cp))
@@ -365,6 +482,7 @@ fn all(root: &Path) -> Result<Vec<Checkpoint>> {
                 session: meta.session,
                 tool: meta.tool,
                 summary: meta.summary,
+                uncovered: meta.uncovered,
             })
         })
         .collect();
@@ -386,17 +504,29 @@ fn delete(root: &Path, gone: &[Checkpoint]) -> Result<usize> {
     Ok(gone.len())
 }
 
-/// A path that differs between two trees: `removed` when the second tree lacks it.
+/// A path that differs between two trees: `removed` when the second tree lacks it, `gitlink`
+/// when either tree has a nested repository's commit pointer there.
 struct Change {
     path: String,
     removed: bool,
+    gitlink: bool,
 }
 
 fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
-    let out = run(git(root).args(["diff-tree", "-r", "-z", "--no-renames", "--name-status", from, to]))?;
+    let out = run(git(root).args(["diff-tree", "-r", "-z", "--no-renames", "--raw", from, to]))?;
     let out = String::from_utf8_lossy(&out.stdout);
     let fields: Vec<&str> = out.split('\0').collect();
-    Ok(fields.as_chunks::<2>().0.iter().map(|[status, path]| Change { path: (*path).to_owned(), removed: *status == "D" }).collect())
+    // `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+    Ok(fields
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[head, path]| {
+            let words: Vec<&str> = head.trim_start_matches(':').split(' ').collect();
+            let gitlink = words.iter().take(2).any(|m| *m == "160000");
+            Change { path: (*path).to_owned(), removed: words.get(4) == Some(&"D"), gitlink }
+        })
+        .collect())
 }
 
 /// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link.
