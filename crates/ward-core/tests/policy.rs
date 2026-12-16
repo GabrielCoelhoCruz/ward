@@ -816,7 +816,8 @@ fn an_exact_exception_never_covers_another_expansion_of_its_words() {
     red("git reset --hard '$REV'", "git reset --hard $REV");
     // The same text, and plain words however they are quoted, still match.
     ok("rm -rf '$OUT'", "rm -rf '$OUT'");
-    ok("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
+    // An expanding target is an unknown write destination, which no rule waives.
+    red("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
     ok("rm -rf dist", "rm -rf 'dist'");
     ok("rm -rf \"dist\"", "rm  -rf dist");
     ok("git reset --hard", "git reset --hard");

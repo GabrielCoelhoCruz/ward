@@ -2323,7 +2323,7 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
     }
     for (dest, follows) in script_writes(lang, code) {
         match dest {
-            Some(d) => check_write(&d, follows, ctx, at, out),
+            Some(d) => check_write(&d, false, follows, ctx, at, out),
             None => unknown_write(out, "a script writes to a path built at run time".to_owned()),
         }
     }
@@ -2624,8 +2624,14 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     }
     // These change the link itself, never the file it points to.
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
+    // A `$` or backtick the shell leaves as a letter (`'$OUT'`): every word with this text
+    // expands nothing.
+    let literal_word = |w: &str| {
+        let mut same = s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).filter(|x| x.text == w).peekable();
+        same.peek().is_some() && same.all(|x| x.vars.is_empty() && x.subs.is_empty())
+    };
     for w in &writes {
-        check_write(w, follows, ctx, at, out);
+        check_write(w, !literal_word(w), follows, ctx, at, out);
     }
     for w in reads.iter().filter(|w| pathish(w)) {
         if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
@@ -2637,13 +2643,13 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
 /// Adds what a write to `w` risks: a sensitive place, a place outside the repo, or a place that
 /// cannot be told (a variable or substitution ward does not expand, a dangling link). `follows`:
 /// the write goes through a link at `w` to what it points to.
-fn check_write(w: &str, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     if ctx.remote {
         return;
     }
     let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
-    if resolved.is_none() && w.contains(['$', '`']) {
+    if resolved.is_none() && expands && w.contains(['$', '`']) {
         unknown_write(out, format!("cannot tell where {w} is"));
         return;
     }
@@ -2715,12 +2721,12 @@ fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &C
         }
     }
     if !git && let Some(o) = value(&["-o", "--output"]) {
-        return check_write(o, true, ctx, &here, out);
+        return check_write(o, true, true, ctx, &here, out);
     }
     let prefix = if git { value(&["--directory"]).map(|d| format!("{}/", d.trim_end_matches('/'))) } else { None };
     // `patch file patchfile`: the file it changes is named.
     if !git && let Some(target) = files.first().filter(|_| value(&["-i", "--input"]).is_some() || files.len() >= 2) {
-        return check_write(target, true, ctx, &here, out);
+        return check_write(target, true, true, ctx, &here, out);
     }
     let text = if (git && !files.is_empty()) || value(&["-i", "--input"]).is_some() { None } else { stdin };
     let Some(text) = text else {
@@ -2742,7 +2748,7 @@ fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &C
     }
     for path in named {
         let path = prefix.as_deref().map_or_else(|| path.clone(), |p| format!("{p}{path}"));
-        check_write(&path, true, ctx, &here, out);
+        check_write(&path, true, true, ctx, &here, out);
     }
 }
 
