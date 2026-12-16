@@ -136,20 +136,11 @@ still make a checkpoint fail), and run `scripts/verify-formal`.
 
 ## Known findings at the sync commit
 
-The check fails today on **P2** only (1,146 of 9,000 checks, all on the three calls with a
-redirection; `verify/evidence/after.log`). A deny rule that holds a redirection never matches:
-
-- `deny_commands = ["cargo build > /dev/null"]`, in either file: `cargo build > /dev/null` is
-  allowed with no prompt (`Allow { reason: "local command" }`); the hook prints `allow`.
-- `deny_commands = ["echo x > /etc/ward-verify-out.txt"]`: the call stays a Red Zone escalation
-  (`system path write`), not a deny, so a rail Allow or a `y` at the `ward run` terminal runs it.
-- `deny_commands = ["rm -rf build > /dev/null"]`: the same, `rm -r` Red Zone escalation; and with
-  the same rule also in the user's `allow_commands`, the allow wins and it runs unasked.
-
-`PolicyConfig::shell` matches deny rules word by word against each simple command's words, which leave the redirection out, while an exact
-allow rule is compared with `risk::canonical` text, which keeps it. Until this is fixed in product
-code, a run that fails only with these P2 counterexamples is the expected state; any other
-failure is new.
+None open: P1 to P5 all pass. Fixed: a deny rule holding a redirection (`cargo build > /dev/null`)
+never matched, so the command ran, or its allow rule won (found at d6d98f4, P2, 1,146 of 9,000
+checks, `verify/evidence/after.log`; fixed in 2085a5f, test
+`a_deny_rule_with_a_redirection_denies_that_command` in `crates/ward-core/tests/policy.rs`). Any
+failure now is new.
 
 ## A real bug or a modeling error?
 
