@@ -254,7 +254,9 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
 }
 
 fn blocked(reason: &str) -> PreToolReply {
-    PreToolReply::Deny { reason: format!("ward blocked ({reason}). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.") }
+    PreToolReply::Deny {
+        reason: format!("ward blocked ({reason}). Open Ward, or allow the exact command in {}.", global_policy_path().display()),
+    }
 }
 
 /// The command for a shell call, else the call's summary.

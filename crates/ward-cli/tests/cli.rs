@@ -167,6 +167,17 @@ fn the_pre_tool_hook_reads_stdin_and_prints_the_decision() {
 }
 
 #[test]
+fn a_blocked_call_names_the_policy_file_ward_actually_reads() {
+    let repo = repo();
+    let call = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": { "command": "rm -rf src" } }).to_string();
+    let out = ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call);
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    let file = repo.path().join(".test-config/ward/policy.toml");
+    assert!(reason.contains(&file.display().to_string()), "{reason}");
+}
+
+#[test]
 fn the_permission_request_hook_prints_nothing_so_the_tool_asks() {
     let repo = repo();
     let ask = json!({ "hook_event_name": "PermissionRequest", "session_id": "s1", "cwd": repo.str(), "tool_name": "Bash", "tool_input": { "command": "rm -rf src" } }).to_string();
