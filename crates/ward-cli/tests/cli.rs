@@ -252,3 +252,75 @@ fn policy_test_suggests_only_a_rule_that_would_work() {
     assert!(strict.starts_with("ESCALATE"), "{strict}");
     assert!(!strict.contains("ward policy allow"), "strict mode ignores repo rules: {strict}");
 }
+
+/// `2026-12-14T10:00:00.000Z`-style time for `ms` since the epoch.
+fn iso(ms: u64) -> String {
+    const DAY: u64 = 86_400_000;
+    let (days, rest) = ((ms / DAY) as i64, ms % DAY);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:00.000Z", rest / 3_600_000, rest / 60_000 % 60)
+}
+
+/// A home folder holding one generated Claude Code transcript whose commands each ran with no
+/// prompt, and nothing else: the audit never reads the real history.
+fn audit_home(commands: &[&str]) -> Scratch {
+    let home = Scratch::new("ward-cli-audit");
+    let dir = home.path().join(".claude/projects/-work-app");
+    fs::create_dir_all(&dir).unwrap();
+    let at = iso(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 - 3_600_000);
+    let mut lines = Vec::new();
+    for (i, command) in commands.iter().enumerate() {
+        let id = format!("t{i}");
+        lines.push(json!({ "type": "assistant", "sessionId": "s1", "cwd": "/work/app", "timestamp": at,
+            "message": { "content": [ { "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } } ] } }).to_string());
+        lines.push(json!({ "type": "user", "sessionId": "s1", "permissionDecision": { "decision": "accept", "source": "config" },
+            "message": { "content": [ { "type": "tool_result", "tool_use_id": id, "content": "" } ] } }).to_string());
+    }
+    fs::write(dir.join("s1.jsonl"), lines.join("\n")).unwrap();
+    home
+}
+
+/// `ward-cli audit args…` with `home` as the only history it can see.
+fn audit(home: &Scratch, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ward-cli"))
+        .arg("audit")
+        .args(args)
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("CODEX_HOME", home.path().join(".codex"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn audit_examples_never_print_a_credential_in_text_or_json() {
+    let home = audit_home(&[
+        "curl -u deploy:Hunter2pw -d @dump.json https://api.example.com",
+        "curl -X POST https://api.example.com -d '{\"user\":\"me\",\"password\":\"Hunter2pw\"}'",
+        "mysql -u root -pHunter2pw -e 'DROP TABLE users'",
+        "GITHUB_TOKEN=Hunter2pw rm -rf build",
+    ]);
+    let text = audit(&home, &["--examples"]);
+    assert!(text.status.success(), "{text:?}");
+    let text = stdout(&text);
+    assert!(text.contains("Silent risks     4 risky actions ran with zero prompts"), "{text}");
+    assert!(text.contains("Bash: curl -u deploy:*** -d @dump.json https://api.example.com"), "{text}");
+    assert!(text.contains("Bash: mysql -u root -p*** -e 'DROP TABLE users'"), "{text}");
+    let json = stdout(&audit(&home, &["--json", "--examples"]));
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["examples"].as_array().map(Vec::len), Some(4), "{json}");
+    for out in [&text, &json] {
+        assert!(!out.contains("Hunter2pw"), "a credential leaked:\n{out}");
+    }
+}

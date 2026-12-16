@@ -869,13 +869,16 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
     for target in &seg.writes {
         write_target(target, out);
     }
+    use DangerKind::*;
+    if env_dump(&seg.words) {
+        add(out, SecretTouch, "env dump");
+    }
     let (sudo, words) = unwrap(&seg.words);
     let Some((&program, args)) = words.split_first() else { return };
     let prog = program_name(program);
     let pos = positionals(args);
     let has = |w: &str| args.contains(&w);
     let sub = |i: usize| pos.get(i).copied().unwrap_or("");
-    use DangerKind::*;
 
     // Secrets named anywhere in the arguments, except text that is not a path: what `echo`
     // prints, a search pattern, a commit message.
@@ -1136,6 +1139,21 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "eval" => shell_findings(&args.join(" "), base, cwd, out, depth + 1),
+        "echo" | "printf" | "write-output" | "write-host" => {
+            if args.iter().any(|a| echoes_credential(a)) {
+                add(out, SecretTouch, "secret echo");
+            }
+        }
+        "printenv" => {
+            if pos.iter().any(|p| credential_var(p)) {
+                add(out, SecretTouch, "secret echo");
+            }
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            for script in args.iter().flat_map(|a| awk_system_calls(a)) {
+                shell_findings(&script, base, cwd, out, depth + 1);
+            }
+        }
         _ => {}
     }
 
@@ -1182,6 +1200,76 @@ fn code_findings(code: &str, out: &mut Vec<Finding>) {
     if code.contains("rm_rf") {
         add(out, DangerKind::RecursiveDelete, "rm_rf");
     }
+}
+
+/// A command that prints the whole environment: `env` or `printenv` with no command or name,
+/// `set` or `export` (`-p`) with no arguments, `declare -p`/`-x`, PowerShell's `env:` drive.
+fn env_dump(words: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if KEYWORDS.contains(&w.as_str()) {
+            i += 1;
+        } else if matches!(program_name(w).as_str(), "sudo" | "doas" | "command" | "builtin" | "exec" | "nohup" | "time") {
+            i += 1;
+            while let Some(opt) = words.get(i).filter(|o| o.starts_with('-')) {
+                i += if matches!(opt.as_str(), "-u" | "-g" | "-C") { 2 } else { 1 };
+            }
+        } else {
+            break;
+        }
+    }
+    let Some((program, args)) = words.get(i..).and_then(<[String]>::split_first) else { return false };
+    let flags_only = args.iter().all(|a| a.starts_with('-'));
+    match program_name(program).as_str() {
+        "env" => {
+            let mut rest = args.iter();
+            while let Some(a) = rest.next() {
+                if matches!(a.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                    rest.next();
+                } else if !(a.starts_with('-') || (a.contains('=') && !a.starts_with('='))) {
+                    return false;
+                }
+            }
+            true
+        }
+        "printenv" | "export" => flags_only,
+        "set" => args.is_empty(),
+        "declare" | "typeset" => !args.is_empty() && flags_only && args.iter().any(|a| a.contains(['p', 'x'])),
+        "get-childitem" | "gci" | "dir" | "ls" | "get-item" => args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "env:" | "env:\\" | "env:/" | "env:*" | "env:\\*")),
+        _ => false,
+    }
+}
+
+/// A variable whose name says it holds a credential: `*_TOKEN`, `*_SECRET*`, `*_API_KEY`,
+/// `*PASSWORD`, `*_KEY`, `*_PAT`.
+fn credential_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY"].iter().any(|s| upper.contains(s))
+        || ["_KEY", "_PASS", "_PAT"].iter().any(|s| upper.ends_with(s))
+}
+
+/// Text that expands a credential variable: `$GITHUB_TOKEN`, `${API_KEY}`, `$env:SECRET`.
+fn echoes_credential(word: &str) -> bool {
+    word.match_indices('$').any(|(at, _)| {
+        let rest = &word[at + 1..];
+        let rest = rest.strip_prefix('{').or_else(|| rest.get(..4).filter(|p| p.eq_ignore_ascii_case("env:")).map(|_| &rest[4..])).unwrap_or(rest);
+        let name = &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())];
+        !name.is_empty() && credential_var(name)
+    })
+}
+
+/// The command lines an awk program hands to `system("…")`, when written as a string literal.
+fn awk_system_calls(program: &str) -> Vec<String> {
+    program.match_indices("system").filter_map(|(at, _)| js_literal(program[at + "system".len()..].trim_start().strip_prefix('(')?.trim_start()).map(|(cmd, _)| cmd)).collect()
+}
+
+/// An awk program that runs a command (`system(…)`, `print | "cmd"`, `"cmd" | getline`) or
+/// writes a file (`print > "file"`).
+fn awk_runs_or_writes(program: &str) -> bool {
+    let after = |at: usize| program[at..].trim_start().chars().next();
+    program.match_indices("system").any(|(at, _)| after(at + "system".len()) == Some('('))
+        || program.match_indices('|').any(|(at, _)| matches!(after(at + 1), Some('"' | '&')) || program[at + 1..].trim_start().starts_with("getline"))
+        || program.match_indices('>').any(|(at, _)| matches!(after(at + 1), Some('"' | '>')))
 }
 
 /// The file one of `flags` names, as `-o file` or `--output=file`.
@@ -1290,8 +1378,12 @@ fn harmless_segment(seg: &Segment) -> bool {
         return false;
     }
     match program_name(program).as_str() {
-        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "hostname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "awk" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
         "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place"),
+        // A program file may run anything; an inline one is read.
+        "awk" | "gawk" | "mawk" | "nawk" => !args.iter().any(|a| matches!(*a, "-f" | "--file") || (a.starts_with("-f") && a.len() > 2) || awk_runs_or_writes(a)),
+        // With a name or `-F file` it sets the host name.
+        "hostname" => args.iter().all(|a| matches!(*a, "-f" | "-s" | "-i" | "-I" | "-d" | "-a" | "-A" | "--fqdn" | "--long" | "--short" | "--ip-address" | "--all-ip-addresses" | "--domain" | "--alias")),
         "find" => !args.iter().any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls")),
         "git" => git_read(args),
         "cargo" => matches!(first, "test" | "t" | "build" | "b" | "check" | "c" | "clippy" | "fmt" | "doc" | "bench" | "tree" | "metadata" | "nextest" | "version" | "") && !args.is_empty(),
@@ -1848,6 +1940,14 @@ pub fn scan_opencode_records(records: &[OpenCodeRecord], since_ms: u64, tally: &
 
 // ---------------------------------------------------------------- the report
 
+/// Files of one tool the audit could not scan: its scanner failed on them. Their actions are
+/// missing from every total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unscanned {
+    pub source: AuditSource,
+    pub files: usize,
+}
+
 /// One run of the audit.
 #[derive(Clone, Debug, Default)]
 pub struct AuditReport {
@@ -1855,9 +1955,16 @@ pub struct AuditReport {
     pub tallies: Vec<AuditTally>,
     /// One line for each source the audit skipped, and why. Never a path.
     pub notes: Vec<String>,
+    /// Files whose scan failed; when any, the totals are partial.
+    pub incomplete: Vec<Unscanned>,
 }
 
 impl AuditReport {
+    /// Every file found was scanned, so the totals are whole.
+    pub fn complete(&self) -> bool {
+        self.incomplete.iter().all(|u| u.files == 0)
+    }
+
     fn sessions(&self) -> usize {
         self.tallies.iter().map(|t| t.sessions.len()).sum()
     }
@@ -1897,13 +2004,14 @@ impl AuditReport {
         kinds
     }
 
-    /// Risky actions, silent ones first, once each, redacted.
+    /// Risky actions, silent ones first, once each, redacted; one that may still hold a secret is
+    /// left out.
     fn examples(&self, home: Option<&str>) -> Vec<(AuditSource, Decision, DangerKind, String)> {
         let mut seen = HashSet::new();
         let mut all: Vec<(AuditSource, Decision, DangerKind, String)> = self
             .tallies
             .iter()
-            .flat_map(|t| t.examples.iter().map(move |e| (t.source, e.decision, e.kind, clip(&redact(&format!("{}: {}", e.tool, e.text), home)))))
+            .flat_map(|t| t.examples.iter().filter_map(move |e| Some((t.source, e.decision, e.kind, clip(&redact_example(&format!("{}: {}", e.tool, e.text), home)?)))))
             .filter(|e| seen.insert(e.clone()))
             .collect();
         all.sort_by_key(|e| e.1 != Decision::NoAsk);
@@ -1915,7 +2023,14 @@ impl AuditReport {
     /// `~` and secret values masked.
     pub fn render_text(&self, show_examples: bool, home: Option<&str>) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "ward audit · last {} days · {} sessions · {} actions\n", self.days, n(self.sessions()), n(self.actions()));
+        let partial = if self.complete() { "" } else { " · INCOMPLETE" };
+        let _ = writeln!(out, "ward audit · last {} days · {} sessions · {} actions{partial}\n", self.days, n(self.sessions()), n(self.actions()));
+        for u in self.incomplete.iter().filter(|u| u.files > 0) {
+            let _ = writeln!(out, "INCOMPLETE: {}: {} {} not scanned (the scan failed on them). The totals below are partial.", u.source.label(), n(u.files), plural(u.files, "file", "files"));
+        }
+        if !self.complete() {
+            out.push('\n');
+        }
         if self.actions() == 0 {
             let _ = writeln!(out, "no agent actions in the last {} days.", self.days);
         } else {
@@ -1992,7 +2107,10 @@ impl AuditReport {
         let labels: Vec<Value> = self.silent_labels().into_iter().map(|(label, count)| json!({ "label": label, "count": count })).collect();
         let kinds: Vec<Value> = self.kinds().into_iter().map(|(kind, count)| json!({ "kind": kind.key(), "label": kind.label(), "count": count })).collect();
         let notes: Vec<String> = self.notes.iter().map(|note| redact(note, home)).collect();
+        let incomplete: Vec<Value> = self.incomplete.iter().filter(|u| u.files > 0).map(|u| json!({ "tool": u.source.label(), "unscanned_files": u.files })).collect();
         let mut v = json!({
+            "complete": self.complete(),
+            "incomplete": incomplete,
             "days": self.days,
             "sessions": self.sessions(),
             "actions": self.actions(),
@@ -2061,11 +2179,42 @@ fn clip(text: &str) -> String {
 // ---------------------------------------------------------------- redaction
 
 /// `text` with the home folder as `~` (either slash style, any case, and on a drive also Git
-/// Bash's `/c/Users/me` and WSL's `/mnt/c/Users/me`) and secret values masked:
-/// `*KEY*=`/`*TOKEN*=`/`*SECRET*=`/`*PASSWORD*=` values, the word after an `Authorization:` header
-/// or `Bearer`, the value after `--token`/`--password`, `user:pass@` in URLs, and well-known token
-/// shapes (`sk-…`, `ghp_…`, `xox…`, `AKIA…`).
+/// Bash's `/c/Users/me` and WSL's `/mnt/c/Users/me`) and secret values masked: the value of any
+/// field or assignment whose name says it holds a secret (`*_TOKEN=`, `--password=`,
+/// `"api_key": "…"`, `password=…&`, `Authorization:`, `x-api-key:` and `Cookie:` headers with or
+/// without a space), the word after `Bearer`, `--token` or `--password`, the password in
+/// `-u user:pass`, `--user user:pass` and `user:pass@` in URLs, MySQL's attached `-pSECRET`, and
+/// well-known token shapes (`sk-…`, `ghp_…`, `xox…`, `AKIA…`).
 pub fn redact(text: &str, home: Option<&str>) -> String {
+    mask_secrets(&home_as_tilde(text, home))
+}
+
+/// [`redact`] for an example, or `None` when it may still hold a secret the masker could not
+/// place: a token shape left inside a word, or a word that names a credential with nothing
+/// masked. Such an example is left out rather than guessed at.
+fn redact_example(text: &str, home: Option<&str>) -> Option<String> {
+    let text = home_as_tilde(text, home);
+    let masked = mask_secrets(&text);
+    let names_a_secret = || {
+        let lower = text.to_ascii_lowercase();
+        ["authorization", "cookie", "bearer", "password", "passwd", "secret", "token", "api_key", "api-key", "apikey", "credential"].iter().any(|m| lower.contains(m))
+    };
+    if token_shape_left(&masked) || (masked == text && names_a_secret()) { None } else { Some(masked) }
+}
+
+/// A well-known token prefix at the start of a word or after punctuation, with at least eight
+/// token characters after it.
+fn token_shape_left(text: &str) -> bool {
+    TOKEN_PREFIXES.iter().any(|p| {
+        text.match_indices(p).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + p.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).count();
+            before.is_none_or(|c| !c.is_ascii_alphanumeric()) && after >= 8
+        })
+    })
+}
+
+fn home_as_tilde(text: &str, home: Option<&str>) -> String {
     let mut text = text.to_owned();
     if let Some(home) = home.map(|h| h.trim().trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) {
         let mut forms = Vec::new();
@@ -2084,7 +2233,7 @@ pub fn redact(text: &str, home: Option<&str>) -> String {
             text = replace_home(&text, &form);
         }
     }
-    mask_secrets(&text)
+    text
 }
 
 /// Replaces `home` (ASCII case-insensitive) where a path separator, a quote, a space or the end
@@ -2118,78 +2267,200 @@ fn secret_name(name: &str) -> bool {
     SECRET_NAMES.iter().any(|s| upper.contains(s))
 }
 
+/// What the word after this one is, for the masker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Plain,
+    /// A secret: masked whole (after `Bearer`, `--token`, `Authorization:`).
+    Secret,
+    /// `user:pass` after `-u` or `--user`: the part after the colon is masked.
+    UserPass,
+}
+
 fn mask_secrets(text: &str) -> String {
+    let text = mask_fields(text);
+    let mysql = text.split(|c: char| c.is_whitespace() || ";|&()".contains(c)).any(|w| matches!(program_name(w).as_str(), "mysql" | "mariadb" | "mysqldump" | "mysqladmin" | "mysqlimport" | "mysqlshow" | "mariadb-dump"));
     let mut out = String::with_capacity(text.len());
-    let mut mask_next = false;
+    let mut next = Next::Plain;
     let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String, mask_next: &mut bool| {
+    let mut flush = |word: &mut String, out: &mut String| {
         if !word.is_empty() {
-            out.push_str(&mask_word(word, mask_next));
+            out.push_str(&mask_word(word, &mut next, mysql));
             word.clear();
         }
     };
     for c in text.chars() {
         if c.is_whitespace() {
-            flush(&mut word, &mut out, &mut mask_next);
+            flush(&mut word, &mut out);
             out.push(c);
         } else {
             word.push(c);
         }
     }
-    flush(&mut word, &mut out, &mut mask_next);
+    flush(&mut word, &mut out);
     out
 }
 
-/// One word, masked as needed; sets `mask_next` when the word announces a secret.
-fn mask_word(word: &str, mask_next: &mut bool) -> String {
+/// A field name that says its value is a secret: [`SECRET_NAMES`], or a cookie.
+fn field_name(name: &str) -> bool {
+    secret_name(name) || name.to_ascii_uppercase().contains("COOKIE")
+}
+
+/// Masks the value of every field or assignment named for a secret, wherever it sits: `NAME=…`,
+/// `--password=…`, a JSON or dict field (`"token": "…"`, escaped `\"token\":\"…\"` too), a form
+/// field (`password=…&`), and a header in a quoted argument (`'Cookie: a=1; b=2'`, whose whole
+/// value up to the closing quote is masked).
+fn mask_fields(text: &str) -> String {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+    let quote = |c: u8| matches!(c, b'"' | b'\'');
+    let blank = |c: u8| matches!(c, b' ' | b'\t');
+    let find = |from: usize, q: u8| b[from.min(b.len())..].iter().position(|c| *c == q).map_or(b.len(), |p| from + p);
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut i) = (0, 0);
+    while i < b.len() {
+        if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && ident(b[i]) {
+            i += 1;
+        }
+        if !field_name(text[start..i].trim_start_matches('-')) {
+            continue;
+        }
+        let opener = start.checked_sub(1).map(|p| b[p]).filter(|c| quote(*c));
+        let mut k = i;
+        let closed = if b.get(k) == Some(&b'\\') && b.get(k + 1).is_some_and(|c| quote(*c)) {
+            k += 2;
+            true
+        } else if b.get(k).is_some_and(|c| quote(*c)) {
+            k += 1;
+            true
+        } else {
+            false
+        };
+        while b.get(k).is_some_and(|c| blank(*c)) {
+            k += 1;
+        }
+        let Some(&sep) = b.get(k).filter(|c| matches!(c, b':' | b'=')) else { continue };
+        if b.get(k + 1) == Some(&b'=') || (sep == b':' && text[k + 1..].starts_with("//")) {
+            continue;
+        }
+        k += 1;
+        while b.get(k).is_some_and(|c| blank(*c)) {
+            k += 1;
+        }
+        let (from, to) = if b.get(k) == Some(&b'\\') && b.get(k + 1).is_some_and(|c| quote(*c)) {
+            let end = find(k + 2, b[k + 1]);
+            (k + 2, if end < b.len() && b[end - 1] == b'\\' { end - 1 } else { end })
+        } else if let Some(&q) = b.get(k).filter(|c| quote(**c)) {
+            (k + 1, find(k + 1, q))
+        } else if let Some(q) = opener.filter(|_| !closed) {
+            (k, find(k, q))
+        } else {
+            // An auth scheme (`Bearer x`) masks the credential after it.
+            let word_end = |from: usize| b[from..].iter().position(|c| c.is_ascii_whitespace() || b"&,;})'\"\\`".contains(c)).map_or(b.len(), |p| from + p);
+            let first = word_end(k);
+            let scheme = matches!(text[k..first].to_ascii_lowercase().as_str(), "bearer" | "basic" | "token" | "digest");
+            let mut from = k;
+            if scheme && b.get(first).is_some_and(|c| blank(*c)) {
+                from = first;
+                while b.get(from).is_some_and(|c| blank(*c)) {
+                    from += 1;
+                }
+            }
+            (from, word_end(from))
+        };
+        if to > from {
+            out.push_str(&text[last..from]);
+            out.push_str("***");
+            last = to;
+            i = to;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// One word, masked as needed; sets `next` when the word announces a secret. `mysql`: the line
+/// runs a MySQL client, whose `-pSECRET` holds the password.
+fn mask_word(word: &str, next: &mut Next, mysql: bool) -> String {
     let lead = word.len() - word.trim_start_matches(['\'', '"', '(', '`']).len();
     let trail = word.len() - word.trim_end_matches(['\'', '"', ')', ';', ',', '`']).len();
     let core = &word[lead..word.len().saturating_sub(trail).max(lead)];
     let wrap = |inner: &str| format!("{}{inner}{}", &word[..lead], &word[word.len() - trail..]);
-    if *mask_next {
-        if matches!(core.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token") {
-            return word.to_owned();
+    // A value [`mask_fields`] already masked keeps its quotes.
+    let masked = |value: &str| value.trim_matches(['\'', '"', '\\']) == "***";
+    let user_pass = |prefix: &str, value: &str| value.split_once(':').filter(|(_, pass)| !pass.is_empty() && !pass.starts_with("//")).map(|(user, _)| wrap(&format!("{prefix}{user}:***")));
+    match std::mem::replace(next, Next::Plain) {
+        Next::Secret => {
+            if matches!(core.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token") {
+                *next = Next::Secret;
+                return word.to_owned();
+            }
+            return wrap("***");
         }
-        *mask_next = false;
-        return wrap("***");
+        Next::UserPass => return user_pass("", core).unwrap_or_else(|| word.to_owned()),
+        Next::Plain => {}
+    }
+    if matches!(core, "-u" | "--user" | "-U") {
+        *next = Next::UserPass;
+        return word.to_owned();
+    }
+    if let Some(value) = core.strip_prefix("--user=") {
+        return user_pass("--user=", value).unwrap_or_else(|| word.to_owned());
+    }
+    if let Some(value) = core.strip_prefix("-u").filter(|v| !v.starts_with('-'))
+        && let Some(masked) = user_pass("-u", value)
+    {
+        return masked;
+    }
+    if mysql && core.len() > 2 && core.starts_with("-p") {
+        return wrap("-p***");
     }
     if matches!(core.to_ascii_lowercase().as_str(), "bearer" | "basic") {
-        *mask_next = true;
+        *next = Next::Secret;
         return word.to_owned();
     }
     if let Some(name) = core.strip_suffix(':')
-        && (secret_name(name) || name.eq_ignore_ascii_case("cookie"))
+        && field_name(name)
     {
-        *mask_next = true;
+        *next = Next::Secret;
         return word.to_owned();
     }
     // A header with no space after its colon: `x-api-key:…`, `Authorization:Bearer …`.
     if let Some((name, value)) = core.split_once(':')
         && !value.is_empty()
         && !value.starts_with("//")
-        && (secret_name(name) || name.eq_ignore_ascii_case("cookie"))
+        && !masked(value)
+        && field_name(name)
     {
         if matches!(value.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token") {
-            *mask_next = true;
+            *next = Next::Secret;
             return word.to_owned();
         }
         return wrap(&format!("{name}:***"));
     }
     if core.starts_with("--") && !core.contains('=') && secret_name(core) {
-        *mask_next = true;
+        *next = Next::Secret;
         return word.to_owned();
     }
     if let Some((name, value)) = core.split_once('=')
         && !value.is_empty()
+        && !masked(value)
         && (secret_name(name) || TOKEN_PREFIXES.iter().any(|p| value.trim_start_matches(['\'', '"']).starts_with(p)))
     {
         return wrap(&format!("{name}=***"));
     }
-    if let Some(scheme) = core.find("://")
-        && let Some(at) = core[scheme + 3..].find('@').map(|i| scheme + 3 + i)
-        && !core[scheme + 3..at].contains('/')
-    {
-        return wrap(&format!("{}***{}", &core[..scheme + 3], &core[at..]));
+    // `scheme://user:pass@host`: the user info, up to the last `@` before the path.
+    if let Some(scheme) = core.find("://") {
+        let rest = &core[scheme + 3..];
+        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        if let Some(at) = authority.rfind('@') {
+            return wrap(&format!("{}***{}", &core[..scheme + 3], &rest[at..]));
+        }
     }
     if core.len() >= 12 && TOKEN_PREFIXES.iter().any(|p| core.starts_with(p)) {
         return wrap("***");
