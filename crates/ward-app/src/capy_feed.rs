@@ -32,7 +32,9 @@ const PAGE_SIZE: usize = 50;
 const MAX_MESSAGE_PAGES: usize = 10;
 const MESSAGE_PAGE: usize = 100;
 
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "dev.ward";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "capy-api-key";
 
 /// The key the feed read from the Keychain, shared with the sender.
@@ -439,6 +441,7 @@ fn doctor_with(key: Result<Option<ApiKey>, String>, probe: impl FnOnce(ApiKey) -
 // ---------------------------------------------------------------- the Keychain
 
 mod keychain {
+    #[cfg(target_os = "macos")]
     use super::{KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
     use ward_core::capy::ApiKey;
 

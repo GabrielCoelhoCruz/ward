@@ -13,6 +13,52 @@ work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT INT TERM
 version=9.9.9
 zip=ward-$version-macos-arm64.zip
+stubs=$work/stubs
+mkdir -p "$stubs"
+
+# Off macOS (Linux CI) there is no ditto or plutil: stand-ins do the part these cases use.
+# ditto zips with -c -k --keepParent and unzips with -x -k, keeping the executable bit;
+# plutil reads one string with -extract KEY raw.
+if [ -x /usr/bin/ditto ]; then
+  ditto=/usr/bin/ditto
+else
+  ditto=$work/ditto
+  cat >"$ditto" <<'SHIM'
+#!/bin/sh
+exec python3 -I -c '
+import os, sys, zipfile
+src, dst = [a for a in sys.argv[1:] if not a.startswith("-")]
+if "-c" in sys.argv[1:]:
+    base = os.path.dirname(os.path.abspath(src))
+    with zipfile.ZipFile(dst, "w") as z:
+        for d, _, files in os.walk(src):
+            for f in [d] + [os.path.join(d, n) for n in files]:
+                z.write(f, os.path.relpath(f, base))
+else:
+    with zipfile.ZipFile(src) as z:
+        for i in z.infolist():
+            out = z.extract(i, dst)
+            if i.external_attr >> 16:
+                os.chmod(out, i.external_attr >> 16)
+' "$@"
+SHIM
+  chmod +x "$ditto"
+fi
+if [ -x /usr/bin/plutil ]; then
+  plutil=/usr/bin/plutil
+else
+  plutil=$stubs/plutil
+  cat >"$plutil" <<'SHIM'
+#!/bin/sh
+# plutil -extract KEY raw FILE
+[ "$1" = -extract ] && [ "$3" = raw ] || exit 2
+[ -f "$4" ] || exit 1
+v=$(sed -n "s|.*<key>$2</key><string>\([^<]*\)</string>.*|\1|p" "$4")
+[ -n "$v" ] || exit 1
+printf '%s\n' "$v"
+SHIM
+  chmod +x "$plutil"
+fi
 
 # A fake Ward.app: id, version and whether it has the executable.
 make_app() { # dir bundle-id version with-exec
@@ -41,15 +87,13 @@ EOF
 make_release() { # dir bundle-id with-exec
   mkdir -p "$1/src"
   make_app "$1/src/Ward.app" "$2" "$version" "$3"
-  (cd "$1/src" && ditto -c -k --norsrc --keepParent Ward.app "../$zip")
+  (cd "$1/src" && "$ditto" -c -k --norsrc --keepParent Ward.app "../$zip")
   (cd "$1" && shasum -a 256 "$zip" >"$zip.sha256")
 }
 make_release "$work/good" dev.ward 1
 make_release "$work/noexec" dev.ward 0
 make_release "$work/otherid" com.example.other 1
 
-stubs=$work/stubs
-mkdir -p "$stubs"
 cat >"$stubs/curl" <<'EOF'
 #!/bin/sh
 # Serves release files from $STUB_RELEASE by URL basename; logs each call. With -w it prints
@@ -77,15 +121,15 @@ cat >"$stubs/id" <<'EOF'
 if [ -n "${STUB_UID:-}" ] && [ "$*" = -u ]; then echo "$STUB_UID"; exit 0; fi
 exec /usr/bin/id "$@"
 EOF
-cat >"$stubs/ditto" <<'EOF'
+cat >"$stubs/ditto" <<EOF
 #!/bin/sh
-# Fails when the last argument starts with $STUB_DITTO_FAIL_UNDER.
-for last in "$@"; do :; done
-case ${STUB_DITTO_FAIL_UNDER:-} in
+# Fails when the last argument starts with \$STUB_DITTO_FAIL_UNDER.
+for last in "\$@"; do :; done
+case \${STUB_DITTO_FAIL_UNDER:-} in
   '') ;;
-  *) case $last in "$STUB_DITTO_FAIL_UNDER"*) echo "ditto: stub failure" >&2; exit 1 ;; esac ;;
+  *) case \$last in "\$STUB_DITTO_FAIL_UNDER"*) echo "ditto: stub failure" >&2; exit 1 ;; esac ;;
 esac
-exec /usr/bin/ditto "$@"
+exec "$ditto" "\$@"
 EOF
 cat >"$stubs/mv" <<'EOF'
 #!/bin/sh
@@ -129,7 +173,7 @@ run() {
   cd "$root"
   set -e
 }
-app_version() { /usr/bin/plutil -extract CFBundleShortVersionString raw "$1/Contents/Info.plist" 2>/dev/null; }
+app_version() { "$plutil" -extract CFBundleShortVersionString raw "$1/Contents/Info.plist" 2>/dev/null; }
 has_version() { [ "$(app_version "$1")" = "$2" ]; }
 failed() { [ "$status" -ne 0 ]; }
 succeeded() { [ "$status" -eq 0 ]; }
@@ -147,6 +191,8 @@ for shell in ${SHELLS:-sh dash}; do
   check "fresh install puts the new bundle in place" has_version "$apps/Ward.app" $version
   check "the command link is absolute" [ "$(readlink "$home/.local/bin/ward")" = "$apps/Ward.app/Contents/MacOS/ward" ]
   check "doctor runs after install" grep -qx doctor "$home/ward-calls.log"
+  check "the Claude Code question names both hooks" says "Claude Code asks from ward? (adds its PreToolUse and PermissionRequest hooks"
+  check "the next steps point at the menu bar, not a screen edge" sh -c 'grep -q "menu bar" "$1" && ! grep -qi "edge of the screen" "$1"' _ "$out"
   check "no staging folder is left" no_leftovers "$apps"
 
   # The latest release comes from the releases/latest redirect: the GitHub API allows 60

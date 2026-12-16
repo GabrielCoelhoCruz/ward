@@ -164,7 +164,8 @@ too, with no buttons.
 1. Run `ward codex-hook install`. It adds its `PreToolUse` and `PermissionRequest` hooks to
    `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) and backs the file up first.
 2. Start `codex`. Choose **Review hooks**, or run `/hooks`.
-3. Trust `ward hook codex`. Codex runs a new hook only after you trust it.
+3. Trust both ward hooks, `ward hook codex --pre-tool` and `ward hook codex`. Codex runs a new
+   hook only after you trust it.
 
 Only Codex's terminal UI is answered from the rail. When the rail is down, or cannot show the
 request whole, the hook passes at once and Codex's own prompt decides. Otherwise Codex waits up
@@ -196,7 +197,7 @@ curl -fsSL https://raw.githubusercontent.com/GabrielCoelhoCruz/ward/main/scripts
 ```
 
 It checks the zip's SHA-256, puts `Ward.app` in `/Applications` and `ward` in `~/.local/bin`,
-asks before it adds the Claude Code hook, the Codex hook (when `codex` is installed) or a login
+asks before it adds the Claude Code hooks, the Codex hooks (when `codex` is installed) or a login
 item, then opens the app. Run it again to
 upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
 
@@ -227,7 +228,9 @@ upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
    open "/Applications/Ward.app"
    ```
 
-   A ring icon shows in the menu bar. Click it, or press `⌥⇧Space`, to open the panel.
+   The ward icon shows in the menu bar; asks show in the panel under it (the HUD), not on a
+   screen edge. Click the icon, or press `⌥⇧Space`, to open the panel. For a strip on the
+   screen edge instead, pick it in the icon's menu or pass `--edge left|right`.
 
 4. Put the command on your PATH. The app and the command are one binary.
 
@@ -249,14 +252,16 @@ upgrade. Read it first: [`scripts/install.sh`](scripts/install.sh).
    you do not have. It exits 1 only while a `FIX` line remains.
 
 6. Optional, for Claude Code: `ward claude-hook install`. Then start new Claude Code
-   sessions. The command adds its `PreToolUse` and `PermissionRequest` hooks to
-   `~/.claude/settings.json` and backs the file up first.
+   sessions. The command adds two hooks to `~/.claude/settings.json` and backs the file up
+   first: `PreToolUse` runs `ward hook claude --pre-tool` (the firewall, before every tool
+   call) and `PermissionRequest` runs `ward hook claude` (Claude Code's own asks, on the HUD).
    Use `--config DIR` for another config folder.
 
-7. Optional, for the Codex CLI: `ward codex-hook install`. The command adds its two hooks to
+7. Optional, for the Codex CLI: `ward codex-hook install`. The command adds the same two hooks,
+   `PreToolUse` (`ward hook codex --pre-tool`) and `PermissionRequest` (`ward hook codex`), to
    `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`) and backs the file up first. Codex runs
    a new hook only after you trust it: at the next `codex` start, choose **Review hooks** (or run
-   `/hooks`) and trust `ward hook codex`.
+   `/hooks`) and trust both.
 
 To open the rail at login: `ward login-item on`.
 
@@ -366,8 +371,8 @@ Run `ward doctor` first. Each gap has its fix on the next line.
 - **The Claude hook runs an old binary.** You moved the app. Run `ward claude-hook
   install` again.
 - **Codex asks in the terminal, not on the rail.** Codex skips a hook you have not trusted.
-  Run `/hooks` in Codex and trust `ward hook codex`. After `ward codex-hook install` points the
-  hook at a moved app, trust it again.
+  Run `/hooks` in Codex and trust both ward hooks (`ward hook codex --pre-tool` and `ward hook
+  codex`). After `ward codex-hook install` points the hooks at a moved app, trust them again.
 
 ## Uninstall (under 1 minute)
 

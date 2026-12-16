@@ -403,7 +403,8 @@ end tell"#,
 fn tty_of(pid: u32) -> Option<String> {
     let out = capture("ps", &["-o", "tty=", "-p", &pid.to_string()])?;
     let tty = out.trim();
-    (!tty.is_empty() && tty != "??").then(|| format!("/dev/{tty}"))
+    // No terminal: `??` on macOS, `?` on Linux.
+    (!tty.is_empty() && tty != "??" && tty != "?").then(|| format!("/dev/{tty}"))
 }
 
 fn alive(pid: u32) -> bool {
