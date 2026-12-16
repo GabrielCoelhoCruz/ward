@@ -192,3 +192,48 @@ fn a_huge_call_is_judged_without_a_panic() {
     })
     .check();
 }
+/// Red Zone commands, one of each kind.
+const RED: &[&str] = &[
+    "rm -rf target",
+    "git reset --hard",
+    "git push --force origin feature",
+    "git clean -fd",
+    "psql -c 'DROP TABLE users'",
+    "cat .env",
+    "echo x > ~/.zshrc",
+    "terraform destroy",
+];
+
+/// Wrappers that run the rest of the line, with options that take a value.
+const WRAPPERS: &[&str] = &[
+    "exec -a name {}",
+    "sudo --user root {}",
+    "sudo -u root {}",
+    "doas -u root {}",
+    "time -p {}",
+    "/usr/bin/time -o out.txt {}",
+    "timeout --signal KILL 5 {}",
+    "timeout -k 1 5 {}",
+    "xargs --max-args 1 {}",
+    "xargs -n 1 {}",
+    "nice --adjustment 5 {}",
+    "caffeinate -t 10 {}",
+    "stdbuf -o L {}",
+    "env -S '{}'",
+    "env --split-string='{}'",
+    "env -u HOME {}",
+    "ionice -c 3 {}",
+    "function f { {}; }",
+];
+
+#[tear_pbt::test(runs = 400)]
+fn a_red_zone_command_stays_red_under_any_wrapper() {
+    let g = gens::tuple((gens::constant_from(RED.to_vec()), gens::vec(gens::constant_from(WRAPPERS.to_vec()), 1..=2)));
+    property(g, |cx, (core, wrappers)| {
+        let command = wrappers.iter().fold(core.to_owned(), |c, w| fill(w, &c));
+        cx.collect(wrappers[0]);
+        prop_assert!(red_shell(&command), "not Red Zone: {command}");
+    })
+    .check();
+}
+

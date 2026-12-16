@@ -967,7 +967,9 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
         }
         match name {
             k if KEYWORDS.contains(&k) => i += 1,
-            "for" | "case" | "select" | "function" | "in" => return (words.len(), sudo, many),
+            // `function f { …; }`: the body after the name runs.
+            "function" => i += 2,
+            "for" | "case" | "select" | "in" => return (words.len(), sudo, many),
             "command" if matches!(words.get(i + 1), Some(&("-v" | "-V"))) => return (words.len(), sudo, many),
             "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" => {
                 sudo |= matches!(name, "sudo" | "doas");
@@ -975,12 +977,27 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
                 i += 1;
                 while let Some(o) = words.get(i).filter(|o| o.starts_with('-') && o.len() > 1) {
                     i += 1;
+                    // The options that take the next word as their value, short and long.
                     let takes = match name {
-                        "sudo" => matches!(*o, "-u" | "-g" | "-C" | "-D" | "-p" | "-h"),
-                        "env" => matches!(*o, "-u" | "-C"),
-                        "nice" | "ionice" => matches!(*o, "-n" | "-c"),
-                        "xargs" => matches!(*o, "-I" | "-n" | "-P" | "-L" | "-d" | "-a" | "-s" | "-E"),
-                        "timeout" => matches!(*o, "-s" | "-k"),
+                        "sudo" => matches!(
+                            *o,
+                            "-u" | "-g" | "-C" | "-D" | "-p" | "-h" | "-r" | "-t" | "-T" | "-R" | "-U" | "--user" | "--group" | "--close-from" | "--chdir" | "--prompt" | "--host"
+                                | "--role" | "--type" | "--command-timeout" | "--chroot" | "--other-user"
+                        ),
+                        "doas" => matches!(*o, "-u" | "-C"),
+                        "env" => matches!(*o, "-u" | "-C" | "-S" | "-P" | "--unset" | "--chdir" | "--split-string"),
+                        "nice" => matches!(*o, "-n" | "--adjustment"),
+                        "ionice" => matches!(*o, "-n" | "-c" | "-p" | "--class" | "--classdata" | "--pid"),
+                        "xargs" => matches!(
+                            *o,
+                            "-I" | "-n" | "-P" | "-L" | "-d" | "-a" | "-s" | "-E" | "-J" | "-R" | "-S" | "--max-args" | "--max-lines" | "--max-procs" | "--delimiter" | "--arg-file"
+                                | "--max-chars" | "--eof"
+                        ),
+                        "timeout" => matches!(*o, "-s" | "-k" | "--signal" | "--kill-after"),
+                        "exec" => *o == "-a",
+                        "time" => matches!(*o, "-o" | "-f" | "--output" | "--format"),
+                        "caffeinate" => matches!(*o, "-t" | "-w"),
+                        "stdbuf" => matches!(*o, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
                         _ => false,
                     };
                     if takes {
@@ -995,6 +1012,21 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
         }
     }
     (i, sudo, many)
+}
+
+/// The command line an `env -S '…'` (`--split-string`) among the wrappers `words` splits and runs.
+fn split_string(words: &[&str]) -> Option<String> {
+    let env = words.iter().position(|w| base(w) == "env")?;
+    let mut opts = words[env + 1..].iter();
+    while let Some(&w) = opts.next() {
+        if matches!(w, "-S" | "--split-string") {
+            return opts.next().map(|v| (*v).to_owned());
+        }
+        if let Some(v) = w.strip_prefix("--split-string=").or_else(|| w.strip_prefix("-S").filter(|v| !v.is_empty())) {
+            return Some(v.to_owned());
+        }
+    }
+    None
 }
 
 /// The program `words` run, after wrappers; a lone `env` or `printenv` prints the environment.
@@ -1049,6 +1081,10 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         return start;
     }
     let out = &mut found.mine;
+    if let Some(split) = split_string(&words[..start]) {
+        let rest: Vec<String> = words[start..].iter().map(|w| quote(w)).collect();
+        nested(&format!("{split} {}", rest.join(" ")), ctx, at, depth, out);
+    }
     if s.words.get(start).is_some_and(|w| fetches(&w.subs)) {
         red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
     }
