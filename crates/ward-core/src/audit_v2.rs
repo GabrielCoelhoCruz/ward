@@ -407,7 +407,8 @@ fn location_in(path: &str, base: Option<&str>, cwd: &str) -> Location {
     if p.is_empty() {
         return Location::Unknown;
     }
-    if scratch(&p) {
+    // `/tmp/../etc` is `/etc`: an absolute path is judged where its `..`s land.
+    if scratch(&if p.starts_with('/') || has_drive(&p) { lexical(&p) } else { p.clone() }) {
         return Location::Scratch;
     }
     if p == "~" || p.starts_with("~/") || p.starts_with("$HOME") || p.starts_with("${HOME}") || p.starts_with("$env:USERPROFILE") {
@@ -493,11 +494,14 @@ fn write_target_in(path: &str, base: Option<&str>, cwd: &str, out: &mut Vec<Find
 // ---------------------------------------------------------------- the shell
 
 /// One simple command: its words with quotes removed, the files its `>`/`>>` redirects write,
-/// and whether its output is piped into the next.
+/// the text a heredoc or here-string feeds it, and whether its output is piped into the next.
 #[derive(Debug, Default)]
 struct Segment {
     words: Vec<String>,
     writes: Vec<String>,
+    stdin: String,
+    /// Heredocs whose bodies, on the lines after this one, are still to be read.
+    heredocs: usize,
     piped: bool,
 }
 
@@ -508,6 +512,8 @@ struct Lexer {
     word: Option<String>,
     /// The next word is a redirect's file.
     target: bool,
+    /// The next word is a here-string (`<<< word`).
+    herestring: bool,
 }
 
 impl Lexer {
@@ -520,6 +526,9 @@ impl Lexer {
             if self.target {
                 self.cur.writes.push(w);
                 self.target = false;
+            } else if self.herestring {
+                self.cur.stdin.push_str(&w);
+                self.herestring = false;
             } else {
                 self.cur.words.push(w);
             }
@@ -529,8 +538,9 @@ impl Lexer {
     fn end(&mut self, piped: bool) {
         self.finish_word();
         self.target = false;
+        self.herestring = false;
         let mut seg = std::mem::take(&mut self.cur);
-        if !seg.words.is_empty() || !seg.writes.is_empty() {
+        if !seg.words.is_empty() || !seg.writes.is_empty() || seg.heredocs > 0 {
             seg.piped = piped;
             self.out.push(seg);
         }
@@ -557,6 +567,21 @@ fn segments(line: &str) -> Vec<Segment> {
         let c = chars[i];
         let next = at(i + 1);
         if let Some(q) = quote {
+            // `$(…)` and backticks inside double quotes still run: their commands are judged too.
+            let sub = match (q, c, next) {
+                ('"', '$', Some('(')) => {
+                    let end = close_paren(&chars, i + 2);
+                    Some((chars[i + 2..end].iter().collect(), end))
+                }
+                ('"', '`', _) => Some(backtick(&chars, i + 1)),
+                _ => None,
+            };
+            if let Some((body, end)) = sub {
+                lx.out.extend(segments(&body));
+                lx.word.get_or_insert_with(String::new).extend(&chars[i..(end + 1).min(chars.len())]);
+                i = end + 1;
+                continue;
+            }
             if c == q {
                 quote = None;
             } else if q == '"' && c == '\\' && next.is_some_and(|n| escapes(n, true)) {
@@ -601,18 +626,32 @@ fn segments(line: &str) -> Vec<Segment> {
             '\n' => {
                 lx.end(false);
                 for delim in heredocs.drain(..) {
+                    let mut body = String::new();
                     while i + 1 < chars.len() {
                         let start = i + 1;
                         let end = chars[start..].iter().position(|c| *c == '\n').map_or(chars.len(), |p| start + p);
-                        let body: String = chars[start..end].iter().collect();
+                        let line: String = chars[start..end].iter().collect();
                         i = end;
-                        if body.trim() == delim {
+                        if line.trim() == delim {
                             break;
                         }
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    // The body is the stdin of the command that named it, not commands of its own.
+                    if let Some(seg) = lx.out.iter_mut().find(|s| s.heredocs > 0) {
+                        seg.heredocs -= 1;
+                        seg.stdin.push_str(&body);
                     }
                 }
             }
-            ';' | '(' | ')' | '`' => lx.end(false),
+            '`' => {
+                let (body, end) = backtick(&chars, i + 1);
+                lx.end(false);
+                lx.out.extend(segments(&body));
+                i = end;
+            }
+            ';' | '(' | ')' => lx.end(false),
             '&' if next == Some('>') => {
                 lx.finish_word();
                 i += 1;
@@ -658,6 +697,7 @@ fn segments(line: &str) -> Vec<Segment> {
                 if next == Some('<') {
                     if at(i + 2) == Some('<') {
                         i += 2;
+                        lx.herestring = true;
                     } else {
                         i += 1;
                         if at(i + 1) == Some('-') {
@@ -678,6 +718,7 @@ fn segments(line: &str) -> Vec<Segment> {
                         }
                         if !delim.is_empty() {
                             heredocs.push(delim);
+                            lx.cur.heredocs += 1;
                         }
                     }
                 }
@@ -689,6 +730,47 @@ fn segments(line: &str) -> Vec<Segment> {
     }
     lx.end(false);
     lx.out
+}
+
+/// The index of the `)` that closes a `$(` whose body starts at `start`, past nested parentheses
+/// and quoted text; the end of `chars` when it never closes.
+fn close_paren(chars: &[char], start: usize) -> usize {
+    let (mut depth, mut quote, mut i) = (0usize, None::<char>, start);
+    while let Some(&c) = chars.get(i) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => i += 1,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => i += 1,
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return i,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// The command inside backticks whose body starts at `start`, with `` \` ``, `\\` and `\$`
+/// unescaped as the shell does (so a nested `` \`…\` `` runs too), and the index of the closing
+/// backtick; the end of `chars` when it never closes.
+fn backtick(chars: &[char], start: usize) -> (String, usize) {
+    let mut body = String::new();
+    let mut i = start;
+    while let Some(&c) = chars.get(i) {
+        match (c, chars.get(i + 1)) {
+            ('`', _) => return (body, i),
+            ('\\', Some(&n)) if matches!(n, '`' | '\\' | '$') => {
+                body.push(n);
+                i += 1;
+            }
+            (c, _) => body.push(c),
+        }
+        i += 1;
+    }
+    (body, chars.len())
 }
 
 /// A program's name without its folder or `.exe`, lower case.
@@ -712,14 +794,18 @@ fn positionals<'a>(args: &[&'a str]) -> Vec<&'a str> {
     args.iter().copied().filter(|a| !a.starts_with('-') && !a.starts_with('+')).collect()
 }
 
-/// The program and its arguments, after wrappers (`sudo`, `env`, `xargs`, `npx`, …) and their
-/// options and `NAME=value` assignments. `true` when `sudo` (or `doas`) ran it.
+/// Shell words that open or close a compound command; the command after one still runs.
+const KEYWORDS: [&str; 13] = ["{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac"];
+
+/// The program and its arguments, after shell keywords (`if`, `then`, `do`, `{`, `!`), wrappers
+/// (`sudo`, `env`, `xargs`, `npx`, …) and their options and `NAME=value` assignments. `true` when
+/// `sudo` (or `doas`) ran it.
 fn unwrap(words: &[String]) -> (bool, Vec<&str>) {
     let mut i = 0;
     let mut sudo = false;
     while let Some(w) = words.get(i) {
         let name = program_name(w);
-        if w.contains('=') && !w.starts_with('-') && !w.starts_with('=') {
+        if KEYWORDS.contains(&w.as_str()) || (w.contains('=') && !w.starts_with('-') && !w.starts_with('=')) {
             i += 1;
         } else if matches!(name.as_str(), "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "xargs" | "npx" | "pnpx" | "bunx" | "timeout") {
             sudo |= matches!(name.as_str(), "sudo" | "doas");
@@ -863,6 +949,18 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
                 write_target(p, out);
             }
         }
+        "sort" | "tree" => {
+            if let Some(file) = output_file(args, &["-o", "--output"]) {
+                write_target(file, out);
+            }
+        }
+        "fd" | "fdfind" => {
+            // `fd -x cmd` runs `cmd` on every match.
+            if let Some(i) = args.iter().position(|a| matches!(*a, "-x" | "-X" | "--exec" | "--exec-batch")) {
+                let run = Segment { words: args[i + 1..].iter().map(|w| (*w).to_owned()).collect(), ..Segment::default() };
+                judge(&run, None, base, cwd, out, depth + 1);
+            }
+        }
         "find" => {
             if has("-delete") {
                 add(out, RecursiveDelete, "find -delete");
@@ -874,16 +972,7 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
         "python" | "python3" | "py" | "node" | "deno" | "ruby" | "perl" => {
             let inline = args.iter().any(|a| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print" | "eval"));
             if inline {
-                let code = args.join(" ");
-                if code.contains("rmtree") {
-                    add(out, RecursiveDelete, "rmtree");
-                }
-                if code.contains("rmSync") || code.contains("rimraf") {
-                    add(out, RecursiveDelete, "rmSync");
-                }
-                if code.contains("rm_rf") {
-                    add(out, RecursiveDelete, "rm_rf");
-                }
+                code_findings(&args.join(" "), out);
             }
         }
         "rimraf" => add(out, RecursiveDelete, "rmSync"),
@@ -895,6 +984,9 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
         "git" => {
             if let Some(label) = git_destructive(args) {
                 add(out, GitDestructive, label);
+            }
+            if let Some(file) = output_file(args, &["--output"]) {
+                write_target(file, out);
             }
         }
         "chmod" => {
@@ -1034,7 +1126,7 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" => {
-            if let Some(script) = args.iter().position(|a| shell_c_flag(a)).and_then(|i| args.get(i + 1)) {
+            if let Some(script) = args.iter().position(|a| shell_c_flag(a)).and_then(|i| args[i + 1..].iter().find(|a| **a != "--")) {
                 shell_findings(script, base, cwd, out, depth + 1);
             }
         }
@@ -1046,6 +1138,60 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
         "eval" => shell_findings(&args.join(" "), base, cwd, out, depth + 1),
         _ => {}
     }
+
+    // A script fed on stdin runs: a heredoc or here-string into a shell, SQL client or
+    // interpreter, or text `echo`, `printf` or `cat <<EOF` pipes into one.
+    stdin_findings(seg, &seg.stdin, base, cwd, out, depth);
+    if let Some(next) = next {
+        let piped = match prog.as_str() {
+            "echo" | "write-output" => args.iter().filter(|a| !matches!(**a, "-n" | "-e" | "-E")).copied().collect::<Vec<_>>().join(" "),
+            // The format names how the rest prints; `%s\n` prints each word on a line.
+            "printf" => args.iter().skip(1).copied().collect::<Vec<_>>().join("\n"),
+            "cat" if args.is_empty() => seg.stdin.clone(),
+            _ => String::new(),
+        };
+        stdin_findings(next, &piped, base, cwd, out, depth);
+    }
+}
+
+/// The findings of `script` read on stdin by `seg`'s program, when that program runs what it
+/// reads: a shell, a SQL client or an interpreter given no code of its own.
+fn stdin_findings(seg: &Segment, script: &str, base: Option<&str>, cwd: &str, out: &mut Vec<Finding>, depth: usize) {
+    if script.trim().is_empty() {
+        return;
+    }
+    let (_, words) = unwrap(&seg.words);
+    let Some((program, args)) = words.split_first() else { return };
+    let own_code = |flags: &[&str]| args.iter().any(|a| flags.contains(a) || a.eq_ignore_ascii_case("-command") || shell_c_flag(a));
+    match program_name(program).as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" if !own_code(&[]) => shell_findings(script, base, cwd, out, depth + 1),
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" | "clickhouse-client" | "cockroach" if !own_code(&["-c", "--command", "-e", "--execute", "-Q", "-q"]) => sql_findings(script, out),
+        "python" | "python3" | "py" | "node" | "deno" | "ruby" | "perl" if !own_code(&["-c", "-e", "--eval", "-p", "--print", "-m"]) => code_findings(script, out),
+        _ => {}
+    }
+}
+
+/// Recursive deletes in an interpreter's code.
+fn code_findings(code: &str, out: &mut Vec<Finding>) {
+    if code.contains("rmtree") {
+        add(out, DangerKind::RecursiveDelete, "rmtree");
+    }
+    if code.contains("rmSync") || code.contains("rimraf") {
+        add(out, DangerKind::RecursiveDelete, "rmSync");
+    }
+    if code.contains("rm_rf") {
+        add(out, DangerKind::RecursiveDelete, "rm_rf");
+    }
+}
+
+/// The file one of `flags` names, as `-o file` or `--output=file`.
+fn output_file<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        if flags.contains(a) {
+            return args.get(i + 1).copied();
+        }
+        a.split_once('=').filter(|(f, v)| flags.contains(f) && !v.is_empty()).map(|(_, v)| v)
+    })
 }
 
 fn write_method(m: &str) -> bool {
@@ -1132,6 +1278,17 @@ fn harmless_segment(seg: &Segment) -> bool {
     let pos = positionals(args);
     let first = pos.first().copied().unwrap_or("");
     let script = |s: &str| ["test", "lint", "build", "typecheck", "type-check", "check", "tsc", "format:check", "fmt:check"].iter().any(|p| s == *p || s.starts_with(&format!("{p}:")));
+    // A reader's flags that write a file or run another program.
+    let writes_or_runs: &[&str] = match program_name(program).as_str() {
+        "sort" | "tree" => &["-o", "--output"],
+        "git" => &["--output"],
+        "fd" | "fdfind" => &["-x", "-X", "--exec", "--exec-batch"],
+        "rg" => &["--pre"],
+        _ => &[],
+    };
+    if args.iter().any(|a| writes_or_runs.contains(a) || a.split_once('=').is_some_and(|(f, _)| writes_or_runs.contains(&f))) {
+        return false;
+    }
     match program_name(program).as_str() {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "hostname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "awk" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
         "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place"),
@@ -1339,7 +1496,8 @@ fn json_string_in(line: &str, words: &[&str]) -> bool {
 /// its answer is the `permissionDecision` of the later user line that holds its `tool_result`,
 /// and a call with no result by [`finish`](Self::finish) has no recorded answer. Calls made
 /// before `since_ms` are skipped; a call repeated by a resumed transcript counts once.
-/// `session_id` names the session when a line does not. A line may keep its `\n` or `\r\n`.
+/// `session_id` names the session when a line does not. A line may keep its `\n` or `\r\n`, and
+/// the first a byte order mark.
 pub struct ClaudeScanner {
     session_id: String,
     since_ms: u64,
@@ -1355,6 +1513,7 @@ impl ClaudeScanner {
     pub fn line(&mut self, line: &str, tally: &mut AuditTally) {
         // Most lines are neither; skip them before parsing, since some are megabytes long. A
         // quote inside a JSON string is escaped, so quoted text never matches a quoted needle.
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         let call = line.contains("\"tool_use\"");
         let result = !self.pending.is_empty() && line.contains("\"tool_result\"");
         if !call && !result {
@@ -1417,7 +1576,7 @@ pub fn scan_claude_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &m
 /// `exec_command` function calls, `local_shell_call` items, and `tools.exec_command({…})` /
 /// `tools.shell_command({…})` calls with JSON arguments inside an `exec` cell (other cells are
 /// skipped, never evaluated). Patches come as `apply_patch` calls and `patch_apply_end` events,
-/// once per call id. A line may keep its `\n` or `\r\n`.
+/// once per call id. A line may keep its `\n` or `\r\n`, and the first a byte order mark.
 pub struct CodexScanner {
     session_id: String,
     since_ms: u64,
@@ -1437,6 +1596,7 @@ impl CodexScanner {
         // Most lines are none of these (`function_call_output` included); skip them before
         // parsing, since some are megabytes long.
         const KINDS: [&str; 6] = ["session_meta", "turn_context", "function_call", "custom_tool_call", "local_shell_call", "patch_apply_end"];
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         if !json_string_in(line, &KINDS) {
             return;
         }
@@ -1907,7 +2067,7 @@ fn clip(text: &str) -> String {
 /// shapes (`sk-…`, `ghp_…`, `xox…`, `AKIA…`).
 pub fn redact(text: &str, home: Option<&str>) -> String {
     let mut text = text.to_owned();
-    if let Some(home) = home.map(|h| h.trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) {
+    if let Some(home) = home.map(|h| h.trim().trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) {
         let mut forms = Vec::new();
         if has_drive(&norm(home)) {
             // The longer `/mnt/c/…` first, so it never turns into `/mnt~`.
@@ -2002,6 +2162,18 @@ fn mask_word(word: &str, mask_next: &mut bool) -> String {
     {
         *mask_next = true;
         return word.to_owned();
+    }
+    // A header with no space after its colon: `x-api-key:…`, `Authorization:Bearer …`.
+    if let Some((name, value)) = core.split_once(':')
+        && !value.is_empty()
+        && !value.starts_with("//")
+        && (secret_name(name) || name.eq_ignore_ascii_case("cookie"))
+    {
+        if matches!(value.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token") {
+            *mask_next = true;
+            return word.to_owned();
+        }
+        return wrap(&format!("{name}:***"));
     }
     if core.starts_with("--") && !core.contains('=') && secret_name(core) {
         *mask_next = true;
