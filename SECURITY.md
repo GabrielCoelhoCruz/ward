@@ -20,4 +20,9 @@ reproduction. Redact session text, project names and local paths that the report
   rail checks the peer's user id and refuses other users.
 - The OpenCode password is read from OpenCode's own service file and never printed. The T3 Code
   token lives in memory for up to one hour and is revoked on Quit.
-- There is no telemetry and no network access beyond loopback and the tools' own command lines.
+- There is no telemetry and no network access beyond loopback, the tools' own command lines and
+  the tool APIs the user turns on. Capy is the one such API today: HTTPS to api.capy.ai only, off
+  until `ward capy login`. Its key lives in the login Keychain and in the rail's memory, never in
+  argv, logs, error text or files. `ward capy logout` removes it; the running rail stops calling
+  Capy within 30 s.
+- `WARD_TRACE=<file>` writes timings with ids, kinds and text lengths, never what an ask says.

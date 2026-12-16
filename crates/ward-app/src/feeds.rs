@@ -43,7 +43,8 @@ pub fn start(sink: Sink, tools: &[Tool], optional: bool) {
 pub type OnPresented = Arc<dyn Fn(Box<dyn FnOnce(&Board, Millis, bool, rune::PresentedOutcome) + Send>) + Send + Sync>;
 
 /// `WARD_TRACE=<file>`: `sink`, which also appends lines to the file for latency runs. For
-/// each ask, one when it first reaches the board (the wall clock then, and the ask's own `since`),
+/// each ask, one when it first reaches the board (the wall clock then, the ask's own `since`, its
+/// kind and its summary's length in bytes, never the summary itself),
 /// and one `drawn` line when the first frame after that is on screen (the display's scanout time,
 /// or `clock=callback` when Rune could not read it), with the row's place among the board's rows
 /// (`row=`; the closed strip draws the first nine) and whether the panel was open. Without the
@@ -70,7 +71,9 @@ fn traced_to(sink: Sink, file: &std::path::Path, presented: OnPresented) -> Sink
                 for key in b.keys(tool) {
                     for ask in b.get(&key).map(|s| s.asks.as_slice()).unwrap_or_default() {
                         if seen.insert(format!("{tool:?}/{}/{}", key.id, ask.id)) {
-                            lines.push_str(&format!("{at} tool={} session={} ask={} since={} summary={:?}\n", format!("{tool:?}").to_lowercase(), key.id, ask.id, ask.since, ask.summary));
+                            // The ask's kind and length, never its text: a summary can hold a command's secrets.
+                            let kind = format!("{:?}", ask.kind).to_lowercase();
+                            lines.push_str(&format!("{at} tool={} session={} ask={} since={} kind={kind} len={}\n", format!("{tool:?}").to_lowercase(), key.id, ask.id, ask.since, ask.summary.len()));
                             new.push((tool, key.id.clone(), ask.id.clone()));
                         }
                     }
@@ -1051,6 +1054,25 @@ mod tests {
         assert!(lines[0].contains("tool=claude") && lines[0].contains("ask=a1") && lines[0].contains("since=900"), "{log}");
         assert!(lines[1].contains("ask=a2"), "{log}");
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn the_trace_never_writes_what_an_ask_says() {
+        use ward_core::{Ask, AskKind, Base, Jump, Key, Session};
+        let file = std::env::temp_dir().join(format!("rail-trace-private-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let board = Arc::new(std::sync::Mutex::new(Board::default()));
+        let b = board.clone();
+        let inner: Sink = Arc::new(move |change| change(&mut b.lock().unwrap(), 1_000));
+        let sink = traced_to(inner, &file, Arc::new(|_| {}));
+        sink(Box::new(|b: &mut Board, _| {
+            let s = b.entry(Key::new(Tool::Claude, "s1"), |k| Session::new(k.clone(), "t", "/w", Base::Running, 0, Jump::None)).unwrap();
+            s.asks.push(Ask { id: "a1".into(), kind: AskKind::Approval, summary: "bash: OPENAI_API_KEY=sk-secret curl https://x".into(), since: 900, live: true, reply: None });
+        }));
+        let log = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(!log.contains("sk-secret") && !log.contains("curl"), "no command text in the trace: {log}");
+        assert!(log.contains("tool=claude") && log.contains("ask=a1") && log.contains("kind=approval") && log.contains("len=45"), "{log}");
     }
 
     #[test]
