@@ -934,6 +934,13 @@ fn short(word: &str, flag: char) -> bool {
     word.starts_with('-') && !word.starts_with("--") && word.contains(flag)
 }
 
+/// One of `args` is the long option `full` or a prefix of it, as git and GNU tools read an
+/// abbreviated option (`git reset --h` is `--hard`). A prefix another option shares makes the
+/// tool refuse the line, so reading it as `full` never misses what runs.
+fn long(args: &[&str], full: &str) -> bool {
+    args.iter().any(|a| a.len() >= 3 && a.starts_with("--") && full.starts_with(a))
+}
+
 /// `NAME=value`, as a prefix of a command or an argument.
 fn assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) && !k.starts_with('-'))
@@ -1114,7 +1121,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         "rm" | "unlink" => {
             let ops: Vec<&Word> = wargs.iter().filter(|w| !w.text.starts_with('-') || w.text.len() == 1).collect();
-            if name == "rm" && (has("--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R'))) {
+            if name == "rm" && (long(&args, "--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R'))) {
                 red(out, C::DestructiveFs, "rm -r", "deletes a folder and everything in it");
             } else if sudo {
                 red(out, C::DestructiveFs, "sudo rm", "deletes files as root");
@@ -1143,7 +1150,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         "rsync" if args.iter().any(|a| a.starts_with("--delete")) => red(out, C::DestructiveFs, "rsync --delete", "deletes files at the destination"),
         "mv" if pos.last() == Some(&"/dev/null") => red(out, C::DestructiveFs, "mv to /dev/null", "throws files away"),
-        "chmod" if (has("--recursive") || args.iter().any(|a| short(a, 'R'))) && args.iter().any(|a| matches!(*a, "777" | "0777")) => {
+        "chmod" if (long(&args, "--recursive") || args.iter().any(|a| short(a, 'R'))) && args.iter().any(|a| matches!(*a, "777" | "0777")) => {
             red(out, C::DestructiveFs, "chmod -R 777", "opens a whole tree to every user");
         }
         "dd" if args.iter().any(|a| a.starts_with("of=")) => red(out, C::DestructiveFs, "dd of=", "writes raw bytes over a file or disk"),
@@ -1383,10 +1390,10 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
     }
     let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return };
     let has = |w: &str| rest.contains(&w);
-    let forced = has("--force") || rest.iter().any(|a| short(a, 'f'));
+    let forced = long(rest, "--force") || rest.iter().any(|a| short(a, 'f'));
     match *sub {
         "push" => git_push(rest, protected, forced, out),
-        "reset" if has("--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
+        "reset" if long(rest, "--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
         "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
         "checkout" => {
             let new_branch = rest.iter().any(|a| matches!(*a, "-b" | "-B" | "--orphan"));
@@ -1399,12 +1406,12 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         }
         "restore" => {
             let staged = has("--staged") || rest.iter().any(|a| short(a, 'S'));
-            let tree = has("--worktree") || rest.iter().any(|a| short(a, 'W'));
+            let tree = long(rest, "--worktree") || rest.iter().any(|a| short(a, 'W'));
             if !staged || tree {
                 red(out, C::DestructiveGit, "git restore", "throws away changes to files");
             }
         }
-        "branch" if rest.iter().any(|a| short(a, 'D')) || ((has("--delete") || rest.iter().any(|a| short(a, 'd'))) && forced) => {
+        "branch" if rest.iter().any(|a| short(a, 'D')) || ((long(rest, "--delete") || rest.iter().any(|a| short(a, 'd'))) && forced) => {
             red(out, C::DestructiveGit, "git branch -D", "deletes a branch even if it is not merged");
         }
         "branch" if forced => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
@@ -1414,7 +1421,7 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
             Some(&"clear") => red(out, C::DestructiveGit, "git stash clear", "deletes every stash"),
             _ => {}
         },
-        "switch" if has("--discard-changes") || forced => red(out, C::DestructiveGit, "git switch --discard-changes", "throws away uncommitted changes"),
+        "switch" if long(rest, "--discard-changes") || forced => red(out, C::DestructiveGit, "git switch --discard-changes", "throws away uncommitted changes"),
         _ => {}
     }
 }
@@ -1422,7 +1429,7 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
 fn git_push(rest: &[&str], protected: &[String], forced: bool, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let plus = rest.iter().any(|a| a.len() > 1 && a.starts_with('+'));
-    let force = forced || plus || rest.contains(&"--mirror");
+    let force = forced || plus || long(rest, "--mirror");
     if force {
         red(out, C::DestructiveGit, "git push --force", "rewrites history on the remote");
     }
@@ -1437,7 +1444,7 @@ fn git_push(rest: &[&str], protected: &[String], forced: bool, out: &mut Vec<Ris
         i += 1;
     }
     let refspecs = pos.get(1..).unwrap_or_default();
-    let delete = rest.iter().any(|a| *a == "--delete" || *a == "--prune" || short(a, 'd')) || refspecs.iter().any(|r| r.len() > 1 && r.starts_with(':'));
+    let delete = long(rest, "--delete") || long(rest, "--prune") || rest.iter().any(|a| short(a, 'd')) || refspecs.iter().any(|r| r.len() > 1 && r.starts_with(':'));
     if delete {
         red(out, C::DestructiveGit, "git push --delete", "deletes branches on the remote");
     }

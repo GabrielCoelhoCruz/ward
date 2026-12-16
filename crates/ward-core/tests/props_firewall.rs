@@ -237,3 +237,32 @@ fn a_red_zone_command_stays_red_under_any_wrapper() {
     .check();
 }
 
+
+/// Long options that make a line Red Zone, the shortest prefix git or GNU coreutils takes for
+/// each without calling it ambiguous (`git reset --h` is `--hard`; `git push --forc` is
+/// ambiguous with `--force-with-lease`, so only `--force` itself counts), and the line around it.
+const LONG: &[(&str, &str, usize, &str)] = &[
+    ("git reset", "--hard", 3, ""),
+    ("git push", "--force", 7, " origin feature"),
+    ("git push", "--delete", 4, " origin feature"),
+    ("git push", "--mirror", 4, ""),
+    ("git clean", "--force", 3, " -d"),
+    ("git checkout", "--force", 4, " feature"),
+    ("git switch", "--discard-changes", 4, " feature"),
+    ("git branch -d", "--force", 6, " feature"),
+    ("git branch", "--delete", 6, " --force feature"),
+    ("rm", "--recursive", 4, " target"),
+    ("chmod", "--recursive", 5, " 777 ."),
+];
+
+#[tear_pbt::test(runs = 300)]
+fn an_abbreviated_long_option_is_read_as_the_option() {
+    let g = gens::tuple((gens::constant_from(LONG.to_vec()), gens::usize_range(0..=20)));
+    property(g, |cx, ((head, flag, min, tail), extra)| {
+        let n = (min + extra).min(flag.len());
+        cx.collect(if n == flag.len() { "whole" } else { "abbreviated" });
+        let command = format!("{head} {}{tail}", &flag[..n]);
+        prop_assert!(red_shell(&command), "not Red Zone: {command}");
+    })
+    .check();
+}
