@@ -523,8 +523,8 @@ fn each_worktree_lists_and_undoes_only_its_own_checkpoints() {
 
     assert_eq!(main_cp.worktree.as_deref(), Some(repo.path().to_str().unwrap()));
     assert_eq!(wt_cp.worktree.as_deref(), Some(wt.dir.canonicalize().unwrap().to_str().unwrap()));
-    assert_eq!(checkpoint::list(repo.path(), 10).unwrap(), [main_cp.clone()], "the feature worktree's newer checkpoint is not main's");
-    assert_eq!(checkpoint::list(&wt.dir, 10).unwrap(), [wt_cp.clone()]);
+    assert_eq!(checkpoint::list(repo.path(), 10).unwrap(), std::slice::from_ref(&main_cp), "the feature worktree's newer checkpoint is not main's");
+    assert_eq!(checkpoint::list(&wt.dir, 10).unwrap(), std::slice::from_ref(&wt_cp));
     assert_eq!(checkpoint::first_for_session(repo.path(), "s2", 0).unwrap(), None);
     assert_eq!(checkpoint::first_for_session(&wt.dir, "s2", 0).unwrap(), Some(wt_cp.clone()));
 
