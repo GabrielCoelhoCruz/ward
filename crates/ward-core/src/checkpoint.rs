@@ -185,7 +185,7 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
         let index = TempIndex::new();
         run(git(&root).env("GIT_INDEX_FILE", &index.0).args(["read-tree", &target.tree_oid]))?;
         let paths: Vec<u8> = written.iter().flat_map(|p| p.bytes().chain([0])).collect();
-        run_with_input(git(&root).env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
+        run_with_input(raw(&root)?.env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
     }
     Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: changes.len() })
 }
@@ -259,15 +259,41 @@ impl Drop for TempIndex {
 }
 
 /// The working tree as a tree object, written through a copy of the real index so the real one
-/// is never touched and unchanged files are not hashed again.
+/// is never touched and unchanged files are not hashed again. Files are stored byte for byte
+/// ([`raw`]); where the real index may hold converted blobs, every file is hashed again.
 fn snapshot_tree(root: &Path) -> Result<String> {
     let index = TempIndex::new();
     let real = root.join(text(run(git(root).args(["rev-parse", "--git-path", "index"]))?));
     if real.is_file() {
         fs::copy(&real, &index.0)?;
     }
-    run(git(root).env("GIT_INDEX_FILE", &index.0).args(["add", "-A"]))?;
+    run(raw(root)?.env("GIT_INDEX_FILE", &index.0).args(["add", "-A"]))?;
+    if may_convert(root)? {
+        // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
+        run(raw(root)?.env("GIT_INDEX_FILE", &index.0).args(["add", "-u", "--renormalize"]))?;
+    }
     Ok(text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?))
+}
+
+/// `git` in `root` with no `.gitattributes` and no `core.autocrlf`, so a file goes into a
+/// checkpoint and back out with the same bytes: no line-ending conversion and no clean or smudge
+/// filter. `$GIT_DIR/info/attributes` still applies.
+fn raw(root: &Path) -> Result<Command> {
+    let empty_tree = text(run_with_input(git(root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?);
+    let mut cmd = git(root);
+    cmd.args(["-c", &format!("attr.tree={empty_tree}"), "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    Ok(cmd)
+}
+
+/// Whether git may have converted files on their way into the real index: a tracked
+/// `.gitattributes`, an attributes file in the config or `$GIT_DIR/info`, or `core.autocrlf`.
+fn may_convert(root: &Path) -> Result<bool> {
+    let tracked = run(git(root).args(["ls-files", "-z", "--", ":(glob)**/.gitattributes"]))?;
+    let autocrlf = text(git(root).args(["config", "--type=bool-or-str", "core.autocrlf"]).output()?);
+    let info = root.join(text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?));
+    let user_file = !text(git(root).args(["config", "core.attributesFile"]).output()?).is_empty()
+        || std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| std::env::home_dir().map(|h| h.join(".config")), |x| Some(x.into())).is_some_and(|c| c.join("git/attributes").is_file());
+    Ok(!tracked.stdout.is_empty() || matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
 }
 
 /// Commits `tree` as a checkpoint on top of `HEAD`, unless the newest checkpoint has that tree.

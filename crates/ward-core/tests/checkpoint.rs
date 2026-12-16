@@ -486,3 +486,21 @@ fn checkpoints_round_trip_through_json() {
     let back: checkpoint::Checkpoint = serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap();
     assert_eq!(back, cp);
 }
+
+#[test]
+fn undo_puts_back_the_exact_bytes_even_where_gitattributes_would_convert_line_endings() {
+    let repo = Repo::seeded();
+    repo.write(".gitattributes", "* text=auto\n");
+    repo.write("tracked.txt", "kept\r\nas is\r\n");
+    repo.commit_all("crlf");
+    // git stored `tracked.txt` with LF; the work tree still has CRLF and is stat-clean.
+    repo.write("new.txt", "windows\r\nfile\r\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "crlf", 1_000).unwrap().unwrap();
+
+    repo.write("tracked.txt", "agent\n");
+    repo.write("new.txt", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read("tracked.txt").as_deref(), Some("kept\r\nas is\r\n"));
+    assert_eq!(repo.read("new.txt").as_deref(), Some("windows\r\nfile\r\n"));
+}
