@@ -523,6 +523,40 @@ fn a_checkpoint_holds_the_exact_bytes_of_a_file_staged_through_an_untracked_gita
     assert_eq!(repo.read("a").as_deref(), Some("two\r\nlines\r\n"));
 }
 
+/// The first undo keeps `.env` because the `.gitignore` it restores ignores it; undoing that undo
+/// writes the same `.env` back over itself, which loses nothing.
+#[test]
+fn an_undo_that_kept_a_newly_ignored_file_can_itself_be_undone() {
+    let repo = Repo::empty();
+    repo.write(".gitignore", ".env\n");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "before", 1_000).unwrap().unwrap();
+    repo.write(".gitignore", "");
+
+    let undo = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read(".gitignore").as_deref(), Some(".env\n"));
+    let safety = undo.safety_checkpoint.expect("a safety snapshot");
+    checkpoint::restore(repo.path(), Some(&safety.id), 3_000).expect("undoing the undo");
+    assert_eq!(repo.read(".gitignore").as_deref(), Some(""));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
+/// A file in the way that differs from what the undo would write is still refused.
+#[test]
+fn undoing_an_undo_still_refuses_to_overwrite_a_changed_ignored_file() {
+    let repo = Repo::empty();
+    repo.write(".gitignore", ".env\n");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "before", 1_000).unwrap().unwrap();
+    repo.write(".gitignore", "");
+
+    let safety = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap().safety_checkpoint.unwrap();
+    repo.write(".env", "SECRET=2\n");
+    let err = checkpoint::restore(repo.path(), Some(&safety.id), 3_000).unwrap_err();
+    assert!(matches!(&err, CheckpointError::Unsafe { paths, .. } if paths == &[".env".to_owned()]), "{err:?}");
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=2\n"));
+}
+
 #[test]
 fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
     let repo = Repo::seeded();
