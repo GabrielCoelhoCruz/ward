@@ -175,6 +175,11 @@ fn a_blocked_call_names_the_policy_file_ward_actually_reads() {
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
     let file = repo.path().join(".test-config/ward/policy.toml");
     assert!(reason.contains(&file.display().to_string()), "{reason}");
+    // A secret read no rule can waive names no rule to add.
+    let call = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": { "command": "cat .env" } }).to_string();
+    let v: Value = serde_json::from_str(&stdout(&ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call))).unwrap();
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.starts_with("ward blocked") && !reason.contains("allow the exact command"), "{reason}");
 }
 
 #[test]

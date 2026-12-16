@@ -225,12 +225,12 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
     reply
 }
 
-/// `hint`: a denied Red Zone call may name the global exception that would allow it.
+/// `hint`: a denied Red Zone call may name the global exception that would allow it, when one can.
 fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>, hint: bool) -> PreToolReply {
-    let (level, category, reason) = match verdict {
+    let (level, category, reason, waivable) = match verdict {
         Verdict::Allow { reason } => return PreToolReply::Allow { reason: Some(reason) },
         Verdict::Deny { reason, .. } => return PreToolReply::Deny { reason: format!("ward blocked: {reason}") },
-        Verdict::Escalate { level, category, reason, .. } => (level, category, reason),
+        Verdict::Escalate { level, category, reason, rule_suggestion, .. } => (level, category, reason, rule_suggestion.is_some()),
     };
     // A Claude session outside a terminal (T3 Code, `claude -p`, the SDK) cannot be held for the
     // rail or a prompt: nothing tells when its ask ends.
@@ -246,7 +246,7 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
         let red = RedZone { category, summary: shown_call(req), reason };
         return match terminal {
             Some(tty) => ask_terminal(tty, red),
-            None if hint => blocked(&red.reason),
+            None if hint && waivable => blocked(&red.reason),
             None => PreToolReply::Deny { reason: format!("ward blocked: {}", red.reason) },
         };
     }
