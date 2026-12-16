@@ -1838,8 +1838,10 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
             let skip = 1 + usize::from(pos.first() == Some(&"grep"));
             reads.extend(pos.iter().skip(skip));
             // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
+            // `git mv` and `git rm` change the files they name.
             match pos.as_slice() {
                 ["clone", _, dir, ..] | ["worktree", "add", dir, ..] => writes.push(dir),
+                ["mv" | "rm", files @ ..] => writes.extend(files),
                 _ => {}
             }
         }

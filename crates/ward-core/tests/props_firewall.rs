@@ -366,3 +366,13 @@ fn a_forced_branch_move_is_red_zone_in_every_spelling() {
     })
     .check();
 }
+
+#[tear_pbt::test(runs = 200)]
+fn git_mv_or_rm_of_a_protected_file_is_red_zone() {
+    let g = gens::tuple((gens::constant_from(PROTECTED.to_vec()), gens::constant_from(vec!["git mv {} old", "git rm {}", "git rm -rf {}", "git mv -f x {}"])));
+    property(g, |_cx, (file, shape)| {
+        let command = shape.replace("{}", file);
+        prop_assert!(red_shell(&command), "not Red Zone: {command}");
+    })
+    .check();
+}
