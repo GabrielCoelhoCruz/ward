@@ -504,3 +504,18 @@ fn undo_puts_back_the_exact_bytes_even_where_gitattributes_would_convert_line_en
     assert_eq!(repo.read("tracked.txt").as_deref(), Some("kept\r\nas is\r\n"));
     assert_eq!(repo.read("new.txt").as_deref(), Some("windows\r\nfile\r\n"));
 }
+
+#[test]
+fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n.env\n");
+    repo.commit_all("ignore .env");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit .gitignore", 1_000).unwrap().unwrap();
+
+    repo.write(".gitignore", "target/\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}

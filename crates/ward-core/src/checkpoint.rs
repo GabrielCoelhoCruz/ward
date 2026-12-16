@@ -177,17 +177,25 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     let safety_checkpoint = record(&root, &current, "ward", UNDO_TOOL, UNDO_SUMMARY, now_ms)?;
 
     let changes = changed_paths(&root, &current, &target.tree_oid)?;
-    for path in changes.iter().filter(|c| c.removed).map(|c| &c.path) {
-        remove_with_empty_parents(&root, path)?;
-    }
-    let written: Vec<&str> = changes.iter().filter(|c| !c.removed).map(|c| c.path.as_str()).collect();
+    let (removed, written): (Vec<&Change>, Vec<&Change>) = changes.iter().partition(|c| c.removed);
     if !written.is_empty() {
         let index = TempIndex::new();
         run(git(&root).env("GIT_INDEX_FILE", &index.0).args(["read-tree", &target.tree_oid]))?;
-        let paths: Vec<u8> = written.iter().flat_map(|p| p.bytes().chain([0])).collect();
+        let paths: Vec<u8> = written.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
         run_with_input(raw(&root)?.env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
     }
-    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: changes.len() })
+    // Writing a path may have replaced a folder or link on the way to a removed path; such a
+    // path is gone already, and following the link could reach outside the repo.
+    let removed: Vec<&Change> = removed.into_iter().filter(|c| in_real_folders(&root, &c.path)).collect();
+    // A file the restored `.gitignore` ignores was ignored when the checkpoint was taken, so the
+    // checkpoint never held it: it stays, like every other ignored file.
+    let paths: Vec<u8> = removed.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
+    let ignored = if paths.is_empty() { Vec::new() } else { ignored(&root, &paths)? };
+    let removed: Vec<&Change> = removed.into_iter().filter(|c| !ignored.contains(&c.path)).collect();
+    for change in &removed {
+        remove_with_empty_parents(&root, &change.path)?;
+    }
+    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len() })
 }
 
 /// Deletes all but the newest `keep` checkpoints, and says how many it deleted.
@@ -380,6 +388,25 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
     let out = String::from_utf8_lossy(&out.stdout);
     let fields: Vec<&str> = out.split('\0').collect();
     Ok(fields.as_chunks::<2>().0.iter().map(|[status, path]| Change { path: (*path).to_owned(), removed: *status == "D" }).collect())
+}
+
+/// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link.
+fn in_real_folders(root: &Path, rel: &str) -> bool {
+    let parents_ok = Path::new(rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).all(|a| fs::symlink_metadata(root.join(a)).is_ok_and(|m| m.is_dir()));
+    parents_ok && fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir())
+}
+
+/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now.
+fn ignored(root: &Path, paths: &[u8]) -> Result<Vec<String>> {
+    let out = git(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+        let _ = child.stdin.take().map(|mut stdin| stdin.write_all(paths));
+        child.wait_with_output()
+    })?;
+    // 1 means none of them is ignored.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(CheckpointError::GitFailed(format!("git check-ignore: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
 }
 
 /// Removes `rel` and then each parent folder left empty, up to `root`. A folder that still holds
