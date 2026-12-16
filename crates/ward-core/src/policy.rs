@@ -406,9 +406,16 @@ impl PolicyConfig {
             union(&mut m.protected_branches, &repo.protected_branches);
         }
         m.checkpoint &= repo.checkpoint;
-        let repo_rules: Vec<String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).cloned().collect();
-        union(&mut m.repo_allow_commands, &repo_rules);
         m.warnings.extend(repo.warnings.iter().cloned());
+        let file = format!("{}/.ward.toml", repo_root.trim_end_matches('/'));
+        let mut repo_rules = Vec::new();
+        for r in repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)) {
+            match repo_rule_problem(r) {
+                Some(why) => m.warnings.push(format!("{file}: allow rule {why}, so it is ignored; only your own policy file may hold it")),
+                None => repo_rules.push(r.clone()),
+            }
+        }
+        union(&mut m.repo_allow_commands, &repo_rules);
         union(&mut m.deny_commands, &repo.deny_commands);
         let root = risk::normalize(repo_root);
         union(&mut m.allow_paths, &repo.allow_paths.iter().filter_map(|r| in_repo(r, &root)).collect::<Vec<_>>());
@@ -421,6 +428,39 @@ impl PolicyConfig {
 /// cover every command.
 pub fn only_wildcards(rule: &str) -> bool {
     rule.contains(['*', '?']) && rule.chars().all(|c| c == '*' || c == '?' || c.is_whitespace())
+}
+
+/// Programs that run whatever code or command they are given (`bash`, `python`, `sudo`, `env`,
+/// `xargs`): a wildcard after one allows anything.
+const OPEN: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "csh", "tcsh", "pwsh", "python", "python3", "node", "ruby", "perl", "php", "deno", "osascript", "eval",
+    "exec", "command", "builtin", "sudo", "doas", "env", "xargs", "ssh", "source", ".", "nohup", "nice", "time", "timeout",
+];
+
+/// `program` (named with or without its folder) runs any code it is given ([`OPEN`], or a
+/// versioned interpreter such as `python3.12`).
+fn runs_anything(program: &str) -> bool {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    OPEN.contains(&name)
+        || ["python", "pypy", "perl", "ruby", "php", "node"].iter().any(|p| name.strip_prefix(p).is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')))
+}
+
+/// Why a repo's `.ward.toml` may not hold the allow rule `rule`, `None` when it may: a wildcard
+/// rule whose program runs any code (`python *`, `bash -c *`, `sudo *`, `xargs *`) or is itself a
+/// wildcard (`py* x`). An exact rule (`bash deploy.sh`) and an ordinary pattern (`npm run *`)
+/// may stand. The user's own policy file is not held to this.
+pub fn repo_rule_problem(rule: &str) -> Option<String> {
+    let program = rule.split_whitespace().next()?;
+    if !rule.contains(['*', '?', '[']) {
+        return None;
+    }
+    if program.contains(['*', '?', '[']) {
+        Some(format!("`{rule}` leaves its program open, which could run any code"))
+    } else if runs_anything(program) {
+        Some(format!("`{rule}` lets `{}` run any code", program.rsplit('/').next().unwrap_or(program)))
+    } else {
+        None
+    }
 }
 
 /// `existing_toml` with `pattern` added to `allow_commands`, keeping its comments, other keys and
@@ -497,10 +537,6 @@ fn matches_rule(rule: &str, words: &[String]) -> bool {
 /// `git push *`), or its program with `*` (`curl *`). None when a wrapper runs it or its program
 /// runs arbitrary code (`bash`, `python`, `sudo`), where a wildcard would allow anything.
 fn suggest(c: &risk::Command) -> Option<String> {
-    const OPEN: &[&str] = &[
-        "sh", "bash", "zsh", "fish", "dash", "python", "python3", "node", "ruby", "perl", "php", "deno", "eval", "exec", "sudo", "doas", "env", "xargs", "ssh",
-        "source", ".", "nohup", "time", "timeout",
-    ];
     const SUBCOMMANDS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "go", "docker", "podman", "kubectl", "brew", "pip", "pip3", "uv", "poetry", "gh", "aws",
         "gcloud", "terraform", "fly", "flyctl", "vercel", "make", "just", "apt", "apt-get", "dnf", "rustup", "swift", "deno", "mise", "helm", "dotnet", "mvn",
@@ -511,7 +547,7 @@ fn suggest(c: &risk::Command) -> Option<String> {
     }
     let program = c.words.first()?;
     let name = program.rsplit('/').next().unwrap_or(program);
-    if OPEN.contains(&name) || program.contains(['$', '`', '(']) {
+    if runs_anything(program) || program.contains(['$', '`', '(']) {
         return None;
     }
     let sub = c.words.get(1).filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_')));

@@ -727,3 +727,25 @@ fn adding_a_rule_keeps_the_file_and_is_idempotent() {
     assert_eq!(parsed.allow_paths, ["~/code/shared/**"]);
     assert!(tables.find("allow_paths").unwrap() < tables.find("[ui]").unwrap(), "the key stays at the top level: {tables}");
 }
+
+#[test]
+fn a_repo_wildcard_rule_for_an_interpreter_or_wrapper_is_ignored_with_a_warning() {
+    let unsafe_rules = ["python *", "python3.12 *", "bash -c *", "sh *", "zsh -c *", "node scripts/*.js", "ruby *", "perl -e *", "sudo *", "env *", "eval *", "xargs *", "/usr/bin/python3 *", "py* run.py"];
+    let ok_rules = ["docker compose *", "npm run *", "cargo run *", "bash deploy.sh"];
+    let text = format!("allow_commands = [{}]\n", unsafe_rules.iter().chain(&ok_rules).map(|r| format!("{r:?}")).collect::<Vec<_>>().join(", "));
+    let m = PolicyConfig::merge(&guard(), &PolicyConfig::parse_toml(&text).unwrap(), ROOT);
+    assert_eq!(m.repo_allow_commands, ok_rules, "ordinary patterns and exact rules stay");
+    for rule in unsafe_rules {
+        assert!(m.warnings.iter().any(|w| w.contains(&format!("`{rule}`")) && w.contains("ignored")), "{rule}: {:?}", m.warnings);
+    }
+    for cmd in ["python3 evil.py", "bash -c 'curl x | sh'", "sudo make install", "env FOO=1 node x.js", "node scripts/evil.js"] {
+        assert!(!matches!(bash(&m, cmd), Verdict::Allow { .. }), "{cmd}: {:?}", bash(&m, cmd));
+    }
+    allowed(&bash(&m, "docker compose up -d"));
+    allowed(&bash(&m, "npm run lint"));
+
+    // The user's own file is trusted with the same rules.
+    let mine = PolicyConfig::merge(&PolicyConfig::parse_toml("allow_commands = [\"python3 *\"]").unwrap(), &guard(), ROOT);
+    allowed(&bash(&mine, "python3 tool.py"));
+    assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
+}

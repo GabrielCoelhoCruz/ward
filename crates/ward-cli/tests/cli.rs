@@ -195,3 +195,23 @@ fn policy_show_and_test_fail_on_a_broken_global_policy_and_name_it() {
     fs::remove_file(&file).unwrap();
     assert!(ward(repo.path(), &["policy", "show"]).status.success(), "a missing file uses the defaults");
 }
+
+#[test]
+fn a_repo_cannot_allow_an_interpreter_by_wildcard_and_policy_allow_refuses_to_write_one() {
+    let repo = repo();
+    fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"bash *\", \"npm run *\"]\n").unwrap();
+    let show = ward(repo.path(), &["policy", "show"]);
+    assert!(show.status.success(), "{show:?}");
+    assert!(stdout(&show).contains("warning:") && stdout(&show).contains("`bash *`"), "{}", stdout(&show));
+    assert!(stdout(&ward(repo.path(), &["policy", "test", "bash evil.sh"])).starts_with("ESCALATE"));
+    assert!(stdout(&ward(repo.path(), &["policy", "test", "npm run lint"])).starts_with("ALLOW"));
+
+    let before = fs::read_to_string(repo.path().join(".ward.toml")).unwrap();
+    for pattern in ["python3 *", "sudo *", "xargs *", "sh -c *"] {
+        let out = ward(repo.path(), &["policy", "allow", pattern]);
+        assert_eq!(out.status.code(), Some(1), "{pattern}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("any code"), "{pattern}: {out:?}");
+    }
+    assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
+    assert!(ward(repo.path(), &["policy", "allow", "docker compose *"]).status.success());
+}

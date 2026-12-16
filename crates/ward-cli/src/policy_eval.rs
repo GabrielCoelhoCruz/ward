@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use ward_core::claude_hook::HookReply;
-use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, ToolKind, Verdict, add_repo_allow_command, only_wildcards, shell_command};
+use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, ToolKind, Verdict, add_repo_allow_command, only_wildcards, repo_rule_problem, shell_command};
 use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply, PreToolRequest};
 use ward_core::risk::{self, RiskCategory, RiskLevel};
 use ward_core::{checkpoint, runner};
@@ -120,7 +120,8 @@ fn load_policy_file(path: &Path) -> Result<PolicyConfig, String> {
 
 /// Adds `command` (a bare command, or a summary such as `shell: docker compose up`) to
 /// `allow_commands` in the repo's `.ward.toml`, writing a starter file when there is none. Refuses
-/// a rule made only of wildcards (`* *`), which would cover every command.
+/// a rule made only of wildcards (`* *`), which would cover every command, and one a repo file may
+/// not hold ([`repo_rule_problem`]: `python *`).
 pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, String> {
     let cmd = match command.split_once(": ") {
         Some((tool, rest)) if ToolKind::of(tool) == ToolKind::Shell => rest,
@@ -132,6 +133,9 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
     }
     if only_wildcards(cmd) {
         return Err(format!("`{cmd}` is only wildcards and would allow every command; name the program, as in `docker compose *`"));
+    }
+    if let Some(why) = repo_rule_problem(cmd) {
+        return Err(format!("{why}, and a repo's .ward.toml may not hold it. If you trust it everywhere, add it to allow_commands in {}", global_policy_path().display()));
     }
     let root = checkpoint::repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let path = root.join(".ward.toml");
