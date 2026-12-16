@@ -699,3 +699,86 @@ fn undo_replaces_a_folder_whose_files_the_safety_checkpoint_holds_and_can_be_und
     checkpoint::restore(repo.path(), Some(&res.safety_checkpoint.unwrap().id), 3_000).unwrap();
     assert_eq!(repo.read("a/inner").as_deref(), Some("new\n"));
 }
+
+impl Repo {
+    /// `$GIT_DIR/info/attributes` holding `lines`, and a filter `up` (upper-cases) and a diff
+    /// driver `conv` that each leave `.git/ran-<what>` behind when git runs them.
+    fn info_attributes(&self, lines: &str) {
+        fs::create_dir_all(self.dir.join(".git/info")).unwrap();
+        fs::write(self.dir.join(".git/info/attributes"), lines).unwrap();
+        let ran = |what: &str| format!("touch '{}'", self.dir.join(format!(".git/ran-{what}")).display());
+        self.git(&["config", "filter.up.clean", &format!("{}; tr a-z A-Z", ran("clean"))]);
+        self.git(&["config", "filter.up.smudge", &format!("{}; tr a-z A-Z", ran("smudge"))]);
+        self.git(&["config", "diff.conv.textconv", &format!("{}; cat", ran("textconv"))]);
+    }
+
+    fn ran(&self, what: &str) -> bool {
+        self.dir.join(format!(".git/ran-{what}")).exists()
+    }
+}
+
+#[test]
+fn a_checkpoint_leaves_out_files_info_attributes_would_transform_and_runs_no_filter() {
+    let repo = Repo::seeded();
+    repo.info_attributes("secret.txt filter=up\nREADME.md ident\ndata.bin binary\n# lf.txt eol=lf\n");
+    repo.write("secret.txt", "lower\n");
+    repo.write("data.bin", "raw\r\n");
+    repo.write("lf.txt", "kept\r\n");
+    let before = repo.observable();
+
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit", 1_000).unwrap().unwrap();
+
+    assert!(!repo.ran("clean"), "no clean filter ran");
+    assert_eq!(paths_of(&cp.uncovered), ["README.md", "secret.txt"]);
+    let why = |p: &str| cp.uncovered.iter().find(|u| u.path == p).unwrap().why.clone();
+    assert!(why("secret.txt").contains("filter=up") && why("secret.txt").contains("info/attributes"), "{}", why("secret.txt"));
+    assert!(why("README.md").contains("ident"), "{}", why("README.md"));
+    assert!(cp.summary.contains("secret.txt"), "{}", cp.summary);
+    assert_eq!(repo.files_in(&cp.commit_oid), [".gitignore", "data.bin", "lf.txt", "src/lib.rs", "src/main.rs"]);
+    assert_eq!(repo.git(&["show", &format!("{}:data.bin", cp.commit_oid)]), "raw\r\n");
+    assert_eq!(repo.observable(), before);
+
+    // An undo leaves the files it could not save as they are.
+    repo.write("secret.txt", "agent\n");
+    repo.write("lf.txt", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read("lf.txt").as_deref(), Some("kept\r\n"));
+    assert_eq!(repo.read("secret.txt").as_deref(), Some("agent\n"));
+    assert!(!repo.ran("clean") && !repo.ran("smudge"));
+}
+
+#[test]
+fn undo_refuses_to_write_a_file_info_attributes_would_transform_and_runs_no_filter() {
+    let repo = Repo::seeded();
+    repo.write("notes.txt", "lower\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "rm notes.txt", 1_000).unwrap().unwrap();
+    fs::remove_file(repo.path().join("notes.txt")).unwrap();
+    repo.write("README.md", "agent\n");
+    repo.info_attributes("notes.txt filter=up\n");
+    let (files, refs) = (disk(&repo), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["notes.txt"]);
+    assert!(err.to_string().contains("filter=up") && err.to_string().contains("info/attributes"), "{err}");
+    assert!(!repo.ran("smudge"), "no smudge filter ran");
+    assert_eq!((disk(&repo), repo.ward_refs()), (files, refs), "nothing changed");
+}
+
+#[test]
+fn diff_runs_no_textconv_command_from_attributes() {
+    let repo = Repo::seeded();
+    repo.write("notes.txt", "one\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit", 1_000).unwrap().unwrap();
+    repo.info_attributes("*.txt diff=conv\n");
+    repo.write(".gitattributes", "*.md diff=conv\n");
+    repo.write("notes.txt", "two\n");
+    repo.write("README.md", "agent\n");
+
+    let diff = checkpoint::diff_against_worktree(repo.path(), &cp.id).unwrap();
+    checkpoint::stats_since(repo.path(), &cp.id).unwrap();
+
+    assert!(diff.contains("+two") && diff.contains("+agent"), "{diff}");
+    assert!(!repo.ran("textconv"), "no textconv ran");
+}

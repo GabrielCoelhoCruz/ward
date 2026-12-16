@@ -159,7 +159,7 @@ pub fn diff_against_worktree(cwd: &Path, id: &str) -> Result<String> {
     let root = repo_root(cwd)?;
     let cp = find(&root, id)?;
     let now = snapshot(&root)?.tree;
-    let out = run(git(&root).args(["diff", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?;
+    let out = run(raw(&root)?.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", &cp.tree_oid, &now]))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -178,7 +178,7 @@ pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
     let cp = find(&root, id)?;
     let now = snapshot(&root)?.tree;
     let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
-    add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?);
+    add_numstat(&mut stats, &run(raw(&root)?.args(["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", &cp.tree_oid, &now]))?);
     Ok(stats)
 }
 
@@ -240,6 +240,17 @@ fn preflight(root: &Path, target: &Checkpoint, current: &Snapshot, changes: &[Ch
     if !nested.is_empty() {
         let why = "undo would write into these nested git repositories, which no checkpoint can hold, so the undo could not itself be undone";
         return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: nested });
+    }
+    if let Some(info) = info_attributes(root)? {
+        let written: Vec<String> = changes.iter().filter(|c| !c.removed).map(|c| c.path.clone()).collect();
+        let changed = transformed(root, &written)?;
+        if !changed.is_empty() {
+            let mut attrs: Vec<&str> = changed.iter().map(|(_, a)| a.as_str()).collect();
+            attrs.sort_unstable();
+            attrs.dedup();
+            let why = format!("{info} sets {} for these files, which would change their bytes on the way out (and run any filter), so undo cannot put back what the checkpoint saved; remove those lines to undo", attrs.join(", "));
+            return Err(CheckpointError::Unsafe { why, paths: changed.into_iter().map(|(p, _)| p).collect() });
+        }
     }
     let listed = run(git(root).args(["ls-tree", "-r", "-z", "--name-only", &current.tree]))?;
     let saved: HashSet<&[u8]> = listed.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
@@ -313,7 +324,7 @@ pub fn diff_stats(cwd: &Path) -> Result<DiffStats> {
         None => text(run_with_input(git(&root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?),
     };
     let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
-    add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &base]))?);
+    add_numstat(&mut stats, &run(raw(&root)?.args(["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", &base]))?);
     let untracked = run(git(&root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
     stats.untracked = untracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).count();
     Ok(stats)
@@ -389,6 +400,15 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
         fs::copy(&real, &index.0)?;
     }
     let mut uncovered = nested_repos(root)?;
+    let mut converted = Vec::new();
+    if let Some(info) = info_attributes(root)? {
+        let tracked = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]))?;
+        let paths: Vec<String> = tracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty() && !p.ends_with(b"/")).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+        for (path, attr) in transformed(root, &paths)? {
+            converted.extend(path.bytes().chain([0]));
+            uncovered.push(Uncovered { path, why: format!("`{attr}` in {info} would change its bytes") });
+        }
+    }
     let excludes: Vec<u8> = uncovered.iter().flat_map(|u| format!(":(exclude,literal){}", u.path).into_bytes().into_iter().chain([0])).collect();
     let add = |args: &[&str]| -> Result<()> {
         let mut cmd = raw(root)?;
@@ -405,6 +425,10 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
         // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
         add(&["add", "-u", "--renormalize"])?;
     }
+    if !converted.is_empty() {
+        // The copy of the real index still has their staged blobs; the checkpoint holds none.
+        run_with_input(git(root).env("GIT_INDEX_FILE", &index.0).args(["update-index", "-z", "--force-remove", "--stdin"]), &converted)?;
+    }
     let staged = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-s", "-z"]))?;
     for entry in staged.stdout.split(|&b| b == 0).filter_map(|e| e.strip_prefix(b"160000 ")) {
         if let Some(path) = String::from_utf8_lossy(entry).split_once('\t').map(|(_, p)| p.to_owned()) {
@@ -414,6 +438,38 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
     uncovered.sort_by(|a, b| a.path.cmp(&b.path));
     let tree = text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?);
     Ok(Snapshot { tree, uncovered })
+}
+
+/// `$GIT_DIR/info/attributes` as git names it, when it has a line that could set an attribute.
+/// No flag turns that file off, so [`raw`] still reads it.
+fn info_attributes(root: &Path) -> Result<Option<String>> {
+    let rel = text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?);
+    let lines = fs::read(root.join(&rel)).unwrap_or_default();
+    let active = String::from_utf8_lossy(&lines).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with('#'));
+    Ok(active.then_some(rel))
+}
+
+/// Which of `paths` an attribute would convert on the way into or out of git (with
+/// `.gitattributes` and `core.attributesFile` off, as [`raw`] runs it), each with the first such
+/// attribute as `name=value`.
+fn transformed(root: &Path, paths: &[String]) -> Result<Vec<(String, String)>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let out = run_with_input(raw(root)?.args(["check-attr", "-z", "--stdin", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"]), &input)?;
+    let out = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<&str> = out.split('\0').collect();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for [path, attr, value] in fields.as_chunks::<3>().0 {
+        // A filter, eol or encoding with no value names nothing to convert with.
+        let converts = !matches!((*attr, *value), (_, "unspecified" | "unset") | ("filter" | "working-tree-encoding" | "eol", "set"));
+        if converts && found.last().is_none_or(|(p, _)| p != path) {
+            let shown = if *value == "set" { (*attr).to_owned() } else { format!("{attr}={value}") };
+            found.push(((*path).to_owned(), shown));
+        }
+    }
+    Ok(found)
 }
 
 /// Untracked git repositories inside the working tree that `.gitignore` does not exclude; git
@@ -443,7 +499,8 @@ fn noted(summary: &str, uncovered: &[Uncovered]) -> String {
 
 /// `git` in `root` with no `.gitattributes` and no `core.autocrlf`, so a file goes into a
 /// checkpoint and back out with the same bytes: no line-ending conversion and no clean or smudge
-/// filter. `$GIT_DIR/info/attributes` still applies.
+/// filter. `$GIT_DIR/info/attributes` still applies: [`snapshot`] leaves out the files it would
+/// convert, and [`restore`] refuses to write them.
 fn raw(root: &Path) -> Result<Command> {
     let empty_tree = text(run_with_input(git(root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?);
     let mut cmd = git(root);
