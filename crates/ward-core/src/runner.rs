@@ -38,9 +38,10 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// The policy mode the hooks read from `WARD_POLICY_MODE`.
-    pub fn mode(&self) -> &'static str {
-        if self.strict { "strict" } else { "guard" }
+    /// The policy mode the hooks read from `WARD_POLICY_MODE`: `strict` with `--strict`, else
+    /// none, so the mode in the policy files holds.
+    pub fn mode(&self) -> Option<&'static str> {
+        self.strict.then_some("strict")
     }
 }
 
@@ -114,7 +115,7 @@ const CODEX_MATCHER: &str = "^(Bash|apply_patch)$";
 /// hooks. A `--settings` the user passed (a path or inline JSON) is merged into that file, its own
 /// hooks first, and dropped from the args, so Claude still reads one `--settings`. Settings ward
 /// cannot read or merge stop the run.
-pub fn plan_claude_run(ward_bin: &Path, user_args: &[String], scratch_dir: &Path, socket: Option<&Path>, mode: &str) -> Result<RunPlan, String> {
+pub fn plan_claude_run(ward_bin: &Path, user_args: &[String], scratch_dir: &Path, socket: Option<&Path>, mode: Option<&str>) -> Result<RunPlan, String> {
     let (theirs, mut args) = take_settings(user_args)?;
     let mut settings = match &theirs {
         Some(value) => read_settings(value)?,
@@ -142,7 +143,7 @@ pub fn plan_claude_run(ward_bin: &Path, user_args: &[String], scratch_dir: &Path
 /// Plans `codex` with `CODEX_HOME` set to `<scratch_dir>/codex-home`: a link to each entry of
 /// `real_codex_home` (sign-in, config, sessions) except `hooks.json`, and a `hooks.json` that
 /// holds only ward's hooks. The real `hooks.json` is never read or written.
-pub fn plan_codex_run(ward_bin: &Path, user_args: &[String], real_codex_home: &Path, scratch_dir: &Path, socket: Option<&Path>, mode: &str) -> Result<RunPlan, String> {
+pub fn plan_codex_run(ward_bin: &Path, user_args: &[String], real_codex_home: &Path, scratch_dir: &Path, socket: Option<&Path>, mode: Option<&str>) -> Result<RunPlan, String> {
     let home = scratch_dir.join("codex-home");
     let mut names = match std::fs::read_dir(real_codex_home) {
         Ok(entries) => entries.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>().map_err(|e| format!("ward run: {}: {e}", real_codex_home.display()))?,
@@ -170,8 +171,9 @@ pub fn plan_codex_run(ward_bin: &Path, user_args: &[String], real_codex_home: &P
     })
 }
 
-fn ward_env(socket: Option<&Path>, mode: &str) -> Vec<(String, String)> {
-    let mut env = vec![("WARD_POLICY_MODE".to_owned(), mode.to_owned()), ("WARD_EPHEMERAL".to_owned(), "1".to_owned())];
+fn ward_env(socket: Option<&Path>, mode: Option<&str>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = mode.map(|m| ("WARD_POLICY_MODE".to_owned(), m.to_owned())).into_iter().collect();
+    env.push(("WARD_EPHEMERAL".to_owned(), "1".to_owned()));
     if let Some(socket) = socket {
         env.push((SOCKET_ENV.to_owned(), socket.display().to_string()));
     }

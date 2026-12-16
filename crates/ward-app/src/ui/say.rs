@@ -37,7 +37,19 @@ pub const ALWAYS: &str = "Always";
 /// Allows this ask, and saves a rule for its repo so the next one like it never asks: on an ask
 /// whose Allow sends at once.
 pub const ALLOW_REPO: &str = "Allow repo";
-pub const ALLOW_REPO_HELP: &str = "Allow this, and save a rule so this repo never asks for it again";
+
+/// Allow repo's help: the exact rule it saves.
+pub fn allow_repo_help(rule: &str) -> String {
+    format!("Allow this, and add `{rule}` to allow_commands in this repo's .ward.toml")
+}
+
+/// The row's line once Allow repo's rule is saved, or why it was not.
+pub fn repo_saved(saved: &Result<String, String>) -> String {
+    match saved {
+        Ok(rule) => format!("Saved `{rule}` to this repo's .ward.toml"),
+        Err(why) => format!("Could not save the repo rule: {why}"),
+    }
+}
 /// A finished row's Undo, which rolls its session back to its checkpoint, and its armed face.
 pub const UNDO: &str = "Undo";
 pub const CONFIRM_UNDO: &str = "Yes, undo";

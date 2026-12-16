@@ -196,6 +196,8 @@ pub struct Rail {
     /// Saves a rule that allows a command in its session's repo (`.ward.toml`), with the command
     /// the row showed. Allow repo calls it, then allows the ask ([`Rail::press_allow_repo`]).
     pub repo_allower: RepoAllower,
+    /// Rows whose Allow repo rule was saved or failed to save: the line they show.
+    repo_rules: BTreeMap<Key, String>,
 }
 
 /// A run at least this long alerts when it stops ([`Rail::take_finished`]).
@@ -623,6 +625,7 @@ impl Rail {
             undo_armed: BTreeMap::new(),
             undone: BTreeMap::new(),
             repo_allower: Arc::new(|_, _| {}),
+            repo_rules: BTreeMap::new(),
         }
     }
 
@@ -791,11 +794,10 @@ impl Rail {
     }
 
     /// A press on Allow repo at `at`: where Allow would send at once, it hands the command to
-    /// [`Rail::repo_allower`] and allows the ask, with a ripple. A destructive command, an ask
-    /// still to review and an answer on its way offer no Allow repo, and a file change counts it
-    /// only once all of its diff has shown, as Allow does.
+    /// [`Rail::repo_allower`] and allows the ask, with a ripple. Only an ask [`Rail::repo_rule`]
+    /// names a rule for offers it.
     pub fn press_allow_repo(&mut self, key: &Key, clock: f64, at: Option<[f32; 2]>) {
-        let Some(s) = self.board.get(key).filter(|s| self.offers_repo(s)) else { return };
+        let Some(s) = self.board.get(key).filter(|s| self.repo_rule(s).is_some()) else { return };
         let (Some(summary), Some(body)) = (s.top_ask().map(|a| a.summary.clone()), self.body(s)) else { return };
         let watched = self.watched(s);
         let Some(reply) = self.answerable(key).cloned().filter(|r| self.settled(r, clock)) else { return };
@@ -807,11 +809,25 @@ impl Rail {
         self.answer(reply, Answer::Allow);
     }
 
-    /// `s`'s ask offers Allow repo: a permission whose Allow sends at once, with no answer on its
-    /// way.
-    fn offers_repo(&self, s: &Session) -> bool {
-        let Some(reply) = self.answerable(&s.key).filter(|r| matches!(r.shape, Shape::Permission { .. })) else { return false };
-        self.allow_gate(s) == AllowGate::Send && !self.sending(reply)
+    /// The rule Allow repo saves for `s`'s ask, when it offers Allow repo: a shell command a
+    /// Claude Code or Codex hook holds (the asks ward's `PreToolUse` policy decides, so the
+    /// rule takes effect; an `allow_commands` rule never covers a file edit), as a permission
+    /// whose Allow sends at once, with no answer on its way. A destructive command arms, so it
+    /// never offers one.
+    pub(crate) fn repo_rule(&self, s: &Session) -> Option<String> {
+        let ask = s.top_ask().filter(|a| held_by_hook(a))?;
+        let command = ask.summary.strip_prefix("shell: ")?;
+        let reply = self.answerable(&s.key).filter(|r| matches!(r.shape, Shape::Permission { .. }))?;
+        if self.allow_gate(s) != AllowGate::Send || self.sending(reply) {
+            return None;
+        }
+        ward_cli::policy_eval::repo_allow_rule(command).ok()
+    }
+
+    /// How saving `key`'s Allow repo rule went: `Ok` with the rule saved, `Err` with why not. The
+    /// row says so until its next run's changes come in.
+    pub fn repo_saved(&mut self, key: &Key, saved: Result<String, String>) {
+        self.repo_rules.insert(key.clone(), say::repo_saved(&saved));
     }
 
     /// A press on a finished row's Undo. The first arms it and returns until when, for a wake;
@@ -850,6 +866,7 @@ impl Rail {
     /// earlier undo said.
     pub fn set_changes(&mut self, key: Key, changes: Option<Changes>) {
         self.undone.remove(&key);
+        self.repo_rules.remove(&key);
         match changes {
             Some(c) => self.diff_stats.insert(key, c),
             None => self.diff_stats.remove(&key),
@@ -1570,7 +1587,7 @@ fn names_file(summary: &str, path: &str) -> bool {
     named.is_empty() || path == named || path.ends_with(&format!("/{named}")) || named.ends_with(&format!("/{path}"))
 }
 
-/// The row shows every added and removed line of `change`: all of them fall in its first
+/// The row shows every line of `change`, changed and context: all of them fall in its first
 /// [`DIFF_ROWS`] lines (a diff cut at its cap counts fewer than its totals), and each line shown
 /// fits [`DIFF_WRAP`] lines, so none hides its tail. A change with no changed line, or with a
 /// changed line that draws other than it reads (a `\r`, a direction override, a zero-width
@@ -1579,6 +1596,7 @@ pub(crate) fn shows_whole(change: &Change) -> bool {
     let shown = &change.lines[..change.lines.len().min(DIFF_ROWS)];
     let changed = shown.iter().filter(|l| matches!(l, DiffLine::Add(_) | DiffLine::Del(_))).count();
     changed > 0
+        && change.lines.len() <= DIFF_ROWS
         && changed == change.added + change.removed
         // A context line that draws other than it reads can hide what moved around it.
         && shown.iter().all(|l| match l {
@@ -2658,6 +2676,9 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         let line = denied.line();
         detail = detail.child(text(line.clone()).key(format!("denied-{id}")).font(META).color(p.muted).max_lines(1).help(line).w_full());
     }
+    if let Some(line) = r.repo_rules.get(&s.key) {
+        detail = detail.child(text(line.clone()).key(format!("repo-rule-{id}")).font(META).color(p.muted).max_lines(1).help(line.clone()).w_full());
+    }
     if let Some(message) = &s.detail {
         // The red mark says it failed; the message stays neutral, as in OpenCode's sidebar.
         detail = detail.child(text(message.clone()).font(CODE).color(p.muted).truncate().help(message.clone()).mt(2.0));
@@ -2736,8 +2757,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
             Some(reply @ Reply { shape: Shape::Permission { .. }, .. }) => {
                 let held = r.held.get(reply.request());
                 let gate = r.allow_gate(s);
-                let repo = review.is_none() && r.offers_repo(s);
-                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo, r.destructive(&s.key)))));
+                let repo = r.repo_rule(s).filter(|_| review.is_none());
+                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo.as_deref(), r.destructive(&s.key)))));
                 ask_block = with_draft(ask_block, r, p, k, &DraftTarget::Reason { to: reply.clone() });
             }
             Some(reply @ Reply { shape: Shape::Question { choices, custom, .. }, .. }) => {
@@ -2929,10 +2950,10 @@ fn changes_line(p: Palette, k: &Kit, s: &Session, stat: &str, armed: bool) -> El
 /// Allow says Review, moves the list to show it, and Always waits.
 /// `held`: a Deny went out while an allow was armed, so that button keeps its armed face,
 /// dimmed, until the ask clears. `on_fire`: the row burns, so the buttons sit on a solid chip
-/// over the flames. `repo`: the ask offers Allow repo, a quiet button after the others that
+/// over the flames. `repo`: the rule Allow repo saves, when offered: a quiet button after the others that
 /// wraps to its own line when they fill the row. `dangerous`: the ask is destructive
 /// ([`Rail::dangerous`]).
-fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire, repo, dangerous): (Option<&Answer>, bool, bool, bool)) -> El {
+fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review): (&Reply, &[String], AllowGate, Option<u32>), step: Option<&ReplyStep>, (held, on_fire, repo, dangerous): (Option<&Answer>, bool, Option<&str>, bool)) -> El {
     let id = &s.key.id;
     let sending = matches!(step, Some(ReplyStep::Sending(_)));
     let held = held.filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
@@ -3009,10 +3030,10 @@ fn reply_buttons(p: Palette, k: &Kit, s: &Session, (reply, always, gate, review)
         buttons = buttons.fill(p.surface).box_shadow(Shadow::core_animation(0.0, 0.0, 10.0, p.surface));
     }
     let mut line = row().key(format!("reply-{id}")).w_full().flex_wrap().gap(6.0).center_y().child(buttons);
-    if repo {
+    if let Some(rule) = repo {
         let key = s.key.clone();
         let allow_repo = kit_button(k, format!("allow-repo-{id}"), say::ALLOW_REPO, ButtonVariant::GhostMuted)
-            .help(say::ALLOW_REPO_HELP)
+            .help(say::allow_repo_help(rule))
             .on_press_tx(move |r: &mut Rail, tx: &mut Tx| r.press_allow_repo(&key, tx.clock(), pressed_at(tx)));
         line = line.child(allow_repo);
     }
@@ -6655,31 +6676,56 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_allows_only_when_every_changed_line_shows_in_the_row() {
-        // ln1: 2 context rows and 10 changed lines fill the 12 rows; only its trailing context
-        // falls past them. ln2: 12 changed lines fill them, and its change at line 28 falls past.
-        // ln3: a Write longer than the diff keeps (its counts say more than its lines).
+    fn a_replace_all_edit_shows_every_replacement_or_opens_the_session() {
+        let dir = std::env::temp_dir().join(format!("rail-ui-replace-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "let x = 1;\nkeep\nkeep\nkeep\nkeep\nkeep\nlet x = 2;\n").unwrap();
+        let path = dir.join("a.rs").to_string_lossy().into_owned();
+        let mut rt = only(|r| {
+            claude_edit(r, "ra1", serde_json::json!({ "file_path": path, "old_string": "let x", "new_string": "let y", "replace_all": true }));
+            claude_edit(r, "ra2", serde_json::json!({ "file_path": "/w/missing.rs", "old_string": "let x", "new_string": "let y", "replace_all": true }));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        click(&mut rt, "allow-ra1");
+        let shown: Vec<String> = (0..12).filter_map(|i| shown_text(&rt, &format!("diff-line-ra1-{i}"))).collect();
+        assert!(shown.contains(&"let y = 1;".to_owned()) && shown.contains(&"let y = 2;".to_owned()), "both replacements show: {shown:?}");
+        assert_eq!(label(&rt, "allow-ra1").as_deref(), Some(say::ALLOW_ONCE));
+        assert_eq!(label(&rt, "allow-ra2").as_deref(), Some(say::OPEN_SESSION), "the rail cannot read what replace_all replaces");
+        click(&mut rt, "allow-ra2");
+        assert!(replied().is_empty(), "never Allow on a replace_all the rail cannot show");
+    }
+
+    #[test]
+    fn an_edit_allows_only_when_every_changed_and_context_line_shows_in_the_row() {
+        // ln0: 2 context rows, 6 changed lines and 2 context rows fit the 12 rows whole.
+        // ln1: 2 context rows and 10 changed lines fill the 12 rows; its trailing context falls
+        // past them, so part of the diff hides. ln2: 12 changed lines fill them, and its change at
+        // line 28 falls past. ln3: a Write longer than the diff keeps (its counts say more than
+        // its lines).
+        let (old0, new0) = rewrite(30, &[2, 3, 4]);
         let (old1, new1) = rewrite(30, &[2, 3, 4, 5, 6]);
         let (old2, new2) = rewrite(30, &[0, 1, 2, 3, 4, 5, 28]);
         let write: String = (0..60).map(|i| format!("w{i}\n")).collect();
         let mut rt = only(|r| {
+            claude_edit(r, "ln0", serde_json::json!({ "file_path": "/w/z.rs", "old_string": old0, "new_string": new0 }));
             claude_edit(r, "ln1", serde_json::json!({ "file_path": "/w/a.rs", "old_string": old1, "new_string": new1 }));
             claude_edit(r, "ln2", serde_json::json!({ "file_path": "/w/b.rs", "old_string": old2, "new_string": new2 }));
             let req = ward_core::claude_hook::HookRequest { session_id: "ln3".into(), cwd: "/w".into(), tool_name: "Write".into(), tool_input: serde_json::json!({ "file_path": "/w/c.rs", "content": write }), config: None, pid: Some(7), ..Default::default() };
             ward_core::claude_hook::arrive(&mut r.board, &req, "ln3-a", demo::NOW);
         });
-        click(&mut rt, "allow-ln1");
-        assert!(rt.find("diff-ln1").is_some(), "the first click shows the diff");
-        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::ALLOW_ONCE), "all 10 changed lines show");
-        click(&mut rt, "allow-ln1");
+        click(&mut rt, "allow-ln0");
+        assert!(rt.find("diff-ln0").is_some(), "the first click shows the diff");
+        assert_eq!(label(&rt, "allow-ln0").as_deref(), Some(say::ALLOW_ONCE), "every line of its diff shows");
+        click(&mut rt, "allow-ln0");
         assert_eq!(replied().len(), 1, "a diff that shows whole sends on one click");
+        assert_eq!(label(&rt, "allow-ln1").as_deref(), Some(say::OPEN_SESSION), "ln1's trailing context falls past the row");
         for id in ["ln2", "ln3"] {
             assert_eq!(label(&rt, &format!("allow-{id}")).as_deref(), Some(say::OPEN_SESSION), "{id} has a changed line the row cannot show");
         }
-        click(&mut rt, "allow-ln2");
+        click(&mut rt, "allow-ln1");
         click(&mut rt, "allow-ln2");
         assert_eq!(opened().len(), 2, "each click opens the session");
-        assert!(!replied().iter().any(|o| matches!(o, Outgoing::Answer { to, .. } if to.request() != "ln1-a")), "nothing hidden is allowed");
+        assert!(!replied().iter().any(|o| matches!(o, Outgoing::Answer { to, .. } if to.request() != "ln0-a")), "nothing hidden is allowed");
     }
 
     #[test]
@@ -7149,25 +7195,56 @@ mod tests {
         assert!(hooked().is_empty(), "a press after the time ran out arms again");
     }
 
+    fn help_of(rt: &Runtime<Rail>, key: &str) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.help)
+    }
+
     #[test]
-    fn allow_repo_saves_the_rule_and_allows_the_ask_in_one_press() {
+    fn allow_repo_on_a_claude_command_names_the_rule_saves_it_and_allows_the_ask_in_one_press() {
+        let mut rt = hooks(demo::claude_rail());
+        let key = Key::new(Tool::Claude, "cc-a");
+        assert_eq!(label(&rt, "allow-repo-cc-a").as_deref(), Some(say::ALLOW_REPO));
+        assert_eq!(help_of(&rt, "allow-repo-cc-a").as_deref(), Some("Allow this, and add `cargo test -p ward-core` to allow_commands in this repo's .ward.toml"));
+        click(&mut rt, "allow-repo-cc-a");
+        assert_eq!(hooked(), [(key.clone(), "repo shell: cargo test -p ward-core".to_owned())]);
+        assert!(matches!(replied().as_slice(), [Outgoing::Answer { answer: Answer::Allow, .. }]), "{:?}", replied());
+        assert!(rt.find("allow-repo-cc-a").is_none(), "an answer on its way offers it no more");
+
+        rt.update(|r, _| r.repo_saved(&key, Ok("cargo test -p ward-core".into())));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "repo-rule-cc-a").as_deref(), Some("Saved `cargo test -p ward-core` to this repo's .ward.toml"));
+        rt.update(|r, _| r.repo_saved(&key, Err("/w/.ward.toml: permission denied".into())));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "repo-rule-cc-a").as_deref(), Some("Could not save the repo rule: /w/.ward.toml: permission denied"));
+    }
+
+    #[test]
+    fn a_codex_command_offers_allow_repo_too() {
+        let rt = hooks(demo::codex_rail());
+        assert_eq!(label(&rt, "allow-repo-cx-a").as_deref(), Some(say::ALLOW_REPO));
+        assert!(rt.find("allow-repo-cx-b").is_none(), "not on a destructive command");
+        assert!(rt.find("allow-repo-cx-c").is_none(), "not on a patch: allow_commands never covers an edit");
+    }
+
+    #[test]
+    fn asks_ward_policy_does_not_govern_never_offer_allow_repo() {
         let mut rt = hooks(demo::stakes_rail());
-        assert_eq!(label(&rt, "allow-repo-oc1").as_deref(), Some(say::ALLOW_REPO));
-        click(&mut rt, "allow-repo-oc1");
-        assert_eq!(hooked(), [(oc("oc1"), "repo shell: cargo test -p ward-core".to_owned())]);
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
-        assert!(rt.find("allow-repo-oc1").is_none(), "an answer on its way offers it no more");
+        assert_eq!(label(&rt, "allow-oc1").as_deref(), Some(say::ALLOW_ONCE));
+        assert!(rt.find("allow-repo-oc1").is_none(), "OpenCode asks never pass through ward's policy");
+        rt.update(|r, tx| r.press_allow_repo(&oc("oc1"), tx.clock() + 10.0, None));
+        settle(&mut rt);
+        assert!(hooked().is_empty() && replied().is_empty());
+        let rt = hooks(demo::t3_rail());
+        assert!(!rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("allow-repo-"))), "nor T3 Code's");
     }
 
     #[test]
     fn a_destructive_command_never_offers_allow_repo() {
-        let mut rt = hooks(demo::stakes_rail());
-        assert!(rt.find("allow-repo-rm1").is_none());
-        rt.update(|r, tx| r.press_allow_repo(&oc("rm1"), tx.clock() + 10.0, None));
+        let mut rt = hooks(demo::claude_rail());
+        assert!(rt.find("allow-repo-cc-b").is_none());
+        let key = Key::new(Tool::Claude, "cc-b");
+        rt.update(|r, tx| r.press_allow_repo(&key, tx.clock() + 10.0, None));
         settle(&mut rt);
-        click(&mut rt, "allow-rm1");
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
-        assert!(rt.find("allow-repo-rm1").is_none(), "nor while armed");
         assert!(hooked().is_empty() && replied().is_empty());
     }
 
@@ -7206,23 +7283,21 @@ mod tests {
     }
 
     #[test]
-    fn a_file_edit_offers_allow_repo_only_once_its_diff_shows() {
+    fn a_file_edit_never_offers_allow_repo_since_a_command_rule_cannot_cover_it() {
         let mut r = demo::edits_rail();
         r.unfolded.clear();
         let mut rt = hooks(r);
-        assert!(rt.find("allow-repo-ce-ok").is_none(), "its diff has not shown");
         click(&mut rt, "allow-ce-ok");
-        assert_eq!(label(&rt, "allow-repo-ce-ok").as_deref(), Some(say::ALLOW_REPO));
-        assert!(rt.find("allow-repo-ce-none").is_none(), "an edit the rail cannot show opens the session instead");
+        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::ALLOW_ONCE), "its diff shows");
+        assert!(rt.find("allow-repo-ce-ok").is_none());
     }
 
     #[test]
-    fn allow_repo_wraps_inside_the_panel_beside_always() {
-        let rt = hooks(demo::always_rail());
+    fn allow_repo_wraps_inside_the_panel() {
+        let rt = hooks(demo::claude_rail());
         let panel = rect(&rt, "panel");
-        let r = rect(&rt, "allow-repo-oc1");
+        let r = rect(&rt, "allow-repo-cc-a");
         assert!(r[0] >= panel[0] - 0.5 && r[0] + r[2] <= panel[0] + panel[2] + 0.5, "{r:?} inside the panel {panel:?}");
-        assert!(r[1] > rect(&rt, "deny-oc1")[1], "it wraps under Deny rather than leave the row");
     }
 
     /// One event in a scroll view's life, as [`Rail::count_seen`] drives a [`Seen`].

@@ -42,7 +42,7 @@ impl Drop for Tmp {
 fn run_takes_the_target_and_passes_every_later_arg_verbatim() {
     let run = runner::parse_run_args(&["claude", "--dangerously-skip-permissions", "-p", "fix the build"]).unwrap();
     assert_eq!(run, RunArgs { target: RunTarget::Claude, strict: false, args: strings(&["--dangerously-skip-permissions", "-p", "fix the build"]) });
-    assert_eq!(run.mode(), "guard");
+    assert_eq!(run.mode(), None, "no --strict leaves the mode to the policy files");
 
     let run = runner::parse_run_args(&["codex"]).unwrap();
     assert_eq!(run, RunArgs { target: RunTarget::Codex, strict: false, args: vec![] });
@@ -52,7 +52,7 @@ fn run_takes_the_target_and_passes_every_later_arg_verbatim() {
 fn strict_before_the_target_is_wards_and_after_it_is_the_agents() {
     let run = runner::parse_run_args(&["--strict", "codex", "--strict"]).unwrap();
     assert_eq!(run, RunArgs { target: RunTarget::Codex, strict: true, args: strings(&["--strict"]) });
-    assert_eq!(run.mode(), "strict");
+    assert_eq!(run.mode(), Some("strict"));
 }
 
 #[test]
@@ -84,7 +84,7 @@ const WARD: &str = "/usr/local/bin/ward";
 fn claude_runs_with_a_temp_settings_file_that_holds_both_hooks() {
     let scratch = Path::new("/tmp/ward-run-1");
     let user = strings(&["--dangerously-skip-permissions", "-p", "hi"]);
-    let plan = runner::plan_claude_run(Path::new(WARD), &user, scratch, None, "guard").unwrap();
+    let plan = runner::plan_claude_run(Path::new(WARD), &user, scratch, None, None).unwrap();
 
     let settings = scratch.join("claude-settings.json");
     assert_eq!(plan.program, "claude");
@@ -103,10 +103,10 @@ fn claude_runs_with_a_temp_settings_file_that_holds_both_hooks() {
 
 #[test]
 fn the_env_names_the_mode_marks_the_run_ephemeral_and_points_at_the_socket() {
-    let plan = runner::plan_claude_run(Path::new(WARD), &[], Path::new("/tmp/s"), None, "guard").unwrap();
-    assert_eq!(plan.env, vec![("WARD_POLICY_MODE".to_owned(), "guard".to_owned()), ("WARD_EPHEMERAL".to_owned(), "1".to_owned())]);
+    let plan = runner::plan_claude_run(Path::new(WARD), &[], Path::new("/tmp/s"), None, None).unwrap();
+    assert_eq!(plan.env, vec![("WARD_EPHEMERAL".to_owned(), "1".to_owned())], "no --strict sets no mode, so a strict policy.toml stays strict");
 
-    let plan = runner::plan_claude_run(Path::new(WARD), &[], Path::new("/tmp/s"), Some(Path::new("/tmp/rail.sock")), "strict").unwrap();
+    let plan = runner::plan_claude_run(Path::new(WARD), &[], Path::new("/tmp/s"), Some(Path::new("/tmp/rail.sock")), Some("strict")).unwrap();
     assert_eq!(env(&plan, "WARD_POLICY_MODE"), Some("strict"));
     assert_eq!(env(&plan, "WARD_CLAUDE_SOCKET"), Some("/tmp/rail.sock"));
 }
@@ -114,13 +114,13 @@ fn the_env_names_the_mode_marks_the_run_ephemeral_and_points_at_the_socket() {
 #[test]
 fn a_ward_path_with_spaces_is_quoted_in_the_hook_commands() {
     let ward = Path::new("/Applications/Ward.app/Contents/MacOS/my ward");
-    let plan = runner::plan_claude_run(ward, &[], Path::new("/tmp/s"), None, "guard").unwrap();
+    let plan = runner::plan_claude_run(ward, &[], Path::new("/tmp/s"), None, None).unwrap();
     let settings = file(&plan, Path::new("/tmp/s/claude-settings.json"));
     assert_eq!(settings.pointer("/hooks/PreToolUse/0/hooks/0/command"), Some(&json!("'/Applications/Ward.app/Contents/MacOS/my ward' hook claude --pre-tool")));
     assert_eq!(settings.pointer("/hooks/PermissionRequest/0/hooks/0/command"), Some(&json!("'/Applications/Ward.app/Contents/MacOS/my ward' hook claude")));
 
     let quote = Path::new("/opt/it's/ward");
-    let plan = runner::plan_claude_run(quote, &[], Path::new("/tmp/s"), None, "guard").unwrap();
+    let plan = runner::plan_claude_run(quote, &[], Path::new("/tmp/s"), None, None).unwrap();
     let settings = file(&plan, Path::new("/tmp/s/claude-settings.json"));
     assert_eq!(settings.pointer("/hooks/PermissionRequest/0/hooks/0/command"), Some(&json!("'/opt/it'\\''s/ward' hook claude")));
 }
@@ -129,7 +129,7 @@ fn a_ward_path_with_spaces_is_quoted_in_the_hook_commands() {
 fn the_users_own_settings_flag_is_merged_into_the_temp_file_not_passed_twice() {
     let inline = r#"{"model":"opus","hooks":{"PermissionRequest":[{"matcher":"Bash","hooks":[{"type":"command","command":"/bin/policy"}]}],"Stop":[]}}"#;
     let user = strings(&["-p", "hi", "--settings", inline, "--verbose"]);
-    let plan = runner::plan_claude_run(Path::new(WARD), &user, Path::new("/tmp/s"), None, "guard").unwrap();
+    let plan = runner::plan_claude_run(Path::new(WARD), &user, Path::new("/tmp/s"), None, None).unwrap();
     assert_eq!(plan.args, strings(&["--settings", "/tmp/s/claude-settings.json", "-p", "hi", "--verbose"]));
     let settings = file(&plan, Path::new("/tmp/s/claude-settings.json"));
     assert_eq!(settings["model"], json!("opus"));
@@ -147,7 +147,7 @@ fn a_settings_file_given_as_settings_equals_path_is_read_and_merged() {
     let path = tmp.0.join("mine.json");
     std::fs::write(&path, r#"{"env":{"A":"1"}}"#).unwrap();
     let user = vec![format!("--settings={}", path.display()), "-p".to_owned()];
-    let plan = runner::plan_claude_run(Path::new(WARD), &user, Path::new("/tmp/s"), None, "guard").unwrap();
+    let plan = runner::plan_claude_run(Path::new(WARD), &user, Path::new("/tmp/s"), None, None).unwrap();
     assert_eq!(plan.args, strings(&["--settings", "/tmp/s/claude-settings.json", "-p"]));
     let settings = file(&plan, Path::new("/tmp/s/claude-settings.json"));
     assert_eq!(settings["env"], json!({ "A": "1" }));
@@ -156,15 +156,15 @@ fn a_settings_file_given_as_settings_equals_path_is_read_and_merged() {
 
 #[test]
 fn settings_ward_cannot_read_or_merge_stop_the_run_with_the_reason() {
-    let missing = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", "/nope/x.json"]), Path::new("/tmp/s"), None, "guard").unwrap_err();
+    let missing = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", "/nope/x.json"]), Path::new("/tmp/s"), None, None).unwrap_err();
     assert!(missing.starts_with("ward run: --settings /nope/x.json:"), "{missing}");
-    let bad = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", "{not json"]), Path::new("/tmp/s"), None, "guard").unwrap_err();
+    let bad = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", "{not json"]), Path::new("/tmp/s"), None, None).unwrap_err();
     assert!(bad.contains("not valid JSON"), "{bad}");
-    let list = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", r#"{"hooks":{"PreToolUse":{}}}"#]), Path::new("/tmp/s"), None, "guard").unwrap_err();
+    let list = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", r#"{"hooks":{"PreToolUse":{}}}"#]), Path::new("/tmp/s"), None, None).unwrap_err();
     assert!(list.contains("`hooks.PreToolUse` is not a list"), "{list}");
-    let twice = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", "{}", "--settings", "{}"]), Path::new("/tmp/s"), None, "guard").unwrap_err();
+    let twice = runner::plan_claude_run(Path::new(WARD), &strings(&["--settings", "{}", "--settings", "{}"]), Path::new("/tmp/s"), None, None).unwrap_err();
     assert!(twice.contains("--settings once"), "{twice}");
-    let empty = runner::plan_claude_run(Path::new(WARD), &strings(&["-p", "--settings"]), Path::new("/tmp/s"), None, "guard").unwrap_err();
+    let empty = runner::plan_claude_run(Path::new(WARD), &strings(&["-p", "--settings"]), Path::new("/tmp/s"), None, None).unwrap_err();
     assert!(empty.contains("--settings needs a value"), "{empty}");
 }
 
@@ -179,13 +179,13 @@ fn codex_gets_its_own_codex_home_that_links_everything_but_hooks_json() {
     std::fs::create_dir(real.0.join("sessions")).unwrap();
     let scratch = Path::new("/tmp/ward-run-2");
     let user = strings(&["-s", "read-only", "fix it"]);
-    let plan = runner::plan_codex_run(Path::new(WARD), &user, &real.0, scratch, Some(Path::new("/tmp/rail.sock")), "guard").unwrap();
+    let plan = runner::plan_codex_run(Path::new(WARD), &user, &real.0, scratch, Some(Path::new("/tmp/rail.sock")), None).unwrap();
 
     let home = scratch.join("codex-home");
     assert_eq!(plan.program, "codex");
     assert_eq!(plan.args, user, "Codex takes its args untouched");
     assert_eq!(env(&plan, "CODEX_HOME"), Some(home.to_str().unwrap()));
-    assert_eq!(env(&plan, "WARD_POLICY_MODE"), Some("guard"));
+    assert_eq!(env(&plan, "WARD_POLICY_MODE"), None, "plain `ward run` leaves the mode to the policy files");
     assert_eq!(env(&plan, "WARD_EPHEMERAL"), Some("1"));
     assert_eq!(env(&plan, "WARD_CLAUDE_SOCKET"), Some("/tmp/rail.sock"));
     assert_eq!(
@@ -208,7 +208,7 @@ fn codex_gets_its_own_codex_home_that_links_everything_but_hooks_json() {
 
 #[test]
 fn a_missing_real_codex_home_links_nothing_and_still_writes_the_hooks() {
-    let plan = runner::plan_codex_run(Path::new(WARD), &[], Path::new("/nonexistent/.codex"), Path::new("/tmp/s"), None, "strict").unwrap();
+    let plan = runner::plan_codex_run(Path::new(WARD), &[], Path::new("/nonexistent/.codex"), Path::new("/tmp/s"), None, Some("strict")).unwrap();
     assert!(plan.temp_symlinks.is_empty());
     assert_eq!(plan.temp_files.len(), 1);
     assert_eq!(plan.temp_files[0].0, Path::new("/tmp/s/codex-home/hooks.json"));
@@ -246,7 +246,7 @@ fn the_workspace_writes_files_and_links_then_removes_them_all_on_drop_and_spares
     std::fs::write(real.join("auth.json"), "secret").unwrap();
     std::fs::write(real.join("sessions/one.jsonl"), "turn").unwrap();
     let scratch = tmp.0.join("scratch");
-    let plan = runner::plan_codex_run(Path::new(WARD), &[], &real, &scratch, None, "guard").unwrap();
+    let plan = runner::plan_codex_run(Path::new(WARD), &[], &real, &scratch, None, None).unwrap();
 
     let ws = EphemeralWorkspace::materialize(&plan).unwrap();
     assert_eq!(ws.path(), scratch);
