@@ -1,0 +1,1 @@
+{"session_id":"verify-15","transcript_path":"$SB/home/.claude/projects/verify/verify-15.jsonl","cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"},"tool_use_id":"toolu_verify_verify-15","permission_mode":"bypassPermissions"}

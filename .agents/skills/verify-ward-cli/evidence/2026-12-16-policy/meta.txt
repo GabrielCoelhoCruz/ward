@@ -1,0 +1,5 @@
+feature: policy
+captured: 2026-12-16T07:24:50Z
+ward commit: d6d98f4 (worktree-agent-ad190a1dc8f4228e1)
+binary: ward-cli 0.3.0
+sandbox: $SB = $SB

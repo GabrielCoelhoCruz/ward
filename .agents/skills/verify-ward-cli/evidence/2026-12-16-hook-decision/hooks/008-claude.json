@@ -1,0 +1,1 @@
+{"session_id":"verify-8","transcript_path":"$SB/home/.claude/projects/verify/verify-8.jsonl","cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":".env"},"tool_use_id":"toolu_verify_verify-8","permission_mode":"bypassPermissions"}
