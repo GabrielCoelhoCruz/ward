@@ -315,3 +315,20 @@ fn a_shell_write_outside_the_repo_is_red_zone() {
     .check();
 }
 
+
+/// Contexts that run `{}` as a command.
+const NEST: &[&str] = &["echo $({})", "bash -c '{}'", "echo `{}`", "eval '{}'", "({})", "sh -c '{}'"];
+
+#[tear_pbt::test(runs = 300)]
+fn a_red_zone_command_stays_red_at_any_nesting_depth() {
+    let g = gens::tuple((gens::constant_from(RED.to_vec()), gens::vec(gens::constant_from(NEST.to_vec()), 0..=14)));
+    property(g, |cx, (core, contexts)| {
+        // Backticks inside backticks need escaping the generator does not do.
+        assume!(contexts.iter().filter(|c| c.contains('`')).count() <= 1);
+        let command = contexts.iter().fold(core.to_owned(), |c, ctx| fill(ctx, &c));
+        cx.collect(if contexts.len() > 8 { "deeper than 8" } else { "8 or less" });
+        prop_assert!(red_shell(&command), "not Red Zone: {command}");
+    })
+    .check();
+}
+

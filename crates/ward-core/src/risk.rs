@@ -840,11 +840,21 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     out
 }
 
-/// Deeper nesting than this (`sh -c "sh -c …"`) is not read further.
+/// Deeper nesting than this (`sh -c "sh -c …"`) is not read further: it is Red Zone, since what
+/// it runs cannot be told.
 const DEPTH: usize = 8;
+
+fn too_deep(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::Unclassified, "nested too deep", "runs a command nested too deep to read");
+}
 
 fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth: usize) {
     if depth > DEPTH {
+        if !line.trim().is_empty() {
+            let mut findings = Vec::new();
+            too_deep(&mut findings);
+            out.push(Pipeline { text: line.to_owned(), commands: Vec::new(), findings, moved: at.moved });
+        }
         return;
     }
     let simples = lex(line);
@@ -1085,6 +1095,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     let (start, sudo, xargs) = program_start(&words);
     let many = many || xargs;
     if depth > DEPTH {
+        too_deep(&mut found.mine);
         return start;
     }
     let out = &mut found.mine;
