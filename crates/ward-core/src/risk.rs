@@ -1269,6 +1269,25 @@ fn split_string(words: &[&str]) -> Option<String> {
     None
 }
 
+/// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the
+/// environment (`env`, `sudo env -0`, `env FOO=1`). `env -S '…'` runs its string instead.
+fn bare_env(words: &[&str]) -> bool {
+    let Some(at) = words.iter().rposition(|w| base(w) == "env") else { return false };
+    let mut rest = words[at + 1..].iter();
+    while let Some(w) = rest.next() {
+        match *w {
+            "-S" | "--split-string" => return false,
+            w if w.starts_with("-S") || w.starts_with("--split-string=") => return false,
+            "-u" | "--unset" | "-C" | "--chdir" | "-P" => {
+                rest.next();
+            }
+            w if w.starts_with('-') || (w.contains('=') && assignment(w)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The program `words` run, after wrappers; a lone `env` or `printenv` prints the environment.
 fn program_of(words: &[&str]) -> Option<&'static str> {
     let (start, _, _) = program_start(words);
@@ -1530,7 +1549,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     let name = match words.get(start) {
         Some(w) => base(w),
         // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
-        None if words.iter().any(|w| base(w) == "env") && !words.iter().any(|w| matches!(*w, "for" | "case" | "select" | "command")) && split_string(&words).is_none() => "env",
+        None if bare_env(&words) => "env",
         None => {
             paths("", &[], s, ctx, at, out);
             secret_vars(s, out);

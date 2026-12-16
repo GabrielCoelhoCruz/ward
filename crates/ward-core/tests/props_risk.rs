@@ -179,3 +179,48 @@ fn any_text_is_judged_without_a_panic() {
     .check();
 }
 
+
+/// Plain words and the operators between them.
+const PLAIN: &[&str] = &["rm", "-rf", "dist", "git", "push", "origin", "main", "cat", "a.txt", "--force", "&&", ";", "|", "||"];
+
+/// `word` quoted one of the ways that leaves its text as it is.
+fn requote(word: &str, how: usize) -> String {
+    if matches!(word, "&&" | ";" | "|" | "||") {
+        return word.to_owned();
+    }
+    match how {
+        0 => word.to_owned(),
+        1 => format!("'{word}'"),
+        2 => format!("\"{word}\""),
+        _ => format!("\\{word}"),
+    }
+}
+
+#[tear_pbt::test(runs = 500)]
+fn quoting_plain_words_keeps_the_same_command_and_the_same_risk() {
+    use ward_core::risk::{kinds, same_command};
+    let g = gens::vec(gens::tuple((gens::constant_from(PLAIN.to_vec()), gens::usize_range(0..=3))), 1..=8);
+    property(g, |cx, words| {
+        let a = words.iter().map(|(w, _)| *w).collect::<Vec<_>>().join(" ");
+        let b = words.iter().map(|(w, how)| requote(w, *how)).collect::<Vec<_>>().join("  ");
+        cx.collect(if a == b.replace("  ", " ") { "unchanged" } else { "requoted" });
+        prop_assert!(same_command(&a, &b), "{a:?} vs {b:?}");
+        prop_assert_eq!(kinds(&a), kinds(&b), "{a:?} vs {b:?}");
+    })
+    .check();
+}
+
+#[tear_pbt::test(runs = 500)]
+fn quoting_an_expansion_differently_is_another_command() {
+    use ward_core::risk::same_command;
+    let special = gens::constant_from(vec!["$OUT", "${OUT}", "dist*", "~/x", "{a,b}", "$(date)", "`date`", "a?b", "[ab]"]);
+    let ways = gens::constant_from(vec![("{}", "'{}'"), ("{}", "\"{}\""), ("'{}'", "\"{}\"")]);
+    property(gens::tuple((special, ways, gens::constant_from(vec!["echo {}", "rm -rf {}", "cat {} > out", "ls && rm {}"]))), |cx, (word, (x, y), line)| {
+        // Single and double quotes differ only for what double quotes still expand.
+        assume!(x == "{}" || word.contains(['$', '`']));
+        let (a, b) = (line.replace("{}", &x.replace("{}", word)), line.replace("{}", &y.replace("{}", word)));
+        cx.collect(format!("{x} vs {y}"));
+        prop_assert!(!same_command(&a, &b), "{a:?} vs {b:?}");
+    })
+    .check();
+}
