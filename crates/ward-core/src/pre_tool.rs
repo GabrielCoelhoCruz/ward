@@ -377,7 +377,7 @@ pub fn extract_target_summary(tool_name: &str, tool_input: &Value) -> String {
 
 /// Every file a Codex patch touches, in order: `a.rs`, `b.rs (new)`, `c.rs (deleted)`,
 /// `d.rs → e.rs`.
-fn patch_files(patch: &str) -> Vec<String> {
+pub(crate) fn patch_files(patch: &str) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for line in patch.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)) {
         let header = |prefix: &str| line.strip_prefix(prefix).map(str::trim).filter(|p| !p.is_empty());

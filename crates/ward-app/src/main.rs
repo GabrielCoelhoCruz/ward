@@ -821,7 +821,7 @@ fn live(start: Instant) {
                 alert::ring(&asks);
             }
             // The agent's last words and git diff stats come from disk, read off the UI thread.
-            for (s, run_started) in r.take_finished_runs() {
+            for ui::Finished { session: s, started: run_started, alert: ring } in r.take_finished_runs() {
                 let diff_rail = diff_handle.clone();
                 std::thread::spawn(move || {
                     // What the session changed since the first checkpoint ward took for it in
@@ -835,8 +835,10 @@ fn live(start: Instant) {
                         let key = s.key.clone();
                         diff_rail.update(move |r, _| r.set_changes(key, changes));
                     }
-                    let said = context_feed::load(&s).and_then(|c| c.said).or_else(|| s.summary.clone());
-                    alert::finished(&s, said.as_deref());
+                    if ring {
+                        let said = context_feed::load(&s).and_then(|c| c.said).or_else(|| s.summary.clone());
+                        alert::finished(&s, said.as_deref());
+                    }
                 });
             }
             let answered = r.board.take_answered();

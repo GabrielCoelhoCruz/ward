@@ -163,11 +163,36 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
             Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
             Verdict::Deny { .. } => false,
         };
+    let escalated = match &verdict {
+        Verdict::Escalate { level, .. } => Some(*level),
+        Verdict::Allow { .. } | Verdict::Deny { .. } => None,
+    };
     let reply = decide(req, env, verdict, escalate);
-    if save_if_runs && !matches!(reply, PreToolReply::Deny { .. }) {
-        let _ = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms());
+    if !save_if_runs || matches!(reply, PreToolReply::Deny { .. }) {
+        return reply;
     }
-    reply
+    match checkpoint::create(cwd, &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms()) {
+        Ok(_) => reply,
+        Err(e) => unsaved(req, reply, escalated, &e.to_string()),
+    }
+}
+
+/// `reply` for a call whose checkpoint could not be saved (`why`), so Undo would not cover it.
+/// Safe work still runs, saying so. A call the policy escalated never runs on ward's own allow:
+/// a Claude session that can show its dialog asks there with the reason; an unseen RedZone call
+/// (bypass, auto, Codex) is blocked, as when ward is unsure. An unseen Caution call is left to
+/// the tool, as before.
+fn unsaved(req: &PreToolRequest, reply: PreToolReply, escalated: Option<RiskLevel>, why: &str) -> PreToolReply {
+    let note = format!("ward could not save a checkpoint, so Undo will not cover this call: {why}");
+    let with = |reason: Option<String>| Some(reason.map_or_else(|| note.clone(), |r| format!("{r}. {note}")));
+    let unseen = req.agent == PreToolAgent::Codex || req.is_autonomous();
+    match (escalated, reply) {
+        (Some(_), PreToolReply::Allow { reason } | PreToolReply::AllowAndSaveRepoRule { reason, .. } | PreToolReply::Ask { reason }) if !unseen => PreToolReply::Ask { reason: with(reason) },
+        (Some(RiskLevel::RedZone), _) => PreToolReply::Deny { reason: format!("ward blocked: {note}") },
+        (_, PreToolReply::Allow { reason }) => PreToolReply::Allow { reason: with(reason) },
+        (_, PreToolReply::Ask { reason }) => PreToolReply::Ask { reason: with(reason) },
+        (_, reply) => reply,
+    }
 }
 
 fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>) -> PreToolReply {

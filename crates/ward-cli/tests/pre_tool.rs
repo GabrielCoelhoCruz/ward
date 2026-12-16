@@ -562,3 +562,84 @@ fn agent_prompts_and_file_names_are_ordinary_work_but_agent_config_is_not() {
         assert_eq!(d.1.as_deref(), Some("deny"), "{command}");
     }
 }
+
+// ---- Checkpoints that cannot be saved, and what a checkpoint keeps -------------------------------
+
+/// The hook's reason in Claude Code's output, `""` when it gave none.
+fn reason(out: &Option<String>) -> String {
+    let v: Value = serde_json::from_str(out.as_deref().unwrap()).unwrap();
+    v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Makes every new checkpoint in `dir` fail: a file stands where git keeps ward's refs.
+fn break_checkpoints(dir: &Path) {
+    fs::write(dir.join(".git/refs/ward"), "not a folder\n").unwrap();
+}
+
+const UNSAVED: &str = "could not save a checkpoint";
+
+#[test]
+fn a_safe_edit_still_runs_when_its_checkpoint_fails_but_says_undo_will_not_cover_it() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    break_checkpoints(repo.path());
+    let edit = file_call(repo.path(), "default", "Edit", "src/a.rs");
+    let out = evaluate_claude_pre_tool(&edit, &env(&home), NO_RAIL);
+    assert_eq!(decision(out.clone()).as_deref(), Some("allow"));
+    assert!(reason(&out).contains(UNSAVED), "{out:?}");
+}
+
+#[test]
+fn a_risky_call_whose_checkpoint_fails_asks_instead_of_running_on_wards_allow() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    break_checkpoints(repo.path());
+    let asked = evaluate_claude_pre_tool(&bash(repo.path(), "default", "rm -rf src"), &env(&home), NO_RAIL);
+    assert_eq!(decision(asked.clone()).as_deref(), Some("ask"));
+    assert!(reason(&asked).contains(UNSAVED), "Claude's dialog says Undo will not cover it: {asked:?}");
+
+    let allow = |_: &ward_core::pre_tool::PreToolRequest| Some(HookReply::Allow);
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "default", "rm -rf src"), &env(&home), Some(&allow));
+    assert_eq!(decision(out.clone()).as_deref(), Some("ask"), "the rail's allow did not know the checkpoint would fail");
+    assert!(reason(&out).contains(UNSAVED), "{out:?}");
+}
+
+#[test]
+fn an_unseen_red_zone_call_whose_checkpoint_fails_is_blocked_even_after_an_allow() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    break_checkpoints(repo.path());
+    let allow = |_: &ward_core::pre_tool::PreToolRequest| Some(HookReply::Allow);
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "rm -rf src"), &env(&home), Some(&allow));
+    assert_eq!(decision(out.clone()).as_deref(), Some("deny"));
+    assert!(reason(&out).contains(UNSAVED), "{out:?}");
+
+    let input = json!({ "hook_event_name": "PreToolUse", "session_id": "c1", "cwd": repo.str(), "tool_name": "Bash", "tool_input": { "command": ["bash", "-lc", "rm -rf src"] } }).to_string();
+    let codex = HookEnv { global_policy: home.path().join("policy.toml"), terminal: Some(terminal(&home, "y\n")), ..HookEnv::default() };
+    let out: Value = serde_json::from_str(&evaluate_codex_pre_tool(&input, &codex, NO_RAIL).expect("a block")).unwrap();
+    assert_eq!(out["decision"], "block");
+    assert!(out["reason"].as_str().unwrap().contains(UNSAVED), "{out}");
+}
+
+#[test]
+fn checkpoints_turned_off_say_nothing_about_checkpoints() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    break_checkpoints(repo.path());
+    fs::write(home.path().join("policy.toml"), "checkpoint = false\n").unwrap();
+    let out = evaluate_claude_pre_tool(&file_call(repo.path(), "default", "Edit", "src/a.rs"), &env(&home), NO_RAIL);
+    assert_eq!(decision(out.clone()).as_deref(), Some("allow"));
+    assert!(!reason(&out).contains("checkpoint"), "{out:?}");
+    let asked = evaluate_claude_pre_tool(&bash(repo.path(), "default", "rm -rf src"), &env(&home), NO_RAIL);
+    assert!(!reason(&asked).contains("checkpoint"), "{asked:?}");
+}
+
+#[test]
+fn a_checkpoint_keeps_the_program_name_never_the_command_line() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let command = "curl -H 'Authorization: Bearer sk-xyz' -o out.txt https://example.com";
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "default", command), &env(&home), NO_RAIL);
+    assert_ne!(decision(out).as_deref(), Some("deny"));
+    assert_eq!(checkpoints(repo.path()), 1);
+    let log = common::git(repo.path(), &["log", "--format=%B", "--glob=refs/ward/checkpoints/*"]);
+    assert!(log.contains("Bash: curl"), "{log}");
+    assert!(!log.contains("sk-xyz") && !log.contains("Authorization"), "{log}");
+    let listed = ward_core::checkpoint::list(repo.path(), 10).unwrap();
+    assert_eq!(listed[0].summary, "Bash: curl");
+}
