@@ -74,11 +74,24 @@ pub fn global_policy_path() -> PathBuf {
 /// the repo file may not open paths outside the repo or drop a protected branch), then
 /// `mode_override` (`guard` | `strict`). Returns `(policy, repo_root)`. A rule either file had to
 /// ignore is in `warnings`, named `<file>: line N: …`, and printed on stderr.
+///
+/// A missing global file reads as the defaults. One that exists but cannot be read or parsed sets
+/// [`PolicyConfig::broken`], so nothing runs unasked until it is fixed; an invalid repo file is
+/// ignored with a message on stderr.
 pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
     let repo_root = checkpoint::repo_root(cwd).ok();
-    let global = load_policy_file(global);
+    let global = load_policy_file(global).unwrap_or_else(|e| PolicyConfig {
+        broken: Some(format!("your policy file {e}. Fix it, or move it away to use the defaults; until then ward asks before every call")),
+        ..PolicyConfig::default()
+    });
     let mut effective = match repo_root.as_deref() {
-        Some(root) => PolicyConfig::merge(&global, &load_policy_file(&root.join(".ward.toml")), &root.to_string_lossy()),
+        Some(root) => {
+            let repo = load_policy_file(&root.join(".ward.toml")).unwrap_or_else(|e| {
+                eprintln!("ward: ignoring invalid policy {e}");
+                PolicyConfig::default()
+            });
+            PolicyConfig::merge(&global, &repo, &root.to_string_lossy())
+        }
         None => global,
     };
     match mode_override {
@@ -89,17 +102,20 @@ pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&s
     (effective, repo_root)
 }
 
-fn load_policy_file(path: &Path) -> PolicyConfig {
-    let Ok(text) = std::fs::read_to_string(path) else { return PolicyConfig::default() };
-    let mut policy = PolicyConfig::parse_toml(&text).unwrap_or_else(|e| {
-        eprintln!("ward: ignoring invalid policy {}: {e}", path.display());
-        PolicyConfig::default()
-    });
+/// The policy in `path`: the defaults when there is no file, `Err("<file> …: <why>")` when it
+/// exists but cannot be read or parsed.
+fn load_policy_file(path: &Path) -> Result<PolicyConfig, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PolicyConfig::default()),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let mut policy = PolicyConfig::parse_toml(&text).map_err(|e| format!("{} is invalid: {e}", path.display()))?;
     for w in &mut policy.warnings {
         *w = format!("{}: {w}", path.display());
         eprintln!("ward: {w}");
     }
-    policy
+    Ok(policy)
 }
 
 /// Adds `command` (a bare command, or a summary such as `shell: docker compose up`) to
@@ -170,14 +186,15 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
             Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
             Verdict::Deny { .. } => false,
         };
-    let reply = decide(req, env, verdict, escalate);
+    let reply = decide(req, env, verdict, escalate, policy.broken.is_none());
     if save_if_runs && !matches!(reply, PreToolReply::Deny { .. }) {
         let _ = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms());
     }
     reply
 }
 
-fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>) -> PreToolReply {
+/// `hint`: a denied Red Zone call may name the global exception that would allow it.
+fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>, hint: bool) -> PreToolReply {
     let (level, category, reason) = match verdict {
         Verdict::Allow { reason } => return PreToolReply::Allow { reason: Some(reason) },
         Verdict::Deny { reason, .. } => return PreToolReply::Deny { reason: format!("ward blocked: {reason}") },
@@ -197,7 +214,8 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
         let red = RedZone { category, summary: shown_call(req), reason };
         return match terminal {
             Some(tty) => ask_terminal(tty, red),
-            None => blocked(&red.reason),
+            None if hint => blocked(&red.reason),
+            None => PreToolReply::Deny { reason: format!("ward blocked: {}", red.reason) },
         };
     }
     if req.agent == PreToolAgent::Claude && !req.is_autonomous() { PreToolReply::Ask { reason: Some(reason) } } else { PreToolReply::Pass }

@@ -574,3 +574,41 @@ fn save_repo_allow_command_says_so_when_it_cannot_add_the_rule() {
         assert_eq!(fs::read_to_string(&path).unwrap(), broken, "the file is left as it was");
     }
 }
+
+// ---- Product decisions: a broken global policy, repo files that cannot loosen, undo -----------
+
+/// The reason Claude Code shows the agent for a deny or ask.
+fn reason(out: &Option<String>) -> String {
+    let v: Value = serde_json::from_str(out.as_deref().unwrap()).unwrap();
+    v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_broken_global_policy_blocks_what_it_would_allow_until_repaired() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let file = home.path().join("policy.toml");
+    fs::write(&file, "deny_commands = [\"git push *\"]\nmode = \"yolo\"\n").unwrap();
+    for command in ["git status", "cargo test", "touch x", "git push origin feature", "rm -rf src"] {
+        let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", command), &env(&home), NO_RAIL);
+        assert_eq!(decision(out.clone()).as_deref(), Some("deny"), "{command}");
+        let why = reason(&out);
+        assert!(why.contains(&file.display().to_string()) && why.contains("line 2"), "names the file and line: {why}");
+        assert!(why.contains("Fix"), "says how to fix it: {why}");
+        let asked = evaluate_claude_pre_tool(&bash(repo.path(), "default", command), &env(&home), NO_RAIL);
+        assert_eq!(decision(asked).as_deref(), Some("ask"), "{command}: a person sees it in an interactive session");
+    }
+    let edit = evaluate_claude_pre_tool(&file_call(repo.path(), "bypassPermissions", "Write", "src/b.rs"), &env(&home), NO_RAIL);
+    assert_eq!(decision(edit).as_deref(), Some("deny"));
+
+    // A folder where the file should be cannot be read either.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir_all(&file).unwrap();
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
+    assert_eq!(decision(out.clone()).as_deref(), Some("deny"));
+    assert!(reason(&out).contains(&file.display().to_string()), "{}", reason(&out));
+
+    // Repaired: the defaults are back.
+    fs::remove_dir_all(&file).unwrap();
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
+    assert_eq!(decision(out).as_deref(), Some("allow"), "a missing file uses the defaults");
+}

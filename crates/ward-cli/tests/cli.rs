@@ -176,3 +176,22 @@ fn run_names_its_usage_without_an_agent() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage: ward run"), "{out:?}");
 }
+
+#[test]
+fn policy_show_and_test_fail_on_a_broken_global_policy_and_name_it() {
+    let repo = repo();
+    let config = repo.path().join(".test-config/ward");
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("policy.toml");
+    fs::write(&file, "allow_commands = [\"cargo run *\"\n").unwrap();
+    for args in [&["policy", "show"][..], &["policy", "test", "git", "status"][..]] {
+        let out = ward(repo.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&file.display().to_string()) && err.contains("line 1"), "{args:?}: {err}");
+        assert!(err.contains("Fix"), "{args:?}: {err}");
+        assert!(!stdout(&out).starts_with("ALLOW"), "{args:?}: {}", stdout(&out));
+    }
+    fs::remove_file(&file).unwrap();
+    assert!(ward(repo.path(), &["policy", "show"]).status.success(), "a missing file uses the defaults");
+}

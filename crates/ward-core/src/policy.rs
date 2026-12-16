@@ -47,6 +47,10 @@ pub struct PolicyConfig {
     /// What [`PolicyConfig::parse_toml`] read and ignored (`line 2: allow rule `* *` is only
     /// wildcards and is ignored`), for the caller to show.
     pub warnings: Vec<String>,
+    /// Why the user's own policy file, which exists, could not be read (`<file>: line 2: …`). The
+    /// rules it holds are unknown, so [`PolicyConfig::evaluate`] lets nothing run unasked until
+    /// it is repaired. `None` when it was read or there is none.
+    pub broken: Option<String>,
 }
 
 /// Paths no file tool may touch: env files (not their examples), git hooks, ssh and AWS keys.
@@ -67,6 +71,7 @@ impl Default for PolicyConfig {
             allow_paths: Vec::new(),
             deny_paths: DEFAULT_DENY_PATHS.iter().map(|p| (*p).to_owned()).collect(),
             warnings: Vec::new(),
+            broken: None,
         }
     }
 }
@@ -127,8 +132,17 @@ fn allow(reason: impl Into<String>) -> Verdict {
 }
 
 impl PolicyConfig {
-    /// The verdict for `call`. See the module docs.
+    /// The verdict for `call`. See the module docs. With a [`PolicyConfig::broken`] policy file,
+    /// every call a deny rule does not refuse stops as Red Zone: a person decides, or it is denied.
     pub fn evaluate(&self, call: &ToolCall<'_>) -> Verdict {
+        let verdict = self.verdict(call);
+        match &self.broken {
+            Some(why) if !matches!(verdict, Verdict::Deny { .. }) => red(RiskCategory::Unclassified, why.clone(), None, self.checkpoint),
+            _ => verdict,
+        }
+    }
+
+    fn verdict(&self, call: &ToolCall<'_>) -> Verdict {
         match ToolKind::of(call.tool_name) {
             ToolKind::Read => self.files(call, false),
             ToolKind::Edit => self.files(call, true),

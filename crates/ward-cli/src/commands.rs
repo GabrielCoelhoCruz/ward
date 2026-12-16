@@ -100,9 +100,17 @@ pub fn policy(args: &[&str]) {
     let cwd = cwd();
     let mode = std::env::var("WARD_POLICY_MODE").ok();
     let load = || policy_eval::load_effective_policy(&policy_eval::global_policy_path(), &cwd, mode.as_deref());
+    // Neither shows a policy that is not the one in force.
+    let usable = || {
+        let (cfg, root) = load();
+        if let Some(why) = &cfg.broken {
+            fail(format!("ward policy: {why}"), 1);
+        }
+        (cfg, root)
+    };
     match args {
         ["show"] | [] => {
-            let (cfg, root) = load();
+            let (cfg, root) = usable();
             println!("mode: {:?}", cfg.mode);
             println!("checkpoint: {}", cfg.checkpoint);
             println!("repo_root: {}", root.as_deref().map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()));
@@ -117,7 +125,7 @@ pub fn policy(args: &[&str]) {
             }
         }
         ["test", rest @ ..] if !rest.is_empty() => {
-            let (cfg, root) = load();
+            let (cfg, root) = usable();
             let cwd_str = cwd.to_string_lossy();
             let input = serde_json::json!({ "command": rest.join(" ") });
             let call = ToolCall { tool_name: "Bash", tool_input: &input, cwd: &cwd_str, repo_root: root.as_deref().and_then(Path::to_str) };
