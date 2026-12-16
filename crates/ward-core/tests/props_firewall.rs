@@ -202,6 +202,10 @@ const RED: &[&str] = &[
     "cat .env",
     "echo x > ~/.zshrc",
     "terraform destroy",
+    "git config --global core.editor vim",
+    "git filter-branch --tree-filter x HEAD",
+    "env",
+    "echo $GITHUB_TOKEN",
 ];
 
 /// Wrappers that run the rest of the line, with options that take a value.

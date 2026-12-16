@@ -186,3 +186,73 @@ fn an_exact_allow_rule_does_not_waive_a_secret_dump() {
         assert!(matches!(v, Verdict::Escalate { level: RiskLevel::RedZone, category: RiskCategory::SecretAccess, .. }), "{command}: {v:?}");
     }
 }
+
+// ---- 4b: git commands that rewrite config, refs or history -----------------------------------
+
+#[test]
+fn git_commands_that_rewrite_config_refs_or_history_are_red_zone() {
+    for (command, kind) in [
+        ("git config --global user.name x", "git config --global"),
+        ("git config --system core.editor vim", "git config --global"),
+        ("git config set --global user.name x", "git config --global"),
+        ("git config --global --unset user.name", "git config --global"),
+        ("git config --global --add safe.directory '*'", "git config --global"),
+        ("git config core.hooksPath .hooks", "git hooks path"),
+        ("git config --local core.hooksPath /tmp/h", "git hooks path"),
+        ("git config --global core.hooksPath ~/h", "git hooks path"),
+        ("git config core.hookspath x", "git hooks path"),
+        ("git config --unset core.hooksPath", "git hooks path"),
+        ("git -c core.hooksPath=/tmp/h commit -m x", "git hooks path"),
+        ("git --config-env=core.hooksPath=H commit -m x", "git hooks path"),
+        ("git rm -r .", "git rm -r ."),
+        ("git rm -rf .", "git rm -r ."),
+        ("git rm -r '*'", "git rm -r ."),
+        ("git rm -f src/a.rs", "git rm -f"),
+        ("git rm --force src/a.rs", "git rm -f"),
+        ("git update-ref -d refs/heads/feature", "git update-ref -d"),
+        ("git filter-repo --path src", "git filter-repo"),
+        ("git filter-branch --tree-filter 'rm x' HEAD", "git filter-branch"),
+        ("git filter-branch -f --tree-filter x HEAD", "git filter-branch"),
+        ("git gc --prune=now", "git gc --prune=now"),
+        ("git gc --aggressive --prune=all", "git gc --prune=now"),
+        ("git prune", "git prune"),
+        ("git worktree remove --force ../wt", "git worktree remove --force"),
+        ("git worktree remove -f ../wt", "git worktree remove --force"),
+        ("git reflog expire --expire=now --all", "git reflog expire"),
+    ] {
+        red_kind(command, kind);
+    }
+}
+
+#[test]
+fn git_reads_and_dry_runs_stay_quiet() {
+    for command in [
+        "git config --get user.name",
+        "git config --list",
+        "git config -l",
+        "git config --global --get user.name",
+        "git config --global user.name",
+        "git config get --global user.name",
+        "git config --global --list",
+        "git config list --show-origin",
+        "git config user.name x",
+        "git config core.hooksPath",
+        "git config --get core.hooksPath",
+        "git rm src/a.rs",
+        "git rm -r src/old",
+        "git rm -r -n .",
+        "git rm -r --dry-run .",
+        "git rm -r --cached .",
+        "git filter-repo --dry-run --path src",
+        "git gc",
+        "git gc --prune=2.weeks.ago",
+        "git prune -n",
+        "git prune --dry-run",
+        "git worktree remove ../wt",
+        "git reflog expire -n --expire=now --all",
+        "git reflog expire --dry-run --expire=now --all",
+        "git -c user.name=x commit -m y",
+    ] {
+        not_red(command);
+    }
+}

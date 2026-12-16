@@ -1539,12 +1539,39 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        // `-c core.hooksPath=…` and `--config-env=core.hooksPath=…` run hooks from elsewhere.
+        let setting = match *a {
+            "-c" | "--config-env" => args.get(i + 1).copied(),
+            a => a.strip_prefix("--config-env="),
+        };
+        if setting.is_some_and(|v| v.split_once('=').is_some_and(|(k, _)| hooks_path(k))) {
+            hooks_path_change(out);
+        }
         i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
     }
     let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return };
     let has = |w: &str| rest.contains(&w);
     let forced = long(rest, "--force") || rest.iter().any(|a| short(a, 'f'));
+    let dry = long(rest, "--dry-run") || rest.iter().any(|a| short(a, 'n'));
     match *sub {
+        "config" => git_config(rest, out),
+        "rm" if !dry && !has("--cached") => {
+            let recursive = rest.iter().any(|a| short(a, 'r'));
+            let everything = positionals(rest).iter().any(|p| matches!(*p, "." | "./" | "*" | ":/" | ":/*") || p.contains(['*', '?']));
+            if recursive && everything {
+                red(out, C::DestructiveGit, "git rm -r .", "deletes every tracked file from the tree and the disk");
+            } else if forced {
+                red(out, C::DestructiveGit, "git rm -f", "deletes files even with uncommitted changes");
+            }
+        }
+        "update-ref" if rest.iter().any(|a| *a == "-d") => red(out, C::DestructiveGit, "git update-ref -d", "deletes a branch or ref with no check"),
+        "filter-branch" => red(out, C::DestructiveGit, "git filter-branch", "rewrites the whole history"),
+        "filter-repo" if !has("--dry-run") => red(out, C::DestructiveGit, "git filter-repo", "rewrites the whole history"),
+        "gc" if rest.iter().any(|a| a.strip_prefix("--prune=").is_some_and(|v| matches!(v, "now" | "all"))) => {
+            red(out, C::DestructiveGit, "git gc --prune=now", "deletes unreachable commits for good");
+        }
+        "prune" if !dry => red(out, C::DestructiveGit, "git prune", "deletes unreachable commits for good"),
+        "worktree" if rest.first() == Some(&"remove") && forced => red(out, C::DestructiveGit, "git worktree remove --force", "deletes a worktree and its uncommitted changes"),
         "push" => git_push(rest, protected, forced, out),
         "reset" if long(rest, "--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
         "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
@@ -1572,7 +1599,7 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         }
         // `-M` and `-C` are `--move --force` and `--copy --force`: they overwrite the branch named last.
         "branch" if forced || rest.iter().any(|a| short(a, 'M') || short(a, 'C')) => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
-        "reflog" if matches!(rest.first(), Some(&("expire" | "delete"))) => red(out, C::DestructiveGit, "git reflog expire", "deletes the history that undoes mistakes"),
+        "reflog" if matches!(rest.first(), Some(&("expire" | "delete"))) && !dry => red(out, C::DestructiveGit, "git reflog expire", "deletes the history that undoes mistakes"),
         "stash" => match rest.iter().find(|a| !a.starts_with('-')) {
             Some(&"drop") => red(out, C::DestructiveGit, "git stash drop", "deletes a stash"),
             Some(&"clear") => red(out, C::DestructiveGit, "git stash clear", "deletes every stash"),
@@ -1581,6 +1608,48 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         "switch" if rest.contains(&"-C") || long(rest, "--force-create") => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
         "switch" if long(rest, "--discard-changes") || forced => red(out, C::DestructiveGit, "git switch --discard-changes", "throws away uncommitted changes"),
         _ => {}
+    }
+}
+
+/// The config key `core.hooksPath`, in any case.
+fn hooks_path(key: &str) -> bool {
+    key.eq_ignore_ascii_case("core.hooksPath")
+}
+
+fn hooks_path_change(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::ScopeEscape, "git hooks path", "changes where git finds hooks, which run on every commit");
+}
+
+/// `git config`: a write to the global or system file, or any change of `core.hooksPath`. Reads
+/// (`--get`, `--list`, a key alone) pass.
+fn git_config(rest: &[&str], out: &mut Vec<RiskFinding>) {
+    const VALUED: &[&str] = &["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while let Some(&a) = rest.get(i) {
+        i += 1;
+        if VALUED.contains(&a) {
+            i += 1;
+        } else if !a.starts_with('-') {
+            pos.push(a);
+        }
+    }
+    let flag = |names: &[&str]| rest.iter().any(|a| names.contains(a));
+    let sub = pos.first().copied().filter(|p| matches!(*p, "list" | "get" | "set" | "unset" | "rename-section" | "remove-section" | "edit"));
+    let keys = &pos[usize::from(sub.is_some())..];
+    let reads = flag(&["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "--list", "-l"]);
+    let writes = match sub {
+        Some(s) => !matches!(s, "list" | "get"),
+        None => flag(&["--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit"]) || (!reads && keys.len() >= 2),
+    };
+    if !writes {
+        return;
+    }
+    if flag(&["--global", "--system"]) {
+        red(out, RiskCategory::ScopeEscape, "git config --global", "changes your git config for every repo");
+    }
+    if keys.first().is_some_and(|k| hooks_path(k)) {
+        hooks_path_change(out);
     }
 }
 

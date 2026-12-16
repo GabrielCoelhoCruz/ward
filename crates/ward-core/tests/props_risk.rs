@@ -70,7 +70,21 @@ const RUNS: &[&str] = &[
 #[tear_pbt::test(runs = 200)]
 fn git_options_before_the_subcommand_do_not_hide_it() {
     let opts = gens::vec(gens::constant_from(vec!["-C ../repo", "-c core.x=y", "--git-dir .git", "--git-dir=.git", "--work-tree .", "--namespace ns", "--no-pager", "-P"]), 0..=3);
-    let sub = gens::constant_from(vec!["push --force", "push -f origin main", "reset --hard", "clean -fd"]);
+    let sub = gens::constant_from(vec![
+        "push --force",
+        "push -f origin main",
+        "reset --hard",
+        "clean -fd",
+        "config --global user.name x",
+        "config core.hooksPath .h",
+        "rm -rf .",
+        "update-ref -d refs/heads/x",
+        "filter-branch --tree-filter x HEAD",
+        "filter-repo --path src",
+        "gc --prune=now",
+        "worktree remove --force ../w",
+        "reflog expire --expire=now --all",
+    ]);
     property(gens::tuple((opts, sub)), |_cx, (opts, sub)| {
         let command = format!("git {} {sub}", opts.join(" "));
         prop_assert!(destructive(&command), "missed: {command}");
