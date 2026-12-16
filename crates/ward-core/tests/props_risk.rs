@@ -110,12 +110,23 @@ fn a_destructive_command_stays_destructive_in_every_context_that_runs_it() {
 #[tear_pbt::test(runs = 500)]
 fn a_safe_command_stays_safe_in_every_context_that_runs_it() {
     property(nest(RUNS, SAFE), |_cx, command| {
+        // `env FOO=1 (ls)` is a syntax error that runs nothing: a `(` opens a subshell only where
+        // a command may start.
+        assume!(!subshell_after_a_word(&command));
         // A plain `rm` is destructive when it runs privileged or over many inputs (`xargs`,
         // `find -exec`): what it deletes is not the one file the line names.
         let wide_rm = ["sudo", "doas", "xargs", "-exec"].iter().any(|w| command.contains(w)) && command.contains("rm ");
         prop_assert!(wide_rm || !destructive(&command), "flagged: {command}");
     })
     .check();
+}
+
+/// A `(` right after an argument (`env FOO=1 (…)`), where the shell reads a syntax error.
+fn subshell_after_a_word(command: &str) -> bool {
+    command.match_indices(" (").any(|(i, _)| {
+        let before = command[..i].split_whitespace().last().unwrap_or("");
+        !before.is_empty() && !matches!(before, "then" | "do" | "else" | "if" | "while" | "until" | "!" | "{" | "&&" | "||" | "|" | "(") && !before.ends_with(';')
+    })
 }
 
 #[tear_pbt::test(runs = 300)]

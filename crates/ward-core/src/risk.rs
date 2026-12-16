@@ -135,7 +135,6 @@ const ROUTINE: &[Routine] = &[
     r("tree", &[]),
     r("which", &[]),
     r("echo", &[]),
-    only("env", &[]),
     r("git", &["status"]),
     r("git", &["diff"]),
     r("git", &["log"]),
@@ -237,7 +236,6 @@ const FLAGS: &[(&str, &[&str])] = &[
     ("tree", &["-L", "-a", "-d", "-f", "-I", "-P", "-C", "-h", "-s", "-D", "-F", "-i", "-J", "--gitignore", "--dirsfirst", "--noreport", "--charset"]),
     ("which", &["-a", "-s"]),
     ("echo", &["-n", "-e", "-E"]),
-    ("env", &[]),
     (
         "git",
         &[
@@ -356,12 +354,16 @@ fn commands(line: &str) -> Vec<Vec<String>> {
 // ---- Lexing ----------------------------------------------------------------------------------
 
 /// One word as the shell sees it: its text with quotes removed, the commands substituted into it
-/// (`$(…)`, backticks, `<(…)`), and whether an unquoted `*`, `?` or `[` makes it a glob.
+/// (`$(…)`, backticks, `<(…)`), whether an unquoted `*`, `?` or `[` makes it a glob, the variables
+/// the shell expands in it (`$X`, `"${X}"`; never one in single quotes), and whether any of it was
+/// quoted or escaped.
 #[derive(Clone, Debug, Default)]
 struct Word {
     text: String,
     subs: Vec<String>,
     glob: bool,
+    vars: Vec<String>,
+    quoted: bool,
 }
 
 impl Word {
@@ -377,6 +379,8 @@ struct Simple {
     words: Vec<Word>,
     redirects: Vec<(String, Word)>,
     stdin: Option<String>,
+    /// The variables a heredoc with an unquoted delimiter expands.
+    stdin_vars: Vec<String>,
     piped: bool,
 }
 
@@ -436,15 +440,19 @@ struct Lexer {
 fn lex(line: &str) -> Vec<Simple> {
     let mut lx = Lexer { c: line.chars().collect(), i: 0 };
     let mut out = vec![Simple::default()];
-    let mut heredocs: Vec<(usize, String, bool)> = Vec::new();
+    let mut heredocs: Vec<Heredoc> = Vec::new();
     while let Some(c) = lx.peek() {
         match c {
             ' ' | '\t' | '\r' => lx.i += 1,
             '\\' if lx.at(1) == Some('\n') => lx.i += 2,
             '\n' => {
                 lx.i += 1;
-                for (at, delim, tabs) in std::mem::take(&mut heredocs) {
-                    out[at].stdin = Some(lx.heredoc(&delim, tabs));
+                for h in std::mem::take(&mut heredocs) {
+                    let body = lx.heredoc(&h.delim, h.tabs);
+                    if h.expands {
+                        out[h.at].stdin_vars.extend(var_names(&body));
+                    }
+                    out[h.at].stdin = Some(body);
                 }
                 cut(&mut out, false);
             }
@@ -490,6 +498,36 @@ fn lex(line: &str) -> Vec<Simple> {
     }
     out.retain(|s| !s.is_empty());
     out
+}
+
+/// A heredoc waiting for its line to end: the command it feeds, its delimiter, whether `<<-`
+/// strips tabs, and whether the shell expands its body (an unquoted delimiter).
+struct Heredoc {
+    at: usize,
+    delim: String,
+    tabs: bool,
+    expands: bool,
+}
+
+/// The variable a `$` at `c[at]` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`.
+fn var_at(c: &[char], at: usize) -> Option<String> {
+    let mut j = at + 1;
+    if c.get(j) == Some(&'{') {
+        j += 1;
+        if matches!(c.get(j), Some('#' | '!')) {
+            j += 1;
+        }
+    } else if !c.get(j).is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_') {
+        return None;
+    }
+    let name: String = c[j.min(c.len())..].iter().take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The variables an expanding heredoc body names (`$X`, `${X}`, not `\$X`).
+fn var_names(text: &str) -> Vec<String> {
+    let c: Vec<char> = text.chars().collect();
+    (0..c.len()).filter(|&i| c[i] == '$' && (i == 0 || c[i - 1] != '\\')).filter_map(|i| var_at(&c, i)).collect()
 }
 
 /// Shell words that open or close a block (`{ …; }`, `if …; then …; fi`) and run nothing.
@@ -547,6 +585,7 @@ impl Lexer {
                 '<' | '>' => break,
                 '\'' => {
                     self.i += 1;
+                    w.quoted = true;
                     while let Some(c) = self.bump() {
                         if c == '\'' {
                             break;
@@ -556,10 +595,12 @@ impl Lexer {
                 }
                 '"' => {
                     self.i += 1;
+                    w.quoted = true;
                     self.dquote(&mut w);
                 }
                 '\\' => {
                     self.i += 1;
+                    w.quoted = true;
                     match self.bump() {
                         Some('\n') | None => {}
                         Some(c) => w.text.push(c),
@@ -573,12 +614,19 @@ impl Lexer {
                 }
                 '$' if self.at(1) == Some('\'') => {
                     self.i += 2;
+                    w.quoted = true;
                     self.ansi_c(&mut w);
                 }
                 // `$"…"`, bash's locale string, reads as `"…"`.
                 '$' if self.at(1) == Some('"') => {
                     self.i += 2;
+                    w.quoted = true;
                     self.dquote(&mut w);
+                }
+                '$' => {
+                    w.vars.extend(var_at(&self.c, self.i));
+                    w.text.push('$');
+                    self.i += 1;
                 }
                 '`' => {
                     self.i += 1;
@@ -619,6 +667,10 @@ impl Lexer {
                     let body = self.balanced();
                     w.text.push_str(&format!("$({body})"));
                     w.subs.push(body);
+                }
+                '$' => {
+                    w.vars.extend(var_at(&self.c, self.i - 1));
+                    w.text.push('$');
                 }
                 '`' => {
                     let body = self.backtick();
@@ -719,7 +771,7 @@ impl Lexer {
     }
 
     /// A redirection at the cursor: its operator with any file descriptor, then its target.
-    fn redirect(&mut self, out: &mut [Simple], heredocs: &mut Vec<(usize, String, bool)>) {
+    fn redirect(&mut self, out: &mut [Simple], heredocs: &mut Vec<Heredoc>) {
         let mut op = String::new();
         while let Some(c) = self.peek().filter(char::is_ascii_digit) {
             op.push(c);
@@ -764,7 +816,7 @@ impl Lexer {
         if op.ends_with("<<<") {
             out[at].stdin = Some(target.text.clone());
         } else if op.ends_with("<<") || op.ends_with("<<-") {
-            heredocs.push((at, target.text.clone(), op.ends_with('-')));
+            heredocs.push(Heredoc { at, delim: target.text.clone(), tabs: op.ends_with('-'), expands: !target.quoted });
         }
         out[at].redirects.push((op, target));
     }
@@ -1160,9 +1212,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     }
     let name = match words.get(start) {
         Some(w) => base(w),
-        None if words.last().is_some_and(|w| base(w) == "env") => "env",
+        // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
+        None if words.iter().any(|w| base(w) == "env") && split_string(&words).is_none() => "env",
         None => {
             paths("", &[], s, ctx, at, out);
+            secret_vars(s, out);
             return start;
         }
     };
@@ -1197,6 +1251,16 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             }
         }
         "shred" => red(out, C::DestructiveFs, "shred", "overwrites files so they cannot be recovered"),
+        "env" => env_dump(out),
+        "printenv" if pos.is_empty() => env_dump(out),
+        "set" if args.is_empty() => env_dump(out),
+        "export" if args.iter().all(|a| *a == "-p") => env_dump(out),
+        "declare" | "typeset" if pos.is_empty() && !args.iter().any(|a| a.contains(['f', 'F'])) => env_dump(out),
+        "printenv" | "declare" | "typeset" => {
+            for n in pos.iter().filter(|n| credential_name(n)) {
+                red(out, C::SecretAccess, "secret variable", format!("prints ${n}"));
+            }
+        }
         "find" | "fd" | "fdfind" => {
             if name == "find" && has("-delete") {
                 red(out, C::DestructiveFs, "find -delete", "deletes every file it finds");
@@ -1273,7 +1337,28 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
     }
     paths(name, &args, s, ctx, at, &mut found.mine);
+    secret_vars(s, &mut found.mine);
     start
+}
+
+/// A finding for a command that prints every environment variable.
+fn env_dump(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::SecretAccess, "env dump", "prints every environment variable, tokens included");
+}
+
+/// A variable name that holds a credential: it contains SECRET, TOKEN, PASSWORD, PASSWD, API_KEY,
+/// PRIVATE_KEY or CREDENTIAL, in any case.
+fn credential_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY", "CREDENTIAL"].iter().any(|m| upper.contains(m))
+}
+
+/// A finding for each credential variable the shell expands in `s`. Ward never expands one.
+fn secret_vars(s: &Simple, out: &mut Vec<RiskFinding>) {
+    let words = s.words.iter().chain(s.redirects.iter().map(|(_, t)| t));
+    for name in words.flat_map(|w| &w.vars).chain(&s.stdin_vars).filter(|n| credential_name(n)) {
+        red(out, RiskCategory::SecretAccess, "secret variable", format!("expands ${name}"));
+    }
 }
 
 /// Production, publishing and cloud commands, and the wrappers that run another program

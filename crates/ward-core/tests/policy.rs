@@ -279,7 +279,6 @@ fn everyday_read_and_check_commands_are_routine() {
         "tree -L 2",
         "which cargo",
         "echo done",
-        "env",
         "git branch",
         "git branch -a",
         "git rev-parse --show-toplevel",
@@ -298,6 +297,8 @@ fn everyday_read_and_check_commands_are_routine() {
         assert!(routine(c), "{c}");
     }
     for c in [
+        // A bare `env` prints every variable, tokens included: a secret, never one click.
+        "env",
         "find . -delete",
         "find . -exec rm {} ;",
         "fd -x rm",

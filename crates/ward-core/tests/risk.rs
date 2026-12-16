@@ -123,3 +123,66 @@ fn an_sql_line_comment_hides_nothing() {
         not_red(command);
     }
 }
+
+// ---- 5a: environment dumps and credential variables ------------------------------------------
+
+#[test]
+fn an_environment_dump_is_a_secret_red_zone() {
+    for command in ["env", "printenv", "set", "export", "export -p", "declare -x", "declare -p", "typeset -x", "declare", "env | grep PATH", "sudo env", "env -0", "env FOO=1", "ls && printenv"] {
+        let f = findings(command);
+        assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::SecretAccess && f.kind == "env dump"), "{command}: {f:?}");
+    }
+}
+
+#[test]
+fn expanding_a_credential_shaped_variable_is_a_secret_red_zone() {
+    for (command, name) in [
+        ("echo $AWS_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
+        ("echo ${GITHUB_TOKEN}", "GITHUB_TOKEN"),
+        ("curl -H \"Authorization: Bearer $OPENAI_API_KEY\" https://api.openai.com", "OPENAI_API_KEY"),
+        ("echo $db_password", "db_password"),
+        ("echo \"${MY_PASSWD:-x}\"", "MY_PASSWD"),
+        ("echo ${#SSH_PRIVATE_KEY}", "SSH_PRIVATE_KEY"),
+        ("echo $GOOGLE_CREDENTIALS > /tmp/x", "GOOGLE_CREDENTIALS"),
+        ("bash -c 'echo $MY_SECRET'", "MY_SECRET"),
+        ("cat <<EOF\n$GITHUB_TOKEN\nEOF", "GITHUB_TOKEN"),
+        ("echo x$NPM_TOKEN", "NPM_TOKEN"),
+        ("printenv GITHUB_TOKEN", "GITHUB_TOKEN"),
+    ] {
+        let f = findings(command);
+        assert!(
+            f.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::SecretAccess && f.kind == "secret variable" && f.detail.contains(name)),
+            "{command}: {f:?}"
+        );
+    }
+}
+
+#[test]
+fn naming_a_variable_without_expanding_it_stays_quiet() {
+    for command in [
+        "env NAME=value cargo test",
+        "env -u GITHUB_TOKEN cargo test",
+        "printenv PATH",
+        "echo $HOME",
+        "echo '$GITHUB_TOKEN'",
+        "echo \\$GITHUB_TOKEN",
+        "cat <<'EOF'\n$GITHUB_TOKEN\nEOF",
+        "export GITHUB_TOKEN=abc",
+        "unset GITHUB_TOKEN",
+        "set -euo pipefail",
+        "grep -rn GITHUB_TOKEN src",
+        "echo $PATH",
+    ] {
+        let f = findings(command);
+        assert!(f.iter().all(|f| f.category != RiskCategory::SecretAccess), "{command}: {f:?}");
+    }
+}
+
+#[test]
+fn an_exact_allow_rule_does_not_waive_a_secret_dump() {
+    let config = PolicyConfig { allow_commands: vec!["env".into(), "echo $GITHUB_TOKEN".into()], ..PolicyConfig::default() };
+    for command in ["env", "echo $GITHUB_TOKEN"] {
+        let v = config.evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command }), cwd: ROOT, repo_root: Some(ROOT) });
+        assert!(matches!(v, Verdict::Escalate { level: RiskLevel::RedZone, category: RiskCategory::SecretAccess, .. }), "{command}: {v:?}");
+    }
+}
