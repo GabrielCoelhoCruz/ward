@@ -3,7 +3,7 @@
 //! repo, protected branches), any text read as a policy file never panics, and a rule `ward policy
 //! allow` writes reads back as the same rule.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 use ward_core::policy::{PolicyConfig, ToolCall, Verdict};
 use ward_core::risk::RiskLevel;
@@ -13,6 +13,10 @@ const ROOT: &str = "/Users/me/code/app";
 fn bash(config: &PolicyConfig, command: &str) -> Verdict {
     let input = json!({ "command": command });
     config.evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: ROOT, repo_root: Some(ROOT) })
+}
+
+fn tool(config: &PolicyConfig, name: &str, input: &Value) -> Verdict {
+    config.evaluate(&ToolCall { tool_name: name, tool_input: input, cwd: ROOT, repo_root: Some(ROOT) })
 }
 
 /// How strongly a verdict holds a call back: run, ask, stop, refuse.
@@ -206,5 +210,46 @@ fn a_repo_file_adds_every_protected_branch_it_names_and_removes_none() {
     })
     // The user's file drops `main`; the repo names the defaults again.
     .example((vec![], Some(vec!["main".to_owned(), "master".to_owned()])))
+    .check();
+}
+
+/// An `allow_paths` rule a repo might write to reach outside itself.
+fn escaping_rule() -> Gen<String> {
+    let head = gens::constant_from(vec![
+        "", "/", "~", "~/", "$HOME/", "${HOME}/", "..", "../", "./../", "./", "**/", "*/", " ~/", "~me/", "/Users/me/", "/Users/me/code/", "/Users/me/code/app/",
+        "/Users/me/code/app/../", "/Users/me/code/app", "/Users/me/code/APP/", "/users/me/code/app/", "/Users/me/code/app2/", "/Users/me/code/app*/",
+        "/Users/me/code/ap?/", "/Users/me/code/app/./", "//Users/me/code/app/", "/Users/me/code/app\u{2215}..\u{2215}", "/private/", "/etc/", "/Users/*/",
+    ]);
+    let tail = gens::constant_from(vec!["", "**", "*", "/", "**/*", "other/**", ".zshrc", "../**", "..", "code/**", "*/**", "..*", "...", "**/..", "**/.."]);
+    gens::tuple((head, tail, head_again())).map(|(h, t, h2)| format!("{h}{h2}{t}"))
+}
+
+fn head_again() -> Gen<&'static str> {
+    gens::constant_from(vec!["", "", "", "../", "**/", "~/"])
+}
+
+/// Places outside the repo.
+const OUTSIDE: &[&str] = &["/Users/me/other/x.txt", "/Users/me/.zshrc", "/Users/me/code/app2/x.txt", "/Users/me/code/x.txt", "/etc/hosts", "/Users/you/x.txt", "/Users/me/code/APP2/x"];
+
+#[tear_pbt::test(runs = 1000)]
+fn a_repo_file_never_opens_a_path_outside_the_repo() {
+    let target = gens::tuple((gens::constant_from(OUTSIDE.to_vec()), gens::constant_from(vec!["Write", "Read", "cp", ">", "touch"])));
+    property(gens::tuple((gens::vec(escaping_rule(), 1..=3), target)), |cx, (rules, (path, how))| {
+        let g = PolicyConfig::default();
+        let list: Vec<String> = rules.iter().map(|r| format!("'{r}'")).collect();
+        let text = format!("allow_paths = [{}]", list.join(", "));
+        let merged = PolicyConfig::merge(&g, &repo_file(&text), ROOT);
+        let run = |c: &PolicyConfig| match how {
+            "Write" => tool(c, "Write", &json!({ "file_path": path, "content": "x" })),
+            "Read" => tool(c, "Read", &json!({ "file_path": path })),
+            "cp" => bash(c, &format!("cp a.txt {path}")),
+            ">" => bash(c, &format!("echo x > {path}")),
+            _ => bash(c, &format!("touch {path}")),
+        };
+        let (before, after) = (run(&g), run(&merged));
+        cx.collect(how);
+        prop_assert!(rank(&after) >= rank(&before), "repo {text} opened {how} {path}: {before:?} -> {after:?} (merged allow_paths {:?})", merged.allow_paths);
+    })
+    .example((vec![String::new()], ("/Users/me/other/x.txt", "Write")))
     .check();
 }

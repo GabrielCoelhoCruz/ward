@@ -423,10 +423,12 @@ pub fn add_repo_allow_path(existing_toml: &str, pattern: &str) -> String {
 
 /// A repo's `allow_paths` rule as it may stand: an absolute rule only when its literal folder is
 /// inside `root`, a bare name under the repo (`**/name`), a relative rule as is; `None` for `~`,
-/// `..` or an absolute rule that reaches outside.
+/// `..`, an empty rule, or an absolute rule that reaches outside.
 fn in_repo(rule: &str, root: &str) -> Option<String> {
     let comps: Vec<&str> = rule.split('/').collect();
-    if rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
+    // An empty rule would read `**/`, which [`risk::path_rule`] takes as the bare name `**`: any
+    // file anywhere.
+    if rule.is_empty() || rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
         return None;
     }
     if rule.starts_with('/') {
