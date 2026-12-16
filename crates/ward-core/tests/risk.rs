@@ -575,6 +575,9 @@ fn a_quoting_expansion_or_operator_difference_is_another_command() {
         ("echo $(date)", "echo `date`"),
         ("echo \"$(date)\"", "echo $(date)"),
         ("echo $(date)", "echo $(whoami)"),
+        // Bash may translate a `$"…"` locale string into other text.
+        ("rm -rf $\"dist\"", "rm -rf \"dist\""),
+        ("rm -rf $\"dist\"", "rm -rf dist"),
         ("cat a > b", "cat a >> b"),
         ("cat a > b", "cat a b"),
         ("cat a", "cat a > b"),
