@@ -820,6 +820,50 @@ struct Ctx<'a> {
     allowed: &'a [String],
     /// The command runs on another machine (`ssh`, `docker exec`), so its paths are not ours.
     remote: bool,
+    budget: &'a Budget,
+}
+
+/// The longest command read at all; a longer one is Red Zone as [`too_large`].
+const MAX_INPUT: usize = 256 * 1024;
+/// The most filesystem calls one analysis makes; past it the command is Red Zone as [`too_large`].
+const FS_BUDGET: usize = 4096;
+
+/// The filesystem work one analysis may do, and what it has resolved so far.
+#[derive(Default)]
+struct Budget {
+    used: std::cell::Cell<usize>,
+    exhausted: std::cell::Cell<bool>,
+    real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+}
+
+impl Budget {
+    /// Takes one filesystem call from the budget; false once it is spent.
+    fn take(&self) -> bool {
+        if self.used.get() >= FS_BUDGET {
+            self.exhausted.set(true);
+            return false;
+        }
+        self.used.set(self.used.get() + 1);
+        true
+    }
+
+    /// [`real`], cached, within the budget. Past the budget the path stays as it is, and the
+    /// analysis ends Red Zone.
+    fn real(&self, path: &str) -> Option<String> {
+        if let Some(hit) = self.real.borrow().get(path) {
+            return hit.clone();
+        }
+        let out = real_with(path, &mut || self.take());
+        if !self.exhausted.get() {
+            self.real.borrow_mut().insert(path.to_owned(), out.clone());
+        }
+        out
+    }
+}
+
+/// The finding for a command ward will not read whole: too long, or past the filesystem budget.
+fn too_large() -> RiskFinding {
+    RiskFinding { level: RiskLevel::RedZone, category: RiskCategory::Unclassified, kind: "too large to inspect", detail: "command too large to inspect".to_owned() }
 }
 
 #[derive(Clone)]
@@ -833,10 +877,18 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     let cwd = cwd.map(normalize);
     let root = repo_root.map(normalize).or_else(|| cwd.clone());
     let home = root.as_deref().and_then(home_of).or_else(|| cwd.as_deref().and_then(home_of));
-    let real_root = root.as_deref().map(|r| real(r).unwrap_or_else(|| r.to_owned()));
-    let ctx = Ctx { root, real_root, home, protected, allowed, remote: false };
+    let too_big = |findings| vec![Pipeline { text: command.to_owned(), commands: Vec::new(), findings, moved: false }];
+    if command.len() > MAX_INPUT {
+        return too_big(vec![too_large()]);
+    }
+    let budget = Budget::default();
+    let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
+    let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, budget: &budget };
     let mut out = Vec::new();
     pipelines(command, &ctx, &mut Cwd { dir: cwd, moved: false }, &mut out, 0);
+    if budget.exhausted.get() {
+        out.extend(too_big(vec![too_large()]));
+    }
     out
 }
 
@@ -930,7 +982,7 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
 
 /// The risks of `text` run on another machine: no local paths.
 fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
-    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true };
+    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true, budget: ctx.budget };
     nested(text, &far, &Cwd { dir: None, moved: false }, depth, into);
 }
 
@@ -1678,7 +1730,7 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     let named = |w: &&&str| name != "ls" || writes.contains(*w);
     for w in reads.iter().chain(&writes).filter(named) {
         // A read through a link reads what the link points to (`envlink -> .env`).
-        let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).and_then(|p| real(&p)).filter(|_| !ctx.remote);
+        let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).filter(|_| !ctx.remote && pathish(w)).and_then(|p| ctx.budget.real(&p));
         if let Some(kind) = secret(w).or_else(|| linked().as_deref().and_then(secret)) {
             red(out, C::SecretAccess, kind, format!("touches {w}"));
         }
@@ -1690,7 +1742,7 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
     for w in writes.iter().filter(|w| pathish(w)) {
         let p = match resolve(w, at.dir.as_deref(), ctx.home.as_deref()) {
-            Some(p) => match real(&p) {
+            Some(p) => match ctx.budget.real(&p) {
                 Some(r) => Some(r),
                 None if follows => {
                     red(out, C::ScopeEscape, "dangling link write", format!("cannot tell where {w} points"));
@@ -1732,7 +1784,7 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
         None => at.dir.clone(),
     };
     for t in targets {
-        let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| real(&p).unwrap_or(p));
+        let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| ctx.budget.real(&p).unwrap_or(p));
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
         if let Some(kind) = secret(t).or_else(|| resolved.as_deref().and_then(secret)) {
             red(out, RiskCategory::SecretAccess, kind, format!("links to {t}"));
@@ -2216,15 +2268,26 @@ fn flat(word: &str) -> String {
 /// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
 /// stay as they are on Windows and for relative paths.
 pub(crate) fn real(path: &str) -> Option<String> {
+    real_with(path, &mut || true)
+}
+
+/// [`real`], asking `take` before each filesystem call; once it says no, the path stays as it is.
+fn real_with(path: &str, take: &mut dyn FnMut() -> bool) -> Option<String> {
     if cfg!(windows) || !path.starts_with('/') {
         return Some(path.to_owned());
     }
     let mut head = std::path::PathBuf::from(path);
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
+        if !take() {
+            return Some(path.to_owned());
+        }
         if let Ok(mut resolved) = std::fs::canonicalize(&head) {
             resolved.extend(rest.iter().rev());
             return Some(resolved.to_str().map_or_else(|| path.to_owned(), normalize));
+        }
+        if !take() {
+            return Some(path.to_owned());
         }
         if std::fs::symlink_metadata(&head).is_ok() {
             return None; // a dangling link, or one that cannot be followed

@@ -1,0 +1,74 @@
+//! What `risk::analyze_shell` tells the user about a command, for the decisions of Batch A: writes
+//! through interpreters and patches, git commands that rewrite history or config, implicit push
+//! destinations, payloads run by other programs, SQL comments, quoted globs, environment dumps and
+//! the bound on work per analysis. Each case asserts the level and the reason a person reads.
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use ward_core::policy::{PolicyConfig, ToolCall, Verdict};
+use ward_core::risk::{RiskCategory, RiskFinding, RiskLevel, analyze_shell};
+
+const ROOT: &str = "/Users/me/code/app";
+
+fn findings(command: &str) -> Vec<RiskFinding> {
+    analyze_shell(command, Some(ROOT), Some(ROOT), &["main".to_owned(), "master".to_owned()])
+}
+
+fn level(command: &str) -> RiskLevel {
+    findings(command).iter().map(|f| f.level).max().unwrap_or(RiskLevel::Safe)
+}
+
+/// `command` is Red Zone with a finding of `kind`.
+#[track_caller]
+fn red_kind(command: &str, kind: &str) {
+    let f = findings(command);
+    assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.kind == kind), "{command:?}: want Red Zone `{kind}`, got {f:?}");
+}
+
+#[track_caller]
+fn red_cat(command: &str, category: RiskCategory) {
+    let f = findings(command);
+    assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.category == category), "{command:?}: want Red Zone {category:?}, got {f:?}");
+}
+
+#[track_caller]
+fn not_red(command: &str) {
+    let f = findings(command);
+    assert!(f.iter().all(|f| f.level != RiskLevel::RedZone), "{command:?}: {f:?}");
+}
+
+/// What the hook does with `command` in a session with no HUD: a Red Zone escalation is denied.
+fn verdict(command: &str) -> Verdict {
+    PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command }), cwd: ROOT, repo_root: Some(ROOT) })
+}
+
+// ---- 9: bounded work per analysis ------------------------------------------------------------
+
+#[test]
+fn a_command_too_large_to_inspect_is_red_zone_and_quick() {
+    let command = "cat a.txt b.txt ../x ~/y ".repeat(16_000);
+    assert!(command.len() >= 400_000);
+    let start = Instant::now();
+    red_kind(&command, "too large to inspect");
+    assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+    assert!(matches!(verdict(&command), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "a truncated prefix is never approved");
+}
+
+#[test]
+fn many_distinct_paths_exhaust_the_budget_and_are_red_zone() {
+    let command: String = (0..6_000).map(|i| format!("touch d{i}/f{i}.txt\n")).collect();
+    assert!(command.len() < 256 * 1024);
+    let start = Instant::now();
+    let f = findings(&command);
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.kind == "too large to inspect" && f.detail == "command too large to inspect"), "{f:?}");
+}
+
+#[test]
+fn the_same_path_repeated_is_resolved_once_and_stays_quiet() {
+    let command = "cat src/lib.rs && echo hi > out.txt\n".repeat(3_000);
+    let start = Instant::now();
+    not_red(&command);
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+}
