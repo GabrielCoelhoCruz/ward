@@ -1036,7 +1036,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
     }
     let close = e.value_end - 1;
     let inner_start = e.value_start + 1;
-    let last = last_token(&text[inner_start..close]).map(|(i, c)| (inner_start + i, c));
+    let last = list_tail(text, e.value_start);
     let line_start = text[..close].rfind('\n').map_or(0, |n| n + 1);
     let alone = line_start > e.value_start && text[line_start..close].trim().is_empty();
     if alone {
@@ -1044,7 +1044,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
         let indent: String = first_line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
         let indent = if first_line.trim().is_empty() || indent.is_empty() { "    ".to_owned() } else { indent };
         let (head, mid) = match last {
-            Some((i, c)) if c != ',' => (format!("{},", &text[..=i]), &text[i + 1..line_start]),
+            Some((end, false)) => (format!("{},", &text[..end]), &text[end..line_start]),
             _ => (text[..line_start].to_owned(), ""),
         };
         format!("{head}{mid}{indent}{item},\n{}", &text[line_start..])
@@ -1052,35 +1052,28 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
         let head = text[..close].trim_end();
         let sep = match last {
             None => "",
-            Some((_, ',')) => " ",
-            Some(_) => ", ",
+            Some((_, true)) => " ",
+            Some((_, false)) => ", ",
         };
         format!("{head}{sep}{item}{}", &text[close..])
     }
 }
 
-/// The offset and character of the last thing in a list body that is not space or a comment.
-fn last_token(body: &str) -> Option<(usize, char)> {
+/// For the list that starts at `at` in `text`: the offset just past its last item, and whether a
+/// comma follows that item. `None` for an empty list.
+fn list_tail(text: &str, at: usize) -> Option<(usize, bool)> {
+    let mut p = Parser { s: text, i: at + 1 };
     let mut last = None;
-    let mut chars = body.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '#' => {
-                while chars.next_if(|(_, c)| *c != '\n').is_some() {}
-            }
-            '"' | '\'' => {
-                while let Some((j, d)) = chars.next() {
-                    if d == '\\' && c == '"' {
-                        chars.next();
-                    } else if d == c {
-                        last = Some((j, d));
-                        break;
-                    }
-                }
-            }
-            c if c.is_whitespace() => {}
-            c => last = Some((i, c)),
+    loop {
+        p.blank();
+        if p.peek().is_none_or(|c| c == ']') || p.value().is_err() {
+            return last;
         }
+        last = Some((p.i, false));
+        p.blank();
+        if !p.eat(',') {
+            return last;
+        }
+        last = last.map(|(end, _)| (end, true));
     }
-    last
 }

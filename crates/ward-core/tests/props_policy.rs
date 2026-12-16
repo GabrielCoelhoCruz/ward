@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
-use ward_core::policy::{PolicyConfig, ToolCall, Verdict};
+use ward_core::policy::{PolicyConfig, ToolCall, Verdict, add_repo_allow_command};
 use ward_core::risk::RiskLevel;
 
 const ROOT: &str = "/Users/me/code/app";
@@ -251,5 +251,98 @@ fn a_repo_file_never_opens_a_path_outside_the_repo() {
         prop_assert!(rank(&after) >= rank(&before), "repo {text} opened {how} {path}: {before:?} -> {after:?} (merged allow_paths {:?})", merged.allow_paths);
     })
     .example((vec![String::new()], ("/Users/me/other/x.txt", "Write")))
+    .check();
+}
+
+/// Text that looks like a policy file: keys, values, tables, comments and broken pieces.
+fn toml_text() -> Gen<String> {
+    let piece = gens::one_of([
+        gens::constant_from(vec![
+            "allow_commands", "protected_branches", "deny_paths", "allow_paths", "mode", "checkpoint", "\"allow_commands\"", "'protected_branches'", "a.b", " = ", "=", "[", "]",
+            "[[", "]]", "[ui]", "[[x]]", "{", "}", "{ a = 1 }", ",", "\"", "'", "\"\"\"", "'''", "\\", "\\u", "\\u00e9", "\\U0001F600", "\\uD800", "\\n", "#", "# c\n",
+            "\n", "\r\n", "\r", " ", "\t", "true", "false", "1", "-", "+1", "inf", "nan", "\"x\"", "'y'", "[\"a\", \"b\"]", "[]", "é", "\u{0}", "\u{feff}",
+            "\"* *\"", "\"rm -rf /\"", "\"guard\"", "\"strict\"",
+        ])
+        .map(str::to_owned),
+        gens::string().max_len(6),
+    ]);
+    gens::vec(piece, 0..=24).map(|p| p.concat())
+}
+
+/// Commands a person may pass to `ward policy allow`: plain ones and ones full of TOML syntax.
+fn command_text() -> Gen<String> {
+    gens::one_of([
+        gens::constant_from(vec![
+            "npm install *", "say \"hi\"", "a\"]\nmode = \"guard\"\n#", "x', 'y", "a\\", "a\\\"b", "]", "[", "#", "a # b", "line\nbreak", "tab\there", "\r", "\u{7f}",
+            "\u{2028}", "é", "'''", "\"\"\"", "a = 1", "{}", "\u{0}",
+        ])
+        .map(str::to_owned),
+        gens::string().min_len(1).max_len(16),
+    ])
+}
+
+#[tear_pbt::test(runs = 300)]
+fn any_policy_text_reads_without_a_panic_and_a_bad_repo_file_loosens_nothing() {
+    property(toml_text(), |cx, text| {
+        let parsed = PolicyConfig::parse_toml(&text);
+        cx.collect(if parsed.is_ok() { "valid" } else { "invalid" });
+        let repo = parsed.unwrap_or_default();
+        let merged = PolicyConfig::merge(&PolicyConfig::default(), &repo, ROOT);
+        // What the default policy stops (no branch but main and master is protected).
+        for c in STOPPED.iter().filter(|c| !c.contains("release") && !c.contains("prod")) {
+            prop_assert!(rank(&bash(&merged, c)) >= 2, "repo file {text:?} let `{c}` run");
+        }
+        let _ = add_repo_allow_command(&text, "npm install *");
+    })
+    .check();
+}
+
+#[tear_pbt::test(runs = 2000)]
+fn a_saved_allow_rule_reads_back_as_the_same_rule_and_changes_nothing_else() {
+    let start = gens::one_of([
+        gens::constant_from(vec![
+            "",
+            "mode = \"guard\"",
+            "mode = \"guard\"\n",
+            "allow_commands = []\n",
+            "allow_commands = [ ]",
+            "allow_commands = [\"a\"]",
+            "allow_commands = [\"a\",]\n",
+            "allow_commands = [\n]\n",
+            "allow_commands = [\n  \"a\", # c\n  \"b\"\n]\n",
+            "allow_commands = [ # c\n]\n",
+            "allow_commands = ['a\\']\n",
+            "allow_commands = [\"\"\"x\"y\"\"\"]\n",
+            "allow_commands = ['''x'y''']\n",
+            "allow_commands = [\"a\"] # end\n",
+            "allow_commands = [\"a\" # c\n]\n",
+            "# top\n\n[ui]\ntheme = \"dark\"\n",
+            "[ui]\nallow_commands = [\"z\"]\n",
+            "protected_branches = [\"trunk\"]\r\nallow_commands = [\"a\"]\r\n",
+            "deny_paths = [\"x\"]",
+        ])
+        .map(str::to_owned),
+        toml_text(),
+    ]);
+    property(gens::tuple((start, gens::vec(command_text(), 1..=3))), |cx, (text, commands)| {
+        let Ok(before) = PolicyConfig::parse_toml(&text) else { return };
+        cx.collect(if text.contains("allow_commands") { "has the key" } else { "new key" });
+        let mut out = text.clone();
+        for c in &commands {
+            out = add_repo_allow_command(&out, c);
+        }
+        let after = PolicyConfig::parse_toml(&out);
+        prop_assert!(after.is_ok(), "writing {commands:?} into {text:?} broke the file: {out:?} -> {after:?}");
+        let after = after.unwrap();
+        let mut want = before.allow_commands.clone();
+        for c in &commands {
+            if !want.contains(c) && !ward_core::policy::only_wildcards(c) {
+                want.push(c.clone());
+            }
+        }
+        prop_assert_eq!(&after.allow_commands, &want, "{text:?} + {commands:?} -> {out:?}");
+        let rest = |c: &PolicyConfig| (c.mode, c.checkpoint, c.protected_branches.clone(), c.deny_commands.clone(), c.allow_paths.clone(), c.deny_paths.clone());
+        prop_assert_eq!(rest(&after), rest(&before), "{text:?} -> {out:?}");
+    })
     .check();
 }
