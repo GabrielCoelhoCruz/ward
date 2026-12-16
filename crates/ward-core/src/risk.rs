@@ -1213,7 +1213,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     let name = match words.get(start) {
         Some(w) => base(w),
         // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
-        None if words.iter().any(|w| base(w) == "env") && split_string(&words).is_none() => "env",
+        None if words.iter().any(|w| base(w) == "env") && !words.iter().any(|w| matches!(*w, "for" | "case" | "select" | "command")) && split_string(&words).is_none() => "env",
         None => {
             paths("", &[], s, ctx, at, out);
             secret_vars(s, out);
