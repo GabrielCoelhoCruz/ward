@@ -2063,7 +2063,7 @@ fn clip(text: &str) -> String {
 /// shapes (`sk-…`, `ghp_…`, `xox…`, `AKIA…`).
 pub fn redact(text: &str, home: Option<&str>) -> String {
     let mut text = text.to_owned();
-    if let Some(home) = home.map(|h| h.trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) {
+    if let Some(home) = home.map(|h| h.trim().trim_end_matches(['/', '\\'])).filter(|h| !h.is_empty()) {
         let mut forms = Vec::new();
         if has_drive(&norm(home)) {
             // The longer `/mnt/c/…` first, so it never turns into `/mnt~`.

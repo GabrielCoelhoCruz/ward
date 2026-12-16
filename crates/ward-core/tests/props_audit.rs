@@ -519,9 +519,10 @@ fn examples_never_print_a_secret_value_they_promise_to_mask() {
 
 #[tear_pbt::test(runs = 300)]
 fn any_home_folder_is_redacted_without_a_panic() {
-    let home = gens::one_of([gens::string().max_len(12), gens::constant_from(vec!["C:\\Users\\me", "c:/Users/me", "/Users/me", " C:", "é:\\x", "C:"]).map(str::to_owned)]);
+    let home = gens::one_of([gens::string().max_len(12), gens::constant_from(vec!["C:\\Users\\me", "c:/Users/me", "/Users/me", " C:", "\u{3000}C:\\x", "é:\\x", "C:", "/Users/İ", "/Users/ẞ"]).map(str::to_owned)]);
     property(gens::tuple((home, gens::string().max_len(30))), |_cx, (home, text)| {
         let _ = redact(&format!("{text} {home}/x {text}"), Some(&home));
+        let _ = redact(&format!("{text} {}/x", home.to_uppercase()), Some(&home));
     })
     .check();
 }
