@@ -72,3 +72,21 @@ fn the_same_path_repeated_is_resolved_once_and_stays_quiet() {
     not_red(&command);
     assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
 }
+
+// ---- 4g: quoting is kept when looking for secret globs ---------------------------------------
+
+#[test]
+fn a_quoted_glob_is_a_literal_name_and_not_a_secret() {
+    for command in ["rm -rf 'dist*'", "rm -rf \"dist*\"", "rm -rf dist\\*"] {
+        let f = findings(command);
+        assert_eq!(f.first().map(|f| (f.level, f.kind)), Some((RiskLevel::RedZone, "rm -r")), "{command}: {f:?}");
+        assert!(f.iter().all(|f| f.category != RiskCategory::SecretAccess), "{command}: no private-key warning: {f:?}");
+    }
+    for command in ["cat 'notes*.txt'", "ls 'build?'", "cat '*.k'"] {
+        assert!(findings(command).iter().all(|f| f.category != RiskCategory::SecretAccess), "{command}");
+    }
+    // Unquoted, the shell expands it, so it may reach a secret.
+    red_cat("cat .env*", RiskCategory::SecretAccess);
+    red_cat("cat *.pem", RiskCategory::SecretAccess);
+    red_cat("cat '.env'", RiskCategory::SecretAccess);
+}

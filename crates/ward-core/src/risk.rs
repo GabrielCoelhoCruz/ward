@@ -1728,10 +1728,14 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     }
     // `ls` arguments are names it lists, not files it reads.
     let named = |w: &&&str| name != "ls" || writes.contains(*w);
+    // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
+    let globbed = |w: &str| s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).any(|x| x.glob && x.text.contains(w));
     for w in reads.iter().chain(&writes).filter(named) {
         // A read through a link reads what the link points to (`envlink -> .env`).
         let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).filter(|_| !ctx.remote && pathish(w)).and_then(|p| ctx.budget.real(&p));
-        if let Some(kind) = secret(w).or_else(|| linked().as_deref().and_then(secret)) {
+        let literal = wild(w) && !globbed(w);
+        let check = |p: &str| if literal { secret(&literal_glob(p)) } else { secret(p) };
+        if let Some(kind) = check(w).or_else(|| linked().as_deref().and_then(check)) {
             red(out, C::SecretAccess, kind, format!("touches {w}"));
         }
     }
@@ -2061,6 +2065,12 @@ fn secret_word(word: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// `word` with each `*`, `?` and `[` as a class that matches only that character, so a quoted
+/// `'dist*'` names the one file `dist*`.
+fn literal_glob(word: &str) -> String {
+    word.chars().map(|c| if matches!(c, '*' | '?' | '[') { format!("[{c}]") } else { c.to_string() }).collect()
 }
 
 /// The part holds a shell wildcard: `*`, `?` or `[`.
