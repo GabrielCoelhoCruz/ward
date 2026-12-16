@@ -1,6 +1,7 @@
 //! The `PreToolUse` firewall that `ward hook claude|codex --pre-tool` runs: the effective policy
 //! (`~/.config/ward/policy.toml` merged with `<repo>/.ward.toml`), a shadow checkpoint before a
-//! call that may write, and the answer for a call the policy escalates.
+//! call that may write (in a git repo, a call whose checkpoint fails is denied: "Undo
+//! unavailable"), and the answer for a call the policy escalates.
 //!
 //! An escalated call goes to the `escalate` callback first (the app's rail; `ward-cli` has none).
 //! With no answer there, a RedZone call that the tool would run unseen (a bypass session, or
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use ward_core::claude_hook::HookReply;
-use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, ToolKind, Verdict, add_repo_allow_command, only_wildcards, shell_command};
+use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, ToolKind, Verdict, add_repo_allow_command, only_wildcards, repo_rule_problem, shell_command};
 use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply, PreToolRequest};
 use ward_core::risk::{self, RiskCategory, RiskLevel};
 use ward_core::{checkpoint, runner};
@@ -72,13 +73,42 @@ pub fn global_policy_path() -> PathBuf {
 
 /// The policy for `cwd`: `global` merged with `<repo_root>/.ward.toml` ([`PolicyConfig::merge`]:
 /// the repo file may not open paths outside the repo or drop a protected branch), then
-/// `mode_override` (`guard` | `strict`). Returns `(policy, repo_root)`. A rule either file had to
+/// `mode_override` (`guard` | `strict`). A `strict` override counts as the user's own strict mode,
+/// so the repo's allow rules are ignored under it. Returns `(policy, repo_root)`. A rule either file had to
 /// ignore is in `warnings`, named `<file>: line N: …`, and printed on stderr.
+///
+/// A missing global file reads as the defaults. One that exists but cannot be read or parsed sets
+/// [`PolicyConfig::broken`], so nothing runs unasked until it is fixed; an invalid repo file is
+/// ignored with a message on stderr.
 pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
+    load(global, cwd, mode_override, None)
+}
+
+/// [`load_effective_policy`] as it would read with `rule` added to the repo's `allow_commands`:
+/// whether `ward policy allow <rule>` would change anything.
+pub fn load_with_repo_rule(global: &Path, cwd: &Path, mode_override: Option<&str>, rule: &str) -> (PolicyConfig, Option<PathBuf>) {
+    load(global, cwd, mode_override, Some(rule))
+}
+
+fn load(global: &Path, cwd: &Path, mode_override: Option<&str>, extra_rule: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
     let repo_root = checkpoint::repo_root(cwd).ok();
-    let global = load_policy_file(global);
+    let mut global = load_policy_file(global).unwrap_or_else(|e| PolicyConfig {
+        broken: Some(format!("your policy file {e}. Fix it, or move it away to use the defaults; until then ward asks before every call")),
+        ..PolicyConfig::default()
+    });
+    // `ward run --strict` is the user's own word, so the repo's exceptions yield to it too.
+    if mode_override.is_some_and(|m| m.eq_ignore_ascii_case("strict")) {
+        global.mode = PolicyMode::Strict;
+    }
     let mut effective = match repo_root.as_deref() {
-        Some(root) => PolicyConfig::merge(&global, &load_policy_file(&root.join(".ward.toml")), &root.to_string_lossy()),
+        Some(root) => {
+            let mut repo = load_policy_file(&root.join(".ward.toml")).unwrap_or_else(|e| {
+                eprintln!("ward: ignoring invalid policy {e}");
+                PolicyConfig::default()
+            });
+            repo.allow_commands.extend(extra_rule.map(str::to_owned));
+            PolicyConfig::merge(&global, &repo, &root.to_string_lossy())
+        }
         None => global,
     };
     match mode_override {
@@ -89,22 +119,26 @@ pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&s
     (effective, repo_root)
 }
 
-fn load_policy_file(path: &Path) -> PolicyConfig {
-    let Ok(text) = std::fs::read_to_string(path) else { return PolicyConfig::default() };
-    let mut policy = PolicyConfig::parse_toml(&text).unwrap_or_else(|e| {
-        eprintln!("ward: ignoring invalid policy {}: {e}", path.display());
-        PolicyConfig::default()
-    });
+/// The policy in `path`: the defaults when there is no file, `Err("<file> …: <why>")` when it
+/// exists but cannot be read or parsed.
+fn load_policy_file(path: &Path) -> Result<PolicyConfig, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PolicyConfig::default()),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let mut policy = PolicyConfig::parse_toml(&text).map_err(|e| format!("{} is invalid: {e}", path.display()))?;
     for w in &mut policy.warnings {
         *w = format!("{}: {w}", path.display());
         eprintln!("ward: {w}");
     }
-    policy
+    Ok(policy)
 }
 
 /// Adds `command` (a bare command, or a summary such as `shell: docker compose up`) to
 /// `allow_commands` in the repo's `.ward.toml`, writing a starter file when there is none. Refuses
-/// a rule made only of wildcards (`* *`), which would cover every command.
+/// a rule made only of wildcards (`* *`), which would cover every command, and one a repo file may
+/// not hold ([`repo_rule_problem`]: `python *`).
 pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, String> {
     let cmd = match command.split_once(": ") {
         Some((tool, rest)) if ToolKind::of(tool) == ToolKind::Shell => rest,
@@ -117,6 +151,12 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
     if only_wildcards(cmd) {
         return Err(format!("`{cmd}` is only wildcards and would allow every command; name the program, as in `docker compose *`"));
     }
+    if risk::destructive(cmd) {
+        return Err(format!("`{cmd}` is Red Zone, and a rule in .ward.toml never allows it"));
+    }
+    if let Some(why) = repo_rule_problem(cmd) {
+        return Err(format!("{why}, and a repo's .ward.toml may not hold it. If you trust it everywhere, add it to allow_commands in {}", global_policy_path().display()));
+    }
     let root = checkpoint::repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let path = root.join(".ward.toml");
     let existing = match std::fs::read_to_string(&path) {
@@ -124,7 +164,14 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => runner::default_repo_policy_toml(root.file_name().and_then(|n| n.to_str()).unwrap_or("repo")),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    std::fs::write(&path, add_repo_allow_command(&existing, cmd)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let updated = add_repo_allow_command(&existing, cmd);
+    // `add_repo_allow_command` leaves a file it cannot read as it is.
+    match PolicyConfig::parse_toml(&updated) {
+        Ok(p) if p.allow_commands.iter().any(|r| r == cmd) => {}
+        Ok(_) => return Err(format!("{}: `allow_commands` must be a list of strings", path.display())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    std::fs::write(&path, updated).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -163,44 +210,27 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
             Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
             Verdict::Deny { .. } => false,
         };
-    let escalated = match &verdict {
-        Verdict::Escalate { level, .. } => Some(*level),
-        Verdict::Allow { .. } | Verdict::Deny { .. } => None,
-    };
-    let reply = decide(req, env, verdict, escalate);
-    if !save_if_runs || matches!(reply, PreToolReply::Deny { .. }) {
-        return reply;
+    let reply = decide(req, env, verdict, escalate, policy.broken.is_none());
+    // A call that may change files runs only once undo can put them back. Outside git there is
+    // nothing to snapshot.
+    if save_if_runs
+        && !matches!(reply, PreToolReply::Deny { .. })
+        && let Err(e) = checkpoint::create(cwd, &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms())
+        && repo_root.is_some()
+    {
+        return PreToolReply::Deny {
+            reason: format!("ward blocked: Undo unavailable: {e}. Fix the repository so ward can snapshot it, or turn checkpoints off in {}.", env.global_policy.display()),
+        };
     }
-    match checkpoint::create(cwd, &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms()) {
-        // Outside a git repo there is no checkpoint to take, so none failed.
-        Ok(_) | Err(checkpoint::CheckpointError::NotAGitRepo) => reply,
-        Err(e) => unsaved(req, reply, escalated, &e.to_string()),
-    }
+    reply
 }
 
-/// `reply` for a call whose checkpoint could not be saved (`why`), so Undo would not cover it.
-/// Safe work still runs, saying so. A call the policy escalated never runs on ward's own allow:
-/// a Claude session that can show its dialog asks there with the reason; an unseen RedZone call
-/// (bypass, auto, Codex) is blocked, as when ward is unsure. An unseen Caution call is left to
-/// the tool, as before.
-fn unsaved(req: &PreToolRequest, reply: PreToolReply, escalated: Option<RiskLevel>, why: &str) -> PreToolReply {
-    let note = format!("ward could not save a checkpoint, so Undo will not cover this call: {why}");
-    let with = |reason: Option<String>| Some(reason.map_or_else(|| note.clone(), |r| format!("{r}. {note}")));
-    let unseen = req.agent == PreToolAgent::Codex || req.is_autonomous();
-    match (escalated, reply) {
-        (Some(_), PreToolReply::Allow { reason } | PreToolReply::AllowAndSaveRepoRule { reason, .. } | PreToolReply::Ask { reason }) if !unseen => PreToolReply::Ask { reason: with(reason) },
-        (Some(RiskLevel::RedZone), _) => PreToolReply::Deny { reason: format!("ward blocked: {note}") },
-        (_, PreToolReply::Allow { reason }) => PreToolReply::Allow { reason: with(reason) },
-        (_, PreToolReply::Ask { reason }) => PreToolReply::Ask { reason: with(reason) },
-        (_, reply) => reply,
-    }
-}
-
-fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>) -> PreToolReply {
-    let (level, category, reason) = match verdict {
+/// `hint`: a denied Red Zone call may name the global exception that would allow it, when one can.
+fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>, hint: bool) -> PreToolReply {
+    let (level, category, reason, waivable) = match verdict {
         Verdict::Allow { reason } => return PreToolReply::Allow { reason: Some(reason) },
         Verdict::Deny { reason, .. } => return PreToolReply::Deny { reason: format!("ward blocked: {reason}") },
-        Verdict::Escalate { level, category, reason, .. } => (level, category, reason),
+        Verdict::Escalate { level, category, reason, rule_suggestion, .. } => (level, category, reason, rule_suggestion.is_some()),
     };
     // A Claude session outside a terminal (T3 Code, `claude -p`, the SDK) cannot be held for the
     // rail or a prompt: nothing tells when its ask ends.
@@ -210,20 +240,23 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
         Some(HookReply::Deny { message }) => return PreToolReply::Deny { reason: message },
         Some(HookReply::Pass | HookReply::Answer { .. }) | None => {}
     }
-    let unseen = req.agent == PreToolAgent::Codex || req.is_autonomous();
+    let unseen = req.agent == PreToolAgent::Codex || req.may_run_unseen();
     if level == RiskLevel::RedZone && unseen {
         let terminal = env.terminal.as_deref().filter(|_| interactive && req.mode() != PermissionMode::DontAsk);
         let red = RedZone { category, summary: shown_call(req), reason };
         return match terminal {
             Some(tty) => ask_terminal(tty, red),
-            None => blocked(&red.reason),
+            None if hint && waivable => blocked(&red.reason),
+            None => PreToolReply::Deny { reason: format!("ward blocked: {}", red.reason) },
         };
     }
     if req.agent == PreToolAgent::Claude && !req.is_autonomous() { PreToolReply::Ask { reason: Some(reason) } } else { PreToolReply::Pass }
 }
 
 fn blocked(reason: &str) -> PreToolReply {
-    PreToolReply::Deny { reason: format!("ward blocked ({reason}). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.") }
+    PreToolReply::Deny {
+        reason: format!("ward blocked ({reason}). Open Ward, or allow the exact command in {}.", global_policy_path().display()),
+    }
 }
 
 /// The command for a shell call, else the call's summary.

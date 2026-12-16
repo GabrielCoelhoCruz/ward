@@ -11,7 +11,13 @@
 //! picks a checkpoint without an id ([`list`], [`first_for_session`], [`restore`] with `None`),
 //! the dedup and the retention see only the current worktree's; a checkpoint from before this
 //! field belongs to no worktree and restores only by its id.
+//!
+//! What a checkpoint cannot hold byte for byte it leaves out and names in
+//! [`Checkpoint::uncovered`]: a nested git repository, for one, would be saved as a bare commit
+//! pointer with none of its files. An undo leaves such paths alone, and refuses to run where it
+//! would have to change one.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -52,6 +58,17 @@ pub struct Checkpoint {
     /// The top folder of the worktree that took it. `None` for a checkpoint written before ward
     /// recorded it: never picked without its id.
     pub worktree: Option<String>,
+    /// Paths the checkpoint does not hold, so an undo leaves them as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<Uncovered>,
+}
+
+/// A path a checkpoint cannot hold byte for byte, and why.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Uncovered {
+    pub path: String,
+    /// Plain words, e.g. `nested git repository`.
+    pub why: String,
 }
 
 /// How the working tree differs from `HEAD`.
@@ -89,6 +106,8 @@ pub struct RestoreResult {
     pub safety_checkpoint: Option<Checkpoint>,
     /// Files written or removed.
     pub files_restored: usize,
+    /// Paths neither checkpoint holds (nested repositories, for one); the undo left them alone.
+    pub uncovered: Vec<Uncovered>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +116,8 @@ pub enum CheckpointError {
     NotFound(String),
     GitFailed(String),
     Io(String),
+    /// The undo would lose or misstate what is at `paths`, so it changed nothing.
+    Unsafe { why: String, paths: Vec<String> },
 }
 
 impl fmt::Display for CheckpointError {
@@ -106,6 +127,7 @@ impl fmt::Display for CheckpointError {
             CheckpointError::NotFound(id) => write!(f, "no checkpoint {id}"),
             CheckpointError::GitFailed(why) => write!(f, "git failed: {why}"),
             CheckpointError::Io(why) => write!(f, "{why}"),
+            CheckpointError::Unsafe { why, paths } => write!(f, "Undo unavailable until safe: {why}: {}. Nothing was changed.", paths.join(", ")),
         }
     }
 }
@@ -136,8 +158,8 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf> {
 /// Snapshots the working tree. `Ok(None)` when it is the same as the newest checkpoint.
 pub fn create(cwd: &Path, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
     let root = repo_root(cwd)?;
-    let tree = snapshot_tree(&root)?;
-    record(&root, &tree, session, tool, summary, now_ms)
+    let snap = snapshot(&root)?;
+    record(&root, &snap, session, tool, summary, now_ms)
 }
 
 /// What a checkpoint taken before `tool_name` runs says about the call: the tool, then the file
@@ -180,8 +202,8 @@ pub fn list(cwd: &Path, limit: usize) -> Result<Vec<Checkpoint>> {
 pub fn diff_against_worktree(cwd: &Path, id: &str) -> Result<String> {
     let root = repo_root(cwd)?;
     let cp = find(&root, id)?;
-    let now = snapshot_tree(&root)?;
-    let out = run(git(&root).args(["diff", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?;
+    let now = snapshot(&root)?.tree;
+    let out = run(raw(&root)?.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", &cp.tree_oid, &now]))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -198,9 +220,9 @@ pub fn first_for_session(cwd: &Path, session: &str, since_ms: u64) -> Result<Opt
 pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
     let root = repo_root(cwd)?;
     let cp = find(&root, id)?;
-    let now = snapshot_tree(&root)?;
+    let now = snapshot(&root)?.tree;
     let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
-    add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &cp.tree_oid, &now]))?);
+    add_numstat(&mut stats, &run(raw(&root)?.args(["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", &cp.tree_oid, &now]))?);
     Ok(stats)
 }
 
@@ -208,7 +230,8 @@ pub fn stats_since(cwd: &Path, id: &str) -> Result<DiffStats> {
 /// back into the working tree:
 /// its files are written, and files it did not have are removed, but ignored files stay. `HEAD`,
 /// the branch and the index do not move, so what the user staged stays staged. The state it
-/// replaces is checkpointed first.
+/// replaces is checkpointed first. Paths neither checkpoint holds stay as they are; where the undo
+/// would have to change one, it changes nothing and says which ([`CheckpointError::Unsafe`]).
 pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResult> {
     let root = repo_root(cwd)?;
     let target = match id {
@@ -218,21 +241,150 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
             mine.iter().find(|c| c.tool != UNDO_TOOL).or(mine.first()).cloned().ok_or_else(|| CheckpointError::NotFound("in this worktree".into()))?
         }
     };
-    let current = snapshot_tree(&root)?;
+    let current = snapshot(&root)?;
+    let changes = changed_paths(&root, &current.tree, &target.tree_oid)?;
+    preflight(&root, &target, &current, &changes)?;
     let safety_checkpoint = record(&root, &current, "ward", UNDO_TOOL, UNDO_SUMMARY, now_ms)?;
-
-    let changes = changed_paths(&root, &current, &target.tree_oid)?;
-    for path in changes.iter().filter(|c| c.removed).map(|c| &c.path) {
-        remove_with_empty_parents(&root, path)?;
-    }
-    let written: Vec<&str> = changes.iter().filter(|c| !c.removed).map(|c| c.path.as_str()).collect();
+    let (removed, written): (Vec<&Change>, Vec<&Change>) = changes.iter().partition(|c| c.removed);
     if !written.is_empty() {
         let index = TempIndex::new();
         run(git(&root).env("GIT_INDEX_FILE", &index.0).args(["read-tree", &target.tree_oid]))?;
-        let paths: Vec<u8> = written.iter().flat_map(|p| p.bytes().chain([0])).collect();
-        run_with_input(git(&root).env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
+        let paths: Vec<u8> = written.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
+        run_with_input(raw(&root)?.env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
     }
-    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: changes.len() })
+    // Writing a path may have replaced a folder or link on the way to a removed path; such a
+    // path is gone already, and following the link could reach outside the repo.
+    let removed: Vec<&Change> = removed.into_iter().filter(|c| in_real_folders(&root, &c.path)).collect();
+    // A file the restored `.gitignore` ignores was ignored when the checkpoint was taken, so the
+    // checkpoint never held it: it stays, like every other ignored file.
+    let paths: Vec<u8> = removed.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
+    let ignored = if paths.is_empty() { Vec::new() } else { ignored(&root, &paths)? };
+    let removed: Vec<&Change> = removed.into_iter().filter(|c| !ignored.contains(&c.path)).collect();
+    for change in &removed {
+        remove_with_empty_parents(&root, &change.path)?;
+    }
+    let uncovered = merged(&target.uncovered, &current.uncovered);
+    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len(), uncovered })
+}
+
+/// Checks the whole undo before it changes anything. Refuses one that would put an empty folder
+/// where a nested repository was, change files inside one, or overwrite or delete (as a file in
+/// the way, or inside a folder in the way) anything the safety checkpoint does not hold.
+fn preflight(root: &Path, target: &Checkpoint, current: &Snapshot, changes: &[Change]) -> Result<()> {
+    let pointers: Vec<String> = changes.iter().filter(|c| c.gitlink).map(|c| c.path.clone()).collect();
+    if !pointers.is_empty() {
+        let why = format!("checkpoint {} saved each nested git repository here only as a commit pointer, not its files, so undo cannot put them back", target.id);
+        return Err(CheckpointError::Unsafe { why, paths: pointers });
+    }
+    let nested: Vec<String> = current
+        .uncovered
+        .iter()
+        .filter(|u| u.why == NESTED_REPO && changes.iter().any(|c| !c.removed && under(&c.path, &u.path)))
+        .map(|u| u.path.clone())
+        .collect();
+    if !nested.is_empty() {
+        let why = "undo would write into these nested git repositories, which no checkpoint can hold, so the undo could not itself be undone";
+        return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: nested });
+    }
+    if let Some(info) = info_attributes(root)? {
+        let written: Vec<String> = changes.iter().filter(|c| !c.removed).map(|c| c.path.clone()).collect();
+        let changed = transformed(root, &written)?;
+        if !changed.is_empty() {
+            let mut attrs: Vec<&str> = changed.iter().map(|(_, a)| a.as_str()).collect();
+            attrs.sort_unstable();
+            attrs.dedup();
+            let why = format!("{info} sets {} for these files, which would change their bytes on the way out (and run any filter), so undo cannot put back what the checkpoint saved; remove those lines to undo", attrs.join(", "));
+            return Err(CheckpointError::Unsafe { why, paths: changed.into_iter().map(|(p, _)| p).collect() });
+        }
+    }
+    let listed = run(git(root).args(["ls-tree", "-r", "-z", "--name-only", &current.tree]))?;
+    let saved: HashSet<&[u8]> = listed.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+    let mut lost = BTreeSet::new();
+    for change in changes.iter().filter(|c| !c.removed) {
+        for p in in_the_way(root, &change.path).into_iter().filter(|p| !saved.contains(p.as_bytes())) {
+            // Writing a file over the same bytes and mode loses nothing.
+            if p != change.path || !already_there(root, change)? {
+                lost.insert(p);
+            }
+        }
+    }
+    if !lost.is_empty() {
+        let why = "undo would overwrite or delete these, and no checkpoint holds them (ignored files, or files inside a folder in the way); move them out of the way first";
+        return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: lost.into_iter().collect() });
+    }
+    Ok(())
+}
+
+/// What writing the file `rel` would replace: a file or link at a parent (where git puts a
+/// folder), or what is at `rel` itself, every file and link inside it when it is a folder.
+/// Never follows a link.
+fn in_the_way(root: &Path, rel: &str) -> Vec<String> {
+    let mut at = String::new();
+    for part in rel.split('/') {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(part);
+        match fs::symlink_metadata(root.join(&at)) {
+            Err(_) => return Vec::new(),
+            Ok(m) if m.is_dir() && at != rel => continue,
+            Ok(m) if m.is_dir() => break,
+            Ok(_) => return vec![at],
+        }
+    }
+    let mut found = Vec::new();
+    let mut stack = vec![at];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(root.join(&dir)).into_iter().flatten().flatten() {
+            let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(path),
+                _ => found.push(path),
+            }
+        }
+    }
+    found
+}
+
+/// Whether the file or link at `change.path` already is what the undo would write there.
+fn already_there(root: &Path, change: &Change) -> Result<bool> {
+    let path = root.join(&change.path);
+    let Ok(meta) = fs::symlink_metadata(&path) else { return Ok(false) };
+    let (mode, bytes) = if meta.file_type().is_symlink() {
+        ("120000", fs::read_link(&path)?.into_os_string().into_encoded_bytes())
+    } else if meta.is_file() {
+        (if executable(&meta) { "100755" } else { "100644" }, fs::read(&path)?)
+    } else {
+        return Ok(false);
+    };
+    if mode != change.mode {
+        return Ok(false);
+    }
+    Ok(text(run_with_input(git(root).args(["hash-object", "--no-filters", "--stdin"]), &bytes)?) == change.oid)
+}
+
+#[cfg(unix)]
+fn executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `path` is `top` or inside it.
+fn under(path: &str, top: &str) -> bool {
+    path == top || path.strip_prefix(top).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `a` and `b` by path, each path once, sorted.
+fn merged(a: &[Uncovered], b: &[Uncovered]) -> Vec<Uncovered> {
+    let mut all: Vec<Uncovered> = a.iter().chain(b).cloned().collect();
+    all.sort_by(|x, y| x.path.cmp(&y.path));
+    all.dedup_by(|x, y| x.path == y.path);
+    all
 }
 
 /// Deletes all but this worktree's newest `keep` checkpoints, and says how many it deleted. A
@@ -280,7 +432,7 @@ pub fn diff_stats(cwd: &Path) -> Result<DiffStats> {
         None => text(run_with_input(git(&root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?),
     };
     let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
-    add_numstat(&mut stats, &run(git(&root).args(["diff", "--numstat", "--no-color", "--no-ext-diff", &base]))?);
+    add_numstat(&mut stats, &run(raw(&root)?.args(["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", &base]))?);
     let untracked = run(git(&root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
     stats.untracked = untracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).count();
     Ok(stats)
@@ -312,7 +464,18 @@ struct Meta {
     summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uncovered: Vec<Uncovered>,
 }
+
+/// The working tree as a tree object, and what it leaves out.
+struct Snapshot {
+    tree: String,
+    uncovered: Vec<Uncovered>,
+}
+
+const NESTED_REPO: &str = "nested git repository: its files are not saved";
+const SUBMODULE: &str = "submodule: only its commit is saved, not its files";
 
 /// A temp index file, removed with its lock file when dropped.
 struct TempIndex(PathBuf);
@@ -336,29 +499,153 @@ impl Drop for TempIndex {
 }
 
 /// The working tree as a tree object, written through a copy of the real index so the real one
-/// is never touched and unchanged files are not hashed again.
-fn snapshot_tree(root: &Path) -> Result<String> {
+/// is never touched and unchanged files are not hashed again. Files are stored byte for byte
+/// ([`raw`]); where the real index may hold converted blobs, every file is hashed again. An
+/// untracked nested repository is left out (git would store an empty pointer, or fail on one with
+/// no commit); a submodule git tracks stays a pointer. Both are named in `uncovered`.
+fn snapshot(root: &Path) -> Result<Snapshot> {
     let index = TempIndex::new();
     let real = root.join(text(run(git(root).args(["rev-parse", "--git-path", "index"]))?));
     if real.is_file() {
         fs::copy(&real, &index.0)?;
     }
-    run(git(root).env("GIT_INDEX_FILE", &index.0).args(["add", "-A"]))?;
-    Ok(text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?))
+    let mut uncovered = nested_repos(root)?;
+    let mut converted = Vec::new();
+    if let Some(info) = info_attributes(root)? {
+        let tracked = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]))?;
+        let paths: Vec<String> = tracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty() && !p.ends_with(b"/")).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+        for (path, attr) in transformed(root, &paths)? {
+            converted.extend(path.bytes().chain([0]));
+            uncovered.push(Uncovered { path, why: format!("`{attr}` in {info} would change its bytes") });
+        }
+    }
+    let excludes: Vec<u8> = uncovered.iter().flat_map(|u| format!(":(exclude,literal){}", u.path).into_bytes().into_iter().chain([0])).collect();
+    let add = |args: &[&str]| -> Result<()> {
+        let mut cmd = raw(root)?;
+        cmd.env("GIT_INDEX_FILE", &index.0).args(args);
+        if excludes.is_empty() {
+            run(&mut cmd)?;
+        } else {
+            run_with_input(cmd.args(["--pathspec-from-file=-", "--pathspec-file-nul"]), &excludes)?;
+        }
+        Ok(())
+    };
+    add(&["add", "-A"])?;
+    if may_convert(root)? {
+        // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
+        add(&["add", "-u", "--renormalize"])?;
+    }
+    if !converted.is_empty() {
+        // The copy of the real index still has their staged blobs; the checkpoint holds none.
+        run_with_input(git(root).env("GIT_INDEX_FILE", &index.0).args(["update-index", "-z", "--force-remove", "--stdin"]), &converted)?;
+    }
+    let staged = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-s", "-z"]))?;
+    for entry in staged.stdout.split(|&b| b == 0).filter_map(|e| e.strip_prefix(b"160000 ")) {
+        if let Some(path) = String::from_utf8_lossy(entry).split_once('\t').map(|(_, p)| p.to_owned()) {
+            uncovered.push(Uncovered { path, why: SUBMODULE.to_owned() });
+        }
+    }
+    uncovered.sort_by(|a, b| a.path.cmp(&b.path));
+    let tree = text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?);
+    Ok(Snapshot { tree, uncovered })
 }
 
-/// Commits `tree` as a checkpoint on top of `HEAD`, unless this worktree's newest checkpoint has
-/// that tree and was taken for the same session (an undo's safety snapshot: for any session), so
-/// each session's run keeps its own starting point.
-fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
+/// `$GIT_DIR/info/attributes` as git names it, when it has a line that could set an attribute.
+/// No flag turns that file off, so [`raw`] still reads it.
+fn info_attributes(root: &Path) -> Result<Option<String>> {
+    let rel = text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?);
+    let lines = fs::read(root.join(&rel)).unwrap_or_default();
+    let active = String::from_utf8_lossy(&lines).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with('#'));
+    Ok(active.then_some(rel))
+}
+
+/// Which of `paths` an attribute would convert on the way into or out of git (with
+/// `.gitattributes` and `core.attributesFile` off, as [`raw`] runs it), each with the first such
+/// attribute as `name=value`.
+fn transformed(root: &Path, paths: &[String]) -> Result<Vec<(String, String)>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let out = run_with_input(raw(root)?.args(["check-attr", "-z", "--stdin", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"]), &input)?;
+    let out = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<&str> = out.split('\0').collect();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for [path, attr, value] in fields.as_chunks::<3>().0 {
+        // A filter, eol or encoding with no value names nothing to convert with.
+        let converts = !matches!((*attr, *value), (_, "unspecified" | "unset") | ("filter" | "working-tree-encoding" | "eol", "set"));
+        if converts && found.last().is_none_or(|(p, _)| p != path) {
+            let shown = if *value == "set" { (*attr).to_owned() } else { format!("{attr}={value}") };
+            found.push(((*path).to_owned(), shown));
+        }
+    }
+    Ok(found)
+}
+
+/// Untracked git repositories inside the working tree that `.gitignore` does not exclude; git
+/// lists each as one entry ending in `/`.
+fn nested_repos(root: &Path) -> Result<Vec<Uncovered>> {
+    let out = run(git(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|p| p.strip_suffix(b"/"))
+        .map(|p| Uncovered { path: String::from_utf8_lossy(p).into_owned(), why: NESTED_REPO.to_owned() })
+        .collect())
+}
+
+/// `summary`, then the paths the checkpoint does not hold.
+fn noted(summary: &str, uncovered: &[Uncovered]) -> String {
+    const SHOWN: usize = 5;
+    if uncovered.is_empty() {
+        return summary.to_owned();
+    }
+    let mut parts: Vec<String> = uncovered.iter().take(SHOWN).map(|u| format!("{} ({})", u.path, u.why.split(':').next().unwrap_or_default())).collect();
+    if uncovered.len() > SHOWN {
+        parts.push(format!("{} more", uncovered.len() - SHOWN));
+    }
+    format!("{summary} [not covered: {}]", parts.join(", "))
+}
+
+/// `git` in `root` with no `.gitattributes` and no `core.autocrlf`, so a file goes into a
+/// checkpoint and back out with the same bytes: no line-ending conversion and no clean or smudge
+/// filter. `$GIT_DIR/info/attributes` still applies: [`snapshot`] leaves out the files it would
+/// convert, and [`restore`] refuses to write them.
+fn raw(root: &Path) -> Result<Command> {
+    let empty_tree = text(run_with_input(git(root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?);
+    let mut cmd = git(root);
+    cmd.args(["-c", &format!("attr.tree={empty_tree}"), "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    Ok(cmd)
+}
+
+/// Whether git may have converted files on their way into the real index: a `.gitattributes` in
+/// the work tree (tracked or not: git reads both when it stages), an attributes file in the
+/// config or `$GIT_DIR/info`, or `core.autocrlf`.
+fn may_convert(root: &Path) -> Result<bool> {
+    let tracked = run(git(root).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]))?;
+    if !tracked.stdout.is_empty() || root.join(".gitattributes").exists() {
+        return Ok(true);
+    }
+    let autocrlf = text(git(root).args(["config", "--type=bool-or-str", "core.autocrlf"]).output()?);
+    let info = root.join(text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?));
+    let user_file = !text(git(root).args(["config", "core.attributesFile"]).output()?).is_empty()
+        || std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| std::env::home_dir().map(|h| h.join(".config")), |x| Some(x.into())).is_some_and(|c| c.join("git/attributes").is_file());
+    Ok(matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
+}
+
+/// Commits the snapshot's tree as a checkpoint on top of `HEAD`, unless this worktree's newest
+/// checkpoint has that tree and was taken for the same session (an undo's safety snapshot: for
+/// any session), so each session's run keeps its own starting point.
+fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
+    let tree = snap.tree.as_str();
     let existing = all(root)?;
     let worktree = worktree_name(root);
     let mine: Vec<Checkpoint> = existing.iter().filter(|c| c.worktree.as_deref() == Some(worktree.as_str())).cloned().collect();
     if mine.first().is_some_and(|c| c.tree_oid == tree && (tool == UNDO_TOOL || c.session == session)) {
         return Ok(None);
     }
-    let id = (0u64..).map(|seq| format!("{now_ms}-{seq}")).find(|id| existing.iter().all(|c| &c.id != id)).unwrap_or_default();
-    let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.to_owned(), worktree: Some(worktree) };
+    let summary = noted(&redact(summary), &snap.uncovered);
+    let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.clone(), worktree: Some(worktree), uncovered: snap.uncovered.clone() };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
     let subject = summary.lines().next().unwrap_or_default();
     let message = format!("ward checkpoint: {subject}\n\n{json}\n");
@@ -372,14 +659,24 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
         commit.env(var, value);
     }
     let commit_oid = text(run_with_input(&mut commit, message.as_bytes())?);
-    let ref_name = format!("{REF_PREFIX}{id}");
-    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote.
-    run(git(root).args(["update-ref", &ref_name, &commit_oid, ""]))?;
+    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote;
+    // then the next free id is tried, so parallel hooks in one millisecond all keep theirs.
+    let mut ids = (0u64..).map(|seq| format!("{now_ms}-{seq}")).filter(|id| existing.iter().all(|c| &c.id != id));
+    let (id, ref_name) = loop {
+        let id = ids.next().unwrap_or_default();
+        let ref_name = format!("{REF_PREFIX}{id}");
+        match run(git(root).args(["update-ref", &ref_name, &commit_oid, ""])) {
+            Ok(_) => break (id, ref_name),
+            Err(_) if git(root).args(["rev-parse", "-q", "--verify", &ref_name]).output()?.status.success() => continue,
+            Err(e) => return Err(e),
+        }
+    };
 
-    let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, worktree: meta.worktree };
+    let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, worktree: meta.worktree, uncovered: meta.uncovered };
+    // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
     let mine: Vec<Checkpoint> = std::iter::once(cp.clone()).chain(mine).collect();
-    prune_mine(root, &mine, DEFAULT_KEEP)?;
-    prune_orphans(root, &existing, DEFAULT_KEEP)?;
+    let _ = prune_mine(root, &mine, DEFAULT_KEEP);
+    let _ = prune_orphans(root, &existing, DEFAULT_KEEP);
     Ok(Some(cp))
 }
 
@@ -418,6 +715,7 @@ fn all(root: &Path) -> Result<Vec<Checkpoint>> {
                 tool: meta.tool,
                 summary: meta.summary,
                 worktree: meta.worktree,
+                uncovered: meta.uncovered,
             })
         })
         .collect();
@@ -439,17 +737,52 @@ fn delete(root: &Path, gone: &[Checkpoint]) -> Result<usize> {
     Ok(gone.len())
 }
 
-/// A path that differs between two trees: `removed` when the second tree lacks it.
+/// A path that differs between two trees: `removed` when the second tree lacks it, `gitlink`
+/// when either tree has a nested repository's commit pointer there, and the second tree's
+/// `mode` and blob `oid` there.
 struct Change {
     path: String,
     removed: bool,
+    gitlink: bool,
+    mode: String,
+    oid: String,
 }
 
 fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
-    let out = run(git(root).args(["diff-tree", "-r", "-z", "--no-renames", "--name-status", from, to]))?;
+    let out = run(git(root).args(["diff-tree", "-r", "-z", "--no-renames", "--raw", from, to]))?;
     let out = String::from_utf8_lossy(&out.stdout);
     let fields: Vec<&str> = out.split('\0').collect();
-    Ok(fields.as_chunks::<2>().0.iter().map(|[status, path]| Change { path: (*path).to_owned(), removed: *status == "D" }).collect())
+    // `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+    Ok(fields
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[head, path]| {
+            let words: Vec<&str> = head.trim_start_matches(':').split(' ').collect();
+            let gitlink = words.iter().take(2).any(|m| *m == "160000");
+            let word = |i: usize| words.get(i).copied().unwrap_or_default().to_owned();
+            Change { path: (*path).to_owned(), removed: words.get(4) == Some(&"D"), gitlink, mode: word(1), oid: word(3) }
+        })
+        .collect())
+}
+
+/// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link.
+fn in_real_folders(root: &Path, rel: &str) -> bool {
+    let parents_ok = Path::new(rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).all(|a| fs::symlink_metadata(root.join(a)).is_ok_and(|m| m.is_dir()));
+    parents_ok && fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir())
+}
+
+/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now.
+fn ignored(root: &Path, paths: &[u8]) -> Result<Vec<String>> {
+    let out = git(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+        let _ = child.stdin.take().map(|mut stdin| stdin.write_all(paths));
+        child.wait_with_output()
+    })?;
+    // 1 means none of them is ignored.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(CheckpointError::GitFailed(format!("git check-ignore: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
 }
 
 /// Removes `rel` and then each parent folder left empty, up to `root`. A folder that still holds
@@ -522,4 +855,204 @@ fn plain(path: PathBuf) -> PathBuf {
         return PathBuf::from(rest);
     }
     path
+}
+
+/// `summary` with every credential it seems to carry replaced by `***`, before it goes into a
+/// checkpoint's commit message: the password in `-u user:pass`, `--user user:pass` and
+/// `scheme://user:pass@` (the whole user part when there is no password), the value of an
+/// `Authorization:`, `Cookie:` or `*-key:`/`*-token:` header (to the end of the line when it is
+/// not quoted), `mysql -pSECRET`, a `--password=`/`--token`-style flag's value, a
+/// `*_TOKEN=`/`*_SECRET=`/`*_API_KEY=`/`*PASSWORD=` assignment, a JSON `"password"`/`"token"`/
+/// `"secret"` field, and the word after `Bearer` or `Basic`. Where the end of a value is unclear it
+/// masks more, never less.
+pub fn redact(summary: &str) -> String {
+    let b = summary.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    url_userinfo(b, &mut spans);
+    headers(b, &mut spans);
+    json_fields(b, &mut spans);
+    flags_and_assignments(b, &mut spans);
+    if spans.is_empty() {
+        return summary.to_owned();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(summary.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        if end <= at {
+            continue;
+        }
+        let start = start.max(at);
+        out.push_str(&summary[at..start]);
+        out.push_str("***");
+        at = end;
+    }
+    out.push_str(&summary[at..]);
+    out
+}
+
+/// Words in a name that mark its value as a credential.
+fn sensitive(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    ["password", "passwd", "token", "secret", "api_key", "apikey", "private_key", "credential", "auth", "cookie", "session"].iter().any(|w| name.contains(w))
+        || name == "pwd"
+        || name.ends_with("_pwd")
+        || name.ends_with("key")
+}
+
+/// Where a value that starts at `start` ends: inside its quotes when quoted (the span excludes
+/// them), else at the next blank. A quoted value with no closing quote runs to the end.
+fn value_span(b: &[u8], start: usize) -> (usize, usize) {
+    match b.get(start) {
+        Some(&q @ (b'"' | b'\'')) => {
+            let end = (start + 1..b.len()).find(|&i| b[i] == q && (q == b'\'' || b[i - 1] != b'\\')).unwrap_or(b.len());
+            (start + 1, end)
+        }
+        Some(b'\\') if b.get(start + 1) == Some(&b'"') => {
+            let end = (start + 2..b.len()).find(|&i| b[i] == b'\\' && b.get(i + 1) == Some(&b'"')).unwrap_or(b.len());
+            (start + 2, end)
+        }
+        _ => (start, (start..b.len()).find(|&i| b[i].is_ascii_whitespace()).unwrap_or(b.len())),
+    }
+}
+
+fn push(spans: &mut Vec<(usize, usize)>, (start, end): (usize, usize)) {
+    if end > start {
+        spans.push((start, end));
+    }
+}
+
+fn url_userinfo(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    for i in (0..b.len().saturating_sub(2)).filter(|&i| &b[i..i + 3] == b"://") {
+        let start = i + 3;
+        let Some(len) = b[start..].iter().position(|c| matches!(c, b'@' | b'/' | b'?' | b'#' | b'"' | b'\'' | b' ' | b'\t' | b'\n')) else { continue };
+        if b[start + len] != b'@' {
+            continue;
+        }
+        let user = &b[start..start + len];
+        match user.iter().position(|&c| c == b':') {
+            Some(colon) => push(spans, (start + colon + 1, start + len)),
+            None if user != b"git" => push(spans, (start, start + len)),
+            None => {}
+        }
+    }
+}
+
+/// `Name: value` where `Name` reads as a credential header.
+fn headers(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    let name_char = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+    for colon in (0..b.len()).filter(|&i| b[i] == b':') {
+        if b[colon + 1..].starts_with(b"//") {
+            continue;
+        }
+        let start = (0..colon).rev().take_while(|&i| name_char(b[i])).last().unwrap_or(colon);
+        let name = &summary_str(b)[start..colon];
+        let before = start.checked_sub(1).map(|i| b[i]);
+        if name.is_empty() || !before.is_none_or(|c| c.is_ascii_whitespace() || c == b'"' || c == b'\'') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let header = matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie")
+            || (lower.contains('-') || lower.starts_with('x') || matches!(before, Some(b'"' | b'\''))) && sensitive(&lower);
+        if !header {
+            continue;
+        }
+        let value = (colon + 1..b.len()).find(|&i| b[i] != b' ').unwrap_or(b.len());
+        let end = match before {
+            Some(q @ (b'"' | b'\'')) => (value..b.len()).find(|&i| b[i] == q).unwrap_or(b.len()),
+            _ => (value..b.len()).find(|&i| b[i] == b'\n').unwrap_or(b.len()),
+        };
+        push(spans, (value, end));
+    }
+}
+
+fn summary_str(b: &[u8]) -> &str {
+    std::str::from_utf8(b).unwrap_or_default()
+}
+
+/// `"name": value` (also with `\"` quotes) where `name` reads as a credential.
+fn json_fields(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    let s = summary_str(b);
+    for open in (0..b.len()).filter(|&i| b[i] == b'"') {
+        let Some(len) = b[open + 1..].iter().position(|&c| c == b'"') else { continue };
+        let mut name_end = open + 1 + len;
+        let mut after = name_end + 1;
+        if b[name_end - 1] == b'\\' {
+            name_end -= 1;
+        }
+        let name = &s[open + 1..name_end];
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '\\') || !sensitive(name) {
+            continue;
+        }
+        while b.get(after) == Some(&b' ') {
+            after += 1;
+        }
+        if b.get(after) != Some(&b':') {
+            continue;
+        }
+        let value = (after + 1..b.len()).find(|&i| b[i] != b' ').unwrap_or(b.len());
+        let span = match b.get(value) {
+            Some(b'"') | Some(b'\\') => value_span(b, value),
+            _ => (value, (value..b.len()).find(|&i| matches!(b[i], b',' | b'}' | b' ' | b'\n')).unwrap_or(b.len())),
+        };
+        push(spans, span);
+    }
+}
+
+/// `-u user:pass`, `-pSECRET` (for mysql tools), `--name=value` and `--name value` flags,
+/// `NAME=value` assignments, and the word after `Bearer` or `Basic`.
+fn flags_and_assignments(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    let s = summary_str(b);
+    let words: Vec<(usize, &str)> = s.split_ascii_whitespace().map(|w| (w.as_ptr() as usize - s.as_ptr() as usize, w)).collect();
+    let mysql = words.iter().any(|(_, w)| w.trim_start_matches(['(', '"', '\'']).starts_with("mysql") || w.starts_with("mariadb"));
+    // The password after the colon; the whole value when there is none (`-u sk_live_xxx:`).
+    let colon_password = |start: usize| {
+        let (from, end) = value_span(b, start);
+        (from..end).find(|&i| b[i] == b':').map(|c| if c + 1 == end { (from, end) } else { (c + 1, end) })
+    };
+    for (n, &(at, word)) in words.iter().enumerate() {
+        let next = words.get(n + 1).map(|&(a, _)| a);
+        if word == "-u" || word == "--user" {
+            if let Some(span) = next.and_then(colon_password) {
+                push(spans, span);
+            }
+        } else if let Some(rest) = word.strip_prefix("--user=") {
+            if let Some(span) = colon_password(at + word.len() - rest.len()) {
+                push(spans, span);
+            }
+        } else if word.len() > 2 && word.starts_with("-u") && !word.starts_with("--") && word.contains(':') {
+            if let Some(span) = colon_password(at + 2) {
+                push(spans, span);
+            }
+        } else if mysql && word.len() > 2 && word.starts_with("-p") && !word.starts_with("--") {
+            push(spans, value_span(b, at + 2));
+        } else if let Some(flag) = word.strip_prefix("--") {
+            match flag.split_once('=') {
+                Some((name, _)) if sensitive(name) => push(spans, value_span(b, at + 2 + name.len() + 1)),
+                // The next word, even one that looks like a flag; switches take none.
+                None if sensitive(flag) && !flag.starts_with("with") && !flag.starts_with("no-") && !flag.ends_with("-stdin") => {
+                    if let Some(next) = next {
+                        push(spans, value_span(b, next));
+                    }
+                }
+                _ => {}
+            }
+        } else if (word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
+            && let Some(next) = next
+        {
+            push(spans, value_span(b, next));
+        }
+        // `NAME=value` (and httpie's `name:=value`), also after `export` or `env`, or glued to
+        // `;`, `&&` or `(`.
+        let assign = word.trim_start_matches([';', '&', '|', '(']);
+        if let Some((raw_name, _)) = assign.split_once('=')
+            && let name = raw_name.strip_suffix(':').unwrap_or(raw_name)
+            && !name.is_empty()
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !name.as_bytes()[0].is_ascii_digit()
+            && sensitive(name)
+        {
+            push(spans, value_span(b, at + (word.len() - assign.len()) + raw_name.len() + 1));
+        }
+    }
 }

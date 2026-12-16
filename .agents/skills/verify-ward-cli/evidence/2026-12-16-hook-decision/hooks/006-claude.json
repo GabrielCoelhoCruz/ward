@@ -1,0 +1,1 @@
+{"session_id":"verify-6","transcript_path":"$SB/home/.claude/projects/verify/verify-6.jsonl","cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat .env"},"tool_use_id":"toolu_verify_verify-6","permission_mode":"bypassPermissions"}

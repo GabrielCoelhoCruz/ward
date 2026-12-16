@@ -1,0 +1,98 @@
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/001-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"edits inside the repo"}}
+--- stderr
+--- exit 0
+
+DECISION allow | exit 0 | checkpoints 0 -> 1 | reason: edits inside the repo
+
+$ ward-cli checkpoints   # cwd: repo
+--- stdout
+1797405907169-0  Edit       Edit: src/a.rs
+--- stderr
+--- exit 0
+
+$ ward-cli diff   # cwd: repo
+--- stdout
+diff --git a/notes.txt b/notes.txt
+deleted file mode 100644
+index bfa6551..0000000
+--- a/notes.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-notes
+diff --git a/src/a.rs b/src/a.rs
+index c6e22b7..a44f56f 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-fn a() { staged }
++fn a() { agent edit }
+diff --git a/src/b.rs b/src/b.rs
+new file mode 100644
+index 0000000..3e75765
+--- /dev/null
++++ b/src/b.rs
+@@ -0,0 +1 @@
++new
+--- stderr
+--- exit 0
+
+$ ward-cli undo   # cwd: repo
+--- stdout
+Restored checkpoint 1797405907169-0 (3 files changed): Edit: src/a.rs
+Pre-undo state saved as checkpoint 1797405913846-0 (run `ward undo 1797405913846-0` to revert this undo).
+--- stderr
+--- exit 0
+
+$ ward-cli checkpoints   # cwd: repo
+--- stdout
+1797405913846-0  ward-undo  pre-undo safety snapshot
+1797405907169-0  Edit       Edit: src/a.rs
+--- stderr
+--- exit 0
+
+$ ward-cli undo ''   # cwd: repo
+--- stdout
+--- stderr
+ward undo: no checkpoint 
+--- exit 1
+
+$ ward-cli undo   # cwd: repo
+--- stdout
+Restored checkpoint 1797405907169-0 (0 files changed): Edit: src/a.rs
+Pre-undo state saved as checkpoint 1797405939512-0 (run `ward undo 1797405939512-0` to revert this undo).
+--- stderr
+--- exit 0
+
+$ ward-cli checkpoint   # cwd: repo
+--- stdout
+Working tree matches the latest checkpoint; nothing new saved.
+--- stderr
+--- exit 0
+
+$ ward-cli checkpoint before mkdir a   # cwd: repo
+--- stdout
+Created checkpoint 1797405952918-0 (before mkdir a)
+--- stderr
+--- exit 0
+
+$ ward-cli undo 1797405952918-0   # cwd: repo
+--- stdout
+--- stderr
+ward undo: Undo unavailable until safe: undo would overwrite or delete these, and no checkpoint holds them (ignored files, or files inside a folder in the way); move them out of the way first: a/k.log. Nothing was changed.
+--- exit 1
+
+IDENTICAL: refused undo changed nothing (disk, index, status, stash, ward refs)
+$ ward-cli undo nope   # cwd: repo
+--- stdout
+--- stderr
+ward undo: no checkpoint nope
+--- exit 1
+
+$ ward-cli diff   # cwd: home
+--- stdout
+--- stderr
+ward diff: not inside a git repository
+--- exit 1
+

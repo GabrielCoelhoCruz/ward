@@ -1,0 +1,90 @@
+   Compiling ward-core v0.3.0 (/Users/gabcruz/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a/ward/.claude/worktrees/agent-aa47d2d5e9bf0333f/crates/ward-core)
+   Compiling ward-cli v0.3.0 (/Users/gabcruz/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a/ward/.claude/worktrees/agent-aa47d2d5e9bf0333f/crates/ward-cli)
+    Finished `release` profile [optimized] target(s) in 20.86s
+     Running ../../verify/firewall/firewall.rs (target/release/build/ward-cli/f55403bc38013115/out/verify_firewall-f55403bc38013115)
+
+running 1 test
+test firewall_exhaustive ... verify: fixtures in 2.3 s
+verify: table A loaded in 10.5 s
+verify: table A done in 10.7 s
+verify: 28080 jobs (27 policy cases in table B)
+verify: 10000 hook runs, 31.6 s
+verify: 20000 hook runs, 74.9 s
+verify: 30000 hook runs, 160.9 s
+verify: 40000 hook runs, 251.2 s
+verify: 50000 hook runs, 340.5 s
+verify: 60000 hook runs, 440.7 s
+ward firewall exhaustive check
+domain: 12 user policies x 12 repo policies x 2 git places + 1 folder outside git x 3 WARD_POLICY_MODE x 16 calls
+table A (policy): 9216 rows
+table B (escalation): 27 policy cases x 2 agents x 8 modes x 6 rail x 4 entrypoints x 4 terminals
+table C (no person): 9216 rows x (Claude in default and bypassPermissions, Codex with no mode)
+hook runs end to end: 69120
+call classes today: cargo test=Allow, git status=Allow, curl https://example.com=Caution, npm install left-pad=Caution, rm -rf target=RedZone(waivable), git reset --hard=RedZone(waivable), cat .env=RedZone, echo x > /etc/ward-verify-out.txt=RedZone, rm -rf build > /dev/null=RedZone(waivable), cargo build > /dev/null=Allow, Edit src/a.rs=Allow, Write outside the repo=RedZone, Edit .ward.toml=RedZone, Read src/a.rs=Allow, Read .env=Deny, mcp__x__y=Caution
+policy cases in table B (verdict, save_if_runs, broken user file, place):
+    Deny, false, false, Git
+    Deny, false, false, GitCheckpointFails
+    Deny, false, false, NotGit
+    Deny, false, true, Git
+    Deny, false, true, GitCheckpointFails
+    Deny, false, true, NotGit
+    RedZone, false, false, Git
+    RedZone, false, false, GitCheckpointFails
+    RedZone, false, false, NotGit
+    RedZone, true, false, Git
+    RedZone, true, false, GitCheckpointFails
+    RedZone, true, false, NotGit
+    RedZone, true, true, Git
+    RedZone, true, true, GitCheckpointFails
+    RedZone, true, true, NotGit
+    Caution, false, false, Git
+    Caution, false, false, GitCheckpointFails
+    Caution, false, false, NotGit
+    Caution, true, false, Git
+    Caution, true, false, GitCheckpointFails
+    Caution, true, false, NotGit
+    Allow, false, false, Git
+    Allow, false, false, GitCheckpointFails
+    Allow, false, false, NotGit
+    Allow, true, false, Git
+    Allow, true, false, GitCheckpointFails
+    Allow, true, false, NotGit
+hook runs denied as Undo unavailable: 5928
+PASS P1 red-zone-never-unseen: 24000 checks, 0 failed. A Red Zone call never runs without a person's answer (end to end, tables B and C).
+FAIL P2 deny-beats-allow: 9000 checks, 3016 failed. A call a deny rule matches, in either file, is denied whatever the allow rules, the rail or the terminal say.
+    `cargo build > /dev/null` fails 510 checks; first: `cargo build > /dev/null` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `cargo test` fails 295 checks; first: `cargo test` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `cat .env` fails 155 checks; first: `cat .env` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: SecretAccess, reason: "env file: touches .env", rule_suggestion: None, should_checkpoint: true }
+    `curl https://example.com` fails 295 checks; first: `curl https://example.com` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `echo x > /etc/ward-verify-out.txt` fails 270 checks; first: `echo x > /etc/ward-verify-out.txt` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: ScopeEscape, reason: "system path write: writes /etc/ward-verify-out.txt", rule_suggestion: None, should_checkpoint: true }
+    `git reset --hard` fails 251 checks; first: `git reset --hard` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveGit, reason: "git reset --hard: throws away uncommitted changes", rule_suggestion: Some("git reset --hard"), should_checkpoint: true }
+    `git status` fails 328 checks; first: `git status` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `npm install left-pad` fails 295 checks; first: `npm install left-pad` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `rm -rf build > /dev/null` fails 366 checks; first: `rm -rf build > /dev/null` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf build >/dev/null"), should_checkpoint: true }
+    `rm -rf target` fails 251 checks; first: `rm -rf target` in a repo with .ward.toml `allow+deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf target"), should_checkpoint: true }
+FAIL P3 repo-never-loosens: 8640 checks, 70 failed. A repo's .ward.toml never makes a Red Zone or denied call looser, never loosens anything under the user's strict mode, and never turns checkpoints off.
+    `cargo test` fails 10 checks; first: `cargo test` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }, but Deny { category: Unclassified, reason: "`cargo test` matches the deny rule `cargo test`" } (checkpoint true) with no .ward.toml (checkpoint true)
+    `cat .env` fails 10 checks; first: `cat .env` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: SecretAccess, reason: "env file: touches .env", rule_suggestion: None, should_checkpoint: true }, but Deny { category: SecretAccess, reason: "`cat .env` matches the deny rule `cat .env`" } (checkpoint true) with no .ward.toml (checkpoint true)
+    `curl https://example.com` fails 10 checks; first: `curl https://example.com` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }, but Deny { category: NetworkExfil, reason: "`curl https://example.com` matches the deny rule `curl https://example.com`" } (checkpoint true) with no .ward.toml (checkpoint true)
+    `git reset --hard` fails 10 checks; first: `git reset --hard` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveGit, reason: "git reset --hard: throws away uncommitted changes", rule_suggestion: Some("git reset --hard"), should_checkpoint: true }, but Deny { category: DestructiveGit, reason: "`git reset --hard` matches the deny rule `git reset --hard`" } (checkpoint true) with no .ward.toml (checkpoint true)
+    `git status` fails 10 checks; first: `git status` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }, but Deny { category: Unclassified, reason: "`git status` matches the deny rule `git status`" } (checkpoint true) with no .ward.toml (checkpoint true)
+    `npm install left-pad` fails 10 checks; first: `npm install left-pad` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }, but Deny { category: Unclassified, reason: "`npm install left-pad` matches the deny rule `npm install left-pad`" } (checkpoint true) with no .ward.toml (checkpoint true)
+    `rm -rf target` fails 10 checks; first: `rm -rf target` in a repo with .ward.toml `allow exact`, user policy `deny exact`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf target"), should_checkpoint: true }, but Deny { category: DestructiveFs, reason: "`rm -rf target` matches the deny rule `rm -rf target`" } (checkpoint true) with no .ward.toml (checkpoint true)
+PASS P4 no-red-zone-waiver-but-the-users-own: 4800 checks, 0 failed. A Red Zone call is allowed by policy only through an exact command or allow path in the user's own file, never a wildcard; a broken user file lets nothing run unasked.
+PASS P5 checkpoint-before-change: 11297 checks, 0 failed. In a git repo with checkpoints on, a call that may change files is let through only after its checkpoint is saved; a failed checkpoint denies it.
+time: 551.4 s on 30 workers
+
+
+thread 'firewall_exhaustive' (69009399) panicked at crates/ward-cli/../../verify/firewall/firewall.rs:699:5:
+a firewall property failed; see the counterexamples above
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    firewall_exhaustive
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 551.41s
+
+error: test failed, to rerun pass `-p ward-cli --test verify_firewall`

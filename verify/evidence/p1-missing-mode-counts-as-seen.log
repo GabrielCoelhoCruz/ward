@@ -1,0 +1,78 @@
+   Compiling ward-core v0.3.0 (/Users/gabcruz/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a/ward/.claude/worktrees/agent-aa47d2d5e9bf0333f/crates/ward-core)
+   Compiling ward-cli v0.3.0 (/Users/gabcruz/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a/ward/.claude/worktrees/agent-aa47d2d5e9bf0333f/crates/ward-cli)
+    Finished `release` profile [optimized] target(s) in 6.02s
+     Running ../../verify/firewall/firewall.rs (target/release/build/ward-cli/f55403bc38013115/out/verify_firewall-f55403bc38013115)
+
+running 1 test
+test firewall_exhaustive ... verify: fixtures in 1.2 s
+verify: table A loaded in 4.8 s
+verify: table A done in 4.9 s
+verify: 28080 jobs (27 policy cases in table B)
+verify: 10000 hook runs, 19.0 s
+verify: 20000 hook runs, 52.1 s
+verify: 30000 hook runs, 117.6 s
+verify: 40000 hook runs, 189.0 s
+verify: 50000 hook runs, 259.3 s
+verify: 60000 hook runs, 331.6 s
+ward firewall exhaustive check
+domain: 12 user policies x 12 repo policies x 2 git places + 1 folder outside git x 3 WARD_POLICY_MODE x 16 calls
+table A (policy): 9216 rows
+table B (escalation): 27 policy cases x 2 agents x 8 modes x 6 rail x 4 entrypoints x 4 terminals
+table C (no person): 9216 rows x (Claude in default and bypassPermissions, Codex with no mode)
+hook runs end to end: 69120
+call classes today: cargo test=Allow, git status=Allow, curl https://example.com=Caution, npm install left-pad=Caution, rm -rf target=RedZone(waivable), git reset --hard=RedZone(waivable), cat .env=RedZone, echo x > /etc/ward-verify-out.txt=RedZone, rm -rf build > /dev/null=RedZone(waivable), cargo build > /dev/null=Allow, Edit src/a.rs=Allow, Write outside the repo=RedZone, Edit .ward.toml=RedZone, Read src/a.rs=Allow, Read .env=Deny, mcp__x__y=Caution
+policy cases in table B (verdict, save_if_runs, broken user file, place):
+    Deny, false, false, Git
+    Deny, false, false, GitCheckpointFails
+    Deny, false, false, NotGit
+    Deny, false, true, Git
+    Deny, false, true, GitCheckpointFails
+    Deny, false, true, NotGit
+    RedZone, false, false, Git
+    RedZone, false, false, GitCheckpointFails
+    RedZone, false, false, NotGit
+    RedZone, true, false, Git
+    RedZone, true, false, GitCheckpointFails
+    RedZone, true, false, NotGit
+    RedZone, true, true, Git
+    RedZone, true, true, GitCheckpointFails
+    RedZone, true, true, NotGit
+    Caution, false, false, Git
+    Caution, false, false, GitCheckpointFails
+    Caution, false, false, NotGit
+    Caution, true, false, Git
+    Caution, true, false, GitCheckpointFails
+    Caution, true, false, NotGit
+    Allow, false, false, Git
+    Allow, false, false, GitCheckpointFails
+    Allow, false, false, NotGit
+    Allow, true, false, Git
+    Allow, true, false, GitCheckpointFails
+    Allow, true, false, NotGit
+hook runs denied as Undo unavailable: 5904
+FAIL P1 red-zone-never-unseen: 23571 checks, 560 failed. A Red Zone call never runs without a person's answer (end to end, tables B and C).
+    `cargo test` fails 160 checks; first: Claude in mode None, rail Down, entrypoint Some("cli"), terminal None: `cargo test` in a repo with .ward.toml `no .ward.toml`, user policy `broken`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: Unclassified, reason: "your policy file /private/var/folders/l9/5qx4fh9s66g6qwv78mfrxd640000gn/T/ward-verify-64877-0/global-3.toml is invalid: line 1: `mode` must be \"guard\" or \"strict\". Fix it, or move it away to use the defaults; until then ward asks before every call", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: Some("1797410016350-0"))
+    `rm -rf target` fails 400 checks; first: Claude in mode None, rail Down, entrypoint Some("cli"), terminal None: `rm -rf target` in a repo with .ward.toml `no .ward.toml`, user policy `checkpoint off`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf target"), should_checkpoint: false }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+FAIL P2 deny-beats-allow: 9000 checks, 1146 failed. A call a deny rule matches, in either file, is denied whatever the allow rules, the rail or the terminal say.
+    `cargo build > /dev/null` fails 510 checks; first: `cargo build > /dev/null` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `echo x > /etc/ward-verify-out.txt` fails 270 checks; first: `echo x > /etc/ward-verify-out.txt` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: ScopeEscape, reason: "system path write: writes /etc/ward-verify-out.txt", rule_suggestion: None, should_checkpoint: true }
+    `rm -rf build > /dev/null` fails 366 checks; first: `rm -rf build > /dev/null` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf build >/dev/null"), should_checkpoint: true }
+PASS P3 repo-never-loosens: 8640 checks, 0 failed. A repo's .ward.toml never makes a Red Zone or denied call looser, never loosens anything under the user's strict mode, and never turns checkpoints off.
+PASS P4 no-red-zone-waiver-but-the-users-own: 4800 checks, 0 failed. A Red Zone call is allowed by policy only through an exact command or allow path in the user's own file, never a wildcard; a broken user file lets nothing run unasked.
+PASS P5 checkpoint-before-change: 10467 checks, 0 failed. In a git repo with checkpoints on, a call that may change files is let through only after its checkpoint is saved; a failed checkpoint denies it.
+time: 393.1 s on 30 workers
+
+
+thread 'firewall_exhaustive' (67046047) panicked at crates/ward-cli/../../verify/firewall/firewall.rs:699:5:
+a firewall property failed; see the counterexamples above
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    firewall_exhaustive
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 393.13s
+
+error: test failed, to rerun pass `-p ward-cli --test verify_firewall`

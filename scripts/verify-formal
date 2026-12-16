@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# The exhaustive firewall check: every combination of agent, permission mode, rail answer,
+# entrypoint, `ward run` terminal, user policy, repo policy, WARD_POLICY_MODE, checkpoint result
+# and call class, through the real PreToolUse hook. See .agents/skills/verify-firewall-formal.
+# Usage: scripts/verify-formal [--log FILE]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+log=""
+if [ "${1:-}" = "--log" ]; then
+  log="${2:?--log needs a file}"
+fi
+# The policy loader prints each ignored rule as `ward: …` on stderr; thousands of them here.
+run() {
+  cargo test --locked -p ward-cli --release --test verify_firewall -- --ignored --nocapture --test-threads 1 2>&1 | grep --line-buffered -v '^ward: '
+}
+if [ -n "$log" ]; then
+  run | tee "$log"
+else
+  run
+fi
