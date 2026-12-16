@@ -1500,7 +1500,17 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         "dd" if args.iter().any(|a| a.starts_with("of=")) => red(out, C::DestructiveFs, "dd of=", "writes raw bytes over a file or disk"),
         p if p == "mkfs" || p.starts_with("mkfs.") || p == "newfs" => red(out, C::DestructiveFs, "mkfs", "formats a disk"),
-        "git" => git(&args, ctx, at, out),
+        "git" => {
+            git(&args, ctx, at, out);
+            let mut i = 0;
+            while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+                i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+            }
+            if args.get(i) == Some(&"apply") {
+                patch_writes(true, &args[i + 1..], stdin.as_deref(), ctx, at, out);
+            }
+        }
+        "patch" => patch_writes(false, &args, stdin.as_deref(), ctx, at, out),
         "ln" if !ctx.remote => links(&args, &pos, ctx, at, out),
         p if SHELLS.contains(&p) => {
             // `sh -c -- 'cmd'`: the `--` ends the options, and the command is the word after it.
@@ -2188,6 +2198,12 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
     if marks.iter().any(|m| code.contains(m)) || moves_away {
         red(out, C::ScriptDestructive, kind, "a one-line script deletes files");
     }
+    for (dest, follows) in script_writes(lang, code) {
+        match dest {
+            Some(d) => check_write(&d, follows, ctx, at, out),
+            None => unknown_write(out, "a script writes to a path built at run time".to_owned()),
+        }
+    }
     let shells_out = ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"].iter().any(|m| code.contains(m));
     for lit in literals(code) {
         if let Some(k) = secret(&lit) {
@@ -2201,6 +2217,127 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
             }
         }
     }
+}
+
+/// The files a one-line Python or JavaScript script writes, each with whether the write follows
+/// a link there (a delete or rename does not): `open(…, 'w')`, `Path(…).write_text`, `shutil`
+/// copies and moves, `os.remove`/`rename`, `fs.writeFileSync` and the like. `None` for a
+/// destination that is not a plain string literal.
+fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
+    // (call, which arguments it writes, whether the write follows links)
+    let calls: &[(&str, &[usize], bool)] = match lang {
+        Lang::Python => &[
+            ("shutil.copy", &[1], true),
+            ("shutil.copy2", &[1], true),
+            ("shutil.copyfile", &[1], true),
+            ("shutil.copytree", &[1], true),
+            ("shutil.move", &[0, 1], false),
+            ("shutil.rmtree", &[0], false),
+            ("os.rename", &[0, 1], false),
+            ("os.replace", &[0, 1], false),
+            ("os.remove", &[0], false),
+            ("os.unlink", &[0], false),
+        ],
+        Lang::Js => &[
+            ("writeFileSync", &[0], true),
+            ("appendFileSync", &[0], true),
+            ("writeFile", &[0], true),
+            ("appendFile", &[0], true),
+            ("createWriteStream", &[0], true),
+            ("copyFileSync", &[1], true),
+            ("copyFile", &[1], true),
+            ("cpSync", &[1], true),
+            ("renameSync", &[0, 1], false),
+            ("rename", &[0, 1], false),
+            ("rmSync", &[0], false),
+            ("unlinkSync", &[0], false),
+            ("rm", &[0], false),
+            ("unlink", &[0], false),
+        ],
+        _ => &[],
+    };
+    let mut out = Vec::new();
+    for &(call, which, follows) in calls {
+        for args in call_args(code, call) {
+            out.extend(which.iter().filter_map(|&i| args.get(i)).map(|a| (string_literal(a), follows)));
+        }
+    }
+    if matches!(lang, Lang::Python) {
+        for args in call_args(code, "open") {
+            let mode = args.iter().find_map(|a| a.strip_prefix("mode=")).or_else(|| args.get(1).map(String::as_str).filter(|a| !a.contains('='))).and_then(string_literal);
+            let path = args.iter().find_map(|a| a.strip_prefix("file=")).or_else(|| args.first().map(String::as_str).filter(|a| !a.contains('=')));
+            if mode.is_some_and(|m| m.contains(['w', 'a', 'x', '+'])) {
+                out.push((path.and_then(string_literal), true));
+            }
+        }
+        for method in [".write_text(", ".write_bytes("] {
+            for (k, _) in code.match_indices(method) {
+                let receiver = &code[..k];
+                let path = receiver.strip_suffix(')').and_then(|r| {
+                    let open = r.rfind("Path(")?;
+                    let before = r[..open].chars().next_back();
+                    (before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' || c == '.')).then(|| string_literal(&r[open + "Path(".len()..]))?
+                });
+                out.push((path, true));
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
+/// longer identifier), split at the commas outside brackets and quotes, trimmed.
+fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for (k, _) in code.match_indices(&format!("{name}(")) {
+        let head = name.split('.').next().unwrap_or(name);
+        if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && !head.is_empty() {
+            continue;
+        }
+        let (mut args, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None::<char>);
+        let mut chars = code[k + name.len() + 1..].chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), '\\') => {
+                    cur.push(c);
+                    cur.extend(chars.next());
+                    continue;
+                }
+                (Some(_), _) => {}
+                (None, '\'' | '"' | '`') => quote = Some(c),
+                (None, '(' | '[' | '{') => depth += 1,
+                (None, ')') if depth == 0 => break,
+                (None, ')' | ']' | '}') => depth -= 1,
+                (None, ',') if depth == 0 => {
+                    args.push(cur.trim().to_owned());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        if !cur.trim().is_empty() {
+            args.push(cur.trim().to_owned());
+        }
+        out.push(args);
+    }
+    out
+}
+
+/// The text of `expr` when it is one plain string literal (`'x'`, `"x"`, `r'x'`, a template with
+/// no `${…}`); `None` for anything computed.
+fn string_literal(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    let expr = expr.strip_prefix(['r', 'R', 'b', 'B', 'u', 'U']).filter(|e| e.starts_with(['\'', '"'])).unwrap_or(expr);
+    let q = expr.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
+    let body = expr.strip_prefix(q)?.strip_suffix(q)?;
+    if body.contains(q) && !body.contains('\\') || (q == '`' && body.contains("${")) {
+        return None;
+    }
+    let lits = literals(expr);
+    (lits.len() == 1).then(|| lits[0].clone())
 }
 
 /// The quoted strings in `code`.
@@ -2364,28 +2501,125 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     }
     // These change the link itself, never the file it points to.
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
-    for w in writes.iter().filter(|w| pathish(w)) {
-        let p = match resolve(w, at.dir.as_deref(), ctx.home.as_deref()) {
-            Some(p) => match ctx.budget.real(&p) {
-                Some(r) => Some(r),
-                None if follows => {
-                    red(out, C::ScopeEscape, "dangling link write", format!("cannot tell where {w} points"));
-                    continue;
-                }
-                None => Some(p),
-            },
-            None => None,
-        };
-        if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
-            red(out, C::ScopeEscape, kind, format!("writes {w}"));
-        } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
-            red(out, C::ScopeEscape, "write outside repo", format!("writes {w}, outside the repo"));
-        }
+    for w in &writes {
+        check_write(w, follows, ctx, at, out);
     }
     for w in reads.iter().filter(|w| pathish(w)) {
         if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
+    }
+}
+
+/// Adds what a write to `w` risks: a sensitive place, a place outside the repo, or a place that
+/// cannot be told (a variable or substitution ward does not expand, a dangling link). `follows`:
+/// the write goes through a link at `w` to what it points to.
+fn check_write(w: &str, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    use RiskCategory as C;
+    if ctx.remote {
+        return;
+    }
+    let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
+    if resolved.is_none() && w.contains(['$', '`']) {
+        unknown_write(out, format!("cannot tell where {w} is"));
+        return;
+    }
+    if !pathish(w) {
+        return;
+    }
+    let p = match resolved {
+        Some(p) => match ctx.budget.real(&p) {
+            Some(r) => Some(r),
+            None if follows => {
+                red(out, C::ScopeEscape, "dangling link write", format!("cannot tell where {w} points"));
+                return;
+            }
+            None => Some(p),
+        },
+        None => None,
+    };
+    if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
+        red(out, C::ScopeEscape, kind, format!("writes {w}"));
+    } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
+        red(out, C::ScopeEscape, "write outside repo", format!("writes {w}, outside the repo"));
+    }
+}
+
+fn unknown_write(out: &mut Vec<RiskFinding>, detail: String) {
+    red(out, RiskCategory::ScopeEscape, "unknown write destination", detail);
+}
+
+/// The files `patch` or `git apply` (`git`) changes: its `-o` output, the file it names, or the
+/// files the patch text it reads from a heredoc names, under its `-d`/`--directory` folder with
+/// `-p` folders stripped. A patch read from a file or a pipe cannot be seen, so where it writes
+/// cannot be told. Checks (`--dry-run`, `--check`, `--stat`) write nothing.
+fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    let value = |names: &[&str]| -> Option<&str> {
+        args.iter().enumerate().find_map(|(i, a)| {
+            names.iter().find_map(|n| {
+                if a == n {
+                    args.get(i + 1).copied()
+                } else if n.starts_with("--") {
+                    a.strip_prefix(n).and_then(|v| v.strip_prefix('='))
+                } else {
+                    a.strip_prefix(n).filter(|v| !v.is_empty())
+                }
+            })
+        })
+    };
+    let has = |names: &[&str]| args.iter().any(|a| names.contains(a));
+    let checks = if git { has(&["--check", "--stat", "--numstat", "--summary"]) && !has(&["--apply"]) } else { has(&["--dry-run", "-C", "--check"]) };
+    if checks || (git && has(&["--cached"]) && !has(&["--index"])) {
+        return;
+    }
+    let strip: usize = value(&["-p", "--strip"]).and_then(|n| n.parse().ok()).unwrap_or(usize::from(git));
+    let valued: &[&str] = if git { &["-p", "--directory", "--include", "--exclude", "-C", "--whitespace"] } else { &["-p", "--strip", "-d", "--directory", "-i", "--input", "-o", "--output", "-r", "--reject-file", "-D", "--ifdef", "-F", "--fuzz", "-B", "--prefix", "-z", "--suffix", "-V", "--version-control"] };
+    let mut files = Vec::new();
+    let mut i = 0;
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        if valued.contains(&a) {
+            i += 1;
+        } else if !a.starts_with('-') || a == "-" {
+            files.push(a);
+        }
+    }
+    let mut here = at.clone();
+    if !git && let Some(d) = value(&["-d", "--directory"]) {
+        here.dir = resolve(d, at.dir.as_deref(), ctx.home.as_deref());
+        if here.dir.is_none() {
+            return unknown_write(out, format!("cannot tell where {d} is"));
+        }
+    }
+    if !git && let Some(o) = value(&["-o", "--output"]) {
+        return check_write(o, true, ctx, &here, out);
+    }
+    let prefix = if git { value(&["--directory"]).map(|d| format!("{}/", d.trim_end_matches('/'))) } else { None };
+    // `patch file patchfile`: the file it changes is named.
+    if !git && let Some(target) = files.first().filter(|_| value(&["-i", "--input"]).is_some() || files.len() >= 2) {
+        return check_write(target, true, ctx, &here, out);
+    }
+    let text = if (git && !files.is_empty()) || value(&["-i", "--input"]).is_some() { None } else { stdin };
+    let Some(text) = text else {
+        return unknown_write(out, "applies a patch ward cannot read".to_owned());
+    };
+    let mut named = Vec::new();
+    for line in text.lines() {
+        let path = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+            .map(|p| p.split('\t').next().unwrap_or(p).trim())
+            .filter(|p| *p != "/dev/null")
+            .map(|p| p.split('/').skip(strip).collect::<Vec<_>>().join("/"));
+        let renamed = ["rename to ", "rename from ", "copy to "].iter().find_map(|k| line.strip_prefix(k)).map(str::to_owned);
+        named.extend(path.into_iter().chain(renamed).filter(|p| !p.is_empty()));
+    }
+    if named.is_empty() {
+        return unknown_write(out, "applies a patch that names no file".to_owned());
+    }
+    for path in named {
+        let path = prefix.as_deref().map_or_else(|| path.clone(), |p| format!("{p}{path}"));
+        check_write(&path, true, ctx, &here, out);
     }
 }
 

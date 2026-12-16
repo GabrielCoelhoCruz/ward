@@ -451,3 +451,84 @@ fn ordinary_payloads_stay_out_of_the_red_zone() {
         not_red(command);
     }
 }
+
+// ---- 4a: writes through interpreters and patches ---------------------------------------------
+
+#[test]
+fn an_interpreter_write_to_a_sensitive_or_outside_path_is_red_zone() {
+    for (command, kind) in [
+        ("python3 -c \"open('/Users/me/.zshrc','a').write('x')\"", "shell dotfile write"),
+        ("python3 -c \"open('../x.txt', 'w')\"", "write outside repo"),
+        ("python3 -c \"open(file='/etc/hosts', mode='w')\"", "system path write"),
+        ("python3 -c 'from pathlib import Path; Path(\"~/.bashrc\").expanduser().write_text(\"x\")'", "unknown write destination"),
+        ("python3 -c 'from pathlib import Path; Path(\".git/hooks/pre-commit\").write_text(\"x\")'", "git hook write"),
+        ("python3 -c 'import pathlib; pathlib.Path(\"/tmp/../etc/x\").write_bytes(b\"x\")'", "system path write"),
+        ("python3 -c 'import shutil; shutil.copy(\"a\", \"/etc/hosts\")'", "system path write"),
+        ("python3 -c 'import shutil; shutil.move(\"a\", \"../b\")'", "write outside repo"),
+        ("python3 -c 'import os; os.rename(\"a\", \".ward.toml\")'", "ward policy write"),
+        ("python3 -c 'import os; os.remove(\"../x\")'", "write outside repo"),
+        ("node -e \"require('fs').writeFileSync('/Users/me/.npmrc', 'x')\"", "shell dotfile write"),
+        ("node -e \"fs.appendFileSync('../x', 'y')\"", "write outside repo"),
+        ("node -e \"fs.renameSync('a', '.claude/settings.json')\"", "agent config write"),
+        ("node -e \"fs.rmSync('../other', {recursive: true})\"", "write outside repo"),
+        ("node -e \"fs.unlinkSync('/etc/x')\"", "system path write"),
+    ] {
+        red_kind(command, kind);
+    }
+}
+
+#[test]
+fn a_write_whose_destination_cannot_be_read_is_red_zone() {
+    for command in [
+        "echo x > $X/.zshrc",
+        "echo x >> \"${DIR}/notes\"",
+        "cp a.txt $DEST",
+        "touch `pick`/x",
+        "python3 -c \"open(p, 'w')\"",
+        "python3 -c 'import os; open(os.path.join(d, \"x\"), \"w\")'",
+        "python3 -c 'import shutil; shutil.copy(\"a\", dst)'",
+        "node -e \"fs.writeFileSync(path.join(os.homedir(), '.zshrc'), 'x')\"",
+        "node -e 'fs.writeFileSync(`${dir}/x`, \"y\")'",
+        "git apply fix.patch",
+        "git apply -p1 < fix.patch",
+        "git diff main | git apply -R",
+        "patch -p1 < fix.patch",
+        "patch -p1 -i fix.patch",
+    ] {
+        red_kind(command, "unknown write destination");
+    }
+}
+
+#[test]
+fn a_patch_whose_files_show_is_checked_like_any_write() {
+    let patch = |path: &str| format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n");
+    red_kind(&format!("git apply <<'EOF'\n{}EOF", patch(".claude/settings.json")), "agent config write");
+    red_kind(&format!("git apply <<'EOF'\n{}EOF", patch("../../other/x")), "write outside repo");
+    red_kind(&format!("patch -p1 <<'EOF'\n{}EOF", patch(".git/hooks/pre-commit")), "git hook write");
+    red_kind("patch -o ~/.zshrc a.txt fix.patch", "shell dotfile write");
+    red_kind("patch -d ../other -p1 <<'EOF'\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\nEOF", "write outside repo");
+    not_red(&format!("git apply <<'EOF'\n{}EOF", patch("src/lib.rs")));
+    not_red(&format!("patch -p1 <<'EOF'\n{}EOF", patch("src/lib.rs")));
+}
+
+#[test]
+fn ordinary_scripts_and_read_only_checks_stay_as_they_were() {
+    for command in [
+        "python3 script.py",
+        "node build.js",
+        "python3 -c \"print(open('README.md').read())\"",
+        "python3 -c \"open('out.txt', 'w').write('x')\"",
+        "python3 -c 'from pathlib import Path; Path(\"src/gen.rs\").write_text(\"x\")'",
+        "python3 -c 'import shutil; shutil.copy(\"a\", \"/tmp/b\")'",
+        "node -e \"require('fs').writeFileSync('dist/out.json', '{}')\"",
+        "node -e \"console.log(require('fs').readFileSync('package.json', 'utf8'))\"",
+        "git apply --check fix.patch",
+        "git apply --stat fix.patch",
+        "patch --dry-run -p1 < fix.patch",
+        "echo x > notes.txt",
+        "echo x > $HOME/code/app/notes.txt",
+        "cargo test 2>&1 | tee /tmp/log",
+    ] {
+        not_red(command);
+    }
+}
