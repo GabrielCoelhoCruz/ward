@@ -364,13 +364,42 @@ struct Word {
     glob: bool,
     vars: Vec<String>,
     quoted: bool,
+    /// What the shell does with the word: its literal characters, with each expansion, glob,
+    /// tilde, brace and substitution marked by how it is quoted. Two words with the same shape
+    /// expand the same way ([`same_command`]).
+    shape: String,
 }
 
 impl Word {
     fn plain(text: &str) -> Self {
         Self { text: text.to_owned(), ..Self::default() }
     }
+
+    /// A character the shell takes as it is.
+    fn lit(&mut self, c: char) {
+        self.text.push(c);
+        if c <= '\u{8}' {
+            self.shape.push('\u{0}');
+        }
+        self.shape.push(c);
+    }
+
+    /// Text the shell expands, marked in the shape by `marker`.
+    fn special(&mut self, marker: char, text: &str) {
+        self.text.push_str(text);
+        self.shape.push(marker);
+        self.shape.push_str(text);
+    }
 }
+
+/// Shape markers: an unquoted `$`, a `$` in double quotes, an unquoted glob character, an unquoted
+/// `~`, `{` or `}`, an unquoted substitution, a substitution in double quotes.
+const BARE_VAR: char = '\u{1}';
+const QUOTED_VAR: char = '\u{2}';
+const GLOB: char = '\u{3}';
+const TILDE_BRACE: char = '\u{4}';
+const BARE_SUB: char = '\u{5}';
+const QUOTED_SUB: char = '\u{6}';
 
 /// One simple command: its words, its redirections (`2>&1`, `> out`, `<<EOF`), what a heredoc or
 /// `<<<` feeds it, and whether a `|` feeds it the previous command's output.
@@ -382,6 +411,8 @@ struct Simple {
     /// The variables a heredoc with an unquoted delimiter expands.
     stdin_vars: Vec<String>,
     piped: bool,
+    /// The operators and block keywords before it (`&&`, `;`, `(`, `then`).
+    sep: String,
 }
 
 impl Simple {
@@ -431,6 +462,8 @@ pub(crate) fn canonical(line: &str) -> String {
 struct Lexer {
     c: Vec<char>,
     i: usize,
+    /// A quote, substitution or heredoc ran to the end unclosed.
+    broken: bool,
 }
 
 /// Splits `line` into simple commands as a shell would. `;`, `&`, `&&`, `||`, `|`, parentheses and
@@ -438,7 +471,19 @@ struct Lexer {
 /// a backslash before a newline joins the lines; a heredoc's body is read after its line ends. An
 /// unclosed quote or substitution runs to the end.
 fn lex(line: &str) -> Vec<Simple> {
-    let mut lx = Lexer { c: line.chars().collect(), i: 0 };
+    lex_full(line).simples
+}
+
+/// A line split as [`lex`] splits it, with the operators after its last command and whether
+/// anything in it ran to the end unclosed.
+struct Lexed {
+    simples: Vec<Simple>,
+    tail: String,
+    broken: bool,
+}
+
+fn lex_full(line: &str) -> Lexed {
+    let mut lx = Lexer { c: line.chars().collect(), i: 0, broken: false };
     let mut out = vec![Simple::default()];
     let mut heredocs: Vec<Heredoc> = Vec::new();
     while let Some(c) = lx.peek() {
@@ -454,7 +499,7 @@ fn lex(line: &str) -> Vec<Simple> {
                     }
                     out[h.at].stdin = Some(body);
                 }
-                cut(&mut out, false);
+                cut(&mut out, false, ";");
             }
             '#' => {
                 while lx.peek().is_some_and(|c| c != '\n') {
@@ -463,25 +508,26 @@ fn lex(line: &str) -> Vec<Simple> {
             }
             ';' | '(' | ')' => {
                 lx.i += 1;
-                cut(&mut out, false);
+                cut(&mut out, false, &c.to_string());
             }
             '&' if lx.at(1) == Some('>') => lx.redirect(&mut out, &mut heredocs),
             '&' => {
-                lx.i += if lx.at(1) == Some('&') { 2 } else { 1 };
-                cut(&mut out, false);
+                let both = lx.at(1) == Some('&');
+                lx.i += if both { 2 } else { 1 };
+                cut(&mut out, false, if both { "&&" } else { "&" });
             }
             '|' => match lx.at(1) {
                 Some('|') => {
                     lx.i += 2;
-                    cut(&mut out, false);
+                    cut(&mut out, false, "||");
                 }
                 Some('&') => {
                     lx.i += 2;
-                    cut(&mut out, true);
+                    cut(&mut out, true, "|&");
                 }
                 _ => {
                     lx.i += 1;
-                    cut(&mut out, true);
+                    cut(&mut out, true, "|");
                 }
             },
             '<' | '>' if lx.at(1) != Some('(') => lx.redirect(&mut out, &mut heredocs),
@@ -492,12 +538,49 @@ fn lex(line: &str) -> Vec<Simple> {
             }
         }
     }
-    for s in &mut out {
-        let keywords = s.words.iter().take_while(|w| KEYWORDS.contains(&w.text.as_str())).count();
-        s.words.drain(..keywords);
+    if !heredocs.is_empty() {
+        lx.broken = true;
     }
-    out.retain(|s| !s.is_empty());
-    out
+    let mut simples = Vec::with_capacity(out.len());
+    let mut carry = String::new();
+    for mut s in out {
+        let keywords = s.words.iter().take_while(|w| KEYWORDS.contains(&w.text.as_str())).count();
+        for k in s.words.drain(..keywords) {
+            s.sep.push(' ');
+            s.sep.push_str(&k.shape);
+        }
+        carry.push_str(&s.sep);
+        if !s.is_empty() {
+            s.sep = std::mem::take(&mut carry);
+            simples.push(s);
+        }
+    }
+    Lexed { simples, tail: carry, broken: lx.broken }
+}
+
+/// True when shell lines `a` and `b` run the same commands with the same words, expanded the same
+/// way: the same operators between them, each word with the same literal text and the same
+/// variables, globs, tildes, braces and substitutions quoted the same way (`'$OUT'`, `$OUT` and
+/// `"$OUT"` all differ), the same redirections, and the same heredocs. Spacing, quotes around
+/// plain text (`'dist'` is `dist`) and comments do not count. A line with an unclosed quote,
+/// substitution or heredoc is never the same as another. Nothing is expanded to compare them.
+pub fn same_command(a: &str, b: &str) -> bool {
+    let (a, b) = (lex_full(a), lex_full(b));
+    let same_word = |x: &Word, y: &Word| x.shape == y.shape;
+    let same_redirect = |(xo, xt): &(String, Word), (yo, yt): &(String, Word)| xo == yo && same_word(xt, yt) && (!xo.ends_with("<<") && !xo.ends_with("<<-") || xt.quoted == yt.quoted);
+    !a.broken
+        && !b.broken
+        && a.tail == b.tail
+        && a.simples.len() == b.simples.len()
+        && a.simples.iter().zip(&b.simples).all(|(x, y)| {
+            x.sep == y.sep
+                && x.piped == y.piped
+                && x.stdin == y.stdin
+                && x.words.len() == y.words.len()
+                && x.words.iter().zip(&y.words).all(|(p, q)| same_word(p, q))
+                && x.redirects.len() == y.redirects.len()
+                && x.redirects.iter().zip(&y.redirects).all(|(p, q)| same_redirect(p, q))
+        })
 }
 
 /// A heredoc waiting for its line to end: the command it feeds, its delimiter, whether `<<-`
@@ -533,13 +616,16 @@ fn var_names(text: &str) -> Vec<String> {
 /// Shell words that open or close a block (`{ …; }`, `if …; then …; fi`) and run nothing.
 const KEYWORDS: &[&str] = &["{", "}", "!", "then", "else", "elif", "do", "if", "while", "until", "fi", "done", "esac"];
 
-/// Ends the current command; the next one reads the pipe when `piped`.
-fn cut(out: &mut Vec<Simple>, piped: bool) {
+/// Ends the current command at the operator `op`; the next one reads the pipe when `piped`.
+fn cut(out: &mut Vec<Simple>, piped: bool, op: &str) {
     let n = out.len();
     match out.last_mut() {
-        Some(last) if !last.is_empty() => out.push(Simple { piped, ..Simple::default() }),
-        Some(last) => last.piped = piped && n > 1,
-        None => out.push(Simple::default()),
+        Some(last) if !last.is_empty() => out.push(Simple { piped, sep: op.to_owned(), ..Simple::default() }),
+        Some(last) => {
+            last.piped = piped && n > 1;
+            last.sep.push_str(op);
+        }
+        None => out.push(Simple { sep: op.to_owned(), ..Simple::default() }),
     }
 }
 
@@ -579,18 +665,22 @@ impl Lexer {
                 '<' | '>' if self.at(1) == Some('(') && w.text.is_empty() => {
                     self.i += 2;
                     let body = self.balanced();
-                    w.text = format!("{c}({body})");
+                    w.special(BARE_SUB, &format!("{c}({body})"));
                     w.subs.push(body);
                 }
                 '<' | '>' => break,
                 '\'' => {
                     self.i += 1;
                     w.quoted = true;
-                    while let Some(c) = self.bump() {
-                        if c == '\'' {
-                            break;
+                    loop {
+                        match self.bump() {
+                            Some('\'') => break,
+                            Some(c) => w.lit(c),
+                            None => {
+                                self.broken = true;
+                                break;
+                            }
                         }
-                        w.text.push(c);
                     }
                 }
                 '"' => {
@@ -603,13 +693,13 @@ impl Lexer {
                     w.quoted = true;
                     match self.bump() {
                         Some('\n') | None => {}
-                        Some(c) => w.text.push(c),
+                        Some(c) => w.lit(c),
                     }
                 }
                 '$' if self.at(1) == Some('(') => {
                     self.i += 2;
                     let body = self.balanced();
-                    w.text.push_str(&format!("$({body})"));
+                    w.special(BARE_SUB, &format!("$({body})"));
                     w.subs.push(body);
                 }
                 '$' if self.at(1) == Some('\'') => {
@@ -625,22 +715,26 @@ impl Lexer {
                 }
                 '$' => {
                     w.vars.extend(var_at(&self.c, self.i));
-                    w.text.push('$');
+                    w.special(BARE_VAR, "$");
                     self.i += 1;
                 }
                 '`' => {
                     self.i += 1;
                     let body = self.backtick();
-                    w.text.push_str(&format!("`{body}`"));
+                    w.special(BARE_SUB, &format!("`{body}`"));
                     w.subs.push(body);
                 }
                 '*' | '?' | '[' => {
                     w.glob = true;
-                    w.text.push(c);
+                    w.special(GLOB, &c.to_string());
+                    self.i += 1;
+                }
+                '~' | '{' | '}' => {
+                    w.special(TILDE_BRACE, &c.to_string());
                     self.i += 1;
                 }
                 c => {
-                    w.text.push(c);
+                    w.lit(c);
                     self.i += 1;
                 }
             }
@@ -657,29 +751,30 @@ impl Lexer {
                 '\\' => match self.peek() {
                     Some('\n') => self.i += 1,
                     Some(n @ ('"' | '\\' | '$' | '`')) => {
-                        w.text.push(n);
+                        w.lit(n);
                         self.i += 1;
                     }
-                    _ => w.text.push('\\'),
+                    _ => w.lit('\\'),
                 },
                 '$' if self.peek() == Some('(') => {
                     self.i += 1;
                     let body = self.balanced();
-                    w.text.push_str(&format!("$({body})"));
+                    w.special(QUOTED_SUB, &format!("$({body})"));
                     w.subs.push(body);
                 }
                 '$' => {
                     w.vars.extend(var_at(&self.c, self.i - 1));
-                    w.text.push('$');
+                    w.special(QUOTED_VAR, "$");
                 }
                 '`' => {
                     let body = self.backtick();
-                    w.text.push_str(&format!("`{body}`"));
+                    w.special(QUOTED_SUB, &format!("`{body}`"));
                     w.subs.push(body);
                 }
-                c => w.text.push(c),
+                c => w.lit(c),
             }
         }
+        self.broken = true;
     }
 
     /// The rest of a `$'…'` string, its backslash escapes applied as bash applies them, so
@@ -690,7 +785,7 @@ impl Lexer {
                 '\'' => return,
                 '\\' => self.bump(),
                 c => {
-                    w.text.push(c);
+                    w.lit(c);
                     continue;
                 }
             };
@@ -722,8 +817,11 @@ impl Lexer {
                 Some(d @ '0'..='7') => code(self, 8, 2, d.to_digit(8).unwrap_or_default()),
                 other => other,
             };
-            w.text.extend(out);
+            if let Some(ch) = out {
+                w.lit(ch);
+            }
         }
+        self.broken = true;
     }
 
     /// The body of a `(…)` whose `(` was just read, up to its matching `)`.
@@ -747,13 +845,18 @@ impl Lexer {
                 _ => {}
             }
         }
+        self.broken = true;
         self.slice(start, self.c.len())
     }
 
     /// The body of a backtick substitution whose opening backtick was just read.
     fn backtick(&mut self) -> String {
         let mut body = String::new();
-        while let Some(c) = self.bump() {
+        loop {
+            let Some(c) = self.bump() else {
+                self.broken = true;
+                break;
+            };
             match c {
                 '`' => break,
                 '\\' => {
@@ -832,11 +935,12 @@ impl Lexer {
             let line = self.slice(start, self.i);
             self.i += 1;
             if (if tabs { line.trim_start_matches('\t') } else { &line }) == delim {
-                break;
+                return body;
             }
             body.push_str(&line);
             body.push('\n');
         }
+        self.broken = true;
         body
     }
 }

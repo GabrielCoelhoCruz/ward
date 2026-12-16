@@ -45,6 +45,10 @@ fn verdict(command: &str) -> Verdict {
 
 // ---- 9: bounded work per analysis ------------------------------------------------------------
 
+/// A bound that catches work growing with the square of the input, with room for a debug build on
+/// a loaded machine.
+const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 2 });
+
 #[test]
 fn a_command_too_large_to_inspect_is_red_zone_and_quick() {
     let command = "cat a.txt b.txt ../x ~/y ".repeat(16_000);
@@ -61,7 +65,7 @@ fn many_distinct_paths_exhaust_the_budget_and_are_red_zone() {
     assert!(command.len() < 256 * 1024);
     let start = Instant::now();
     let f = findings(&command);
-    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert!(start.elapsed() < SLOW, "took {:?}", start.elapsed());
     assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.kind == "too large to inspect" && f.detail == "command too large to inspect"), "{f:?}");
 }
 
@@ -70,7 +74,7 @@ fn the_same_path_repeated_is_resolved_once_and_stays_quiet() {
     let command = "cat src/lib.rs && echo hi > out.txt\n".repeat(3_000);
     let start = Instant::now();
     not_red(&command);
-    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert!(start.elapsed() < SLOW, "took {:?}", start.elapsed());
 }
 
 // ---- 4g: quoting is kept when looking for secret globs ---------------------------------------
@@ -530,5 +534,65 @@ fn ordinary_scripts_and_read_only_checks_stay_as_they_were() {
         "cargo test 2>&1 | tee /tmp/log",
     ] {
         not_red(command);
+    }
+}
+
+// ---- 3c: commands that expand to the same thing ----------------------------------------------
+
+#[test]
+fn spellings_that_run_the_same_words_the_same_way_are_the_same_command() {
+    use ward_core::risk::same_command;
+    for (a, b) in [
+        ("rm -rf dist", "rm  -rf   dist"),
+        ("rm -rf dist", "rm -rf 'dist'"),
+        ("rm -rf dist", "rm -rf \"dist\""),
+        ("rm -rf dist", "rm -rf d\\ist"),
+        ("echo 'a b'", "echo \"a b\""),
+        ("echo 'a b'", "echo a\\ b"),
+        ("ls; rm x", "ls\nrm x"),
+        ("cargo test && git push", "cargo test  &&  git push"),
+        ("git commit -m 'x'", "git commit -m x # note"),
+        ("echo \"$OUT\"", "echo \"$OUT\""),
+        ("echo $(date)", "echo $(date)"),
+        ("cat <<'EOF'\n$X\nEOF", "cat <<'EOF'\n$X\nEOF"),
+    ] {
+        assert!(same_command(a, b), "{a:?} and {b:?} run the same");
+        assert!(same_command(b, a), "{b:?} and {a:?} run the same");
+    }
+}
+
+#[test]
+fn a_quoting_expansion_or_operator_difference_is_another_command() {
+    use ward_core::risk::same_command;
+    for (a, b) in [
+        ("echo '$OUT'", "echo $OUT"),
+        ("echo '$OUT'", "echo \"$OUT\""),
+        ("echo $OUT", "echo \"$OUT\""),
+        ("rm 'dist*'", "rm dist*"),
+        ("rm '~/x'", "rm ~/x"),
+        ("echo '{a,b}'", "echo {a,b}"),
+        ("echo '$(date)'", "echo $(date)"),
+        ("echo $(date)", "echo `date`"),
+        ("echo \"$(date)\"", "echo $(date)"),
+        ("echo $(date)", "echo $(whoami)"),
+        ("cat a > b", "cat a >> b"),
+        ("cat a > b", "cat a b"),
+        ("cat a", "cat a > b"),
+        ("ls; rm x", "ls && rm x"),
+        ("ls && rm x", "ls || rm x"),
+        ("ls | rm x", "ls; rm x"),
+        ("rm x", "rm x &"),
+        ("rm x", "(rm x)"),
+        ("if true; then rm x; fi", "true; rm x"),
+        ("cat <<'EOF'\n$X\nEOF", "cat <<EOF\n$X\nEOF"),
+        ("cat <<'EOF'\na\nEOF", "cat <<'EOF'\nb\nEOF"),
+        ("echo 'abc", "echo abc"),
+        ("echo \"abc", "echo abc"),
+        ("echo $(date", "echo $(date)"),
+        ("rm x", "rm y"),
+        ("rm x", "rm x y"),
+    ] {
+        assert!(!same_command(a, b), "{a:?} and {b:?} differ");
+        assert!(!same_command(b, a), "{b:?} and {a:?} differ");
     }
 }
