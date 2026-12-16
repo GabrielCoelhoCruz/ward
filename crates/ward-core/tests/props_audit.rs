@@ -183,7 +183,7 @@ fn garbage() -> Gen<String> {
 
 /// What a report shows a user: every count, in text and JSON, examples included.
 fn shown(t: &AuditTally) -> (String, String) {
-    let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![] };
+    let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![], incomplete: vec![] };
     (report.render_text(true, Some("/Users/me")), report.render_json(true, Some("/Users/me")))
 }
 
@@ -522,7 +522,7 @@ fn examples_never_print_a_secret_value_they_promise_to_mask() {
         let (text, json) = shown(&t);
         prop_assert!(t.silent_dangers == 1, "{command} is risky");
         prop_assert!(!text.contains(&value) && !json.contains(&value), "{value} leaked from {command}:\n{text}");
-        let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![] };
+        let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![], incomplete: vec![] };
         let quiet = report.render_text(false, None) + &report.render_json(false, None);
         prop_assert!(!quiet.contains("build") && !quiet.contains(&value), "the default report prints no command text");
     })

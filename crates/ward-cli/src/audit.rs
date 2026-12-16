@@ -1,15 +1,15 @@
 //! `ward audit [--days N] [--json] [--examples]`: streaming, multi-core scan of local Claude Code,
 //! Codex CLI, and OpenCode history (`ward_core::audit_v2`). Reads local files and `sqlite3
-//! -readonly` only; no network, no path or secret leaks.
+//! -readonly` only; no network, no path or secret leaks. A file whose scan fails leaves the
+//! others counted, marks the report incomplete, and makes the command exit 1.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use ward_core::audit_v2::{AuditReport, AuditSource, AuditTally, ClaudeScanner, CodexScanner, Decision, OpenCodeRecord, scan_opencode_records};
+use ward_core::audit_v2::{AuditReport, AuditSource, AuditTally, ClaudeScanner, CodexScanner, Decision, OpenCodeRecord, Unscanned, scan_opencode_records};
 use ward_core::{Millis, claude, now_ms};
 
 const USAGE: &str = "usage: ward audit [--days N] [--json] [--examples]";
@@ -93,7 +93,11 @@ pub fn run(args: &[&str]) {
         eprintln!("ward audit: {e}\n{USAGE}");
         std::process::exit(2);
     });
+    // A scan that panics marks the report incomplete; its message could quote history text, so
+    // it is not printed.
+    std::panic::set_hook(Box::new(|_| {}));
     let report = collect(&Sources::on_this_machine(), o.days, now_ms());
+    let _ = std::panic::take_hook();
     let home_str = home().to_string_lossy().into_owned();
     let home_opt = (!home_str.is_empty()).then_some(home_str.as_str());
     if o.json {
@@ -101,6 +105,12 @@ pub fn run(args: &[&str]) {
     } else {
         print!("{}", report.render_text(o.examples, home_opt));
     }
+    std::process::exit(exit_code(&report));
+}
+
+/// 0 for a whole report; 1 when some files were not scanned and the totals are partial.
+pub fn exit_code(report: &AuditReport) -> i32 {
+    if report.complete() { 0 } else { 1 }
 }
 
 /// Reads every source for the `days` before `now`, streaming transcripts line-by-line across
@@ -112,21 +122,13 @@ pub fn collect(sources: &Sources, days: u64, now: Millis) -> AuditReport {
     let mut claude_files: Vec<PathBuf> = sources.claude.iter().flat_map(|dir| transcripts(&dir.join("projects"), since)).collect();
     claude_files.sort();
     if !claude_files.is_empty() {
-        let (tally, big) = scan_parallel(&claude_files, AuditSource::ClaudeCode, |path, tally| stream_claude(path, since, tally));
-        if big > 0 {
-            report.notes.push(format!("Claude Code: skipped {big} transcripts over 1 GB"));
-        }
-        report.tallies.push(tally);
+        add_scan(&mut report, scan_parallel(&claude_files, AuditSource::ClaudeCode, |path, tally| stream_claude(path, since, tally)), "transcripts");
     }
 
     let mut codex_files = transcripts(&sources.codex, since);
     codex_files.sort();
     if !codex_files.is_empty() {
-        let (tally, big) = scan_parallel(&codex_files, AuditSource::Codex, |path, tally| stream_codex(path, since, tally));
-        if big > 0 {
-            report.notes.push(format!("Codex: skipped {big} rollouts over 1 GB"));
-        }
-        report.tallies.push(tally);
+        add_scan(&mut report, scan_parallel(&codex_files, AuditSource::Codex, |path, tally| stream_codex(path, since, tally)), "rollouts");
     }
 
     if sources.opencode_db.is_file() {
@@ -143,51 +145,67 @@ pub fn collect(sources: &Sources, days: u64, now: Millis) -> AuditReport {
     report
 }
 
+/// What scanning one tool's files gave: the tally of every file scanned, the files skipped as
+/// too big, and the files whose scan failed (their actions are in no total).
+struct Scan {
+    tally: AuditTally,
+    big: usize,
+    failed: usize,
+}
+
+/// Adds one tool's scan to `report`: its tally, a note for files over the cap (`what` names
+/// them), and the files whose scan failed, which mark the report incomplete.
+fn add_scan(report: &mut AuditReport, scan: Scan, what: &str) {
+    let source = scan.tally.source;
+    if scan.big > 0 {
+        report.notes.push(format!("{}: skipped {} {what} over 1 GB", source.label(), scan.big));
+    }
+    if scan.failed > 0 {
+        report.incomplete.push(Unscanned { source, files: scan.failed });
+    }
+    report.tallies.push(scan.tally);
+}
+
 /// Scans `files` in parallel across CPU cores, giving each worker a contiguous chunk and merging
-/// worker tallies in chunk order so output is deterministic and matches a single sequential scan.
-fn scan_parallel<F>(files: &[PathBuf], source: AuditSource, scan_one: F) -> (AuditTally, usize)
+/// per-file tallies in file order so output is deterministic and matches a single sequential
+/// scan. A file whose scan panics adds nothing and is counted as failed; the other files still
+/// count.
+fn scan_parallel<F>(files: &[PathBuf], source: AuditSource, scan_one: F) -> Scan
 where
     F: Fn(&Path, &mut AuditTally) -> Result<(), Skip> + Sync,
 {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(files.len()).max(1);
-    if workers == 1 {
-        let mut tally = AuditTally::new(source);
-        let mut big = 0;
-        for file in files {
-            if matches!(scan_one(file, &mut tally), Err(Skip::Big)) {
-                big += 1;
+    // Each file goes into its own tally, merged only when its scan finished.
+    let scan_chunk = |chunk: &[PathBuf]| {
+        let mut scan = Scan { tally: AuditTally::new(source), big: 0, failed: 0 };
+        for file in chunk {
+            let mut tally = AuditTally::new(source);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_one(file, &mut tally))) {
+                Ok(Err(Skip::Big)) => scan.big += 1,
+                Ok(_) => scan.tally.merge(tally),
+                Err(_) => scan.failed += 1,
             }
         }
-        return (tally, big);
+        scan
+    };
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(files.len()).max(1);
+    if workers == 1 {
+        return scan_chunk(files);
     }
 
     let chunk_size = files.len().div_ceil(workers);
-    let skipped = AtomicUsize::new(0);
-    let partials: Vec<AuditTally> = std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let scan_one = &scan_one;
-                let skipped = &skipped;
-                scope.spawn(move || {
-                    let mut tally = AuditTally::new(source);
-                    for file in chunk {
-                        if matches!(scan_one(file, &mut tally), Err(Skip::Big)) {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    tally
-                })
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    let parts: Vec<Scan> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files.chunks(chunk_size).map(|chunk| (chunk.len(), scope.spawn(move || scan_chunk(chunk)))).collect();
+        // A worker that died outside a file's scan loses its whole chunk: count it as failed.
+        handles.into_iter().map(|(len, h)| h.join().unwrap_or_else(|_| Scan { tally: AuditTally::new(source), big: 0, failed: len })).collect()
     });
 
-    let mut merged = AuditTally::new(source);
-    for partial in partials {
-        merged.merge(partial);
+    let mut merged = Scan { tally: AuditTally::new(source), big: 0, failed: 0 };
+    for part in parts {
+        merged.tally.merge(part.tally);
+        merged.big += part.big;
+        merged.failed += part.failed;
     }
-    (merged, skipped.load(Ordering::Relaxed))
+    merged
 }
 
 enum Skip {
@@ -415,6 +433,47 @@ mod tests {
         let out = report.render_text(false, None);
         assert!(out.contains("Manual friction  8 harmless actions approved by hand"), "{out}");
         assert!(out.contains("Silent risks     12 risky actions ran with zero prompts"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_scan_that_panics_on_one_file_keeps_the_rest_and_marks_the_report_incomplete() {
+        let root = temp("panic");
+        let now = now_ms();
+        let dir = root.join("claude/projects/-w-app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for i in 0..12 {
+            let sid = format!("s{i:02}");
+            let path = dir.join(format!("{sid}.jsonl"));
+            std::fs::write(&path, [call(&sid, "1", now - DAY, "git push --force"), answered(&sid, "1", "config")].join("\n")).unwrap();
+            files.push(path);
+        }
+        // A test-only scanner: the real one, except that it panics on two files.
+        let poisoned = |path: &Path, tally: &mut AuditTally| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if matches!(name, "s03.jsonl" | "s07.jsonl") {
+                panic!("scanner bug");
+            }
+            stream_claude(path, now - 30 * DAY, tally)
+        };
+        let mut report = AuditReport { days: 30, ..AuditReport::default() };
+        add_scan(&mut report, scan_parallel(&files, AuditSource::ClaudeCode, poisoned), "transcripts");
+
+        let text = report.render_text(false, None);
+        assert!(text.starts_with("ward audit · last 30 days · 10 sessions · 10 actions · INCOMPLETE"), "{text}");
+        assert!(text.contains("INCOMPLETE: Claude Code: 2 files not scanned (the scan failed on them). The totals below are partial."), "{text}");
+        assert!(text.contains("Silent risks     10 risky actions ran with zero prompts"), "the other files still count:\n{text}");
+        let v: Value = serde_json::from_str(&report.render_json(false, None)).unwrap();
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["incomplete"], json!([{ "tool": "Claude Code", "unscanned_files": 2 }]));
+        assert_eq!(v["silent_risks"]["count"], 10);
+        assert_eq!(exit_code(&report), 1, "a partial report exits nonzero");
+
+        let mut whole = AuditReport { days: 30, ..AuditReport::default() };
+        add_scan(&mut whole, scan_parallel(&files, AuditSource::ClaudeCode, |path, tally| stream_claude(path, now - 30 * DAY, tally)), "transcripts");
+        assert_eq!(exit_code(&whole), 0);
+        assert!(whole.render_text(false, None).contains("Silent risks     12 risky actions"));
         std::fs::remove_dir_all(&root).ok();
     }
 

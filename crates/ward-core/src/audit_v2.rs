@@ -1848,6 +1848,14 @@ pub fn scan_opencode_records(records: &[OpenCodeRecord], since_ms: u64, tally: &
 
 // ---------------------------------------------------------------- the report
 
+/// Files of one tool the audit could not scan: its scanner failed on them. Their actions are
+/// missing from every total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unscanned {
+    pub source: AuditSource,
+    pub files: usize,
+}
+
 /// One run of the audit.
 #[derive(Clone, Debug, Default)]
 pub struct AuditReport {
@@ -1855,9 +1863,16 @@ pub struct AuditReport {
     pub tallies: Vec<AuditTally>,
     /// One line for each source the audit skipped, and why. Never a path.
     pub notes: Vec<String>,
+    /// Files whose scan failed; when any, the totals are partial.
+    pub incomplete: Vec<Unscanned>,
 }
 
 impl AuditReport {
+    /// Every file found was scanned, so the totals are whole.
+    pub fn complete(&self) -> bool {
+        self.incomplete.iter().all(|u| u.files == 0)
+    }
+
     fn sessions(&self) -> usize {
         self.tallies.iter().map(|t| t.sessions.len()).sum()
     }
@@ -1916,7 +1931,14 @@ impl AuditReport {
     /// `~` and secret values masked.
     pub fn render_text(&self, show_examples: bool, home: Option<&str>) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "ward audit · last {} days · {} sessions · {} actions\n", self.days, n(self.sessions()), n(self.actions()));
+        let partial = if self.complete() { "" } else { " · INCOMPLETE" };
+        let _ = writeln!(out, "ward audit · last {} days · {} sessions · {} actions{partial}\n", self.days, n(self.sessions()), n(self.actions()));
+        for u in self.incomplete.iter().filter(|u| u.files > 0) {
+            let _ = writeln!(out, "INCOMPLETE: {}: {} {} not scanned (the scan failed on them). The totals below are partial.", u.source.label(), n(u.files), plural(u.files, "file", "files"));
+        }
+        if !self.complete() {
+            out.push('\n');
+        }
         if self.actions() == 0 {
             let _ = writeln!(out, "no agent actions in the last {} days.", self.days);
         } else {
@@ -1993,7 +2015,10 @@ impl AuditReport {
         let labels: Vec<Value> = self.silent_labels().into_iter().map(|(label, count)| json!({ "label": label, "count": count })).collect();
         let kinds: Vec<Value> = self.kinds().into_iter().map(|(kind, count)| json!({ "kind": kind.key(), "label": kind.label(), "count": count })).collect();
         let notes: Vec<String> = self.notes.iter().map(|note| redact(note, home)).collect();
+        let incomplete: Vec<Value> = self.incomplete.iter().filter(|u| u.files > 0).map(|u| json!({ "tool": u.source.label(), "unscanned_files": u.files })).collect();
         let mut v = json!({
+            "complete": self.complete(),
+            "incomplete": incomplete,
             "days": self.days,
             "sessions": self.sessions(),
             "actions": self.actions(),
