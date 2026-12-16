@@ -1067,6 +1067,11 @@ impl Rail {
             }
             Some(Outgoing::Answer { to, answer }) => self.answer(to, answer),
             Some(Outgoing::Prompt { to, text, delivery }) => {
+                // An Enter built before the composer heard of the user's last choice sends
+                // nothing: the box stays open on the choice the rail shows.
+                if !matches!(&self.draft, Some(DraftTarget::Prompt { delivery: d, .. }) if *d == delivery) {
+                    return;
+                }
                 if let Err(note) = self.steer_gate(&to, &delivery) {
                     self.notes.insert(to.key().id, note);
                     return;
@@ -5028,6 +5033,19 @@ mod tests {
         press(&mut rt, rune::Key::Enter);
         assert_eq!(replied(), [t3_message("t3-d", "use the existing row", steer("run:t3-d:7"))]);
         assert_eq!(shown_text(&rt, "prompt-status-t3-d").as_deref(), Some(say::SENDING));
+    }
+
+    #[test]
+    fn an_enter_built_on_the_choice_before_the_last_one_sends_nothing() {
+        // The composer built a steer, but the user had already pressed Queue for later.
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        click(&mut rt, "mode-steer-t3-d");
+        let stale = rt.state.draft.clone().expect("the box");
+        click(&mut rt, "mode-queue-t3-d");
+        rt.state.finish(&stale, Some(t3_message("t3-d", "stop", steer("run:t3-d:7"))), 0.0);
+        assert!(replied().is_empty(), "no steer the box no longer shows");
+        assert!(matches!(&rt.state.draft, Some(DraftTarget::Prompt { delivery: ward_core::Delivery::Queue, .. })), "the box stays open on Queue for later");
     }
 
     #[test]

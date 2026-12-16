@@ -27,8 +27,8 @@ while i < len(data):
     n = struct.unpack(">I", data[i:i + 4])[0]
     kind, body = data[i + 4:i + 8], data[i + 8:i + 8 + n]
     if kind == b"IHDR":
-        w, h, depth, color = struct.unpack(">IIBB", body[:10])
-        assert (depth, color) == (8, 6), "want 8-bit RGBA"
+        w, h, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", body[:13])
+        assert (depth, color, interlace) == (8, 6, 0), "want 8-bit RGBA, not interlaced"
     elif kind == b"IDAT":
         idat += body
     i += 12 + n
