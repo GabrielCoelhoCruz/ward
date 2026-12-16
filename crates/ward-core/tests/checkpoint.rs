@@ -505,6 +505,24 @@ fn undo_puts_back_the_exact_bytes_even_where_gitattributes_would_convert_line_en
     assert_eq!(repo.read("new.txt").as_deref(), Some("windows\r\nfile\r\n"));
 }
 
+/// git staged the file through an untracked `.gitattributes`, so the index holds its LF form; a
+/// checkpoint taken once that entry is no longer racily clean still holds the CRLF bytes.
+#[test]
+fn a_checkpoint_holds_the_exact_bytes_of_a_file_staged_through_an_untracked_gitattributes() {
+    let repo = Repo::empty();
+    repo.write(".gitattributes", "* text=auto\n");
+    repo.write("a", "two\r\nlines\r\n");
+    // An hour old, so git trusts the index entry's stat instead of hashing the file again.
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options().write(true).open(repo.path().join("a")).unwrap().set_modified(hour_ago).unwrap();
+    repo.git(&["add", "a"]);
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "crlf", 1_000).unwrap().unwrap();
+
+    repo.write("a", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read("a").as_deref(), Some("two\r\nlines\r\n"));
+}
+
 #[test]
 fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
     let repo = Repo::seeded();

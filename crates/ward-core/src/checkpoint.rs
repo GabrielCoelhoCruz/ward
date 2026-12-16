@@ -508,15 +508,19 @@ fn raw(root: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Whether git may have converted files on their way into the real index: a tracked
-/// `.gitattributes`, an attributes file in the config or `$GIT_DIR/info`, or `core.autocrlf`.
+/// Whether git may have converted files on their way into the real index: a `.gitattributes` in
+/// the work tree (tracked or not: git reads both when it stages), an attributes file in the
+/// config or `$GIT_DIR/info`, or `core.autocrlf`.
 fn may_convert(root: &Path) -> Result<bool> {
-    let tracked = run(git(root).args(["ls-files", "-z", "--", ":(glob)**/.gitattributes"]))?;
+    let tracked = run(git(root).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]))?;
+    if !tracked.stdout.is_empty() || root.join(".gitattributes").exists() {
+        return Ok(true);
+    }
     let autocrlf = text(git(root).args(["config", "--type=bool-or-str", "core.autocrlf"]).output()?);
     let info = root.join(text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?));
     let user_file = !text(git(root).args(["config", "core.attributesFile"]).output()?).is_empty()
         || std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| std::env::home_dir().map(|h| h.join(".config")), |x| Some(x.into())).is_some_and(|c| c.join("git/attributes").is_file());
-    Ok(!tracked.stdout.is_empty() || matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
+    Ok(matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
 }
 
 /// Commits `tree` as a checkpoint on top of `HEAD`, unless the newest checkpoint has that tree.
