@@ -643,3 +643,14 @@ fn a_checkpoint_keeps_the_program_name_never_the_command_line() {
     let listed = ward_core::checkpoint::list(repo.path(), 10).unwrap();
     assert_eq!(listed[0].summary, "Bash: curl");
 }
+
+#[test]
+fn outside_a_git_repo_there_is_no_checkpoint_to_fail_so_nothing_changes() {
+    let (home, dir) = (Scratch::new("ward-cli-home"), Scratch::new("ward-cli-nogit"));
+    let edit = evaluate_claude_pre_tool(&file_call(dir.path(), "default", "Edit", "a.rs"), &env(&home), NO_RAIL);
+    assert!(!reason(&edit).contains("checkpoint"), "{edit:?}");
+    let allow = |_: &ward_core::pre_tool::PreToolRequest| Some(HookReply::Allow);
+    let out = evaluate_claude_pre_tool(&bash(dir.path(), "default", "rm -rf build"), &env(&home), Some(&allow));
+    assert_eq!(decision(out.clone()).as_deref(), Some("allow"), "the rail's allow stands: {out:?}");
+    assert!(!reason(&out).contains("checkpoint"), "{out:?}");
+}

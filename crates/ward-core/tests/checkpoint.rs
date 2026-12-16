@@ -628,3 +628,41 @@ fn a_label_names_the_program_or_the_files_never_the_arguments() {
     assert_eq!(label("apply_patch", serde_json::json!({ "command": patch })), "apply_patch: a.rs (new), b.rs");
     assert_eq!(label("mcp__x__y", serde_json::json!({ "secret": "sk-xyz" })), "mcp__x__y");
 }
+
+#[test]
+fn a_later_runs_start_survives_pruning_in_a_session_that_spans_turns() {
+    let repo = Repo::seeded();
+    repo.write("a.txt", "turn one\n");
+    let first = checkpoint::create(repo.path(), "long", "Edit", "turn one", 1_000).unwrap().unwrap();
+    repo.write("a.txt", "turn one, later\n");
+    checkpoint::create(repo.path(), "long", "Edit", "turn one later", 2_000).unwrap().unwrap();
+    // The user answers ten minutes later: the next run starts.
+    let run_start_ms = 2_000 + 10 * 60 * 1000;
+    repo.write("a.txt", "before turn two\n");
+    let start = checkpoint::create(repo.path(), "long", "Edit", "turn two", run_start_ms).unwrap().unwrap();
+    for i in 0..(checkpoint::DEFAULT_KEEP as u64 + 5) {
+        repo.write("a.txt", &format!("turn two step {i}\n"));
+        checkpoint::create(repo.path(), "long", "Edit", &format!("n{i}"), run_start_ms + 1_000 + i).unwrap().unwrap();
+    }
+    assert_eq!(checkpoint::first_for_session(repo.path(), "long", run_start_ms).unwrap(), Some(start), "turn two's Undo reaches its start");
+    assert_eq!(checkpoint::first_for_session(repo.path(), "long", 0).unwrap(), Some(first), "and the session's first stays");
+}
+
+#[test]
+fn checkpoints_of_removed_worktrees_are_pruned_past_the_default_number() {
+    let repo = Repo::seeded();
+    for name in ["gone1", "gone2"] {
+        let wt = Linked::add(&repo, name);
+        for i in 0..checkpoint::DEFAULT_KEEP as u64 {
+            fs::write(wt.dir.join("b.txt"), format!("{name} {i}\n")).unwrap();
+            checkpoint::create(&wt.dir, &format!("{name}-{i}"), "Edit", "wt", 1_000 + i).unwrap().unwrap();
+        }
+        let dir = wt.dir.clone();
+        drop(wt);
+        assert!(!dir.exists());
+    }
+    repo.write("a.txt", "main\n");
+    checkpoint::create(repo.path(), "m", "Edit", "main", 5_000).unwrap().unwrap();
+    let refs = repo.git(&["for-each-ref", "--format=%(refname)", "refs/ward/checkpoints/"]);
+    assert_eq!(refs.lines().count(), checkpoint::DEFAULT_KEEP + 1, "removed worktrees keep at most the default number between them; main keeps its one");
+}

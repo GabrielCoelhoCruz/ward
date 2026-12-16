@@ -28,7 +28,7 @@ use crate::policy::{ToolKind, shell_command};
 pub const REF_PREFIX: &str = "refs/ward/checkpoints/";
 
 /// How many checkpoints [`create`] keeps for each worktree; older ones are pruned, except each
-/// live session's starting checkpoint ([`prune`]).
+/// live session's starting checkpoints ([`prune`]). Removed worktrees keep this many between them.
 pub const DEFAULT_KEEP: usize = 50;
 
 /// The `tool` of the snapshot [`restore`] takes before it changes anything.
@@ -236,24 +236,40 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
 }
 
 /// Deletes all but this worktree's newest `keep` checkpoints, and says how many it deleted. A
-/// live session (one with a checkpoint among those `keep`) also keeps its oldest checkpoint, the
-/// start its run's Undo puts back. Other worktrees' checkpoints, and those that name none, stay.
+/// live session (one with a checkpoint among those `keep`) also keeps its oldest checkpoint and
+/// its latest run's first, the starts an Undo puts back. Other worktrees' checkpoints, and those
+/// that name none, stay.
 pub fn prune(cwd: &Path, keep: usize) -> Result<usize> {
     let root = repo_root(cwd)?;
     prune_mine(&root, &mine(&root)?, keep)
 }
 
-/// [`prune`] over `mine`, this worktree's checkpoints newest first.
+/// A session that takes no checkpoint for this long has ended a run; its next checkpoint starts
+/// another.
+const RUN_GAP_MS: u64 = 60 * 1000;
+
+/// [`prune`] over `mine`, this worktree's checkpoints newest first. Each live session keeps its
+/// oldest checkpoint and the start of its latest run (its first after a [`RUN_GAP_MS`] pause), so
+/// both a whole-session and a this-run Undo still reach their start.
 fn prune_mine(root: &Path, mine: &[Checkpoint], keep: usize) -> Result<usize> {
     let (kept, older) = mine.split_at(keep.min(mine.len()));
     let live: std::collections::BTreeSet<&str> = kept.iter().filter(|c| c.tool != UNDO_TOOL).map(|c| c.session.as_str()).collect();
-    let mut gone = older.to_vec();
+    let mut stays = std::collections::BTreeSet::new();
     for session in live {
-        if let Some(start) = gone.iter().rposition(|c| c.session == session && c.tool != UNDO_TOOL) {
-            gone.remove(start);
-        }
+        // Oldest first.
+        let theirs: Vec<&Checkpoint> = mine.iter().rev().filter(|c| c.session == session && c.tool != UNDO_TOOL).collect();
+        let latest_run = theirs.windows(2).filter(|w| w[1].created_ms.saturating_sub(w[0].created_ms) >= RUN_GAP_MS).map(|w| w[1]).next_back();
+        stays.extend(theirs.first().copied().into_iter().chain(latest_run).map(|c| c.id.as_str()));
     }
+    let gone: Vec<Checkpoint> = older.iter().filter(|c| !stays.contains(c.id.as_str())).cloned().collect();
     delete(root, &gone)
+}
+
+/// Deletes all but the newest `keep` checkpoints of worktrees whose folder is gone, which no
+/// worktree's own retention sees.
+fn prune_orphans(root: &Path, all: &[Checkpoint], keep: usize) -> Result<usize> {
+    let orphans: Vec<Checkpoint> = all.iter().filter(|c| c.worktree.as_deref().is_some_and(|w| !Path::new(w).is_dir())).cloned().collect();
+    delete(root, orphans.get(keep..).unwrap_or_default())
 }
 
 /// How the working tree differs from `HEAD` (from nothing, before the first commit). Reads only.
@@ -363,6 +379,7 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
     let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, worktree: meta.worktree };
     let mine: Vec<Checkpoint> = std::iter::once(cp.clone()).chain(mine).collect();
     prune_mine(root, &mine, DEFAULT_KEEP)?;
+    prune_orphans(root, &existing, DEFAULT_KEEP)?;
     Ok(Some(cp))
 }
 

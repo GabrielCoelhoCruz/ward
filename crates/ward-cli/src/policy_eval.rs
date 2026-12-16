@@ -172,7 +172,8 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> 
         return reply;
     }
     match checkpoint::create(cwd, &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms()) {
-        Ok(_) => reply,
+        // Outside a git repo there is no checkpoint to take, so none failed.
+        Ok(_) | Err(checkpoint::CheckpointError::NotAGitRepo) => reply,
         Err(e) => unsaved(req, reply, escalated, &e.to_string()),
     }
 }
