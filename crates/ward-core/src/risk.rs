@@ -1925,7 +1925,7 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
                 red(out, C::DestructiveGit, "git rm -f", "deletes files even with uncommitted changes");
             }
         }
-        "update-ref" if rest.iter().any(|a| *a == "-d") => red(out, C::DestructiveGit, "git update-ref -d", "deletes a branch or ref with no check"),
+        "update-ref" if has("-d") => red(out, C::DestructiveGit, "git update-ref -d", "deletes a branch or ref with no check"),
         "filter-branch" => red(out, C::DestructiveGit, "git filter-branch", "rewrites the whole history"),
         "filter-repo" if !has("--dry-run") => red(out, C::DestructiveGit, "git filter-repo", "rewrites the whole history"),
         "gc" if rest.iter().any(|a| a.strip_prefix("--prune=").is_some_and(|v| matches!(v, "now" | "all"))) => {
