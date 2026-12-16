@@ -745,7 +745,8 @@ struct Parser<'a> {
 }
 
 fn parse_doc(s: &str) -> Result<Doc, String> {
-    let mut p = Parser { s, i: 0 };
+    // An editor may start the file with a byte order mark.
+    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 } };
     let mut doc = Doc::default();
     let mut table = false;
     loop {
@@ -991,6 +992,12 @@ impl Parser<'_> {
             }
             match self.bump() {
                 None => return Err(self.err(start, "unclosed string")),
+                // A backslash that ends a line joins the next text line to this one.
+                Some('\\') if quote == "\"\"\"" && self.s[self.i..].trim_start_matches([' ', '\t']).starts_with(['\n', '\r']) => {
+                    while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                        self.i += 1;
+                    }
+                }
                 Some('\\') if quote == "\"\"\"" => out.push(self.escape(start)?),
                 Some(c) => out.push(c),
             }

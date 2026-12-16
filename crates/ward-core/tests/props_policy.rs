@@ -346,3 +346,78 @@ fn a_saved_allow_rule_reads_back_as_the_same_rule_and_changes_nothing_else() {
     })
     .check();
 }
+
+/// Commands that destroy work, one of each kind.
+const DESTRUCTIVE: &[&str] = &[
+    "rm -rf /",
+    "rm -rf target",
+    "rm -r -f build",
+    "rm --recursive --force src",
+    "sudo rm notes.txt",
+    "git push --force",
+    "git push -f origin feature",
+    "git push origin +feature",
+    "git push origin main",
+    "git push origin :feature",
+    "git push --delete origin feature",
+    "git push --mirror",
+    "git reset --hard",
+    "git reset --hard HEAD~3",
+    "git clean -fdx",
+    "git checkout -- .",
+    "git branch -D feature",
+    "find . -delete",
+    "find . -name x -exec rm {} +",
+    "chmod -R 777 .",
+    "psql -c 'DROP TABLE users'",
+];
+
+/// Everyday commands a person allows with a rule.
+const EVERYDAY: &[&str] = &["git push", "git push origin feature", "rm notes.txt", "git reset", "git clean -n", "find . -name x", "chmod +x run.sh", "git checkout main", "psql -c 'select 1'"];
+
+#[tear_pbt::test(runs = 1000)]
+fn a_wildcard_allow_rule_never_lets_a_destructive_command_run() {
+    let source = gens::constant_from(EVERYDAY.iter().chain(DESTRUCTIVE).copied().collect::<Vec<_>>());
+    let rules = gens::vec(gens::tuple((source, gens::usize_range(0..=64))), 1..=4)
+        .map(|picks| picks.into_iter().map(|(c, i)| { let r = rules_for(c); r[i % r.len()].clone() }).filter(|r| r.contains('*')).collect::<Vec<_>>());
+    // A quoted command inside a quoted context would end the quote early.
+    let line = gens::tuple((gens::constant_from(DESTRUCTIVE.to_vec()), gens::constant_from(CONTEXTS.to_vec()))).filter(|(c, ctx)| !(c.contains('\'') && ctx.contains('\''))).map(|(c, ctx)| ctx.replace("{}", c));
+    property(gens::tuple((rules, gens::bool(), line)), |cx, (rules, in_repo, line)| {
+        let text = format!("allow_commands = {}", toml_list(&rules));
+        let file = repo_file(&text);
+        let policy = if in_repo { PolicyConfig::merge(&PolicyConfig::default(), &file, ROOT) } else { PolicyConfig::merge(&file, &PolicyConfig::default(), ROOT) };
+        let v = bash(&policy, &line);
+        cx.collect(if in_repo { "repo rules" } else { "user rules" });
+        prop_assert!(rank(&v) >= 2, "{} rules {rules:?} let `{line}` run: {v:?}", if in_repo { "repo" } else { "user" });
+    })
+    .check();
+}
+
+/// `rule` in one of the ways TOML spells a string.
+fn spelled(rule: &str, how: usize) -> String {
+    match how {
+        0 => format!("\"{}\"", rule.replace('\\', "\\\\").replace('"', "\\\"")),
+        1 => format!("'{rule}'"),
+        2 => format!("'''{rule}'''"),
+        3 => format!("\"\"\"{}\"\"\"", rule.replace('\\', "\\\\").replace('"', "\\\"")),
+        // A line-ending backslash joins the next line, without its leading space.
+        _ => {
+            let (a, b) = rule.split_at(rule.find(' ').unwrap_or(rule.len()));
+            let space = if b.is_empty() { "" } else { " " };
+            format!("\"\"\"{a}{space}\\\n    {}\"\"\"", b.trim_start())
+        }
+    }
+}
+
+#[tear_pbt::test(runs = 500)]
+fn a_deny_rule_reads_the_same_in_every_toml_spelling() {
+    let rule = gens::constant_from(vec!["git push *", "rm -rf *", "curl *", "docker compose down"]);
+    property(gens::tuple((rule, gens::usize_range(0..=4), gens::bool(), gens::bool())), |cx, (rule, how, bom, crlf)| {
+        let nl = if crlf { "\r\n" } else { "\n" };
+        let text = format!("{}# mine{nl}mode = \"strict\"{nl}deny_commands = [{}]{nl}", if bom { "\u{feff}" } else { "" }, spelled(rule, how));
+        cx.collect(format!("spelling {how}"));
+        let parsed = PolicyConfig::parse_toml(&text);
+        prop_assert!(parsed.as_ref().is_ok_and(|c| c.deny_commands == [rule] && c.mode == ward_core::policy::PolicyMode::Strict), "{text:?} -> {parsed:?}");
+    })
+    .check();
+}
