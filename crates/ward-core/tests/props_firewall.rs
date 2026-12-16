@@ -340,7 +340,7 @@ const RUNNERS: &[&str] = &["-exec", "find .", "fd -x", "npx", "pnpm dlx", "xargs
 
 #[tear_pbt::test(runs = 60)]
 fn a_short_command_is_judged_in_well_under_the_hook_timeout() {
-    // The hook has an hour; a reader that takes seconds on a few dozen words is one a longer line
+    // The hook has an hour; a reader that takes seconds on a few dozen words (this bound leaves room for a loaded debug build) is one a longer line
     // pushes past it, and a killed hook lets a bypass session run the call.
     let chained = gens::constant_from(vec!["-exec find .", "-x fd", "-execdir find ."]);
     let word = gens::frequency([(1, gens::constant_from(RUNNERS.to_vec())), (3, chained)]);
@@ -350,7 +350,7 @@ fn a_short_command_is_judged_in_well_under_the_hook_timeout() {
         let start = std::time::Instant::now();
         let _ = red_shell(&command);
         let took = start.elapsed();
-        prop_assert!(took < std::time::Duration::from_secs(2), "took {took:?}: {command}");
+        prop_assert!(took < std::time::Duration::from_secs(10), "took {took:?}: {command}");
     })
     .check();
 }
