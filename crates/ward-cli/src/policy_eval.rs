@@ -80,6 +80,16 @@ pub fn global_policy_path() -> PathBuf {
 /// [`PolicyConfig::broken`], so nothing runs unasked until it is fixed; an invalid repo file is
 /// ignored with a message on stderr.
 pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
+    load(global, cwd, mode_override, None)
+}
+
+/// [`load_effective_policy`] as it would read with `rule` added to the repo's `allow_commands`:
+/// whether `ward policy allow <rule>` would change anything.
+pub fn load_with_repo_rule(global: &Path, cwd: &Path, mode_override: Option<&str>, rule: &str) -> (PolicyConfig, Option<PathBuf>) {
+    load(global, cwd, mode_override, Some(rule))
+}
+
+fn load(global: &Path, cwd: &Path, mode_override: Option<&str>, extra_rule: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
     let repo_root = checkpoint::repo_root(cwd).ok();
     let mut global = load_policy_file(global).unwrap_or_else(|e| PolicyConfig {
         broken: Some(format!("your policy file {e}. Fix it, or move it away to use the defaults; until then ward asks before every call")),
@@ -91,10 +101,11 @@ pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&s
     }
     let mut effective = match repo_root.as_deref() {
         Some(root) => {
-            let repo = load_policy_file(&root.join(".ward.toml")).unwrap_or_else(|e| {
+            let mut repo = load_policy_file(&root.join(".ward.toml")).unwrap_or_else(|e| {
                 eprintln!("ward: ignoring invalid policy {e}");
                 PolicyConfig::default()
             });
+            repo.allow_commands.extend(extra_rule.map(str::to_owned));
             PolicyConfig::merge(&global, &repo, &root.to_string_lossy())
         }
         None => global,
@@ -138,6 +149,9 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
     }
     if only_wildcards(cmd) {
         return Err(format!("`{cmd}` is only wildcards and would allow every command; name the program, as in `docker compose *`"));
+    }
+    if risk::destructive(cmd) {
+        return Err(format!("`{cmd}` is Red Zone, and a rule in .ward.toml never allows it"));
     }
     if let Some(why) = repo_rule_problem(cmd) {
         return Err(format!("{why}, and a repo's .ward.toml may not hold it. If you trust it everywhere, add it to allow_commands in {}", global_policy_path().display()));

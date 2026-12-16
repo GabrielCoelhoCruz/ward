@@ -78,10 +78,18 @@ fn policy_test_says_what_the_hook_would_do_and_allow_saves_a_rule() {
     assert!(stdout(&now).starts_with("ALLOW"), "{}", stdout(&now));
     assert!(stdout(&ward(repo.path(), &["policy", "show"])).contains("docker compose *"));
 
-    // A repo rule never waives a Red Zone command, and saying so beats saving it silently.
-    let saved = ward(repo.path(), &["policy", "allow", "git reset --hard"]);
-    assert!(saved.status.success(), "{saved:?}");
-    assert!(stdout(&saved).contains("never allows a Red Zone command"), "{}", stdout(&saved));
+    // A repo rule never waives a Red Zone command, so ward refuses to write one and says where an
+    // exception can go.
+    let before = fs::read_to_string(repo.path().join(".ward.toml")).unwrap();
+    let refused = ward(repo.path(), &["policy", "allow", "git reset --hard"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("Red Zone") && err.contains("allow_commands in") && err.contains("policy.toml"), "{err}");
+    assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
+    let secret = ward(repo.path(), &["policy", "allow", "cat .env"]);
+    assert_eq!(secret.status.code(), Some(1), "{secret:?}");
+    assert!(String::from_utf8_lossy(&secret.stderr).contains("No policy rule can allow it"), "{secret:?}");
+    assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
     let still = ward(repo.path(), &["policy", "test", "git reset --hard"]);
     assert!(stdout(&still).starts_with("ESCALATE (RedZone"), "{}", stdout(&still));
 
@@ -223,4 +231,24 @@ fn policy_show_says_a_repo_checkpoint_false_is_ignored() {
     let show = stdout(&ward(repo.path(), &["policy", "show"]));
     assert!(show.contains("checkpoint: true"), "{show}");
     assert!(show.lines().any(|l| l.starts_with("warning:") && l.contains("checkpoint = false")), "{show}");
+}
+
+#[test]
+fn policy_test_suggests_only_a_rule_that_would_work() {
+    let repo = repo();
+    let red = stdout(&ward(repo.path(), &["policy", "test", "git reset --hard"]));
+    assert!(red.starts_with("ESCALATE (RedZone"), "{red}");
+    assert!(!red.contains("ward policy allow"), "a repo rule cannot waive it: {red}");
+    assert!(red.contains("allow_commands in") && red.contains("policy.toml"), "{red}");
+    let secret = stdout(&ward(repo.path(), &["policy", "test", "cat .env"]));
+    assert!(!secret.contains("ward policy allow") && !secret.contains("allow_commands in"), "{secret}");
+
+    let unknown = stdout(&ward(repo.path(), &["policy", "test", "docker compose up"]));
+    assert!(unknown.contains("ward policy allow 'docker compose *'"), "{unknown}");
+    let config = repo.path().join(".test-config/ward");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policy.toml"), "mode = \"strict\"\n").unwrap();
+    let strict = stdout(&ward(repo.path(), &["policy", "test", "docker compose up"]));
+    assert!(strict.starts_with("ESCALATE"), "{strict}");
+    assert!(!strict.contains("ward policy allow"), "strict mode ignores repo rules: {strict}");
 }

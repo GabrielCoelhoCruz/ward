@@ -99,7 +99,27 @@ pub fn init(args: &[&str]) {
 pub fn policy(args: &[&str]) {
     let cwd = cwd();
     let mode = std::env::var("WARD_POLICY_MODE").ok();
-    let load = || policy_eval::load_effective_policy(&policy_eval::global_policy_path(), &cwd, mode.as_deref());
+    let global = policy_eval::global_policy_path();
+    let load = || policy_eval::load_effective_policy(&global, &cwd, mode.as_deref());
+    let cwd_str = cwd.to_string_lossy();
+    // The verdict for `command` under `cfg`.
+    let judge = |cfg: &ward_core::policy::PolicyConfig, root: Option<&Path>, command: &str| {
+        let input = serde_json::json!({ "command": command });
+        cfg.evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: &cwd_str, repo_root: root.and_then(Path::to_str) })
+    };
+    // Whether a repo rule `rule` would let `command` run unasked.
+    let would_allow = |rule: &str, command: &str| {
+        let (cfg, root) = policy_eval::load_with_repo_rule(&global, &cwd, mode.as_deref(), rule);
+        matches!(judge(&cfg, root.as_deref(), command), Verdict::Allow { .. })
+    };
+    // Where an exception to a Red Zone command can go, if anywhere.
+    let exception = |possible: bool| {
+        if possible {
+            format!("To allow exactly this command, add it to allow_commands in {}.", global.display())
+        } else {
+            "No policy rule can allow it; approve it once from Ward when it comes up.".to_owned()
+        }
+    };
     // Neither shows a policy that is not the one in force.
     let usable = || {
         let (cfg, root) = load();
@@ -126,10 +146,8 @@ pub fn policy(args: &[&str]) {
         }
         ["test", rest @ ..] if !rest.is_empty() => {
             let (cfg, root) = usable();
-            let cwd_str = cwd.to_string_lossy();
-            let input = serde_json::json!({ "command": rest.join(" ") });
-            let call = ToolCall { tool_name: "Bash", tool_input: &input, cwd: &cwd_str, repo_root: root.as_deref().and_then(Path::to_str) };
-            match cfg.evaluate(&call) {
+            let command = rest.join(" ");
+            match judge(&cfg, root.as_deref(), &command) {
                 Verdict::Allow { reason } => println!("ALLOW: {reason}"),
                 Verdict::Deny { category, reason } => {
                     println!("DENY ({category:?}): {reason}");
@@ -140,7 +158,9 @@ pub fn policy(args: &[&str]) {
                     if should_checkpoint {
                         println!("  checkpoint: yes");
                     }
-                    if let Some(rule) = rule_suggestion {
+                    if level == RiskLevel::RedZone {
+                        println!("  {}", exception(rule_suggestion.is_some()));
+                    } else if let Some(rule) = rule_suggestion.filter(|r| would_allow(r, &command)) {
                         println!("  allow rule suggestion: ward policy allow '{rule}'");
                     }
                 }
@@ -148,18 +168,23 @@ pub fn policy(args: &[&str]) {
         }
         ["allow", rest @ ..] if !rest.is_empty() => {
             let pattern = rest.join(" ");
+            // Refuse before writing a rule that could never take effect.
+            let (cfg, root) = usable();
+            match judge(&cfg, root.as_deref(), &pattern) {
+                Verdict::Escalate { level: RiskLevel::RedZone, reason, rule_suggestion, .. } => {
+                    fail(format!("ward policy allow: `{pattern}` is Red Zone ({reason}), and a rule in .ward.toml never allows it. {}", exception(rule_suggestion.is_some())), 1)
+                }
+                Verdict::Deny { reason, .. } => fail(format!("ward policy allow: {reason}, and a deny rule always wins over an allow rule"), 1),
+                Verdict::Allow { .. } | Verdict::Escalate { .. } => {}
+            }
             match policy_eval::save_repo_allow_command(&cwd, &pattern) {
                 Ok(path) => println!("Added `{pattern}` to {}", path.display()),
                 Err(e) => fail(format!("ward policy allow: {e}"), 1),
             }
-            let (cfg, root) = load();
-            let (cwd_str, input) = (cwd.to_string_lossy(), serde_json::json!({ "command": pattern }));
-            let call = ToolCall { tool_name: "Bash", tool_input: &input, cwd: &cwd_str, repo_root: root.as_deref().and_then(Path::to_str) };
-            if matches!(cfg.evaluate(&call), Verdict::Escalate { level: RiskLevel::RedZone, .. }) {
-                println!(
-                    "Note: a rule in .ward.toml never allows a Red Zone command, so `{pattern}` still stops. To allow it, add the exact command to allow_commands in {}.",
-                    policy_eval::global_policy_path().display()
-                );
+            if let (cfg, root) = load()
+                && let Verdict::Escalate { reason, .. } = judge(&cfg, root.as_deref(), &pattern)
+            {
+                println!("Note: `{pattern}` still asks: {reason}");
             }
         }
         _ => fail("usage: ward policy show | test <command> | allow <pattern>", 2),
