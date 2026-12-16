@@ -1,0 +1,13 @@
+diff --git a/crates/ward-cli/src/policy_eval.rs b/crates/ward-cli/src/policy_eval.rs
+index 291ed87..d35fcd6 100644
+--- a/crates/ward-cli/src/policy_eval.rs
++++ b/crates/ward-cli/src/policy_eval.rs
+@@ -216,7 +216,7 @@ fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) ->
+     if save_if_runs
+         && !matches!(reply, PreToolReply::Deny { .. })
+         && let Err(e) = checkpoint::create(cwd, &req.session_id, &req.tool_name, &req.summary(), ward_core::now_ms())
+-        && repo_root.is_some()
++        && repo_root.is_none()
+     {
+         return PreToolReply::Deny {
+             reason: format!("ward blocked: Undo unavailable: {e}. Fix the repository so ward can snapshot it, or turn checkpoints off in {}.", env.global_policy.display()),

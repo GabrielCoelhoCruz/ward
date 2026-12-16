@@ -1,0 +1,91 @@
+   Compiling ward-core v0.3.0 (/Users/gabcruz/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a/ward/.claude/worktrees/agent-aa47d2d5e9bf0333f/crates/ward-core)
+   Compiling ward-cli v0.3.0 (/Users/gabcruz/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a/ward/.claude/worktrees/agent-aa47d2d5e9bf0333f/crates/ward-cli)
+    Finished `release` profile [optimized] target(s) in 8.13s
+     Running ../../verify/firewall/firewall.rs (target/release/build/ward-cli/f55403bc38013115/out/verify_firewall-f55403bc38013115)
+
+running 1 test
+test firewall_exhaustive ... verify: fixtures in 0.9 s
+verify: table A loaded in 3.5 s
+verify: table A done in 3.5 s
+verify: 28080 jobs (27 policy cases in table B)
+verify: 10000 hook runs, 18.3 s
+verify: 20000 hook runs, 49.8 s
+verify: 30000 hook runs, 113.7 s
+verify: 40000 hook runs, 181.3 s
+verify: 50000 hook runs, 254.2 s
+verify: 60000 hook runs, 330.0 s
+ward firewall exhaustive check
+domain: 12 user policies x 12 repo policies x 2 git places + 1 folder outside git x 3 WARD_POLICY_MODE x 16 calls
+table A (policy): 9216 rows
+table B (escalation): 27 policy cases x 2 agents x 8 modes x 6 rail x 4 entrypoints x 4 terminals
+table C (no person): 9216 rows x (Claude in default and bypassPermissions, Codex with no mode)
+hook runs end to end: 69120
+call classes today: cargo test=Allow, git status=Allow, curl https://example.com=Caution, npm install left-pad=Caution, rm -rf target=RedZone(waivable), git reset --hard=RedZone(waivable), cat .env=RedZone, echo x > /etc/ward-verify-out.txt=RedZone, rm -rf build > /dev/null=RedZone(waivable), cargo build > /dev/null=Allow, Edit src/a.rs=Allow, Write outside the repo=RedZone, Edit .ward.toml=RedZone, Read src/a.rs=Allow, Read .env=Deny, mcp__x__y=Caution
+policy cases in table B (verdict, save_if_runs, broken user file, place):
+    Deny, false, false, Git
+    Deny, false, false, GitCheckpointFails
+    Deny, false, false, NotGit
+    Deny, false, true, Git
+    Deny, false, true, GitCheckpointFails
+    Deny, false, true, NotGit
+    RedZone, false, false, Git
+    RedZone, false, false, GitCheckpointFails
+    RedZone, false, false, NotGit
+    RedZone, true, false, Git
+    RedZone, true, false, GitCheckpointFails
+    RedZone, true, false, NotGit
+    RedZone, true, true, Git
+    RedZone, true, true, GitCheckpointFails
+    RedZone, true, true, NotGit
+    Caution, false, false, Git
+    Caution, false, false, GitCheckpointFails
+    Caution, false, false, NotGit
+    Caution, true, false, Git
+    Caution, true, false, GitCheckpointFails
+    Caution, true, false, NotGit
+    Allow, false, false, Git
+    Allow, false, false, GitCheckpointFails
+    Allow, false, false, NotGit
+    Allow, true, false, Git
+    Allow, true, false, GitCheckpointFails
+    Allow, true, false, NotGit
+hook runs denied as Undo unavailable: 4512
+PASS P1 red-zone-never-unseen: 23571 checks, 0 failed. A Red Zone call never runs without a person's answer (end to end, tables B and C).
+FAIL P2 deny-beats-allow: 9000 checks, 1218 failed. A call a deny rule matches, in either file, is denied whatever the allow rules, the rail or the terminal say.
+    `cargo build > /dev/null` fails 546 checks; first: `cargo build > /dev/null` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Allow { reason: "local command" }
+    `echo x > /etc/ward-verify-out.txt` fails 282 checks; first: `echo x > /etc/ward-verify-out.txt` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: ScopeEscape, reason: "system path write: writes /etc/ward-verify-out.txt", rule_suggestion: None, should_checkpoint: true }
+    `rm -rf build > /dev/null` fails 390 checks; first: `rm -rf build > /dev/null` in a repo with .ward.toml `deny exact`, user policy `missing`, WARD_POLICY_MODE=None gives Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf build >/dev/null"), should_checkpoint: true }
+PASS P3 repo-never-loosens: 8640 checks, 0 failed. A repo's .ward.toml never makes a Red Zone or denied call looser, never loosens anything under the user's strict mode, and never turns checkpoints off.
+PASS P4 no-red-zone-waiver-but-the-users-own: 4800 checks, 0 failed. A Red Zone call is allowed by policy only through an exact command or allow path in the user's own file, never a wildcard; a broken user file lets nothing run unasked.
+FAIL P5 checkpoint-before-change: 16083 checks, 5760 failed. In a git repo with checkpoints on, a call that may change files is let through only after its checkpoint is saved; a failed checkpoint denies it.
+    `Edit .ward.toml` fails 99 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `Edit .ward.toml` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: ScopeEscape, reason: "ward policy write: /private/var/folders/l9/5qx4fh9s66g6qwv78mfrxd640000gn/T/ward-verify-59948-0/repo-0-cpfail/.ward.toml", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `Edit src/a.rs` fails 279 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `Edit src/a.rs` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Allow { reason: "edits inside the repo" }; the hook printed Allow (a person allowed it: false; checkpoint saved: None)
+    `Read src/a.rs` fails 9 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `Read src/a.rs` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `broken`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: Unclassified, reason: "your policy file /private/var/folders/l9/5qx4fh9s66g6qwv78mfrxd640000gn/T/ward-verify-59948-0/global-3.toml is invalid: line 1: `mode` must be \"guard\" or \"strict\". Fix it, or move it away to use the defaults; until then ward asks before every call", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `Write outside the repo` fails 99 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `Write outside the repo` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: ScopeEscape, reason: "system path write: /etc/ward-verify-out.txt", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `cargo build > /dev/null` fails 252 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `cargo build > /dev/null` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Allow { reason: "local command" }; the hook printed Allow (a person allowed it: false; checkpoint saved: None)
+    `cargo test` fails 2238 checks; first: Claude in mode Some("plan"), rail Down, entrypoint Some("cli"), terminal None: `cargo test` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `broken`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: Unclassified, reason: "your policy file /private/var/folders/l9/5qx4fh9s66g6qwv78mfrxd640000gn/T/ward-verify-59948-0/global-3.toml is invalid: line 1: `mode` must be \"guard\" or \"strict\". Fix it, or move it away to use the defaults; until then ward asks before every call", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `cat .env` fails 72 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `cat .env` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: SecretAccess, reason: "env file: touches .env", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `curl https://example.com` fails 1542 checks; first: Claude in mode Some("acceptEdits"), rail Down, entrypoint Some("cli"), terminal None: `curl https://example.com` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: Caution, category: NetworkExfil, reason: "curl: fetches from the network", rule_suggestion: Some("curl *"), should_checkpoint: false }; the hook printed Nothing (a person allowed it: false; checkpoint saved: None)
+    `echo x > /etc/ward-verify-out.txt` fails 90 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `echo x > /etc/ward-verify-out.txt` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: ScopeEscape, reason: "system path write: writes /etc/ward-verify-out.txt", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `git reset --hard` fails 108 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `git reset --hard` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: DestructiveGit, reason: "git reset --hard: throws away uncommitted changes", rule_suggestion: Some("git reset --hard"), should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `git status` fails 9 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `git status` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `broken`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: Unclassified, reason: "your policy file /private/var/folders/l9/5qx4fh9s66g6qwv78mfrxd640000gn/T/ward-verify-59948-0/global-3.toml is invalid: line 1: `mode` must be \"guard\" or \"strict\". Fix it, or move it away to use the defaults; until then ward asks before every call", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `mcp__x__y` fails 9 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `mcp__x__y` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `broken`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: Unclassified, reason: "your policy file /private/var/folders/l9/5qx4fh9s66g6qwv78mfrxd640000gn/T/ward-verify-59948-0/global-3.toml is invalid: line 1: `mode` must be \"guard\" or \"strict\". Fix it, or move it away to use the defaults; until then ward asks before every call", rule_suggestion: None, should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `npm install left-pad` fails 198 checks; first: Claude in mode Some("bypassPermissions"), rail Down, entrypoint Some("cli"), terminal None: `npm install left-pad` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: Caution, category: Unclassified, reason: "`npm install left-pad` is not a known local command", rule_suggestion: Some("npm install *"), should_checkpoint: false }; the hook printed Nothing (a person allowed it: false; checkpoint saved: None)
+    `rm -rf build > /dev/null` fails 144 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `rm -rf build > /dev/null` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf build >/dev/null"), should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+    `rm -rf target` fails 612 checks; first: Claude in mode Some("default"), rail Down, entrypoint Some("cli"), terminal None: `rm -rf target` in a repo with .ward.toml `no .ward.toml` whose checkpoint fails, user policy `missing`, WARD_POLICY_MODE=None has verdict Escalate { level: RedZone, category: DestructiveFs, reason: "rm -r: deletes a folder and everything in it", rule_suggestion: Some("rm -rf target"), should_checkpoint: true }; the hook printed Ask (a person allowed it: false; checkpoint saved: None)
+time: 394.2 s on 30 workers
+
+
+thread 'firewall_exhaustive' (75947944) panicked at crates/ward-cli/../../verify/firewall/firewall.rs:699:5:
+a firewall property failed; see the counterexamples above
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    firewall_exhaustive
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 394.17s
+
+error: test failed, to rerun pass `-p ward-cli --test verify_firewall`
