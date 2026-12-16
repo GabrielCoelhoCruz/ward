@@ -214,8 +214,7 @@ impl PolicyConfig {
         let pipes = risk::assess(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened);
 
         for c in pipes.iter().flat_map(|p| &p.commands) {
-            let program = &c.words[c.start.min(c.words.len())..];
-            if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, &c.words) || matches_rule(r, program)) {
+            if let Some(rule) = self.deny_rule(&c.words, c.start, 0) {
                 let category = worst(&c.findings).map_or(RiskCategory::Unclassified, |f| f.category);
                 return Verdict::Deny { category, reason: format!("`{}` matches the deny rule `{rule}`", c.text) };
             }
@@ -261,6 +260,54 @@ impl PolicyConfig {
             }
         }
         ask.unwrap_or_else(|| allow("local command"))
+    }
+
+    /// The deny rule one simple command (`words`, its program at `start`) matches: as written,
+    /// from its program on, with its program named without its folder (`/usr/bin/git`), and for a
+    /// command that runs another command line (`bash -c '…'`, `eval …`, `find -exec …`) any
+    /// command in that line.
+    fn deny_rule(&self, words: &[String], start: usize, depth: usize) -> Option<&String> {
+        let program = &words[start.min(words.len())..];
+        let mut bare = program.to_vec();
+        if let Some(first) = bare.first_mut() {
+            *first = first.rsplit('/').next().unwrap_or_default().to_owned();
+        }
+        // `git -C dir push` is `git push`: git's own options come before its subcommand.
+        let mut plain = bare.clone();
+        if plain.first().is_some_and(|p| p == "git") {
+            let mut i = 1;
+            while plain.get(i).is_some_and(|a| a.starts_with('-')) {
+                i += if matches!(plain[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+            }
+            plain.drain(1..i.min(plain.len()));
+        }
+        if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, words) || matches_rule(r, program) || matches_rule(r, &bare) || matches_rule(r, &plain)) {
+            return Some(rule);
+        }
+        if depth >= 8 {
+            return None;
+        }
+        let args = bare.get(1..).unwrap_or_default();
+        let inner: Vec<String> = match bare.first().map(String::as_str) {
+            Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash") => {
+                let flag = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
+                flag.and_then(|i| args[i + 1..].iter().find(|a| !a.starts_with('-'))).cloned().into_iter().collect()
+            }
+            Some("eval") => vec![args.join(" ")],
+            Some("find") => {
+                let mut out = Vec::new();
+                let mut rest = args;
+                while let Some(i) = rest.iter().position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
+                    let run = &rest[i + 1..];
+                    let end = run.iter().position(|a| matches!(a.as_str(), ";" | "\\;" | "+")).unwrap_or(run.len());
+                    out.push(run[..end].iter().map(|w| risk::quote(w)).collect::<Vec<_>>().join(" "));
+                    rest = &run[end..];
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        inner.iter().flat_map(|line| risk::assess(line, None, None, &[], &[])).find_map(|p| p.commands.iter().find_map(|c| self.deny_rule(&c.words, c.start, depth + 1)))
     }
 
     // ---- Web ---------------------------------------------------------------------------------
