@@ -562,3 +562,15 @@ fn agent_prompts_and_file_names_are_ordinary_work_but_agent_config_is_not() {
         assert_eq!(d.1.as_deref(), Some("deny"), "{command}");
     }
 }
+
+#[test]
+fn save_repo_allow_command_says_so_when_it_cannot_add_the_rule() {
+    let repo = repo();
+    let path = repo.path().join(".ward.toml");
+    for broken in ["allow_commands = [\"a\"\n", "allow_commands = \"docker *\"\n", "mode = \"guard\"\nmode = \"strict\"\n"] {
+        fs::write(&path, broken).unwrap();
+        let out = policy_eval::save_repo_allow_command(repo.path(), "docker compose up");
+        assert!(out.is_err(), "{broken:?}: {out:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken, "the file is left as it was");
+    }
+}

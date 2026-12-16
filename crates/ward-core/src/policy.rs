@@ -33,6 +33,9 @@ pub struct PolicyConfig {
     /// Ask the caller to snapshot the work tree before an edit or a red-zone command runs.
     pub checkpoint: bool,
     pub protected_branches: Vec<String>,
+    /// The file named `protected_branches`, so [`PolicyConfig::merge`] adds a repo's list even
+    /// when it is the default one.
+    pub sets_branches: bool,
     /// The user's own rules: an exact one may waive a red-zone command.
     pub allow_commands: Vec<String>,
     /// Rules from a repo's file ([`PolicyConfig::merge`]): they cover everyday commands only.
@@ -57,6 +60,7 @@ impl Default for PolicyConfig {
             mode: PolicyMode::Guard,
             checkpoint: true,
             protected_branches: DEFAULT_BRANCHES.iter().map(|b| (*b).to_owned()).collect(),
+            sets_branches: false,
             allow_commands: Vec::new(),
             repo_allow_commands: Vec::new(),
             deny_commands: Vec::new(),
@@ -214,8 +218,7 @@ impl PolicyConfig {
         let pipes = risk::assess(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened);
 
         for c in pipes.iter().flat_map(|p| &p.commands) {
-            let program = &c.words[c.start.min(c.words.len())..];
-            if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, &c.words) || matches_rule(r, program)) {
+            if let Some(rule) = self.deny_rule(&c.words, c.start, 0) {
                 let category = worst(&c.findings).map_or(RiskCategory::Unclassified, |f| f.category);
                 return Verdict::Deny { category, reason: format!("`{}` matches the deny rule `{rule}`", c.text) };
             }
@@ -263,6 +266,54 @@ impl PolicyConfig {
         ask.unwrap_or_else(|| allow("local command"))
     }
 
+    /// The deny rule one simple command (`words`, its program at `start`) matches: as written,
+    /// from its program on, with its program named without its folder (`/usr/bin/git`), and for a
+    /// command that runs another command line (`bash -c '…'`, `eval …`, `find -exec …`) any
+    /// command in that line.
+    fn deny_rule(&self, words: &[String], start: usize, depth: usize) -> Option<&String> {
+        let program = &words[start.min(words.len())..];
+        let mut bare = program.to_vec();
+        if let Some(first) = bare.first_mut() {
+            *first = first.rsplit('/').next().unwrap_or_default().to_owned();
+        }
+        // `git -C dir push` is `git push`: git's own options come before its subcommand.
+        let mut plain = bare.clone();
+        if plain.first().is_some_and(|p| p == "git") {
+            let mut i = 1;
+            while plain.get(i).is_some_and(|a| a.starts_with('-')) {
+                i += if matches!(plain[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+            }
+            plain.drain(1..i.min(plain.len()));
+        }
+        if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, words) || matches_rule(r, program) || matches_rule(r, &bare) || matches_rule(r, &plain)) {
+            return Some(rule);
+        }
+        if depth >= 8 {
+            return None;
+        }
+        let args = bare.get(1..).unwrap_or_default();
+        let inner: Vec<String> = match bare.first().map(String::as_str) {
+            Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash") => {
+                let flag = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
+                flag.and_then(|i| args[i + 1..].iter().find(|a| !a.starts_with('-'))).cloned().into_iter().collect()
+            }
+            Some("eval") => vec![args.join(" ")],
+            Some("find") => {
+                let mut out = Vec::new();
+                let mut rest = args;
+                while let Some(i) = rest.iter().position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
+                    let run = &rest[i + 1..];
+                    let end = run.iter().position(|a| matches!(a.as_str(), ";" | "\\;" | "+")).unwrap_or(run.len());
+                    out.push(run[..end].iter().map(|w| risk::quote(w)).collect::<Vec<_>>().join(" "));
+                    rest = &run[end..];
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        inner.iter().flat_map(|line| risk::assess(line, None, None, &[], &[])).find_map(|p| p.commands.iter().find_map(|c| self.deny_rule(&c.words, c.start, depth + 1)))
+    }
+
     // ---- Web ---------------------------------------------------------------------------------
 
     fn web(&self, call: &ToolCall<'_>) -> Verdict {
@@ -307,7 +358,7 @@ impl PolicyConfig {
                     Toml::Bool(b) => c.checkpoint = b,
                     _ => return Err(at("`checkpoint` must be true or false".into())),
                 },
-                "protected_branches" => c.protected_branches = strings()?,
+                "protected_branches" => (c.protected_branches, c.sets_branches) = (strings()?, true),
                 "allow_commands" => {
                     let (everything, rules): (Vec<String>, Vec<String>) = strings()?.into_iter().partition(|r| only_wildcards(r));
                     c.warnings.extend(everything.iter().map(|r| at(format!("allow rule `{r}` is only wildcards and is ignored"))));
@@ -337,7 +388,7 @@ impl PolicyConfig {
         if repo.mode != PolicyMode::default() {
             m.mode = repo.mode;
         }
-        if repo.protected_branches.iter().map(String::as_str).ne(DEFAULT_BRANCHES.iter().copied()) {
+        if repo.sets_branches {
             union(&mut m.protected_branches, &repo.protected_branches);
         }
         m.checkpoint &= repo.checkpoint;
@@ -372,10 +423,12 @@ pub fn add_repo_allow_path(existing_toml: &str, pattern: &str) -> String {
 
 /// A repo's `allow_paths` rule as it may stand: an absolute rule only when its literal folder is
 /// inside `root`, a bare name under the repo (`**/name`), a relative rule as is; `None` for `~`,
-/// `..` or an absolute rule that reaches outside.
+/// `..`, an empty rule, or an absolute rule that reaches outside.
 fn in_repo(rule: &str, root: &str) -> Option<String> {
     let comps: Vec<&str> = rule.split('/').collect();
-    if rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
+    // An empty rule would read `**/`, which [`risk::path_rule`] takes as the bare name `**`: any
+    // file anywhere.
+    if rule.is_empty() || rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
         return None;
     }
     if rule.starts_with('/') {
@@ -692,7 +745,8 @@ struct Parser<'a> {
 }
 
 fn parse_doc(s: &str) -> Result<Doc, String> {
-    let mut p = Parser { s, i: 0 };
+    // An editor may start the file with a byte order mark.
+    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 } };
     let mut doc = Doc::default();
     let mut table = false;
     loop {
@@ -938,6 +992,12 @@ impl Parser<'_> {
             }
             match self.bump() {
                 None => return Err(self.err(start, "unclosed string")),
+                // A backslash that ends a line joins the next text line to this one.
+                Some('\\') if quote == "\"\"\"" && self.s[self.i..].trim_start_matches([' ', '\t']).starts_with(['\n', '\r']) => {
+                    while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                        self.i += 1;
+                    }
+                }
                 Some('\\') if quote == "\"\"\"" => out.push(self.escape(start)?),
                 Some(c) => out.push(c),
             }
@@ -983,7 +1043,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
     }
     let close = e.value_end - 1;
     let inner_start = e.value_start + 1;
-    let last = last_token(&text[inner_start..close]).map(|(i, c)| (inner_start + i, c));
+    let last = list_tail(text, e.value_start);
     let line_start = text[..close].rfind('\n').map_or(0, |n| n + 1);
     let alone = line_start > e.value_start && text[line_start..close].trim().is_empty();
     if alone {
@@ -991,7 +1051,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
         let indent: String = first_line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
         let indent = if first_line.trim().is_empty() || indent.is_empty() { "    ".to_owned() } else { indent };
         let (head, mid) = match last {
-            Some((i, c)) if c != ',' => (format!("{},", &text[..=i]), &text[i + 1..line_start]),
+            Some((end, false)) => (format!("{},", &text[..end]), &text[end..line_start]),
             _ => (text[..line_start].to_owned(), ""),
         };
         format!("{head}{mid}{indent}{item},\n{}", &text[line_start..])
@@ -999,35 +1059,28 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
         let head = text[..close].trim_end();
         let sep = match last {
             None => "",
-            Some((_, ',')) => " ",
-            Some(_) => ", ",
+            Some((_, true)) => " ",
+            Some((_, false)) => ", ",
         };
         format!("{head}{sep}{item}{}", &text[close..])
     }
 }
 
-/// The offset and character of the last thing in a list body that is not space or a comment.
-fn last_token(body: &str) -> Option<(usize, char)> {
+/// For the list that starts at `at` in `text`: the offset just past its last item, and whether a
+/// comma follows that item. `None` for an empty list.
+fn list_tail(text: &str, at: usize) -> Option<(usize, bool)> {
+    let mut p = Parser { s: text, i: at + 1 };
     let mut last = None;
-    let mut chars = body.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '#' => {
-                while chars.next_if(|(_, c)| *c != '\n').is_some() {}
-            }
-            '"' | '\'' => {
-                while let Some((j, d)) = chars.next() {
-                    if d == '\\' && c == '"' {
-                        chars.next();
-                    } else if d == c {
-                        last = Some((j, d));
-                        break;
-                    }
-                }
-            }
-            c if c.is_whitespace() => {}
-            c => last = Some((i, c)),
+    loop {
+        p.blank();
+        if p.peek().is_none_or(|c| c == ']') || p.value().is_err() {
+            return last;
         }
+        last = Some((p.i, false));
+        p.blank();
+        if !p.eat(',') {
+            return last;
+        }
+        last = last.map(|(end, _)| (end, true));
     }
-    last
 }

@@ -124,7 +124,14 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => runner::default_repo_policy_toml(root.file_name().and_then(|n| n.to_str()).unwrap_or("repo")),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    std::fs::write(&path, add_repo_allow_command(&existing, cmd)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let updated = add_repo_allow_command(&existing, cmd);
+    // `add_repo_allow_command` leaves a file it cannot read as it is.
+    match PolicyConfig::parse_toml(&updated) {
+        Ok(p) if p.allow_commands.iter().any(|r| r == cmd) => {}
+        Ok(_) => return Err(format!("{}: `allow_commands` must be a list of strings", path.display())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    std::fs::write(&path, updated).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
 }
 
