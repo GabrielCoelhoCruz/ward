@@ -466,7 +466,7 @@ fn a_harmless_command_is_never_destructive() {
     let words = gens::vec(
         gens::constant_from(vec![
             "ls", "cat", "git", "status", "log", "diff", "push", "reset", "clean", "cargo", "test", "rm", "find", "awk", "sed", "-n", "-i", "bash", "-c", "-r", "-rf", "-f", "--hard", "--force", "-delete",
-            "-exec", ".env", "'", "\"", ";", "&&", "|", "(", ")", "\n", ">", "/etc/x", "sort", "-o", "tee", "xargs",
+            "-exec", ".env", "'", "\"", ";", "&&", "|", "(", ")", "\n", ">", "/etc/x", "~/.zshrc", "sort", "-o", "--output", "--output=/etc/x", "tree", "fd", "-x", "rg", "--pre", "tee", "xargs",
         ]),
         1..=8,
     );
@@ -516,4 +516,3 @@ fn any_home_folder_is_redacted_without_a_panic() {
     })
     .check();
 }
-

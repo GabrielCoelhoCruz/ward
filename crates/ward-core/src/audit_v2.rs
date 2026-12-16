@@ -929,6 +929,18 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
                 write_target(p, out);
             }
         }
+        "sort" | "tree" => {
+            if let Some(file) = output_file(args, &["-o", "--output"]) {
+                write_target(file, out);
+            }
+        }
+        "fd" | "fdfind" => {
+            // `fd -x cmd` runs `cmd` on every match.
+            if let Some(i) = args.iter().position(|a| matches!(*a, "-x" | "-X" | "--exec" | "--exec-batch")) {
+                let run = Segment { words: args[i + 1..].iter().map(|w| (*w).to_owned()).collect(), ..Segment::default() };
+                judge(&run, None, base, cwd, out, depth + 1);
+            }
+        }
         "find" => {
             if has("-delete") {
                 add(out, RecursiveDelete, "find -delete");
@@ -961,6 +973,9 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
         "git" => {
             if let Some(label) = git_destructive(args) {
                 add(out, GitDestructive, label);
+            }
+            if let Some(file) = output_file(args, &["--output"]) {
+                write_target(file, out);
             }
         }
         "chmod" => {
@@ -1114,6 +1129,16 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
     }
 }
 
+/// The file one of `flags` names, as `-o file` or `--output=file`.
+fn output_file<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        if flags.contains(a) {
+            return args.get(i + 1).copied();
+        }
+        a.split_once('=').filter(|(f, v)| flags.contains(f) && !v.is_empty()).map(|(_, v)| v)
+    })
+}
+
 fn write_method(m: &str) -> bool {
     matches!(m.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
 }
@@ -1198,6 +1223,17 @@ fn harmless_segment(seg: &Segment) -> bool {
     let pos = positionals(args);
     let first = pos.first().copied().unwrap_or("");
     let script = |s: &str| ["test", "lint", "build", "typecheck", "type-check", "check", "tsc", "format:check", "fmt:check"].iter().any(|p| s == *p || s.starts_with(&format!("{p}:")));
+    // A reader's flags that write a file or run another program.
+    let writes_or_runs: &[&str] = match program_name(program).as_str() {
+        "sort" | "tree" => &["-o", "--output"],
+        "git" => &["--output"],
+        "fd" | "fdfind" => &["-x", "-X", "--exec", "--exec-batch"],
+        "rg" => &["--pre"],
+        _ => &[],
+    };
+    if args.iter().any(|a| writes_or_runs.contains(a) || a.split_once('=').is_some_and(|(f, _)| writes_or_runs.contains(&f))) {
+        return false;
+    }
     match program_name(program).as_str() {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "hostname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "awk" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
         "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place"),
