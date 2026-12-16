@@ -256,3 +256,104 @@ fn git_reads_and_dry_runs_stay_quiet() {
         not_red(command);
     }
 }
+
+// ---- 4c: where a push without a destination goes ---------------------------------------------
+
+/// A repo in a fresh temp folder with `.git/HEAD` naming `head` and `.git/config` holding `config`.
+fn repo(name: &str, head: &str, config: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("ward-risk-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), head).unwrap();
+    std::fs::write(dir.join(".git/config"), config).unwrap();
+    dir.to_str().unwrap().to_owned()
+}
+
+fn push_findings(command: &str, dir: &str) -> Vec<RiskFinding> {
+    analyze_shell(command, Some(dir), Some(dir), &["main".to_owned(), "master".to_owned()])
+}
+
+#[track_caller]
+fn pushes_to_protected(command: &str, dir: &str, branch: &str) {
+    let f = push_findings(command, dir);
+    assert!(
+        f.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ProtectedBranchPush && f.detail == format!("pushes to {branch}")),
+        "{command} in {dir}: {f:?}"
+    );
+}
+
+#[track_caller]
+fn push_is_caution(command: &str, dir: &str) {
+    let f = push_findings(command, dir);
+    let worst = f.iter().map(|f| f.level).max();
+    assert_eq!(worst, Some(RiskLevel::Caution), "{command} in {dir}: {f:?}");
+}
+
+#[test]
+fn a_push_without_a_destination_follows_the_current_branch() {
+    let on_main = repo("main", "ref: refs/heads/main\n", "[core]\n\tbare = false\n");
+    for command in ["git push", "git push origin", "git push origin HEAD", "git push -u origin HEAD", "cd sub && git push", "git -C sub push"] {
+        pushes_to_protected(command, &on_main, "main");
+    }
+    push_is_caution("git push origin feature", &on_main);
+    let on_feature = repo("feature", "ref: refs/heads/feature\n", "[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/feature\n");
+    for command in ["git push", "git push origin", "git push origin HEAD", "git push origin feature"] {
+        push_is_caution(command, &on_feature);
+    }
+}
+
+#[test]
+fn a_push_follows_the_upstream_and_push_mappings_in_the_repo_config() {
+    let upstream = repo("upstream", "ref: refs/heads/feature\n", "[push]\n\tdefault = upstream\n[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/main\n");
+    pushes_to_protected("git push", &upstream, "main");
+    pushes_to_protected("git push origin", &upstream, "main");
+    let simple = repo("simple", "ref: refs/heads/feature\n", "[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/main\n");
+    push_is_caution("git push", &simple);
+    let mapped = repo("mapped", "ref: refs/heads/feature\n", "[remote \"origin\"]\n\turl = x\n\tpush = refs/heads/feature:refs/heads/master\n");
+    pushes_to_protected("git push", &mapped, "master");
+    pushes_to_protected("git push origin feature", &mapped, "master");
+    let matching = repo("matching", "ref: refs/heads/feature\n", "[push]\n\tdefault = matching\n");
+    red_push("git push", &matching);
+    let detached = repo("detached", "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n", "");
+    red_push("git push", &detached);
+    red_push("git push origin HEAD", &detached);
+}
+
+#[test]
+fn a_worktree_reads_its_own_head_and_the_shared_config() {
+    let common = repo("common", "ref: refs/heads/feature\n", "[push]\n\tdefault = current\n");
+    let wt_git = format!("{common}/.git/worktrees/wt");
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(format!("{wt_git}/HEAD"), "ref: refs/heads/master\n").unwrap();
+    std::fs::write(format!("{wt_git}/commondir"), "../..\n").unwrap();
+    let wt = format!("{common}-wt");
+    let _ = std::fs::remove_dir_all(&wt);
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(format!("{wt}/.git"), format!("gitdir: {wt_git}\n")).unwrap();
+    pushes_to_protected("git push", &wt, "master");
+    push_is_caution("git push", &common);
+}
+
+#[track_caller]
+fn red_push(command: &str, dir: &str) {
+    let f = push_findings(command, dir);
+    assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ProtectedBranchPush), "{command} in {dir}: {f:?}");
+}
+
+#[test]
+fn a_push_that_cannot_be_resolved_is_red_zone_when_it_might_reach_a_protected_branch() {
+    // ROOT does not exist: no HEAD, no config.
+    for command in ["git push", "git push origin", "git push origin HEAD", "git push --all origin"] {
+        let f = findings(command);
+        assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ProtectedBranchPush && f.kind == "git push to unknown branch"), "{command}: {f:?}");
+    }
+    assert_eq!(level("git push origin feature"), RiskLevel::Caution);
+    assert_eq!(level("git push origin HEAD:feature"), RiskLevel::Caution);
+    assert_eq!(level("git push --tags origin"), RiskLevel::Caution);
+    for command in ["git push origin HEAD:Main", "git push origin MASTER", "git push origin feature:refs/heads/Main"] {
+        red_cat(command, RiskCategory::ProtectedBranchPush);
+    }
+    // With no protected branch nothing can be one.
+    assert!(analyze_shell("git push", Some(ROOT), Some(ROOT), &[]).iter().all(|f| f.level != RiskLevel::RedZone));
+}

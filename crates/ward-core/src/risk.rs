@@ -886,6 +886,7 @@ struct Budget {
     used: std::cell::Cell<usize>,
     exhausted: std::cell::Cell<bool>,
     real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+    files: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
 }
 
 impl Budget {
@@ -910,6 +911,20 @@ impl Budget {
             self.real.borrow_mut().insert(path.to_owned(), out.clone());
         }
         out
+    }
+
+    /// The text of the small file at `path` (absolute), cached, within the budget. `None` when it
+    /// is missing, is a folder, is over 1 MiB, or the budget is spent.
+    fn read(&self, path: &str) -> Option<String> {
+        if let Some(hit) = self.files.borrow().get(path) {
+            return hit.clone();
+        }
+        if !path.starts_with('/') || !self.take() {
+            return None;
+        }
+        let text = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20).and_then(|_| std::fs::read_to_string(path).ok());
+        self.files.borrow_mut().insert(path.to_owned(), text.clone());
+        text
     }
 }
 
@@ -1287,7 +1302,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         "dd" if args.iter().any(|a| a.starts_with("of=")) => red(out, C::DestructiveFs, "dd of=", "writes raw bytes over a file or disk"),
         p if p == "mkfs" || p.starts_with("mkfs.") || p == "newfs" => red(out, C::DestructiveFs, "mkfs", "formats a disk"),
-        "git" => git(&args, ctx.protected, out),
+        "git" => git(&args, ctx, at, out),
         "ln" if !ctx.remote => links(&args, &pos, ctx, at, out),
         p if SHELLS.contains(&p) => {
             // `sh -c -- 'cmd'`: the `--` ends the options, and the command is the word after it.
@@ -1535,7 +1550,7 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out
 }
 
 /// `git` after its own options (`-C path`, `-c key=value`, `--git-dir path`).
-fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
+fn git(args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
@@ -1572,7 +1587,15 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         }
         "prune" if !dry => red(out, C::DestructiveGit, "git prune", "deletes unreachable commits for good"),
         "worktree" if rest.first() == Some(&"remove") && forced => red(out, C::DestructiveGit, "git worktree remove --force", "deletes a worktree and its uncommitted changes"),
-        "push" => git_push(rest, protected, forced, out),
+        "push" => {
+            // `git -C dir` runs in `dir`; the repo is found from there.
+            let mut dir = at.dir.clone().or_else(|| ctx.root.clone());
+            for w in args[..i].windows(2).filter(|w| w[0] == "-C") {
+                dir = resolve(w[1], dir.as_deref(), ctx.home.as_deref());
+            }
+            let repo = if ctx.remote { None } else { dir.as_deref().and_then(|d| GitRepo::find(d, ctx)) };
+            git_push(rest, ctx.protected, repo.as_ref(), forced, out);
+        }
         "reset" if long(rest, "--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
         "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
         "checkout" => {
@@ -1653,7 +1676,11 @@ fn git_config(rest: &[&str], out: &mut Vec<RiskFinding>) {
     }
 }
 
-fn git_push(rest: &[&str], protected: &[String], forced: bool, out: &mut Vec<RiskFinding>) {
+/// What a push sends: `--force`, `--delete`, and the branches it lands on. A refspec names its
+/// destination (`HEAD:main`, `feature`); `HEAD`, a bare `git push` or `git push origin` lands
+/// where the repo's git files say ([`GitRepo::destinations`]). A destination that cannot be told
+/// is Red Zone when any branch is protected. Branch names compare without case (`HEAD:Main`).
+fn git_push(rest: &[&str], protected: &[String], repo: Option<&GitRepo>, forced: bool, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let plus = rest.iter().any(|a| a.len() > 1 && a.starts_with('+'));
     let force = forced || plus || long(rest, "--mirror");
@@ -1675,18 +1702,211 @@ fn git_push(rest: &[&str], protected: &[String], forced: bool, out: &mut Vec<Ris
     if delete {
         red(out, C::DestructiveGit, "git push --delete", "deletes branches on the remote");
     }
+    let remote = pos.first().copied();
+    // Every branch at once, or every branch the remote also has: a protected one among them.
+    let every = long(rest, "--all") || long(rest, "--branches") || long(rest, "--mirror");
+    let tags_only = refspecs.is_empty() && (long(rest, "--tags") && !long(rest, "--follow-tags"));
+    let dests: Option<Vec<String>> = if every {
+        None
+    } else if tags_only || delete {
+        Some(Vec::new())
+    } else if refspecs.is_empty() {
+        repo.and_then(|r| r.destinations(remote))
+    } else {
+        let mut all = Some(Vec::new());
+        for r in refspecs {
+            let r = r.trim_start_matches('+');
+            let found = match r.rsplit_once(':') {
+                Some((_, dst)) => Some(vec![dst.to_owned()]),
+                None if matches!(r, "HEAD" | "@") => repo.and_then(|g| g.mapped(remote, None)),
+                None => Some(repo.and_then(|g| g.mapped(remote, Some(r))).unwrap_or_else(|| vec![r.to_owned()])),
+            };
+            match (found, all.as_mut()) {
+                (Some(f), Some(a)) => a.extend(f),
+                _ => all = None,
+            }
+        }
+        all
+    };
     let mut protected_hit = false;
-    for r in refspecs {
-        let r = r.trim_start_matches('+');
-        let dst = r.rsplit_once(':').map_or(r, |(_, d)| d);
-        let dst = dst.strip_prefix("refs/heads/").unwrap_or(dst);
-        if protected.iter().any(|b| b == dst) {
-            red(out, C::ProtectedBranchPush, "git push to protected branch", format!("pushes to {dst}"));
+    match dests {
+        Some(dests) => {
+            for dst in dests {
+                let dst = dst.strip_prefix("refs/heads/").unwrap_or(&dst);
+                if let Some(b) = protected.iter().find(|b| b.eq_ignore_ascii_case(dst)) {
+                    red(out, C::ProtectedBranchPush, "git push to protected branch", format!("pushes to {b}"));
+                    protected_hit = true;
+                }
+            }
+        }
+        None if !protected.is_empty() => {
+            red(out, C::ProtectedBranchPush, "git push to unknown branch", format!("cannot tell which branch it pushes to; it may be {}", protected.join(" or ")));
             protected_hit = true;
         }
+        None => {}
     }
     if !(force || delete || protected_hit) {
         caution(out, C::NetworkExfil, "git push", "sends commits to a remote");
+    }
+}
+
+/// What a repo's git files say about where a push goes: the branch `HEAD` names (`None` when
+/// detached) and the config entries of the repo, the user's global files and the files they
+/// include, as `section.subsection.key` (section and key in lower case) to every value set.
+/// Conditional includes count as if they applied, so a value is one of the ones a push may use.
+struct GitRepo {
+    branch: Option<String>,
+    config: Vec<(String, String)>,
+}
+
+impl GitRepo {
+    /// The repo `dir` is in, read from its `.git` folder or a worktree's `.git` file. `None` when
+    /// there is none or it cannot be read.
+    fn find(dir: &str, ctx: &Ctx) -> Option<Self> {
+        let mut at = normalize(dir);
+        let git_dir = loop {
+            let dot = format!("{}/.git", at.trim_end_matches('/'));
+            if let Some(head) = ctx.budget.read(&format!("{dot}/HEAD")) {
+                break Some((dot, head));
+            }
+            if let Some(link) = ctx.budget.read(&dot) {
+                let target = link.trim().strip_prefix("gitdir:")?.trim().to_owned();
+                let target = resolve(&target, Some(&at), ctx.home.as_deref())?;
+                break ctx.budget.read(&format!("{target}/HEAD")).map(|head| (target, head));
+            }
+            if at == "/" || !at.starts_with('/') || ctx.budget.exhausted.get() {
+                break None;
+            }
+            at = parent_dir(&at).to_owned();
+        };
+        let (git_dir, head) = git_dir?;
+        let common = match ctx.budget.read(&format!("{git_dir}/commondir")) {
+            Some(c) => resolve(c.trim(), Some(&git_dir), None)?,
+            None => git_dir.clone(),
+        };
+        let branch = head.trim().strip_prefix("ref:").map(str::trim).and_then(|r| r.strip_prefix("refs/heads/")).map(str::to_owned);
+        let mut config = Vec::new();
+        let home = ctx.home.as_deref();
+        for file in home.map(|h| format!("{h}/.config/git/config")).into_iter().chain(home.map(|h| format!("{h}/.gitconfig"))).chain([format!("{common}/config")]) {
+            read_git_config(&file, home, ctx, 0, &mut config);
+        }
+        Some(Self { branch, config })
+    }
+
+    fn values(&self, key: &str) -> Vec<&str> {
+        let key = git_key(key);
+        self.config.iter().filter(|(k, _)| *k == key).map(|(_, v)| v.as_str()).collect()
+    }
+
+    /// The remotes a push to `named` (or the default) may reach.
+    fn remotes(&self, named: Option<&str>) -> Vec<String> {
+        if let Some(r) = named {
+            return vec![r.to_owned()];
+        }
+        let b = self.branch.as_deref().unwrap_or_default();
+        let mut out: Vec<String> = [format!("branch.{b}.pushRemote"), "remote.pushDefault".to_owned(), format!("branch.{b}.remote")]
+            .iter()
+            .flat_map(|k| self.values(k))
+            .map(str::to_owned)
+            .collect();
+        if out.is_empty() {
+            out.push("origin".to_owned());
+        }
+        out
+    }
+
+    /// Where `git push [remote]` with no refspec lands. `None` when it cannot be told or it
+    /// pushes many branches (`push.default = matching`, a wildcard mapping).
+    fn destinations(&self, remote: Option<&str>) -> Option<Vec<String>> {
+        let branch = self.branch.as_deref()?;
+        let mut out = Vec::new();
+        for r in self.remotes(remote) {
+            let maps = self.values(&format!("remote.{r}.push"));
+            if !maps.is_empty() {
+                out.extend(self.mapped(Some(&r), Some(branch))?);
+                continue;
+            }
+            let modes = self.values("push.default");
+            for mode in if modes.is_empty() { vec!["simple"] } else { modes } {
+                match mode.to_ascii_lowercase().as_str() {
+                    "simple" | "current" => out.push(branch.to_owned()),
+                    "upstream" | "tracking" => out.extend(self.values(&format!("branch.{branch}.merge")).into_iter().map(str::to_owned)),
+                    "nothing" => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Where a push of `src` (the current branch when `None`) to `remote` lands through the
+    /// remote's `push` mappings: `src` itself when it has none. `None` when it cannot be told.
+    fn mapped(&self, remote: Option<&str>, src: Option<&str>) -> Option<Vec<String>> {
+        let src = match src {
+            Some(s) => s.strip_prefix("refs/heads/").unwrap_or(s),
+            None => self.branch.as_deref()?,
+        };
+        let mut out = Vec::new();
+        for r in self.remotes(remote) {
+            let maps = self.values(&format!("remote.{r}.push"));
+            if maps.is_empty() {
+                out.push(src.to_owned());
+            }
+            for m in maps {
+                let m = m.trim_start_matches('+');
+                let (from, to) = m.split_once(':').unwrap_or((m, m));
+                if from.contains('*') || to.contains('*') {
+                    return None;
+                }
+                let from = from.strip_prefix("refs/heads/").unwrap_or(from);
+                let to = if to.is_empty() { from } else { to };
+                if from == src || (from == "HEAD" && self.branch.as_deref() == Some(src)) {
+                    out.push(to.to_owned());
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `section.subsection.key` with the section and key in lower case, as git compares them.
+fn git_key(key: &str) -> String {
+    match (key.split_once('.'), key.rsplit_once('.')) {
+        (Some((section, _)), Some((head, name))) if head.len() > section.len() => format!("{}{}.{}", section.to_ascii_lowercase(), &head[section.len()..], name.to_ascii_lowercase()),
+        _ => key.to_ascii_lowercase(),
+    }
+}
+
+/// Adds the entries of the git config file at `path` to `out`, and of the files it includes.
+fn read_git_config(path: &str, home: Option<&str>, ctx: &Ctx, depth: usize, out: &mut Vec<(String, String)>) {
+    let Some(text) = ctx.budget.read(path) else { return };
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.split(']').next().unwrap_or_default().trim();
+            section = match header.split_once(char::is_whitespace) {
+                Some((name, sub)) => format!("{}.{}", name.to_ascii_lowercase(), sub.trim().trim_matches('"')),
+                None => match header.split_once('.') {
+                    Some((name, sub)) => format!("{}.{}", name.to_ascii_lowercase(), sub.to_ascii_lowercase()),
+                    None => header.to_ascii_lowercase(),
+                },
+            };
+            continue;
+        }
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let (key, value) = line.split_once('=').map_or((line, "true"), |(k, v)| (k.trim(), v.trim()));
+        let value = value.split([';', '#']).next().unwrap_or_default().trim().trim_matches('"');
+        let key = format!("{section}.{}", key.to_ascii_lowercase());
+        if depth < 3 && (section == "include" || section.starts_with("includeif.")) && key.ends_with(".path") {
+            if let Some(file) = resolve(value, Some(parent_dir(path)), home) {
+                read_git_config(&file, home, ctx, depth + 1, out);
+            }
+            continue;
+        }
+        out.push((key, value.to_owned()));
     }
 }
 
