@@ -352,3 +352,17 @@ fn a_short_command_is_judged_in_well_under_the_hook_timeout() {
     })
     .check();
 }
+
+/// Git commands that move an existing branch over its commits, each the documented short form of
+/// a forced one (`-M` is `--move --force`, `checkout -B` and `switch -C` reset a branch that exists).
+const GIT_FORCED: &[&str] = &["git branch -f main HEAD~3", "git branch -M feature main", "git branch -C feature main", "git checkout -B main origin/main", "git switch -C main origin/main", "git switch --force-create main HEAD~3"];
+
+#[tear_pbt::test(runs = 200)]
+fn a_forced_branch_move_is_red_zone_in_every_spelling() {
+    let g = gens::tuple((gens::constant_from(GIT_FORCED.to_vec()), gens::constant_from(vec!["{}", "git -C . {}", "ls && {}", "sh -c '{}'"])));
+    property(g, |_cx, (core, context)| {
+        let command = fill(context, &core.replacen("git ", if context.starts_with("git -C") { "" } else { "git " }, 1));
+        prop_assert!(red_shell(&command), "not Red Zone: {command}");
+    })
+    .check();
+}

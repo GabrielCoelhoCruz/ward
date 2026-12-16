@@ -1412,6 +1412,9 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         "reset" if long(rest, "--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
         "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
         "checkout" => {
+            if rest.contains(&"-B") {
+                red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits");
+            }
             let new_branch = rest.iter().any(|a| matches!(*a, "-b" | "-B" | "--orphan"));
             let pos = positionals(rest);
             let dashes = rest.iter().position(|a| *a == "--").is_some_and(|i| rest.len() > i + 1);
@@ -1430,13 +1433,15 @@ fn git(args: &[&str], protected: &[String], out: &mut Vec<RiskFinding>) {
         "branch" if rest.iter().any(|a| short(a, 'D')) || ((long(rest, "--delete") || rest.iter().any(|a| short(a, 'd'))) && forced) => {
             red(out, C::DestructiveGit, "git branch -D", "deletes a branch even if it is not merged");
         }
-        "branch" if forced => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
+        // `-M` and `-C` are `--move --force` and `--copy --force`: they overwrite the branch named last.
+        "branch" if forced || rest.iter().any(|a| short(a, 'M') || short(a, 'C')) => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
         "reflog" if matches!(rest.first(), Some(&("expire" | "delete"))) => red(out, C::DestructiveGit, "git reflog expire", "deletes the history that undoes mistakes"),
         "stash" => match rest.iter().find(|a| !a.starts_with('-')) {
             Some(&"drop") => red(out, C::DestructiveGit, "git stash drop", "deletes a stash"),
             Some(&"clear") => red(out, C::DestructiveGit, "git stash clear", "deletes every stash"),
             _ => {}
         },
+        "switch" if rest.contains(&"-C") || long(rest, "--force-create") => red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits"),
         "switch" if long(rest, "--discard-changes") || forced => red(out, C::DestructiveGit, "git switch --discard-changes", "throws away uncommitted changes"),
         _ => {}
     }
