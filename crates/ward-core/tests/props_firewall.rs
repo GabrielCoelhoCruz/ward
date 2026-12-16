@@ -332,3 +332,23 @@ fn a_red_zone_command_stays_red_at_any_nesting_depth() {
     .check();
 }
 
+
+/// Words that make the reader look inside: commands that run the rest of the line.
+const RUNNERS: &[&str] = &["-exec", "find .", "fd -x", "npx", "pnpm dlx", "xargs", "sudo", "env", "sh -c", "eval", "$(", "`", "docker exec c", "ssh h", "kubectl exec p --", ";", "+", "rm -rf x"];
+
+#[tear_pbt::test(runs = 60)]
+fn a_short_command_is_judged_in_well_under_the_hook_timeout() {
+    // The hook has an hour; a reader that takes seconds on a few dozen words is one a longer line
+    // pushes past it, and a killed hook lets a bypass session run the call.
+    let chained = gens::constant_from(vec!["-exec find .", "-x fd", "-execdir find ."]);
+    let word = gens::frequency([(1, gens::constant_from(RUNNERS.to_vec())), (3, chained)]);
+    property(gens::vec(word, 20..=40), |cx, words| {
+        let command = format!("find . {}", words.join(" "));
+        cx.collect(if words.iter().filter(|w| w.starts_with('-')).count() > 15 { "over 15 chained" } else { "15 or fewer" });
+        let start = std::time::Instant::now();
+        let _ = red_shell(&command);
+        let took = start.elapsed();
+        prop_assert!(took < std::time::Duration::from_secs(2), "took {took:?}: {command}");
+    })
+    .check();
+}

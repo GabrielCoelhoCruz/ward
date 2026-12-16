@@ -1150,8 +1150,13 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
                 red(out, C::DestructiveFs, "find -delete", "deletes every file it finds");
             }
             let execs: &[&str] = if name == "find" { &["-exec", "-execdir", "-ok", "-okdir"] } else { &["-x", "--exec", "-X", "--exec-batch"] };
-            for (i, _) in args.iter().enumerate().filter(|(_, a)| execs.contains(a)) {
-                let cmd: Vec<&str> = args[i + 1..].iter().take_while(|a| !matches!(**a, ";" | "+" | "\\;")).copied().collect();
+            // Each `-exec` runs the words up to its `;` or `+`; an `-exec` among them belongs to
+            // that command, which reads it in turn, so the scan goes on after them.
+            let mut i = 0;
+            while let Some(k) = args[i..].iter().position(|a| execs.contains(a)) {
+                let from = i + k + 1;
+                let cmd: Vec<&str> = args[from..].iter().take_while(|a| !matches!(**a, ";" | "+" | "\\;")).copied().collect();
+                i = from + cmd.len();
                 if cmd.first().is_some_and(|p| matches!(base(p), "rm" | "unlink" | "shred")) {
                     red(out, C::DestructiveFs, "find -exec rm", "deletes every file it finds");
                 } else {
