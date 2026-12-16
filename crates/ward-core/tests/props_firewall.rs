@@ -290,7 +290,7 @@ const CLIENTS: &[&str] = &[
 
 #[tear_pbt::test(runs = 500)]
 fn a_destructive_sql_statement_is_red_zone_in_any_case_spacing_or_client() {
-    let sep = gens::constant_from(vec![" ", "  ", "\t", "\n", "/**/", " /* x */ "]);
+    let sep = gens::constant_from(vec![" ", "  ", "\t", "\n", "/**/", " /* x */ ", " -- x\n", "--\n", " -- WHERE id = 1\n"]);
     let g = gens::tuple((gens::constant_from(SQL.to_vec()), gens::vec(gens::bool(), 3), sep, gens::constant_from(CLIENTS.to_vec())));
     property(g, |cx, (words, upper, sep, client)| {
         let statement = words.iter().zip(upper.iter().cycle()).map(|(w, u)| if *u { w.to_ascii_uppercase() } else { (*w).to_owned() }).collect::<Vec<_>>().join(sep);
@@ -301,6 +301,19 @@ fn a_destructive_sql_statement_is_red_zone_in_any_case_spacing_or_client() {
     .check();
 }
 
+
+#[tear_pbt::test(runs = 300)]
+fn a_where_clause_behind_a_line_comment_does_not_scope_a_delete() {
+    let g = gens::tuple((gens::constant_from(CLIENTS.to_vec()), gens::constant_from(vec!["--", "-- ", " -- ", "--x "]), gens::bool()));
+    property(g, |cx, (client, dashes, upper)| {
+        let statement = format!("delete from users {dashes}where id = 1");
+        let statement = if upper { statement.to_ascii_uppercase() } else { statement };
+        cx.collect(dashes);
+        let command = client.replace("{}", &statement);
+        prop_assert!(red_shell(&command), "not Red Zone: {command:?}");
+    })
+    .check();
+}
 
 /// The ways a shell command writes into the folder `{}`.
 const SHELL_DIR_WRITES: &[&str] = &["cp -t {} a.txt", "cp --target-directory={} a.txt", "mv -t {} a.txt", "tar xf a.tar -C {}", "tar xf a.tar --directory {}", "tar xf a.tar --directory={}", "unzip a.zip -d {}", "git clone https://example.com/r.git {}"];

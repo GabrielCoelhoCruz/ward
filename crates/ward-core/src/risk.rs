@@ -1650,9 +1650,10 @@ fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, ou
             _ => a,
         })
         .collect();
-    let text = format!("{}\n{}", parts.join(" "), stdin.unwrap_or_default());
-    drops(&text, out);
-    for part in parts.iter().copied().chain(stdin) {
+    // The client's own flags (`--single-transaction`) are not SQL, so their `--` is no comment.
+    let statements: Vec<&str> = parts.iter().copied().filter(|p| !(p.starts_with('-') && !p.contains(char::is_whitespace))).chain(stdin).collect();
+    drops(&statements.join("\n"), out);
+    for part in statements {
         unscoped_deletes(part, out);
     }
     let file_flag = args.iter().any(|a| matches!(*a, "-f" | "--file" | "-i") || a.starts_with("--file=") || a.contains(".read ") || a.starts_with(".read"));
@@ -1669,42 +1670,74 @@ fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, ou
 }
 
 /// Adds each drop in `sql` to `out`, in any case and spacing: `DROP TABLE`, `DROP DATABASE`,
-/// `DROP SCHEMA`, `TRUNCATE`.
+/// `DROP SCHEMA`, `TRUNCATE`. Comments read as the server reads them, whichever server it is.
 fn drops(sql: &str, out: &mut Vec<RiskFinding>) {
-    let sql = &uncommented(sql);
-    let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
-    for (i, w) in words.iter().enumerate() {
-        let next = words.get(i + 1).map_or("", String::as_str);
-        let kind = match (w.as_str(), next) {
-            ("DROP", "TABLE") => "DROP TABLE",
-            ("DROP", "DATABASE") => "DROP DATABASE",
-            ("DROP", "SCHEMA") => "DROP SCHEMA",
-            ("TRUNCATE", n) if !n.is_empty() => "TRUNCATE",
-            _ => continue,
-        };
-        red(out, RiskCategory::DatabaseDestructive, kind, "deletes a table or its rows");
+    for sql in [uncommented(sql, true), uncommented(sql, false)] {
+        let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+        for (i, w) in words.iter().enumerate() {
+            let next = words.get(i + 1).map_or("", String::as_str);
+            let kind = match (w.as_str(), next) {
+                ("DROP", "TABLE") => "DROP TABLE",
+                ("DROP", "DATABASE") => "DROP DATABASE",
+                ("DROP", "SCHEMA") => "DROP SCHEMA",
+                ("TRUNCATE", n) if !n.is_empty() => "TRUNCATE",
+                _ => continue,
+            };
+            red(out, RiskCategory::DatabaseDestructive, kind, "deletes a table or its rows");
+        }
     }
 }
 
-/// `sql` with each `/* … */` comment as a space, as the server reads it: `DROP/**/TABLE`.
-fn uncommented(sql: &str) -> String {
+/// `sql` with each comment outside a quoted string as a space, as the server reads it:
+/// `DROP/**/TABLE`, `DROP -- x⏎TABLE`. `any_dashes`: every `--` starts a comment, as in
+/// PostgreSQL and SQLite; otherwise only `--` before a space or the end, as in MySQL.
+fn uncommented(sql: &str, any_dashes: bool) -> String {
+    let c: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
-    let mut rest = sql;
-    while let Some(open) = rest.find("/*") {
-        out.push_str(&rest[..open]);
-        out.push(' ');
-        rest = rest[open + 2..].find("*/").map_or("", |close| &rest[open + 2 + close + 2..]);
+    let (mut i, mut quote) = (0, None::<char>);
+    while let Some(&ch) = c.get(i) {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                out.push(ch);
+            }
+            None if matches!(ch, '\'' | '"' | '`') => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            None if ch == '-' && c.get(i + 1) == Some(&'-') && (any_dashes || c.get(i + 2).is_none_or(|n| n.is_whitespace())) => {
+                while c.get(i).is_some_and(|&n| n != '\n') {
+                    i += 1;
+                }
+                out.push(' ');
+                continue;
+            }
+            None if ch == '/' && c.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+                out.push(' ');
+                continue;
+            }
+            None => out.push(ch),
+        }
+        i += 1;
     }
-    out.push_str(rest);
     out
 }
 
 /// Adds a `DELETE FROM` with no `WHERE` in the same statement.
 fn unscoped_deletes(sql: &str, out: &mut Vec<RiskFinding>) {
-    for statement in uncommented(sql).split(';') {
-        let words: Vec<String> = statement.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
-        if words.windows(2).any(|w| w[0] == "DELETE" && w[1] == "FROM") && !words.iter().any(|w| w == "WHERE") {
-            red(out, RiskCategory::DatabaseDestructive, "DELETE without WHERE", "deletes every row of a table");
+    for sql in [uncommented(sql, true), uncommented(sql, false)] {
+        for statement in sql.split(';') {
+            let words: Vec<String> = statement.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+            if words.windows(2).any(|w| w[0] == "DELETE" && w[1] == "FROM") && !words.iter().any(|w| w == "WHERE") {
+                red(out, RiskCategory::DatabaseDestructive, "DELETE without WHERE", "deletes every row of a table");
+            }
         }
     }
 }

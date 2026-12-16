@@ -90,3 +90,36 @@ fn a_quoted_glob_is_a_literal_name_and_not_a_secret() {
     red_cat("cat *.pem", RiskCategory::SecretAccess);
     red_cat("cat '.env'", RiskCategory::SecretAccess);
 }
+
+// ---- 4e: SQL line comments -------------------------------------------------------------------
+
+#[test]
+fn an_sql_line_comment_hides_nothing() {
+    for command in [
+        "psql -c 'DELETE FROM t -- WHERE id=1'",
+        "psql --single-transaction -c 'DELETE FROM t -- WHERE id=1'",
+        "mysql -e 'delete from t -- where id = 1'",
+        "psql <<'SQL'\nDELETE FROM users -- WHERE id = 1\nSQL",
+        "echo 'DELETE FROM t --WHERE id=1' | psql",
+    ] {
+        red_kind(command, "DELETE without WHERE");
+    }
+    for command in [
+        "psql -c $'DROP -- x\\nTABLE users'",
+        "psql --single-transaction -c $'DROP -- x\\nTABLE users'",
+        "psql <<'SQL'\nDROP -- why not\nTABLE users;\nSQL",
+        "psql -c $'drop -- /*\\ntable users'",
+        "psql -c \"SELECT '--' ; DROP TABLE t\"",
+    ] {
+        red_kind(command, "DROP TABLE");
+    }
+    red_kind("psql --single-transaction -c 'DROP TABLE users'", "DROP TABLE");
+    for command in [
+        "psql --single-transaction -c 'DELETE FROM t WHERE id = 1'",
+        "psql -c \"DELETE FROM t WHERE note = '-- x'\"",
+        "psql -c $'DELETE FROM t -- old rows\\nWHERE id = 1'",
+        "psql -c 'SELECT 1 -- DROP TABLE users'",
+    ] {
+        not_red(command);
+    }
+}
