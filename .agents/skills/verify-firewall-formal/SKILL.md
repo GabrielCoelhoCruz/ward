@@ -21,7 +21,7 @@ The check lives in `verify/firewall/firewall.rs`, built as the `verify_firewall`
 Run this. Any output means rerun the check before you merge:
 
 ```sh
-git diff --stat d6d98f43f82f6d9bd1cb9c5bb588d8caf3ff4e5c -- crates/ward-cli/src/policy_eval.rs crates/ward-core/src/pre_tool.rs crates/ward-core/src/policy.rs crates/ward-core/src/checkpoint.rs crates/ward-core/src/claude_hook.rs crates/ward-core/src/risk.rs crates/ward-cli/src/commands.rs
+git diff --stat e875ff23d53f1b744a124bf0d61aa605debc6f51 -- crates/ward-cli/src/policy_eval.rs crates/ward-core/src/pre_tool.rs crates/ward-core/src/policy.rs crates/ward-core/src/checkpoint.rs crates/ward-core/src/claude_hook.rs crates/ward-core/src/risk.rs crates/ward-cli/src/commands.rs
 ```
 
 ## Run it
@@ -114,7 +114,7 @@ Three tables run over it:
 
 ## Coverage record
 
-Sync commit: `d6d98f43f82f6d9bd1cb9c5bb588d8caf3ff4e5c`. At that commit the check was confirmed to
+Sync commit: `e875ff23d53f1b744a124bf0d61aa605debc6f51`. At that commit the check was confirmed to
 describe these functions:
 
 - `crates/ward-cli/src/policy_eval.rs`: `evaluate_claude_pre_tool`, `evaluate_codex_pre_tool`,
