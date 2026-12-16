@@ -368,12 +368,16 @@ fn file_order_and_worker_split_do_not_change_the_totals() {
 #[tear_pbt::test(runs = 300)]
 fn streaming_with_any_line_ending_matches_the_whole_text() {
     let ending = gens::constant_from(vec!["\n", "\r\n"]);
-    property(gens::tuple((sessions(), ending, gens::bool())), |_cx, (sessions, ending, trailing)| {
+    property(gens::tuple((sessions(), ending, gens::bool(), gens::bool())), |_cx, (sessions, ending, trailing, bom)| {
         let lines = claude_lines("s", &sessions[0]);
         let whole = scan_claude(&[("s".into(), lines.join("\n"))]);
         let mut text = lines.join(ending);
         if trailing {
             text.push_str(ending);
+        }
+        // A byte order mark, as an editor on Windows may save.
+        if bom {
+            text.insert(0, '\u{feff}');
         }
         let mut streamed = AuditTally::new(AuditSource::ClaudeCode);
         let mut scanner = ClaudeScanner::new("s", SINCE);
@@ -413,7 +417,7 @@ fn codex_broken_lines_and_line_endings_change_nothing() {
     let policy = gens::constant_from(vec!["never", "on-request", "on-failure", "untrusted"]);
     let cmd = gens::one_of([nest(RUNS, DESTRUCTIVE), nest(RUNS, HARMLESS)]);
     let calls = gens::vec(gens::tuple((policy, cmd)), 0..=6);
-    property(gens::tuple((calls, gens::vec(gens::tuple((gens::usize_range(0..=100), garbage())), 0..=6), gens::bool())), |_cx, (calls, junk, crlf)| {
+    property(gens::tuple((calls, gens::vec(gens::tuple((gens::usize_range(0..=100), garbage())), 0..=6), gens::bool(), gens::bool())), |_cx, (calls, junk, crlf, bom)| {
         let mut lines = vec![codex_line(NOW - DAY, "session_meta", json!({ "id": "x", "cwd": REPO }))];
         for (i, (policy, cmd)) in calls.iter().enumerate() {
             lines.push(codex_line(NOW - DAY, "turn_context", json!({ "cwd": REPO, "approval_policy": policy })));
@@ -426,7 +430,10 @@ fn codex_broken_lines_and_line_endings_change_nothing() {
         for (at, g) in &junk {
             noisy.insert(1 + at % noisy.len(), g.clone());
         }
-        let text = noisy.join(if crlf { "\r\n" } else { "\n" });
+        let mut text = noisy.join(if crlf { "\r\n" } else { "\n" });
+        if bom {
+            text.insert(0, '\u{feff}');
+        }
         let mut streamed = AuditTally::new(AuditSource::Codex);
         let mut scanner = CodexScanner::new("x", SINCE);
         stream(text.as_bytes(), |l| scanner.line(l, &mut streamed));

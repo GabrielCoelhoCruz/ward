@@ -1495,7 +1495,8 @@ fn json_string_in(line: &str, words: &[&str]) -> bool {
 /// its answer is the `permissionDecision` of the later user line that holds its `tool_result`,
 /// and a call with no result by [`finish`](Self::finish) has no recorded answer. Calls made
 /// before `since_ms` are skipped; a call repeated by a resumed transcript counts once.
-/// `session_id` names the session when a line does not. A line may keep its `\n` or `\r\n`.
+/// `session_id` names the session when a line does not. A line may keep its `\n` or `\r\n`, and
+/// the first a byte order mark.
 pub struct ClaudeScanner {
     session_id: String,
     since_ms: u64,
@@ -1511,6 +1512,7 @@ impl ClaudeScanner {
     pub fn line(&mut self, line: &str, tally: &mut AuditTally) {
         // Most lines are neither; skip them before parsing, since some are megabytes long. A
         // quote inside a JSON string is escaped, so quoted text never matches a quoted needle.
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         let call = line.contains("\"tool_use\"");
         let result = !self.pending.is_empty() && line.contains("\"tool_result\"");
         if !call && !result {
@@ -1573,7 +1575,7 @@ pub fn scan_claude_jsonl(session_id: &str, jsonl: &str, since_ms: u64, tally: &m
 /// `exec_command` function calls, `local_shell_call` items, and `tools.exec_command({…})` /
 /// `tools.shell_command({…})` calls with JSON arguments inside an `exec` cell (other cells are
 /// skipped, never evaluated). Patches come as `apply_patch` calls and `patch_apply_end` events,
-/// once per call id. A line may keep its `\n` or `\r\n`.
+/// once per call id. A line may keep its `\n` or `\r\n`, and the first a byte order mark.
 pub struct CodexScanner {
     session_id: String,
     since_ms: u64,
@@ -1593,6 +1595,7 @@ impl CodexScanner {
         // Most lines are none of these (`function_call_output` included); skip them before
         // parsing, since some are megabytes long.
         const KINDS: [&str; 6] = ["session_meta", "turn_context", "function_call", "custom_tool_call", "local_shell_call", "patch_apply_end"];
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         if !json_string_in(line, &KINDS) {
             return;
         }
