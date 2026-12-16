@@ -310,7 +310,6 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
     if existing.first().is_some_and(|c| c.tree_oid == tree) {
         return Ok(None);
     }
-    let id = (0u64..).map(|seq| format!("{now_ms}-{seq}")).find(|id| existing.iter().all(|c| &c.id != id)).unwrap_or_default();
     let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.to_owned() };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
     let subject = summary.lines().next().unwrap_or_default();
@@ -325,12 +324,22 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
         commit.env(var, value);
     }
     let commit_oid = text(run_with_input(&mut commit, message.as_bytes())?);
-    let ref_name = format!("{REF_PREFIX}{id}");
-    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote.
-    run(git(root).args(["update-ref", &ref_name, &commit_oid, ""]))?;
+    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote;
+    // then the next free id is tried, so parallel hooks in one millisecond all keep theirs.
+    let mut ids = (0u64..).map(|seq| format!("{now_ms}-{seq}")).filter(|id| existing.iter().all(|c| &c.id != id));
+    let (id, ref_name) = loop {
+        let id = ids.next().unwrap_or_default();
+        let ref_name = format!("{REF_PREFIX}{id}");
+        match run(git(root).args(["update-ref", &ref_name, &commit_oid, ""])) {
+            Ok(_) => break (id, ref_name),
+            Err(_) if git(root).args(["rev-parse", "-q", "--verify", &ref_name]).output()?.status.success() => continue,
+            Err(e) => return Err(e),
+        }
+    };
 
     let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary };
-    delete(root, existing.get(DEFAULT_KEEP.saturating_sub(1)..).unwrap_or_default())?;
+    // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
+    let _ = delete(root, existing.get(DEFAULT_KEEP.saturating_sub(1)..).unwrap_or_default());
     Ok(Some(cp))
 }
 
