@@ -177,17 +177,25 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     let safety_checkpoint = record(&root, &current, "ward", UNDO_TOOL, UNDO_SUMMARY, now_ms)?;
 
     let changes = changed_paths(&root, &current, &target.tree_oid)?;
-    for path in changes.iter().filter(|c| c.removed).map(|c| &c.path) {
-        remove_with_empty_parents(&root, path)?;
-    }
-    let written: Vec<&str> = changes.iter().filter(|c| !c.removed).map(|c| c.path.as_str()).collect();
+    let (removed, written): (Vec<&Change>, Vec<&Change>) = changes.iter().partition(|c| c.removed);
     if !written.is_empty() {
         let index = TempIndex::new();
         run(git(&root).env("GIT_INDEX_FILE", &index.0).args(["read-tree", &target.tree_oid]))?;
-        let paths: Vec<u8> = written.iter().flat_map(|p| p.bytes().chain([0])).collect();
-        run_with_input(git(&root).env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
+        let paths: Vec<u8> = written.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
+        run_with_input(raw(&root)?.env("GIT_INDEX_FILE", &index.0).args(["checkout-index", "-f", "-z", "--stdin"]), &paths)?;
     }
-    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: changes.len() })
+    // Writing a path may have replaced a folder or link on the way to a removed path; such a
+    // path is gone already, and following the link could reach outside the repo.
+    let removed: Vec<&Change> = removed.into_iter().filter(|c| in_real_folders(&root, &c.path)).collect();
+    // A file the restored `.gitignore` ignores was ignored when the checkpoint was taken, so the
+    // checkpoint never held it: it stays, like every other ignored file.
+    let paths: Vec<u8> = removed.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
+    let ignored = if paths.is_empty() { Vec::new() } else { ignored(&root, &paths)? };
+    let removed: Vec<&Change> = removed.into_iter().filter(|c| !ignored.contains(&c.path)).collect();
+    for change in &removed {
+        remove_with_empty_parents(&root, &change.path)?;
+    }
+    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len() })
 }
 
 /// Deletes all but the newest `keep` checkpoints, and says how many it deleted.
@@ -259,15 +267,41 @@ impl Drop for TempIndex {
 }
 
 /// The working tree as a tree object, written through a copy of the real index so the real one
-/// is never touched and unchanged files are not hashed again.
+/// is never touched and unchanged files are not hashed again. Files are stored byte for byte
+/// ([`raw`]); where the real index may hold converted blobs, every file is hashed again.
 fn snapshot_tree(root: &Path) -> Result<String> {
     let index = TempIndex::new();
     let real = root.join(text(run(git(root).args(["rev-parse", "--git-path", "index"]))?));
     if real.is_file() {
         fs::copy(&real, &index.0)?;
     }
-    run(git(root).env("GIT_INDEX_FILE", &index.0).args(["add", "-A"]))?;
+    run(raw(root)?.env("GIT_INDEX_FILE", &index.0).args(["add", "-A"]))?;
+    if may_convert(root)? {
+        // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
+        run(raw(root)?.env("GIT_INDEX_FILE", &index.0).args(["add", "-u", "--renormalize"]))?;
+    }
     Ok(text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?))
+}
+
+/// `git` in `root` with no `.gitattributes` and no `core.autocrlf`, so a file goes into a
+/// checkpoint and back out with the same bytes: no line-ending conversion and no clean or smudge
+/// filter. `$GIT_DIR/info/attributes` still applies.
+fn raw(root: &Path) -> Result<Command> {
+    let empty_tree = text(run_with_input(git(root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?);
+    let mut cmd = git(root);
+    cmd.args(["-c", &format!("attr.tree={empty_tree}"), "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    Ok(cmd)
+}
+
+/// Whether git may have converted files on their way into the real index: a tracked
+/// `.gitattributes`, an attributes file in the config or `$GIT_DIR/info`, or `core.autocrlf`.
+fn may_convert(root: &Path) -> Result<bool> {
+    let tracked = run(git(root).args(["ls-files", "-z", "--", ":(glob)**/.gitattributes"]))?;
+    let autocrlf = text(git(root).args(["config", "--type=bool-or-str", "core.autocrlf"]).output()?);
+    let info = root.join(text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?));
+    let user_file = !text(git(root).args(["config", "core.attributesFile"]).output()?).is_empty()
+        || std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| std::env::home_dir().map(|h| h.join(".config")), |x| Some(x.into())).is_some_and(|c| c.join("git/attributes").is_file());
+    Ok(!tracked.stdout.is_empty() || matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
 }
 
 /// Commits `tree` as a checkpoint on top of `HEAD`, unless the newest checkpoint has that tree.
@@ -276,7 +310,6 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
     if existing.first().is_some_and(|c| c.tree_oid == tree) {
         return Ok(None);
     }
-    let id = (0u64..).map(|seq| format!("{now_ms}-{seq}")).find(|id| existing.iter().all(|c| &c.id != id)).unwrap_or_default();
     let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.to_owned() };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
     let subject = summary.lines().next().unwrap_or_default();
@@ -291,12 +324,22 @@ fn record(root: &Path, tree: &str, session: &str, tool: &str, summary: &str, now
         commit.env(var, value);
     }
     let commit_oid = text(run_with_input(&mut commit, message.as_bytes())?);
-    let ref_name = format!("{REF_PREFIX}{id}");
-    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote.
-    run(git(root).args(["update-ref", &ref_name, &commit_oid, ""]))?;
+    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote;
+    // then the next free id is tried, so parallel hooks in one millisecond all keep theirs.
+    let mut ids = (0u64..).map(|seq| format!("{now_ms}-{seq}")).filter(|id| existing.iter().all(|c| &c.id != id));
+    let (id, ref_name) = loop {
+        let id = ids.next().unwrap_or_default();
+        let ref_name = format!("{REF_PREFIX}{id}");
+        match run(git(root).args(["update-ref", &ref_name, &commit_oid, ""])) {
+            Ok(_) => break (id, ref_name),
+            Err(_) if git(root).args(["rev-parse", "-q", "--verify", &ref_name]).output()?.status.success() => continue,
+            Err(e) => return Err(e),
+        }
+    };
 
     let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary };
-    delete(root, existing.get(DEFAULT_KEEP.saturating_sub(1)..).unwrap_or_default())?;
+    // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
+    let _ = delete(root, existing.get(DEFAULT_KEEP.saturating_sub(1)..).unwrap_or_default());
     Ok(Some(cp))
 }
 
@@ -354,6 +397,25 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<Change>> {
     let out = String::from_utf8_lossy(&out.stdout);
     let fields: Vec<&str> = out.split('\0').collect();
     Ok(fields.as_chunks::<2>().0.iter().map(|[status, path]| Change { path: (*path).to_owned(), removed: *status == "D" }).collect())
+}
+
+/// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link.
+fn in_real_folders(root: &Path, rel: &str) -> bool {
+    let parents_ok = Path::new(rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).all(|a| fs::symlink_metadata(root.join(a)).is_ok_and(|m| m.is_dir()));
+    parents_ok && fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir())
+}
+
+/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now.
+fn ignored(root: &Path, paths: &[u8]) -> Result<Vec<String>> {
+    let out = git(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+        let _ = child.stdin.take().map(|mut stdin| stdin.write_all(paths));
+        child.wait_with_output()
+    })?;
+    // 1 means none of them is ignored.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(CheckpointError::GitFailed(format!("git check-ignore: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
 }
 
 /// Removes `rel` and then each parent folder left empty, up to `root`. A folder that still holds
