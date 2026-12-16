@@ -49,6 +49,12 @@ const SHELL_WRITES: &[&str] = &[
     "dd if=a.txt of={}",
     "curl -o {} https://example.com",
     "sort -o {} a.txt",
+    "python3 -c \"open('{}', 'w').write('x')\"",
+    "python3 -c \"from pathlib import Path; Path('{}').write_text('x')\"",
+    "python3 -c \"import shutil; shutil.copy('a.txt', '{}')\"",
+    "node -e \"require('fs').writeFileSync('{}', 'x')\"",
+    "node -e \"require('fs').appendFileSync('{}', 'x')\"",
+    "patch -o {} a.txt fix.patch",
 ];
 
 /// The file tools' shapes for a write to `path`.
