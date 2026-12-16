@@ -202,9 +202,8 @@ fn stream_claude(path: &Path, since: Millis, tally: &mut AuditTally) -> Result<(
     let mut scanner = ClaudeScanner::new(sid, since);
     let mut buf = Vec::with_capacity(4096);
     while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-        if let Ok(line) = std::str::from_utf8(&buf) {
-            scanner.line(line, tally);
-        }
+        // A stray invalid byte (output cut mid-character) costs only that character.
+        scanner.line(&String::from_utf8_lossy(&buf), tally);
         buf.clear();
     }
     scanner.finish(tally);
@@ -218,9 +217,8 @@ fn stream_codex(path: &Path, since: Millis, tally: &mut AuditTally) -> Result<()
     let mut scanner = CodexScanner::new(sid, since);
     let mut buf = Vec::with_capacity(4096);
     while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-        if let Ok(line) = std::str::from_utf8(&buf) {
-            scanner.line(line, tally);
-        }
+        // A stray invalid byte (output cut mid-character) costs only that character.
+        scanner.line(&String::from_utf8_lossy(&buf), tally);
         buf.clear();
     }
     scanner.finish(tally);
@@ -417,6 +415,26 @@ mod tests {
         let out = report.render_text(false, None);
         assert!(out.contains("Manual friction  8 harmless actions approved by hand"), "{out}");
         assert!(out.contains("Silent risks     12 risky actions ran with zero prompts"), "{out}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_stray_invalid_byte_in_a_tool_output_keeps_its_line() {
+        let root = temp("utf8");
+        let now = now_ms();
+        let dir = root.join("claude/projects/-w-app");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A command's output cut mid-character: the line is still the call's answer.
+        let result = answered("s", "1", "config").replace("\"content\":\"\"", "\"content\":\"caf\u{e9}\"").into_bytes();
+        let at = result.windows(2).position(|w| w == "\u{e9}".as_bytes()).unwrap();
+        let mut bytes = call("s", "1", now - DAY, "git push --force").into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&result[..at + 1]);
+        bytes.extend_from_slice(&result[at + 2..]);
+        std::fs::write(dir.join("s.jsonl"), bytes).unwrap();
+        let sources = Sources { claude: vec![root.join("claude")], opencode_db: root.join("none.db"), codex: root.join("none") };
+        let out = collect(&sources, 30, now).render_text(false, None);
+        assert!(out.contains("Silent risks     1 risky action ran with zero prompts"), "{out}");
         std::fs::remove_dir_all(&root).ok();
     }
 }
