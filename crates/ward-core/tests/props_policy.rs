@@ -185,3 +185,26 @@ fn a_deny_rule_in_the_users_file_holds_however_the_command_is_run() {
     })
     .check();
 }
+
+fn branch_list() -> Gen<Vec<String>> {
+    gens::vec(gens::constant_from(vec!["main", "master", "trunk", "release", "prod", "develop"]).map(str::to_owned), 0..=3)
+}
+
+#[tear_pbt::test(runs = 300)]
+fn a_repo_file_adds_every_protected_branch_it_names_and_removes_none() {
+    property(gens::tuple((branch_list(), gens::option(branch_list()))), |cx, (global, repo)| {
+        let quoted = |b: &[String]| b.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(", ");
+        let g = PolicyConfig::parse_toml(&format!("protected_branches = [{}]", quoted(&global))).unwrap();
+        let text = repo.as_ref().map_or_else(String::new, |r| format!("protected_branches = [{}]", quoted(r)));
+        let merged = PolicyConfig::merge(&g, &repo_file(&text), ROOT);
+        cx.collect(if repo.is_some() { "repo sets branches" } else { "repo is silent" });
+        for b in global.iter().chain(repo.iter().flatten()) {
+            prop_assert!(merged.protected_branches.contains(b), "`{b}` is not protected: global {global:?}, repo {text:?} -> {:?}", merged.protected_branches);
+            let v = bash(&merged, &format!("git push origin {b}"));
+            prop_assert!(rank(&v) >= 2, "a push to `{b}` runs: {v:?}");
+        }
+    })
+    // The user's file drops `main`; the repo names the defaults again.
+    .example((vec![], Some(vec!["main".to_owned(), "master".to_owned()])))
+    .check();
+}

@@ -33,6 +33,9 @@ pub struct PolicyConfig {
     /// Ask the caller to snapshot the work tree before an edit or a red-zone command runs.
     pub checkpoint: bool,
     pub protected_branches: Vec<String>,
+    /// The file named `protected_branches`, so [`PolicyConfig::merge`] adds a repo's list even
+    /// when it is the default one.
+    pub sets_branches: bool,
     /// The user's own rules: an exact one may waive a red-zone command.
     pub allow_commands: Vec<String>,
     /// Rules from a repo's file ([`PolicyConfig::merge`]): they cover everyday commands only.
@@ -57,6 +60,7 @@ impl Default for PolicyConfig {
             mode: PolicyMode::Guard,
             checkpoint: true,
             protected_branches: DEFAULT_BRANCHES.iter().map(|b| (*b).to_owned()).collect(),
+            sets_branches: false,
             allow_commands: Vec::new(),
             repo_allow_commands: Vec::new(),
             deny_commands: Vec::new(),
@@ -354,7 +358,7 @@ impl PolicyConfig {
                     Toml::Bool(b) => c.checkpoint = b,
                     _ => return Err(at("`checkpoint` must be true or false".into())),
                 },
-                "protected_branches" => c.protected_branches = strings()?,
+                "protected_branches" => (c.protected_branches, c.sets_branches) = (strings()?, true),
                 "allow_commands" => {
                     let (everything, rules): (Vec<String>, Vec<String>) = strings()?.into_iter().partition(|r| only_wildcards(r));
                     c.warnings.extend(everything.iter().map(|r| at(format!("allow rule `{r}` is only wildcards and is ignored"))));
@@ -384,7 +388,7 @@ impl PolicyConfig {
         if repo.mode != PolicyMode::default() {
             m.mode = repo.mode;
         }
-        if repo.protected_branches.iter().map(String::as_str).ne(DEFAULT_BRANCHES.iter().copied()) {
+        if repo.sets_branches {
             union(&mut m.protected_branches, &repo.protected_branches);
         }
         m.checkpoint &= repo.checkpoint;
