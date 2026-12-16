@@ -386,6 +386,18 @@ fn reply_control(mut stream: &UnixStream, message: Control) {
 }
 
 /// The user that runs the other end of `stream`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the fd is a live Unix socket, `cred` is a valid `ucred` and `len` holds its size.
+    let ok = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) } == 0;
+    (ok && len as usize == std::mem::size_of::<libc::ucred>()).then_some(cred.uid)
+}
+
+/// The user that runs the other end of `stream`.
+#[cfg(not(target_os = "linux"))]
 #[allow(unsafe_code)]
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     let (mut uid, mut gid) = (0, 0);
