@@ -1103,6 +1103,10 @@ fn toml_string(value: &str) -> String {
 }
 
 fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
+    // A byte order mark stays first; the edit works on the text after it.
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        return format!("\u{feff}{}", add_to_list(rest, key, pattern));
+    }
     let Ok(doc) = parse_doc(text) else { return text.to_owned() };
     let item = toml_string(pattern);
     let Some(e) = doc.entries.iter().find(|e| !e.table && e.key == key) else {

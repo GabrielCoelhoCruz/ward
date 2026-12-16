@@ -729,6 +729,19 @@ fn adding_a_rule_keeps_the_file_and_is_idempotent() {
     assert!(tables.find("allow_paths").unwrap() < tables.find("[ui]").unwrap(), "the key stays at the top level: {tables}");
 }
 
+/// An editor may start `.ward.toml` with a byte order mark; `ward policy allow` keeps it first,
+/// and the rule lands in the top-level list, not after it where the file stops parsing.
+#[test]
+fn adding_a_rule_to_a_file_with_a_byte_order_mark_keeps_the_mark_first() {
+    for text in ["\u{feff}[ui]", "\u{feff}[ui]\ntheme = \"dark\"\n", "\u{feff}", "\u{feff}mode = \"guard\"\n[ui]\n"] {
+        let out = add_repo_allow_command(text, "npm install *");
+        assert!(out.starts_with('\u{feff}') && out.matches('\u{feff}').count() == 1, "the mark stays first, once: {out:?}");
+        let parsed = PolicyConfig::parse_toml(&out).unwrap_or_else(|e| panic!("{text:?} -> {out:?}: {e}"));
+        assert_eq!(parsed.allow_commands, ["npm install *"], "{out:?}");
+        assert_eq!(add_repo_allow_command(&out, "npm install *"), out);
+    }
+}
+
 #[test]
 fn a_repo_wildcard_rule_for_an_interpreter_or_wrapper_is_ignored_with_a_warning() {
     let unsafe_rules = ["python *", "python3.12 *", "bash -c *", "sh *", "zsh -c *", "node scripts/*.js", "ruby *", "perl -e *", "sudo *", "env *", "eval *", "xargs *", "/usr/bin/python3 *", "py* run.py"];
