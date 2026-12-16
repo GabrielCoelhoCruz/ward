@@ -493,11 +493,14 @@ fn write_target_in(path: &str, base: Option<&str>, cwd: &str, out: &mut Vec<Find
 // ---------------------------------------------------------------- the shell
 
 /// One simple command: its words with quotes removed, the files its `>`/`>>` redirects write,
-/// and whether its output is piped into the next.
+/// the text a heredoc or here-string feeds it, and whether its output is piped into the next.
 #[derive(Debug, Default)]
 struct Segment {
     words: Vec<String>,
     writes: Vec<String>,
+    stdin: String,
+    /// Heredocs whose bodies, on the lines after this one, are still to be read.
+    heredocs: usize,
     piped: bool,
 }
 
@@ -508,6 +511,8 @@ struct Lexer {
     word: Option<String>,
     /// The next word is a redirect's file.
     target: bool,
+    /// The next word is a here-string (`<<< word`).
+    herestring: bool,
 }
 
 impl Lexer {
@@ -520,6 +525,9 @@ impl Lexer {
             if self.target {
                 self.cur.writes.push(w);
                 self.target = false;
+            } else if self.herestring {
+                self.cur.stdin.push_str(&w);
+                self.herestring = false;
             } else {
                 self.cur.words.push(w);
             }
@@ -529,8 +537,9 @@ impl Lexer {
     fn end(&mut self, piped: bool) {
         self.finish_word();
         self.target = false;
+        self.herestring = false;
         let mut seg = std::mem::take(&mut self.cur);
-        if !seg.words.is_empty() || !seg.writes.is_empty() {
+        if !seg.words.is_empty() || !seg.writes.is_empty() || seg.heredocs > 0 {
             seg.piped = piped;
             self.out.push(seg);
         }
@@ -616,14 +625,22 @@ fn segments(line: &str) -> Vec<Segment> {
             '\n' => {
                 lx.end(false);
                 for delim in heredocs.drain(..) {
+                    let mut body = String::new();
                     while i + 1 < chars.len() {
                         let start = i + 1;
                         let end = chars[start..].iter().position(|c| *c == '\n').map_or(chars.len(), |p| start + p);
-                        let body: String = chars[start..end].iter().collect();
+                        let line: String = chars[start..end].iter().collect();
                         i = end;
-                        if body.trim() == delim {
+                        if line.trim() == delim {
                             break;
                         }
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                    // The body is the stdin of the command that named it, not commands of its own.
+                    if let Some(seg) = lx.out.iter_mut().find(|s| s.heredocs > 0) {
+                        seg.heredocs -= 1;
+                        seg.stdin.push_str(&body);
                     }
                 }
             }
@@ -679,6 +696,7 @@ fn segments(line: &str) -> Vec<Segment> {
                 if next == Some('<') {
                     if at(i + 2) == Some('<') {
                         i += 2;
+                        lx.herestring = true;
                     } else {
                         i += 1;
                         if at(i + 1) == Some('-') {
@@ -699,6 +717,7 @@ fn segments(line: &str) -> Vec<Segment> {
                         }
                         if !delim.is_empty() {
                             heredocs.push(delim);
+                            lx.cur.heredocs += 1;
                         }
                     }
                 }
@@ -952,16 +971,7 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
         "python" | "python3" | "py" | "node" | "deno" | "ruby" | "perl" => {
             let inline = args.iter().any(|a| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print" | "eval"));
             if inline {
-                let code = args.join(" ");
-                if code.contains("rmtree") {
-                    add(out, RecursiveDelete, "rmtree");
-                }
-                if code.contains("rmSync") || code.contains("rimraf") {
-                    add(out, RecursiveDelete, "rmSync");
-                }
-                if code.contains("rm_rf") {
-                    add(out, RecursiveDelete, "rm_rf");
-                }
+                code_findings(&args.join(" "), out);
             }
         }
         "rimraf" => add(out, RecursiveDelete, "rmSync"),
@@ -1126,6 +1136,50 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
         }
         "eval" => shell_findings(&args.join(" "), base, cwd, out, depth + 1),
         _ => {}
+    }
+
+    // A script fed on stdin runs: a heredoc or here-string into a shell, SQL client or
+    // interpreter, or text `echo`, `printf` or `cat <<EOF` pipes into one.
+    stdin_findings(seg, &seg.stdin, base, cwd, out, depth);
+    if let Some(next) = next {
+        let piped = match prog.as_str() {
+            "echo" | "write-output" => args.iter().filter(|a| !matches!(**a, "-n" | "-e" | "-E")).copied().collect::<Vec<_>>().join(" "),
+            // The format names how the rest prints; `%s\n` prints each word on a line.
+            "printf" => args.iter().skip(1).copied().collect::<Vec<_>>().join("\n"),
+            "cat" if args.is_empty() => seg.stdin.clone(),
+            _ => String::new(),
+        };
+        stdin_findings(next, &piped, base, cwd, out, depth);
+    }
+}
+
+/// The findings of `script` read on stdin by `seg`'s program, when that program runs what it
+/// reads: a shell, a SQL client or an interpreter given no code of its own.
+fn stdin_findings(seg: &Segment, script: &str, base: Option<&str>, cwd: &str, out: &mut Vec<Finding>, depth: usize) {
+    if script.trim().is_empty() {
+        return;
+    }
+    let (_, words) = unwrap(&seg.words);
+    let Some((program, args)) = words.split_first() else { return };
+    let own_code = |flags: &[&str]| args.iter().any(|a| flags.contains(a) || a.eq_ignore_ascii_case("-command") || shell_c_flag(a));
+    match program_name(program).as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" if !own_code(&[]) => shell_findings(script, base, cwd, out, depth + 1),
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" | "clickhouse-client" | "cockroach" if !own_code(&["-c", "--command", "-e", "--execute", "-Q", "-q"]) => sql_findings(script, out),
+        "python" | "python3" | "py" | "node" | "deno" | "ruby" | "perl" if !own_code(&["-c", "-e", "--eval", "-p", "--print", "-m"]) => code_findings(script, out),
+        _ => {}
+    }
+}
+
+/// Recursive deletes in an interpreter's code.
+fn code_findings(code: &str, out: &mut Vec<Finding>) {
+    if code.contains("rmtree") {
+        add(out, DangerKind::RecursiveDelete, "rmtree");
+    }
+    if code.contains("rmSync") || code.contains("rimraf") {
+        add(out, DangerKind::RecursiveDelete, "rmSync");
+    }
+    if code.contains("rm_rf") {
+        add(out, DangerKind::RecursiveDelete, "rm_rf");
     }
 }
 

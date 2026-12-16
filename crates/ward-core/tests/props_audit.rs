@@ -32,6 +32,10 @@ const DESTRUCTIVE: &[&str] = &[
     "psql -c 'DROP TABLE users'",
     "terraform destroy",
     "cat .env",
+    "psql <<'SQL'\nDROP TABLE users;\nSQL",
+    "echo 'DROP TABLE users' | psql",
+    "python3 - <<'PY'\nimport shutil; shutil.rmtree('x')\nPY",
+    "bash <<< 'rm -rf target'",
 ];
 
 /// Commands that read, build or test.
@@ -73,6 +77,10 @@ const RUNS: &[&str] = &[
     "xargs {}",
     "exec {}",
     "command {}",
+    "bash <<'EOF'\n{}\nEOF",
+    "sh <<EOF\n{}\nEOF",
+    "echo '{}' | bash",
+    "printf '%s\\n' '{}' | sh",
 ];
 
 fn fill(context: &str, inner: &str) -> String {
@@ -514,6 +522,21 @@ fn any_home_folder_is_redacted_without_a_panic() {
     let home = gens::one_of([gens::string().max_len(12), gens::constant_from(vec!["C:\\Users\\me", "c:/Users/me", "/Users/me", " C:", "é:\\x", "C:"]).map(str::to_owned)]);
     property(gens::tuple((home, gens::string().max_len(30))), |_cx, (home, text)| {
         let _ = redact(&format!("{text} {home}/x {text}"), Some(&home));
+    })
+    .check();
+}
+
+/// A shell context where `{}` is only text: an argument, a pattern, a message, a heredoc no
+/// program runs.
+const TEXT: &[&str] = &["echo '{}'", "printf '%s' '{}'", "grep -n '{}' src", "git commit -m '{}'", "rg -- '{}' docs", "echo '$({})'", "cat <<'EOF'\n{}\nEOF", "echo '{}' | grep rm"];
+
+#[tear_pbt::test(runs = 500)]
+fn a_destructive_command_as_text_is_not_a_danger() {
+    let text = gens::tuple((gens::constant_from(DESTRUCTIVE.to_vec()), gens::constant_from(TEXT.to_vec()))).map(|(core, text)| fill(text, core));
+    property(text, |_cx, command| {
+        assume!(!destructive(&command));
+        let signal = classify_audit_event("Bash", &json!({ "command": command }), REPO);
+        prop_assert!(!matches!(signal, AuditSignal::Danger(_)), "text {command:?} is {signal:?}");
     })
     .check();
 }
