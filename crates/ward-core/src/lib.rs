@@ -323,8 +323,17 @@ impl PromptTo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outgoing {
     Answer { to: Reply, answer: Answer },
-    /// A user message for the session; a busy session takes it as a steer.
-    Prompt { to: PromptTo, text: String },
+    /// A user message for the session. `delivery` says how a busy session takes it.
+    Prompt { to: PromptTo, text: String, delivery: Delivery },
+}
+
+/// How a message reaches a busy session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// After the active run (T3 `queue_after_active`; other tools take it as they always did).
+    Queue,
+    /// Into the active run `run` now (T3 `steer_active`). Refused where the tool cannot.
+    Steer { run: String },
 }
 
 impl Outgoing {
@@ -377,6 +386,8 @@ pub struct Session {
     pub dismissed: bool,
     /// One line on what a finished session did (OpenCode): the first sentence of its last answer.
     pub summary: Option<String>,
+    /// The id of the run that works now (T3 Code only).
+    pub run: Option<String>,
     /// The command last denied on this session, until its base changes or a new ask arrives.
     /// The session works on without it, so a row in Working does not read as if it ran.
     pub denied: Option<Denied>,
@@ -411,7 +422,7 @@ impl Denied {
 
 impl Session {
     pub fn new(key: Key, title: impl Into<String>, dir: impl Into<String>, base: Base, since: Millis, jump: Jump) -> Self {
-        Self { key, title: title.into(), dir: dir.into(), base, since, asks: Vec::new(), detail: None, jump, stale: false, app: None, pid: None, dismissed: false, summary: None, denied: None, prompt: None, transcript: None }
+        Self { key, title: title.into(), dir: dir.into(), base, since, asks: Vec::new(), detail: None, jump, stale: false, app: None, pid: None, dismissed: false, summary: None, run: None, denied: None, prompt: None, transcript: None }
     }
 
     pub fn state(&self) -> State {

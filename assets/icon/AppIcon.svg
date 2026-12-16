@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Ward · Signal</title>
+  <defs>
+    <linearGradient id="SignalTile" x2="0" y2="1">
+      <stop stop-color="#2c2c2f"/>
+      <stop offset="1" stop-color="#0d0d0f"/>
+    </linearGradient>
+    <linearGradient id="SignalEdge" x2="0" y2="1">
+      <stop stop-color="#555559"/>
+      <stop offset="1" stop-color="#181819"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#SignalTile)" stroke="url(#SignalEdge)" stroke-width="4"
+        d="M365 102H659C748 102 790 109 830 132C857 147 877 167 892 194C915 234 922 276 922 365V659C922 748 915 790 892 830C877 857 857 877 830 892C790 915 748 922 659 922H365C276 922 234 915 194 892C167 877 147 857 132 830C109 790 102 748 102 659V365C102 276 109 234 132 194C147 167 167 147 194 132C234 109 276 102 365 102Z"/>
+  <g transform="translate(192 256) scale(32)">
+    <path fill="#fafafa" d="M0 0H4V8H6V10H8V6H12V10H14V8H16V0H20V10H18V14H16V16H12V14H11V12H9V14H8V16H4V14H2V10H0Z"/>
+    <path fill="#708bff" d="M8 0H12V4H8Z"/>
+  </g>
+</svg>

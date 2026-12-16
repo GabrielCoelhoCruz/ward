@@ -451,7 +451,7 @@ pub fn request(out: &Outgoing) -> Result<Request, Refused> {
     let plain = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     let text = |t: &str| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
     match out {
-        Outgoing::Prompt { to: PromptTo::OpenCode { session }, text: t } => {
+        Outgoing::Prompt { to: PromptTo::OpenCode { session }, text: t, .. } => {
             plain(session).then_some(()).ok_or(Refused::BadId)?;
             let t = text(t).ok_or(Refused::Empty)?;
             Ok(Request { path: format!("/api/session/{session}/prompt"), body: json!({ "text": t }) })

@@ -733,7 +733,7 @@ pub fn claude_rail() -> Rail {
     let mut busy = s(Tool::Claude, "cc-d", "Migrate the settings file", "~/code/ward", Base::Running, 300);
     busy.prompt = Some(to.clone());
     r.board.upsert(busy);
-    r.sent(&ward_core::Outgoing::Prompt { to, text: "also update the README".into() }, Err(crate::claude_hook::BUSY.into()), 0.0);
+    r.sent(&ward_core::Outgoing::Prompt { to, text: "also update the README".into(), delivery: ward_core::Delivery::Queue }, Err(crate::claude_hook::BUSY.into()), 0.0);
     r
 }
 
@@ -772,7 +772,8 @@ pub fn codex_rail() -> Rail {
 
 /// T3 Code threads as its shell stream and cards put them on the board (`ward_core::t3`): a
 /// command waiting for approval, a one-question choice, a file change (no buttons), a working
-/// thread and one that just finished. The other tools' rows are gone; T3 Code is live.
+/// thread (in run `run:t3-d:7`) and one that just finished. The other tools' rows are gone; T3
+/// Code is live.
 pub fn t3_rail() -> Rail {
     use ward_core::t3::{self, Item, Lineage, Pending, Project, Thread};
     use serde_json::json;
@@ -807,7 +808,7 @@ pub fn t3_rail() -> Rail {
         asking(thread("t3-a", "Clean the build output", "running", 200), "r-a", "command", 45),
         asking(thread("t3-b", "Rail settings", "running", 150), "r-b", "user_input", 20),
         asking(thread("t3-c", "Tidy the README", "running", 120), "r-c", "file-change", 10),
-        thread("t3-d", "Port the feed to T3 Code", "running", 90),
+        Thread { active_run_id: Some("run:t3-d:7".into()), ..thread("t3-d", "Port the feed to T3 Code", "running", 90) },
         thread("t3-e", "Bump tungstenite", "completed", 240),
     ];
     t3::apply(&mut r.board, vec![Item::Snapshot { sequence: 1, projects, threads, authoritative: true }], NOW);

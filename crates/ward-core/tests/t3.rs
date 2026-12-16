@@ -7,7 +7,7 @@
 
 use ward_core::opencode::Refused;
 use ward_core::t3::{self, Failure, Frame, Item, Thread};
-use ward_core::{Answer, AskKind, Board, Choice, Jump, Key, Millis, Outgoing, PromptTo, Reply, Route, Shape, State, Tool};
+use ward_core::{Answer, AskKind, Board, Choice, Delivery, Jump, Key, Millis, Outgoing, PromptTo, Reply, Route, Shape, State, Tool};
 use serde_json::{Value, json};
 
 const STREAM: &str = include_str!("fixtures/t3-shell-stream.jsonl");
@@ -254,7 +254,7 @@ fn a_question_answer_is_keyed_by_the_question_and_must_be_one_of_its_options() {
 
 #[test]
 fn a_message_queues_behind_a_busy_run_as_the_user_and_blank_or_other_tools_are_refused() {
-    let send = |to: PromptTo, text: &str| t3::command(&Outgoing::Prompt { to, text: text.into() }, "ward-2");
+    let send = |to: PromptTo, text: &str| t3::command(&Outgoing::Prompt { to, text: text.into(), delivery: Delivery::Queue }, "ward-2");
     let sent = send(PromptTo::T3 { thread: "t1".into() }, " run the tests again ").unwrap();
     assert_eq!(sent["type"], "message.dispatch");
     assert_eq!((sent["threadId"].as_str(), sent["text"].as_str()), (Some("t1"), Some("run the tests again")));
@@ -478,4 +478,43 @@ fn an_ask_that_leaves_and_comes_back_keeps_its_card() {
     let ask = b.get(&key("t1")).and_then(|s| s.top_ask()).unwrap();
     assert_eq!(ask.summary, "command: touch rail-a.txt");
     assert!(ask.reply.is_some(), "the ask has Allow and Deny");
+}
+
+#[test]
+fn a_steer_names_the_run_it_targets_and_a_queue_keeps_its_exact_payload() {
+    let to = || PromptTo::T3 { thread: "t1".into() };
+    let queued = t3::command(&Outgoing::Prompt { to: to(), text: "go".into(), delivery: Delivery::Queue }, "ward-3").unwrap();
+    assert_eq!(
+        queued,
+        json!({
+            "type": "message.dispatch", "commandId": "ward-3", "threadId": "t1", "messageId": "ward-3", "text": "go",
+            "attachments": [], "dispatchMode": { "type": "queue_after_active" }, "explicitQueue": true,
+            "createdBy": "user", "creationSource": "web",
+        })
+    );
+    let steer = Delivery::Steer { run: "run:1".into() };
+    let steered = t3::command(&Outgoing::Prompt { to: to(), text: "go".into(), delivery: steer.clone() }, "ward-4").unwrap();
+    assert_eq!(steered["dispatchMode"], json!({ "type": "steer_active", "targetRunId": "run:1" }));
+    assert!(steered.get("explicitQueue").is_none(), "a steer is not a queued message");
+    assert_eq!((steered["threadId"].as_str(), steered["text"].as_str()), (Some("t1"), Some("go")));
+    let blank = Outgoing::Prompt { to: to(), text: "go".into(), delivery: Delivery::Steer { run: String::new() } };
+    assert_eq!(t3::command(&blank, "ward-5"), Err(Refused::BadId), "a steer names its run");
+    let other = Outgoing::Prompt { to: PromptTo::OpenCode { session: "s".into() }, text: "hi".into(), delivery: steer };
+    assert_eq!(t3::command(&other, "ward-6"), Err(Refused::OtherTool));
+}
+
+#[test]
+fn the_active_run_is_set_while_running_and_gone_after() {
+    let mut b = Board::default();
+    let mut runs = Vec::new();
+    for frame in recorded() {
+        let items = items_of(frame);
+        if items.is_empty() {
+            continue;
+        }
+        t3::apply(&mut b, items, NOW);
+        runs.push(b.get(&key(THREAD)).map(|s| (s.state(), s.run.clone())));
+    }
+    assert!(runs.contains(&Some((State::Running, Some("run:thread:ward-probe-t1:ordinal:4".into())))), "a running thread carries its run id: {runs:?}");
+    assert!(runs.contains(&Some((State::Done, None))), "a finished thread has no active run: {runs:?}");
 }

@@ -151,7 +151,7 @@ Each row starts with its tool's logo. A feed that goes down shows one chip, `Ope
 | Claude Code | Allow once, Allow repo, Deny (with a reason), a one-question choice, a message to an idle session | `ward claude-hook install`, or `ward run claude` |
 | Codex CLI | Allow once, Allow repo, Deny (with a reason), for shell commands and one-file patches | `ward codex-hook install`, then trust the hook in Codex; or `ward run codex` |
 | OpenCode 2.4+ | Allow once, Always, Allow repo, Deny (with a reason), a question, a message | `opencode service start` |
-| T3 Code | Allow once, Allow repo, Deny (with a reason), a one-question choice, a message | Open T3 Code |
+| T3 Code | Allow once, Allow repo, Deny (with a reason), a one-question choice, a message (to a running thread: **Steer now** or **Queue for later**) | Open T3 Code |
 | Capy (cloud) | A typed reply to a thread that waits for you | `ward capy login` ([below](#capy-setup)) |
 
 Each ask shows the agent's last words before it asked. A file edit also shows its diff.

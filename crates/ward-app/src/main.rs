@@ -380,7 +380,7 @@ fn preview() {
             // A message typed under the working session, before Enter.
             ("prompt-draft", |r| {
                 *r = demo::control_rail();
-                demo::draft(r, ui::DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc3".into() } }, "Run the tests again, then stop");
+                demo::draft(r, ui::DraftTarget::message(PromptTo::OpenCode { session: "oc3".into() }), "Run the tests again, then stop");
             }),
             // A deny reason typed under the permission, before Enter.
             ("reason-draft", |r| {
@@ -529,11 +529,19 @@ fn preview() {
                 let to = r.board.get(&ward_core::Key::new(Tool::T3, "t3-a")).and_then(|s| s.top_ask()).and_then(|a| a.reply.clone()).expect("the command's reply");
                 demo::draft(r, ui::DraftTarget::Reason { to }, "Delete only target/debug instead");
             }),
-            // The message box under the working T3 Code thread, empty: it says a busy thread
-            // gets the message as its next turn.
+            // The message box under the working T3 Code thread, empty: Steer now and Queue for
+            // later over it, on Queue for later as every box opens.
             ("t3-prompt", |r| {
                 *r = demo::t3_rail();
-                demo::draft(r, ui::DraftTarget::Prompt { to: PromptTo::T3 { thread: "t3-d".into() } }, "");
+                demo::draft(r, ui::DraftTarget::message(PromptTo::T3 { thread: "t3-d".into() }), "");
+            }),
+            // The same box in the HUD after a press on Steer now, with a message typed: Enter
+            // sends it into the run that works now.
+            ("t3-steer", |r| {
+                *r = demo::t3_rail();
+                r.layout = settings::LayoutMode::Hud;
+                demo::draft(r, ui::DraftTarget::message(PromptTo::T3 { thread: "t3-d".into() }), "Keep the old feed as a fallback");
+                r.choose(true);
             }),
             // A deny reason typed under the Claude Code permission.
             ("claude-reason", |r| {
@@ -683,7 +691,12 @@ fn live(start: Instant) {
             }
         });
     });
+    // Steer now and Queue for later over a message box: the rail takes the run and says the new
+    // target back through the link below.
+    let choose_rail = rail.clone();
+    let chooser: ui::Chooser = Arc::new(move |steer| choose_rail.update(move |r, _| r.choose(steer)));
     let mut composing = ui::Composer::new(done);
+    composing.chooser = chooser;
     composing.press = presser;
     composing.left = place.left;
     composing.layout = place.layout;
@@ -1095,22 +1108,13 @@ fn report_first_frame(rail: &OverlayHandle<Rail>, start: Instant) {
     });
 }
 
-/// A small template ring with a dot, drawn in code.
+/// The menu bar template icon (Signal): assets/icon/MenuTemplate@2x.png as raw 36x36 RGBA bytes,
+/// built by scripts/make-icon.sh.
+const TRAY_RGBA: &[u8] = include_bytes!("../../../assets/icon/MenuTemplate@2x.rgba");
+const _: () = assert!(TRAY_RGBA.len() == 36 * 36 * 4);
+
 fn tray_icon() -> TrayIcon {
-    const SIZE: u32 = 36;
-    let c = (SIZE as f32 - 1.0) / 2.0;
-    let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
-            let ring = (1.6 - (d - 13.0).abs()).clamp(0.0, 1.0);
-            let dot = (5.0 - d).clamp(0.0, 1.0);
-            let a = (ring.max(dot) * 255.0) as u8;
-            let i = ((y * SIZE + x) * 4) as usize;
-            px[i..i + 4].copy_from_slice(&[0, 0, 0, a]);
-        }
-    }
-    TrayIcon::rgba(SIZE, SIZE, px).template(true)
+    TrayIcon::rgba(36, 36, TRAY_RGBA.to_vec()).template(true)
 }
 
 #[cfg(test)]

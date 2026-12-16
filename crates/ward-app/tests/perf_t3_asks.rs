@@ -86,7 +86,7 @@ fn raise_t3_asks() {
     for i in 0..n {
         // `echo` is read-only, so the agent runs it without asking; `touch` asks.
         let text = format!("Use the Bash tool to run exactly: touch w13-{i}.txt");
-        feeds::send(&Outgoing::Prompt { to: PromptTo::T3 { thread: thread.clone() }, text }).expect("prompt");
+        feeds::send(&Outgoing::Prompt { to: PromptTo::T3 { thread: thread.clone() }, text, delivery: ward_core::Delivery::Queue }).expect("prompt");
         let (reply, since) = wait(&board, "the pending command", 120, |b| {
             let ask = b.get(&key)?.top_ask()?;
             Some((ask.reply.clone()?, ask.since))

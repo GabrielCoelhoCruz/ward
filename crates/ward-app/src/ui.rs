@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ward_core::context::{Change, Context, DiffLine};
-use ward_core::{Answer, Ask, AskKind, Base, Board, Choice, Day, Health, Jump, Key, Millis, Outgoing, PromptTo, Reply, Session, Shape, State, Tool, WaitLog};
+use ward_core::{Answer, Ask, AskKind, Base, Board, Choice, Day, Delivery, Health, Jump, Key, Millis, Outgoing, PromptTo, Reply, Session, Shape, State, Tool, WaitLog};
 use rune::tok::motion::pair;
 use rune::{
     Beat, Color, Curve, Cx, Easing, El, Icon, LocalTime, ScrollSpec, Sequence, Shadow, Stagger, KeyEvent, TextEdit, TextStyle, Transition, Tx, Vec2,
@@ -113,6 +113,8 @@ pub struct Rail {
     pub draft: Option<DraftTarget>,
     /// Messages sent from the rail, by session id.
     pub prompts: BTreeMap<String, PromptStep>,
+    /// Why a message was not sent, by session id, while its box stays open.
+    notes: BTreeMap<String, &'static str>,
     /// The draft's slot under its row, `[x, y, w, h]` in window points, once layout placed it
     /// inside the list's view and the box shows there.
     pub slot: Option<[f32; 4]>,
@@ -471,6 +473,8 @@ pub type RepoAllower = Arc<dyn Fn(&Key, &str) + Send + Sync>;
 pub type ComposerLink = Arc<dyn Fn(Option<Open>) + Send + Sync>;
 /// What the composer hands back to the rail: what Enter built, or `None` for a close.
 pub type Done = Arc<dyn Fn(&DraftTarget, Option<Outgoing>) + Send + Sync>;
+/// A press on the composer's Steer now (`true`) or Queue for later, for the rail ([`Rail::choose`]).
+pub type Chooser = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// One ask's answer from the rail: Allow once on a destructive command takes two clicks within
 /// [`CONFIRM_S`], the rest one.
@@ -498,8 +502,8 @@ pub enum PromptStep {
 /// What a text box answers, and so what Enter sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftTarget {
-    /// A message to the session.
-    Prompt { to: PromptTo },
+    /// A message to the session, delivered as `delivery` says if it is busy.
+    Prompt { to: PromptTo, delivery: Delivery },
     /// A deny reason for this permission request.
     Reason { to: Reply },
     /// A typed answer to this form.
@@ -507,6 +511,19 @@ pub enum DraftTarget {
 }
 
 impl DraftTarget {
+    /// A message to `to` that waits its turn: how every message box opens.
+    pub fn message(to: PromptTo) -> Self {
+        DraftTarget::Prompt { to, delivery: Delivery::Queue }
+    }
+
+    /// The same box: a message box stays itself when Steer now or Queue for later is picked.
+    pub fn same_box(&self, other: &DraftTarget) -> bool {
+        match (self, other) {
+            (DraftTarget::Prompt { to: a, .. }, DraftTarget::Prompt { to: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+
     /// What Enter sends with `text`. Blank text sends nothing.
     pub fn outgoing(&self, text: &str) -> Option<Outgoing> {
         let text = text.trim();
@@ -515,28 +532,33 @@ impl DraftTarget {
         }
         let text = text.to_owned();
         Some(match self {
-            DraftTarget::Prompt { to } => Outgoing::Prompt { to: to.clone(), text },
+            DraftTarget::Prompt { to, delivery } => Outgoing::Prompt { to: to.clone(), text, delivery: delivery.clone() },
             DraftTarget::Reason { to } => Outgoing::Answer { to: to.clone(), answer: Answer::Deny { reason: Some(text) } },
             DraftTarget::Text { to } => Outgoing::Answer { to: to.clone(), answer: Answer::Text(text) },
         })
     }
 
-    fn placeholder(&self) -> &'static str {
+    /// The box's placeholder; `choice`: it offers Steer now and Queue for later.
+    fn placeholder(&self, choice: bool) -> &'static str {
         match self {
+            DraftTarget::Prompt { delivery: Delivery::Steer { .. }, .. } => say::PLACEHOLDER_STEER,
+            DraftTarget::Prompt { .. } if choice => say::PLACEHOLDER_QUEUE,
             // T3 Code queues a message to a busy thread as its next turn.
-            DraftTarget::Prompt { to: PromptTo::T3 { .. } } => "Message this thread (queued if busy)",
-            DraftTarget::Prompt { .. } => "Message this session",
+            DraftTarget::Prompt { to: PromptTo::T3 { .. }, .. } => say::PLACEHOLDER_THREAD,
+            DraftTarget::Prompt { .. } => say::PLACEHOLDER_SESSION,
             DraftTarget::Reason { .. } => "Tell it what to do instead",
             DraftTarget::Text { .. } => "Type your answer",
         }
     }
 }
 
-/// The composer's orders from the rail: the box for `target`, drawn at `slot`.
+/// The composer's orders from the rail: the box for `target`, drawn at `slot`, with Steer now
+/// and Queue for later over it when `choice`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Open {
     pub target: DraftTarget,
     pub slot: [f32; 4],
+    pub choice: bool,
 }
 
 /// How long an armed Allow waits for its second click.
@@ -566,6 +588,7 @@ impl Rail {
             replies: BTreeMap::new(),
             draft: None,
             prompts: BTreeMap::new(),
+            notes: BTreeMap::new(),
             slot: None,
             rows_y: 0.0,
             slot_in_list: 0.0,
@@ -991,12 +1014,13 @@ impl Rail {
     /// Opens a text box for `target`. The box that is already open for it closes instead, so
     /// its button toggles. The composer shows once layout has placed the box's slot.
     pub fn open_draft(&mut self, target: DraftTarget) {
-        if self.draft.as_ref() == Some(&target) {
+        if self.draft.as_ref().is_some_and(|d| d.same_box(&target)) {
             self.close_draft();
             return;
         }
         self.close_card();
-        if let DraftTarget::Prompt { to } = &target
+        self.notes.clear();
+        if let DraftTarget::Prompt { to, .. } = &target
             && matches!(self.prompts.get(&to.key().id), Some(PromptStep::Failed(_)))
         {
             self.prompts.remove(&to.key().id);
@@ -1011,6 +1035,7 @@ impl Rail {
     /// panel if the pointer left it.
     pub fn close_draft(&mut self) {
         if self.draft.take().is_some() {
+            self.notes.clear();
             self.slot = None;
             if let Some(composer) = &self.composer {
                 composer(None);
@@ -1028,9 +1053,11 @@ impl Rail {
 
     /// The composer is done with `target`'s box at `clock`: sends what Enter built, then closes
     /// the box. A deny reason goes out as a Deny click does, shockwave included, from the box.
-    /// A late word about a box that is no longer open changes nothing.
+    /// A late word about a box that is no longer open changes nothing. A steer goes only into the
+    /// run it was aimed at ([`Rail::steer_gate`]); otherwise nothing is sent, the row says why and
+    /// the box stays open with its text.
     pub fn finish(&mut self, target: &DraftTarget, out: Option<Outgoing>, clock: f64) {
-        if self.draft.as_ref() != Some(target) {
+        if !self.draft.as_ref().is_some_and(|d| d.same_box(target)) {
             return;
         }
         match out {
@@ -1039,13 +1066,77 @@ impl Rail {
                 self.deny(to, reason, clock, at);
             }
             Some(Outgoing::Answer { to, answer }) => self.answer(to, answer),
-            Some(Outgoing::Prompt { to, text }) => {
+            Some(Outgoing::Prompt { to, text, delivery }) => {
+                // An Enter built before the composer heard of the user's last choice sends
+                // nothing: the box stays open on the choice the rail shows.
+                if !matches!(&self.draft, Some(DraftTarget::Prompt { delivery: d, .. }) if *d == delivery) {
+                    return;
+                }
+                if let Err(note) = self.steer_gate(&to, &delivery) {
+                    self.notes.insert(to.key().id, note);
+                    return;
+                }
+                self.notes.remove(&to.key().id);
                 self.prompts.insert(to.key().id, PromptStep::Sending);
-                (self.replier)(&Outgoing::Prompt { to, text });
+                (self.replier)(&Outgoing::Prompt { to, text, delivery });
             }
             None => {}
         }
         self.close_draft();
+    }
+
+    /// A steer goes only while `to`'s session still works in the run that was active when Steer
+    /// now was pressed. It never falls back to a queue: the user picks again.
+    fn steer_gate(&self, to: &PromptTo, delivery: &Delivery) -> Result<(), &'static str> {
+        let Delivery::Steer { run } = delivery else { return Ok(()) };
+        match self.board.get(&to.key()) {
+            Some(s) if s.state() == State::Running && s.run.as_deref() == Some(run.as_str()) => Ok(()),
+            _ => Err(say::NOTE_STEER_STALE),
+        }
+    }
+
+    /// The run a message to `to` would steer: its session works in one (a T3 Code thread).
+    fn steerable(&self, to: &PromptTo) -> Option<String> {
+        let s = self.board.get(&to.key()).filter(|s| s.key.tool == Tool::T3 && s.state() == State::Running)?;
+        self.messageable(s)?;
+        s.run.clone()
+    }
+
+    /// `target`'s box offers Steer now and Queue for later: its thread works in a run, or the user
+    /// already chose to steer one (so Queue for later stays there to pick after it ends).
+    fn offers_choice(&self, target: &DraftTarget) -> bool {
+        match target {
+            DraftTarget::Prompt { delivery: Delivery::Steer { .. }, .. } => true,
+            DraftTarget::Prompt { to, .. } => self.steerable(to).is_some(),
+            _ => false,
+        }
+    }
+
+    /// A press on Steer now (`steer`) or Queue for later over the open message box. Steer now
+    /// takes the run that works now; with none, the row says so and the box stays as it was.
+    /// The text stays.
+    pub fn choose(&mut self, steer: bool) {
+        let Some(DraftTarget::Prompt { to, .. }) = self.draft.clone() else { return };
+        let id = to.key().id;
+        let delivery = if steer {
+            match self.steerable(&to) {
+                Some(run) => Delivery::Steer { run },
+                None => {
+                    self.notes.insert(id, say::NOTE_STEER_STALE);
+                    return;
+                }
+            }
+        } else {
+            Delivery::Queue
+        };
+        self.notes.remove(&id);
+        let target = DraftTarget::Prompt { to, delivery };
+        self.draft = Some(target.clone());
+        // The press took the caret from the box: it goes back, for typing on and Enter.
+        self.preview.focused = true;
+        if let (Some(composer), Some(slot)) = (&self.composer, self.slot) {
+            composer(Some(Open { choice: self.offers_choice(&target), target, slot }));
+        }
     }
 
     /// Layout placed the draft's slot at `rect`. Inside the list's view the box shows there, and
@@ -1077,7 +1168,7 @@ impl Rail {
         self.slot_in_list = in_list;
         self.slot_scroll = scroll;
         if let Some(composer) = &self.composer {
-            composer(Some(Open { target: target.clone(), slot: rect }));
+            composer(Some(Open { target: target.clone(), slot: rect, choice: self.offers_choice(target) }));
         }
     }
 
@@ -1189,7 +1280,7 @@ impl Rail {
         });
         self.prompts.retain(|session, step| live.contains(session) && !matches!(step, PromptStep::Sent { until } if clock >= *until));
         let draft_gone = self.draft.as_ref().is_some_and(|d| match d {
-            DraftTarget::Prompt { to } => !live.contains(&to.key().id),
+            DraftTarget::Prompt { to, .. } => !live.contains(&to.key().id),
             DraftTarget::Reason { to } | DraftTarget::Text { to } => !asks.contains(to.request()) || self.reply_for(to.request()).is_none(),
         });
         self.sent.retain(|request, _| self.replies.contains_key(request));
@@ -2505,7 +2596,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     let permission = matches!(r.answerable(&s.key), Some(Reply { shape: Shape::Permission { .. }, .. }));
     let prompt = r.messageable(s);
     if let Some(to) = prompt.filter(|_| !permission) {
-        let target = DraftTarget::Prompt { to: to.clone() };
+        let target = DraftTarget::message(to.clone());
         actions.push(
             draft_button(k, &icons::SPEECH_BUBBLE, "Message this session", target)
                 .key(format!("prompt-{id}")),
@@ -2668,6 +2759,9 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         let line = format!("Could not open: {message}");
         detail = detail.child(text(line.clone()).key(format!("jump-error-{id}")).font(SMALL).color(p.danger).truncate().help(line).mt(4.0));
     }
+    if let Some(note) = r.notes.get(id) {
+        detail = detail.child(text(*note).key(format!("note-{id}")).font(SMALL).color(p.danger).max_lines(2).help(*note).w_full().mt(4.0));
+    }
     if let Some(step) = r.prompts.get(id) {
         let key = format!("prompt-status-{id}");
         let quiet = |line: &'static str| text(line).key(key.clone()).font(SMALL).color(p.muted).truncate().help(line);
@@ -2679,7 +2773,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         detail = detail.child(status.mt(4.0));
     }
     if let Some(to) = prompt {
-        detail = with_draft(detail, r, p, k, &DraftTarget::Prompt { to: to.clone() });
+        detail = with_draft(detail, r, p, k, &DraftTarget::message(to.clone()));
     }
     // Nothing counts as seen before it has faded in ([`Rail::showed`]).
     let session = id.clone();
@@ -3017,27 +3111,71 @@ pub const FIELD_H: f32 = 28.0;
 /// its rect, where the composer draws the box. With no composer (a headless preview) the rail
 /// draws the box in the slot itself.
 fn with_draft(block: El, r: &Rail, p: Palette, k: &Kit, target: &DraftTarget) -> El {
-    if r.draft.as_ref() != Some(target) {
-        return block;
-    }
-    let mut slot = row().key("draft-slot").w_full().h(FIELD_H).mt(6.0).on_layout_tx(|r: &mut Rail, rect, tx| r.slot_laid_out(rect, tx));
+    // The open box may be `target`'s with another delivery picked: it is drawn as it is.
+    let Some(target) = r.draft.as_ref().filter(|d| d.same_box(target)) else { return block };
+    let choice = r.offers_choice(target);
+    let mut slot = row().key("draft-slot").w_full().h(draft_h(choice)).mt(6.0).on_layout_tx(|r: &mut Rail, rect, tx| r.slot_laid_out(rect, tx));
     if r.composer.is_none() {
-        slot = slot.child(draft_input(p, k, target, &r.preview, |r: &mut Rail| &mut r.preview, Rail::submit_preview, Rail::close_draft));
+        let choose = choice.then_some(Rail::choose as Choose<Rail>);
+        slot = slot.child(draft_input(p, k, (target, choose), &r.preview, |r: &mut Rail| &mut r.preview, Rail::submit_preview, Rail::close_draft));
     }
     block.child(slot)
 }
 
-/// The text box. Enter calls `submit`, Escape `cancel`.
+/// Steer now and Queue for later: their height, and the gap under them.
+const CHOICE_H: f32 = 22.0;
+const CHOICE_GAP: f32 = 4.0;
+
+/// The box's height, with the choice over it or not.
+fn draft_h(choice: bool) -> f32 {
+    if choice { CHOICE_H + CHOICE_GAP + FIELD_H } else { FIELD_H }
+}
+
+/// Steer now and Queue for later over a message box, the one picked filled. A press goes to
+/// `choose` (the rail, or the composer which hands it to the rail).
+fn delivery_choice<S: 'static>(p: Palette, target: &DraftTarget, choose: Choose<S>) -> El {
+    let DraftTarget::Prompt { to, delivery } = target else { return el() };
+    let id = to.key().id;
+    let steering = matches!(delivery, Delivery::Steer { .. });
+    let chip = |key: String, label: &'static str, on: bool, steer: bool| {
+        let chip = row()
+            .key(key)
+            .h(CHOICE_H)
+            .px(6.0)
+            .radius(4.0)
+            .center()
+            .role("button")
+            .label(label)
+            .checked(on)
+            .focusable(false)
+            .child(text(label).font(META).color(if on { p.ink } else { p.muted }))
+            .on_press(move |s: &mut S| choose(s, steer));
+        if on { chip.fill(p.raised) } else { chip.hover_fill(p.hover) }
+    };
+    row()
+        .key(format!("mode-{id}"))
+        .h(CHOICE_H)
+        .gap(2.0)
+        .center_y()
+        .child(chip(format!("mode-steer-{id}"), say::STEER_NOW, steering, true))
+        .child(chip(format!("mode-queue-{id}"), say::QUEUE_LATER, !steering, false))
+}
+
+/// A press on Steer now (`true`) or Queue for later, on the rail or the composer.
+type Choose<S> = fn(&mut S, bool);
+
+/// The text box for `target`. Enter calls `submit`, Escape `cancel`; with `choose`, Steer now and
+/// Queue for later sit over it and a press calls `choose`.
 fn draft_input<S: 'static>(
     p: Palette,
     k: &Kit,
-    target: &DraftTarget,
+    (target, choose): (&DraftTarget, Option<Choose<S>>),
     edit: &TextEdit,
     edit_of: fn(&mut S) -> &mut TextEdit,
     submit: impl Fn(&mut S, &mut Tx) + 'static,
     cancel: fn(&mut S),
 ) -> El {
-    let placeholder = target.placeholder();
+    let placeholder = target.placeholder(choose.is_some());
     let input = TextInput::new(edit)
         .placeholder(placeholder)
         .label(placeholder)
@@ -3055,7 +3193,11 @@ fn draft_input<S: 'static>(
             }
         })
         .build(k);
-    row().key("draft").w_full().h(FIELD_H).child(input)
+    let field = row().w_full().h(FIELD_H).child(input);
+    match choose {
+        Some(choose) => col().key("draft").w_full().h(draft_h(true)).gap(CHOICE_GAP).child(delivery_choice(p, target, choose)).child(field),
+        None => field.key("draft"),
+    }
 }
 
 /// The composer overlay's state: the one text box, drawn over the rail's slot. It sits in its
@@ -3067,6 +3209,8 @@ pub struct Composer {
     pub card: Option<Card>,
     pub edit: TextEdit,
     done: Done,
+    /// Where a press on Steer now or Queue for later goes: the rail ([`Rail::choose`]).
+    pub chooser: Chooser,
     /// Where the card's presses go.
     pub press: CardPresser,
     /// The rail sits on the left edge, so the card does too.
@@ -3079,7 +3223,17 @@ pub struct Composer {
 
 impl Composer {
     pub fn new(done: Done) -> Self {
-        Self { open: None, card: None, edit: TextEdit::default(), done, press: Arc::new(|_| {}), left: false, layout: LayoutMode::EdgeRail, focused: false }
+        Self {
+            open: None,
+            card: None,
+            edit: TextEdit::default(),
+            done,
+            chooser: Arc::new(|_| {}),
+            press: Arc::new(|_| {}),
+            left: false,
+            layout: LayoutMode::EdgeRail,
+            focused: false,
+        }
     }
 
     /// The rail's card. Another ask's card takes focus on its head and waits for the keys again;
@@ -3102,9 +3256,10 @@ impl Composer {
         self.card = card;
     }
 
-    /// The rail's order. The same target keeps its text as its slot moves; another starts empty.
+    /// The rail's order. The same box keeps its text as its slot moves or its delivery changes;
+    /// another starts empty.
     pub fn set(&mut self, open: Option<Open>) {
-        let same = matches!((&self.open, &open), (Some(a), Some(b)) if a.target == b.target);
+        let same = matches!((&self.open, &open), (Some(a), Some(b)) if a.target.same_box(&b.target));
         if !same {
             self.edit = TextEdit::default();
             self.edit.focused = true;
@@ -3119,6 +3274,12 @@ impl Composer {
         {
             (self.done)(&open.target, Some(out));
         }
+    }
+
+    fn choose(&mut self, steer: bool) {
+        // The press took the caret from the box: it goes back, for typing on and Enter.
+        self.edit.focused = true;
+        (self.chooser)(steer);
     }
 
     fn cancel(&mut self) {
@@ -3150,7 +3311,8 @@ pub fn composer_view(c: &Composer, cx: &mut Cx<Composer>) -> El {
         root = root.child(card_on_edge(card_view::<Composer>(p, k, card, &c.edit), c.left, c.layout));
     } else if let Some(open) = &c.open {
         let [x, y, w, _] = open.slot;
-        let input = draft_input(p, k, &open.target, &c.edit, |c: &mut Composer| &mut c.edit, Composer::submit, Composer::cancel);
+        let choose = open.choice.then_some(Composer::choose as Choose<Composer>);
+        let input = draft_input(p, k, (&open.target, choose), &c.edit, |c: &mut Composer| &mut c.edit, Composer::submit, Composer::cancel);
         root = root.child(input.absolute(x, y).w(w).hit());
     }
     root
@@ -3255,6 +3417,8 @@ mod tests {
         static LINKED: RefCell<Vec<Option<Open>>> = const { RefCell::new(Vec::new()) };
         /// What the composer handed back: a send, or `None` for a close.
         static DONE: RefCell<Vec<(DraftTarget, Option<Outgoing>)>> = const { RefCell::new(Vec::new()) };
+        /// The composer's presses on Steer now (`true`) and Queue for later.
+        static PICKED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     }
 
     fn replied() -> Vec<Outgoing> {
@@ -4397,7 +4561,7 @@ mod tests {
         click(&mut rt, "prompt-oc3");
         type_text(&mut rt, "run the tests again");
         press(&mut rt, rune::Key::Enter);
-        let out = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run the tests again".into() };
+        let out = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run the tests again".into(), delivery: Delivery::Queue };
         assert_eq!(replied(), std::slice::from_ref(&out));
         assert_eq!(shown_text(&rt, "prompt-status-oc3").as_deref(), Some(say::SENDING));
 
@@ -4534,7 +4698,7 @@ mod tests {
         let reply = rect(&rt, "reply-oc1");
         assert!(slot[1] >= reply[1] + reply[3], "the slot {slot:?} sits under the buttons {reply:?}");
         assert!(rect(&rt, "item-oc1")[3] >= before[3] + FIELD_H, "the row grows to make room");
-        assert_eq!(linked(), [Some(Open { target: reason_oc1(), slot })]);
+        assert_eq!(linked(), [Some(Open { target: reason_oc1(), slot, choice: false })]);
         assert!(rt.find("draft").is_none(), "the composer draws the box, not the rail");
     }
 
@@ -4559,7 +4723,7 @@ mod tests {
     fn scrolling_the_rail_closes_the_draft() {
         let mut rt = with_composer(demo::full_panel());
         settle(&mut rt);
-        rt.state.open_draft(DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc1".into() } });
+        rt.state.open_draft(DraftTarget::message(PromptTo::OpenCode { session: "oc1".into() }));
         rt.invalidate();
         settle(&mut rt);
         assert!(matches!(linked().last(), Some(Some(_))));
@@ -4594,7 +4758,7 @@ mod tests {
     fn the_rail_takes_a_close_only_for_the_draft_that_is_open() {
         let mut rt = control_composed();
         click(&mut rt, "reason-oc1");
-        let prompt = DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc3".into() } };
+        let prompt = DraftTarget::message(PromptTo::OpenCode { session: "oc3".into() });
         rt.state.finish(&prompt, None, 0.0);
         assert_eq!(rt.state.draft, Some(reason_oc1()), "a late close from another box changes nothing");
         rt.state.finish(&reason_oc1(), None, 0.0);
@@ -4673,7 +4837,7 @@ mod tests {
         click(&mut rt, "prompt-oc3");
         type_text(&mut rt, "run the tests again");
         press(&mut rt, rune::Key::Enter);
-        let message = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run the tests again".into() };
+        let message = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run the tests again".into(), delivery: Delivery::Queue };
         let at = 1.0e6;
         rt.state.sent(&message, Ok(()), at);
         rt.invalidate();
@@ -4702,9 +4866,9 @@ mod tests {
     fn the_composer_box_follows_a_moving_panel_and_its_enter_sends_for_each_target() {
         let oc7 = form("oc7", &[], true);
         let text = Outgoing::Answer { to: oc7.clone(), answer: Answer::Text("Glyph".into()) };
-        let message = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run it".into() };
+        let message = Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run it".into(), delivery: Delivery::Queue };
         for (button, target, out, status) in [
-            ("prompt-oc3", DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc3".into() } }, message, ("prompt-status-oc3", true)),
+            ("prompt-oc3", DraftTarget::message(PromptTo::OpenCode { session: "oc3".into() }), message, ("prompt-status-oc3", true)),
             ("reason-oc1", reason_oc1(), oc1(Answer::Deny { reason: Some("no".into()) }), ("deny-oc1", false)),
             ("answer-oc7", DraftTarget::Text { to: oc7 }, text, ("answer-oc7", false)),
         ] {
@@ -4745,7 +4909,7 @@ mod tests {
 
     fn composer(target: DraftTarget) -> Runtime<Composer> {
         let mut c = Composer::new(Arc::new(|t: &DraftTarget, out| DONE.with(|d| d.borrow_mut().push((t.clone(), out)))));
-        c.set(Some(Open { target, slot: AT }));
+        c.set(Some(Open { target, slot: AT, choice: false }));
         let mut rt = Runtime::new(c, composer_view, SIZE, Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
         rt
@@ -4765,7 +4929,7 @@ mod tests {
         let oc3 = PromptTo::OpenCode { session: "oc3".into() };
         let oc7 = form("oc7", &[], true);
         for (target, out) in [
-            (DraftTarget::Prompt { to: oc3 }, Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run it".into() }),
+            (DraftTarget::message(oc3), Outgoing::Prompt { to: PromptTo::OpenCode { session: "oc3".into() }, text: "run it".into(), delivery: Delivery::Queue }),
             (reason_oc1(), oc1(Answer::Deny { reason: Some("run it".into()) })),
             (DraftTarget::Text { to: oc7.clone() }, Outgoing::Answer { to: oc7.clone(), answer: Answer::Text("run it".into()) }),
         ] {
@@ -4817,14 +4981,200 @@ mod tests {
     #[test]
     fn the_composer_keeps_the_text_when_its_slot_moves_and_starts_empty_for_another_target() {
         let mut c = Composer::new(Arc::new(|_: &DraftTarget, _| {}));
-        c.set(Some(Open { target: reason_oc1(), slot: AT }));
+        c.set(Some(Open { target: reason_oc1(), slot: AT, choice: false }));
         c.edit = TextEdit::new("half typed");
-        c.set(Some(Open { target: reason_oc1(), slot: [40.0, 200.0, 300.0, FIELD_H] }));
+        c.set(Some(Open { target: reason_oc1(), slot: [40.0, 200.0, 300.0, FIELD_H], choice: false }));
         assert_eq!(c.edit.text, "half typed");
-        c.set(Some(Open { target: DraftTarget::Text { to: form("oc7", &[], true) }, slot: AT }));
+        c.set(Some(Open { target: DraftTarget::Text { to: form("oc7", &[], true) }, slot: AT, choice: false }));
         assert_eq!(c.edit.text, "");
         c.set(None);
         assert!(c.open.is_none());
+    }
+
+    // ------------------------------------------------------------ steer now, queue for later
+
+    /// t3-d works in run `run:t3-d:7` (`demo::t3_rail`); t3-e finished.
+    fn t3_message(thread: &str, text: &str, delivery: ward_core::Delivery) -> Outgoing {
+        Outgoing::Prompt { to: PromptTo::T3 { thread: thread.into() }, text: text.into(), delivery }
+    }
+
+    fn steer(run: &str) -> ward_core::Delivery {
+        ward_core::Delivery::Steer { run: run.into() }
+    }
+
+    fn shows(rt: &Runtime<Rail>, label: &str) -> bool {
+        rt.elements().into_iter().any(|e| e.label.as_deref() == Some(label) || e.text.as_deref() == Some(label))
+    }
+
+    fn t3_thread<'a>(rt: &'a mut Runtime<Rail>, id: &str) -> &'a mut ward_core::Session {
+        rt.state.board.get_mut(&ward_core::Key::new(Tool::T3, id)).expect("the thread")
+    }
+
+    #[test]
+    fn a_running_t3_thread_s_box_offers_steer_now_and_queue_for_later_and_queues_unless_steer_is_pressed() {
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        assert_eq!(label(&rt, "mode-steer-t3-d").as_deref(), Some(say::STEER_NOW));
+        assert_eq!(label(&rt, "mode-queue-t3-d").as_deref(), Some(say::QUEUE_LATER));
+        assert!(shows(&rt, say::PLACEHOLDER_QUEUE), "the box opens on Queue for later");
+        type_text(&mut rt, "keep the old API");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-d", "keep the old API", ward_core::Delivery::Queue)]);
+        assert!(rt.state.draft.is_none());
+    }
+
+    #[test]
+    fn steer_now_sends_into_the_run_that_was_active_when_it_was_pressed() {
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        click(&mut rt, "mode-steer-t3-d");
+        assert!(shows(&rt, say::PLACEHOLDER_STEER));
+        type_text(&mut rt, "use the existing row");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-d", "use the existing row", steer("run:t3-d:7"))]);
+        assert_eq!(shown_text(&rt, "prompt-status-t3-d").as_deref(), Some(say::SENDING));
+    }
+
+    #[test]
+    fn an_enter_built_on_the_choice_before_the_last_one_sends_nothing() {
+        // The composer built a steer, but the user had already pressed Queue for later.
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        click(&mut rt, "mode-steer-t3-d");
+        let stale = rt.state.draft.clone().expect("the box");
+        click(&mut rt, "mode-queue-t3-d");
+        rt.state.finish(&stale, Some(t3_message("t3-d", "stop", steer("run:t3-d:7"))), 0.0);
+        assert!(replied().is_empty(), "no steer the box no longer shows");
+        assert!(matches!(&rt.state.draft, Some(DraftTarget::Prompt { delivery: ward_core::Delivery::Queue, .. })), "the box stays open on Queue for later");
+    }
+
+    #[test]
+    fn queue_for_later_after_steer_now_queues() {
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        click(&mut rt, "mode-steer-t3-d");
+        type_text(&mut rt, "then bump the version");
+        click(&mut rt, "mode-queue-t3-d");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-d", "then bump the version", ward_core::Delivery::Queue)]);
+    }
+
+    #[test]
+    fn a_steer_whose_run_moved_or_ended_is_not_sent_and_never_becomes_a_queue() {
+        // A new run started after Steer now was pressed: it is not the run the user steers.
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        click(&mut rt, "mode-steer-t3-d");
+        type_text(&mut rt, "stop and revert");
+        t3_thread(&mut rt, "t3-d").run = Some("run:t3-d:8".into());
+        rt.invalidate();
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Enter);
+        assert!(replied().is_empty(), "nothing goes to the new run, and nothing queues");
+        assert_eq!(shown_text(&rt, "note-t3-d").as_deref(), Some(say::NOTE_STEER_STALE));
+        assert!(rt.state.draft.is_some() && rt.state.preview.text == "stop and revert", "the box keeps the text");
+        // Pressing Steer now again takes the run that is active now.
+        click(&mut rt, "mode-steer-t3-d");
+        assert!(rt.find("note-t3-d").is_none());
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-d", "stop and revert", steer("run:t3-d:8"))]);
+
+        // The run ended: the thread is done and has no run. The asking threads are gone, so the
+        // row stays in view as it moves among the finished ones.
+        REPLIED.with(|r| r.borrow_mut().clear());
+        let mut r = demo::t3_rail();
+        for id in ["t3-a", "t3-b", "t3-c"] {
+            r.board.remove(&ward_core::Key::new(Tool::T3, id));
+        }
+        let mut rt = runtime_of(r);
+        click(&mut rt, "prompt-t3-d");
+        click(&mut rt, "mode-steer-t3-d");
+        type_text(&mut rt, "stop");
+        let s = t3_thread(&mut rt, "t3-d");
+        s.run = None;
+        s.set_base(ward_core::Base::Done, demo::NOW);
+        rt.invalidate();
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Enter);
+        assert!(replied().is_empty());
+        assert_eq!(shown_text(&rt, "note-t3-d").as_deref(), Some(say::NOTE_STEER_STALE));
+        // Queue for later is still there to pick, and sends as the next turn.
+        click(&mut rt, "mode-queue-t3-d");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-d", "stop", ward_core::Delivery::Queue)]);
+    }
+
+    #[test]
+    fn steer_now_pressed_after_the_run_ended_says_so_and_the_box_stays_on_queue() {
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        t3_thread(&mut rt, "t3-d").run = None;
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("mode-steer-t3-d").is_none(), "no run, nothing to steer: one box that queues");
+        // A press on Steer now the composer drew before the run ended.
+        rt.state.choose(true);
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "note-t3-d").as_deref(), Some(say::NOTE_STEER_STALE));
+        assert_eq!(rt.state.draft, Some(DraftTarget::message(PromptTo::T3 { thread: "t3-d".into() })));
+        type_text(&mut rt, "later");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-d", "later", ward_core::Delivery::Queue)]);
+    }
+
+    #[test]
+    fn an_idle_t3_thread_and_other_tools_keep_one_box_that_queues() {
+        let mut rt = runtime_of(demo::t3_rail());
+        click(&mut rt, "prompt-t3-e");
+        assert!(rt.find("mode-steer-t3-e").is_none() && rt.find("mode-queue-t3-e").is_none());
+        assert!(shows(&rt, say::PLACEHOLDER_THREAD));
+        type_text(&mut rt, "next up: the changelog");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(replied(), [t3_message("t3-e", "next up: the changelog", ward_core::Delivery::Queue)]);
+
+        let mut rt = control();
+        click(&mut rt, "prompt-oc3");
+        assert!(rt.find("mode-steer-oc3").is_none(), "OpenCode has no steer");
+        assert!(shows(&rt, say::PLACEHOLDER_SESSION));
+    }
+
+    #[test]
+    fn the_composer_shows_the_choice_and_its_press_reaches_the_rail_which_keeps_the_text() {
+        PICKED.with(|p| p.borrow_mut().clear());
+        let mut rt = with_composer(demo::t3_rail());
+        click(&mut rt, "prompt-t3-d");
+        let Some(Some(open)) = linked().last().cloned() else { panic!("shown: {:?}", linked()) };
+        assert!(open.choice, "a running T3 thread's box offers the choice");
+        assert_eq!(open.target, DraftTarget::message(PromptTo::T3 { thread: "t3-d".into() }));
+
+        // The composer draws both choices over its box; a press goes to the rail.
+        let mut c = Composer::new(Arc::new(|t: &DraftTarget, out| DONE.with(|d| d.borrow_mut().push((t.clone(), out)))));
+        c.chooser = Arc::new(|steer| PICKED.with(|p| p.borrow_mut().push(steer)));
+        c.set(Some(open));
+        let mut composer = Runtime::new(c, composer_view, SIZE, Env { system_dark: true, scale: 2.0 });
+        composer.frame(0.0);
+        assert_eq!(composer.elements().into_iter().find(|e| e.key.as_deref() == Some("mode-steer-t3-d")).and_then(|e| e.label).as_deref(), Some(say::STEER_NOW));
+        type_text(&mut composer, "use the existing row");
+        let (x, y) = composer.find("mode-steer-t3-d").expect("Steer now");
+        composer.pointer_down(x, y);
+        composer.pointer_up(x, y);
+        settle(&mut composer);
+        assert_eq!(PICKED.with(|p| p.borrow().clone()), [true]);
+
+        // The rail captures the run and hands the composer the new target; the text stays.
+        rt.state.choose(true);
+        let Some(Some(steering)) = linked().last().cloned() else { panic!("still shown") };
+        assert_eq!(steering.target, DraftTarget::Prompt { to: PromptTo::T3 { thread: "t3-d".into() }, delivery: steer("run:t3-d:7") });
+        composer.state.set(Some(steering));
+        composer.invalidate();
+        settle(&mut composer);
+        assert_eq!(composer.state.edit.text, "use the existing row");
+        press(&mut composer, rune::Key::Enter);
+        for (target, out) in done() {
+            rt.state.finish(&target, out, 0.0);
+        }
+        assert_eq!(replied(), [t3_message("t3-d", "use the existing row", steer("run:t3-d:7"))]);
     }
 
     // ------------------------------------------------------------ summary, waits, dissolve

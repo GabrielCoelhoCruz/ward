@@ -52,6 +52,20 @@ pub const ANSWER: &str = "Answer…";
 /// The empty panel's button and the tray's item.
 pub const DEMO: &str = "Show a demo ask";
 
+// ---- A message to a session ------------------------------------------------------------
+
+/// The two ways a working T3 Code thread takes a message, over its box: into the run now, or
+/// after it. A box opens on Queue for later; Steer now is a press of its own.
+pub const STEER_NOW: &str = "Steer now";
+pub const QUEUE_LATER: &str = "Queue for later";
+pub const PLACEHOLDER_STEER: &str = "Tell it what to change now";
+pub const PLACEHOLDER_QUEUE: &str = "A message to send after this run";
+/// A T3 Code thread with no run to steer: a busy one still takes the message as its next turn.
+pub const PLACEHOLDER_THREAD: &str = "Message this thread (queued if busy)";
+pub const PLACEHOLDER_SESSION: &str = "Message this session";
+/// A steer whose run ended or changed before Enter: nothing went, and the box keeps the text.
+pub const NOTE_STEER_STALE: &str = "That run ended or changed. Nothing was sent. Pick Steer now or Queue for later.";
+
 /// `Destructive · rm -r, git reset --hard`: over a destructive command, on the row and the card.
 pub fn destructive(kinds: &[impl AsRef<str>]) -> String {
     let kinds: Vec<&str> = kinds.iter().map(AsRef::as_ref).collect();
@@ -330,6 +344,8 @@ mod tests {
         distinct(&[UNDO, CONFIRM_UNDO]);
         distinct(&[ALLOW_ONCE, ALWAYS, ALLOW_REPO]);
         distinct(&[DENY, DENY_REASON, SENDING]);
+        distinct(&[STEER_NOW, QUEUE_LATER]);
+        distinct(&[PLACEHOLDER_STEER, PLACEHOLDER_QUEUE, PLACEHOLDER_THREAD, PLACEHOLDER_SESSION]);
     }
 
     /// Phrases built from parts keep their spelling in this one test; other tests call them.
