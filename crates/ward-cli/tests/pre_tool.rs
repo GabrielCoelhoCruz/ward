@@ -612,3 +612,17 @@ fn a_broken_global_policy_blocks_what_it_would_allow_until_repaired() {
     let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
     assert_eq!(decision(out).as_deref(), Some("allow"), "a missing file uses the defaults");
 }
+
+#[test]
+fn a_repo_file_cannot_turn_checkpoints_off_but_the_users_file_can() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(repo.path().join(".ward.toml"), "checkpoint = false\n").unwrap();
+    let touch = bash(repo.path(), "bypassPermissions", "touch x");
+    assert_eq!(decision(evaluate_claude_pre_tool(&touch, &env(&home), NO_RAIL)).as_deref(), Some("allow"));
+    assert_eq!(checkpoints(repo.path()), 1, "the repo's checkpoint = false is ignored");
+
+    fs::write(home.path().join("policy.toml"), "checkpoint = false\n").unwrap();
+    let touch = bash(repo.path(), "bypassPermissions", "touch y");
+    assert_eq!(decision(evaluate_claude_pre_tool(&touch, &env(&home), NO_RAIL)).as_deref(), Some("allow"));
+    assert_eq!(checkpoints(repo.path()), 1, "the user's own file turns them off");
+}

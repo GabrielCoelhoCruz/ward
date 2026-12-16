@@ -388,7 +388,8 @@ impl PolicyConfig {
     }
 
     /// `base` (the user's file) with `repo` (the file in the repo at `repo_root`) on top: allow and
-    /// deny rules from both; `repo`'s mode and checkpoint where it sets them. A repo file that does
+    /// deny rules from both; `repo`'s mode where it sets it. Only `base` may turn checkpoints off:
+    /// a repo's `checkpoint = false` is ignored with a warning. A repo file that does
     /// not set a key reads as its default, so a repo can make the mode stricter but cannot loosen a
     /// global `strict` back to `guard`.
     ///
@@ -405,9 +406,11 @@ impl PolicyConfig {
         if repo.sets_branches {
             union(&mut m.protected_branches, &repo.protected_branches);
         }
-        m.checkpoint &= repo.checkpoint;
         m.warnings.extend(repo.warnings.iter().cloned());
         let file = format!("{}/.ward.toml", repo_root.trim_end_matches('/'));
+        if !repo.checkpoint {
+            m.warnings.push(format!("{file}: `checkpoint = false` is ignored; only your own policy file may turn checkpoints off"));
+        }
         let mut repo_rules = Vec::new();
         for r in repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)) {
             match repo_rule_problem(r) {

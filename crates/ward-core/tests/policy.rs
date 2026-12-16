@@ -749,3 +749,18 @@ fn a_repo_wildcard_rule_for_an_interpreter_or_wrapper_is_ignored_with_a_warning(
     allowed(&bash(&mine, "python3 tool.py"));
     assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
 }
+
+#[test]
+fn only_the_users_own_file_turns_checkpoints_off() {
+    let repo = PolicyConfig::parse_toml("checkpoint = false\n").unwrap();
+    let m = PolicyConfig::merge(&guard(), &repo, ROOT);
+    assert!(m.checkpoint, "a repo file cannot turn undo off");
+    assert!(m.warnings.iter().any(|w| w.contains("checkpoint = false") && w.contains("ignored")), "{:?}", m.warnings);
+    match bash(&m, "rm -rf src") {
+        Verdict::Escalate { should_checkpoint: true, .. } => {}
+        v => panic!("{v:?}"),
+    }
+    let mine = PolicyConfig::merge(&PolicyConfig::parse_toml("checkpoint = false\n").unwrap(), &guard(), ROOT);
+    assert!(!mine.checkpoint);
+    assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
+}

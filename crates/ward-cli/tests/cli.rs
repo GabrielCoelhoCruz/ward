@@ -215,3 +215,12 @@ fn a_repo_cannot_allow_an_interpreter_by_wildcard_and_policy_allow_refuses_to_wr
     assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
     assert!(ward(repo.path(), &["policy", "allow", "docker compose *"]).status.success());
 }
+
+#[test]
+fn policy_show_says_a_repo_checkpoint_false_is_ignored() {
+    let repo = repo();
+    fs::write(repo.path().join(".ward.toml"), "checkpoint = false\n").unwrap();
+    let show = stdout(&ward(repo.path(), &["policy", "show"]));
+    assert!(show.contains("checkpoint: true"), "{show}");
+    assert!(show.lines().any(|l| l.starts_with("warning:") && l.contains("checkpoint = false")), "{show}");
+}
