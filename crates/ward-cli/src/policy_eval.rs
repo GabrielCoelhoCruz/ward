@@ -240,7 +240,7 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
         Some(HookReply::Deny { message }) => return PreToolReply::Deny { reason: message },
         Some(HookReply::Pass | HookReply::Answer { .. }) | None => {}
     }
-    let unseen = req.agent == PreToolAgent::Codex || req.is_autonomous();
+    let unseen = req.agent == PreToolAgent::Codex || req.may_run_unseen();
     if level == RiskLevel::RedZone && unseen {
         let terminal = env.terminal.as_deref().filter(|_| interactive && req.mode() != PermissionMode::DontAsk);
         let red = RedZone { category, summary: shown_call(req), reason };

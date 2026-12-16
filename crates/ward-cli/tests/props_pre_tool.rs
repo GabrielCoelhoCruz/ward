@@ -40,7 +40,8 @@ fn a_red_zone_call_no_rail_answers_is_never_allowed_or_left_to_run_unseen() {
         let printed: Option<Value> = out.as_deref().map(|o| serde_json::from_str(o).unwrap());
         let decision = printed.as_ref().and_then(|v| v["hookSpecificOutput"]["permissionDecision"].as_str().or(v["decision"].as_str())).map(str::to_owned);
         cx.collect(decision.clone().unwrap_or_else(|| "nothing".into()));
-        let unseen = codex || mode.is_some_and(|m| PermissionMode::parse(m).is_autonomous());
+        // A missing or unknown mode counts as bypass: no prompt from the tool can be counted on.
+        let unseen = codex || mode.is_none_or(|m| matches!(PermissionMode::parse(m), PermissionMode::Unknown(_)) || PermissionMode::parse(m).is_autonomous());
         if unseen {
             prop_assert!(matches!(decision.as_deref(), Some("deny" | "block")), "{command} in {mode:?} (codex: {codex}): {decision:?}");
         } else {

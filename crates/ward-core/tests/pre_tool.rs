@@ -437,3 +437,19 @@ fn a_request_summarizes_itself() {
     let req = pre_tool::parse_codex(&codex_stdin("default", "Bash", json!({ "command": "git push --force" }))).unwrap();
     assert_eq!(req.summary(), "shell: git push --force");
 }
+
+#[test]
+fn a_missing_or_unknown_mode_may_run_unseen_but_known_interactive_ones_do_not() {
+    let req = |m: Option<&str>| {
+        let mut v = json!({ "session_id": "s1", "tool_name": "Bash", "tool_input": { "command": "ls" } });
+        if let Some(m) = m {
+            v["permission_mode"] = json!(m);
+        }
+        pre_tool::parse_claude(&v.to_string()).unwrap()
+    };
+    let unseen: Vec<Option<&str>> = [None, Some("default"), Some("plan"), Some("acceptEdits"), Some("auto"), Some("dontAsk"), Some("bypassPermissions"), Some("yolo"), Some("")]
+        .into_iter()
+        .filter(|m| req(*m).may_run_unseen())
+        .collect();
+    assert_eq!(unseen, [None, Some("acceptEdits"), Some("auto"), Some("dontAsk"), Some("bypassPermissions"), Some("yolo"), Some("")]);
+}

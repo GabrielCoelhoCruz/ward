@@ -116,6 +116,13 @@ impl PreToolRequest {
         self.mode().is_autonomous()
     }
 
+    /// No prompt from the tool can be counted on for this call: an autonomous mode, or a mode the
+    /// input does not name or this version does not know, which counts as bypass for a Red Zone
+    /// call. [`PermissionMode::Default`] and [`PermissionMode::Plan`] ask on their own.
+    pub fn may_run_unseen(&self) -> bool {
+        self.permission_mode.as_deref().is_none_or(|m| matches!(PermissionMode::parse(m), PermissionMode::Unknown(_)) || PermissionMode::parse(m).is_autonomous())
+    }
+
     /// The call in one line, as [`extract_target_summary`] gives it.
     pub fn summary(&self) -> String {
         extract_target_summary(&self.tool_name, &self.tool_input)

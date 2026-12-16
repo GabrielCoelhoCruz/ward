@@ -681,3 +681,33 @@ fn a_mutating_call_whose_checkpoint_fails_is_blocked_with_why() {
     let outside = evaluate_claude_pre_tool(&bash(plain.path(), "bypassPermissions", "touch x"), &env(&home), NO_RAIL);
     assert_eq!(decision(outside).as_deref(), Some("allow"), "work outside git takes no checkpoint");
 }
+
+#[test]
+fn a_missing_or_unknown_permission_mode_treats_a_red_zone_call_like_bypass() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let input = |mode: Option<&str>, command: &str| {
+        let mut v = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "tool_name": "Bash", "tool_input": { "command": command } });
+        if let Some(m) = mode {
+            v["permission_mode"] = json!(m);
+        }
+        v.to_string()
+    };
+    for mode in [None, Some("yolo"), Some("")] {
+        let out = evaluate_claude_pre_tool(&input(mode, "rm -rf src"), &env(&home), NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("deny"), "{mode:?}: no one may see Claude's own prompt");
+        let tty = terminal(&home, "y\n");
+        let at_terminal = HookEnv { terminal: Some(tty.clone()), ..env(&home) };
+        let out = evaluate_claude_pre_tool(&input(mode, "rm -rf src"), &at_terminal, NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("allow"), "{mode:?}: the ward run terminal asks");
+        assert!(shown(&tty).contains("[ward] RedZone"), "{}", shown(&tty));
+        let allow = |_: &ward_core::pre_tool::PreToolRequest| Some(HookReply::Allow);
+        let out = evaluate_claude_pre_tool(&input(mode, "rm -rf src"), &env(&home), Some(&allow));
+        assert_eq!(decision(out).as_deref(), Some("allow"), "{mode:?}: the HUD answers");
+        let out = evaluate_claude_pre_tool(&input(mode, "cargo test"), &env(&home), NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("allow"), "{mode:?}: routine work is unchanged");
+    }
+    for mode in ["default", "plan"] {
+        let out = evaluate_claude_pre_tool(&input(Some(mode), "rm -rf src"), &env(&home), NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("ask"), "{mode}: Claude's own dialog asks");
+    }
+}
