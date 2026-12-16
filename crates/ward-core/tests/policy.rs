@@ -797,3 +797,26 @@ fn a_deny_rule_of_only_wildcards_denies_every_shell_command_and_deny_beats_allow
         assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "{cmd}: {:?}", bash(&c, cmd));
     }
 }
+
+#[test]
+fn an_exact_exception_never_covers_another_expansion_of_its_words() {
+    let red = |rule: &str, cmd: &str| {
+        let c = PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() };
+        assert!(matches!(bash(&c, cmd), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "rule {rule} let `{cmd}` run: {:?}", bash(&c, cmd));
+    };
+    let ok = |rule: &str, cmd: &str| allowed(&bash(&PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() }, cmd));
+    for cmd in ["rm -rf $OUT", "rm -rf \"$OUT\"", "rm -rf ${OUT}", "rm -rf $(echo $OUT)", "rm -rf `echo x`", "rm -rf \\$OUT"] {
+        red("rm -rf '$OUT'", cmd);
+    }
+    red("rm -rf \"$OUT\"", "rm -rf '$OUT'");
+    red("rm -rf \"$OUT\"", "rm -rf $OUT");
+    red("rm -rf '~/build'", "rm -rf ~/build");
+    red("rm -rf 'dist*'", "rm -rf dist*");
+    red("git reset --hard '$REV'", "git reset --hard $REV");
+    // The same text, and plain words however they are quoted, still match.
+    ok("rm -rf '$OUT'", "rm -rf '$OUT'");
+    ok("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
+    ok("rm -rf dist", "rm -rf 'dist'");
+    ok("rm -rf \"dist\"", "rm  -rf dist");
+    ok("git reset --hard", "git reset --hard");
+}

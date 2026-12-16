@@ -243,7 +243,7 @@ impl PolicyConfig {
         }
 
         // Only the user's own exact rule waives the red zone; any rule covers what is left.
-        let exact = |text: &str| self.allow_commands.iter().any(|r| risk::canonical(r) == text);
+        let exact = |text: &str| self.allow_commands.iter().any(|r| same_command(r, text, &command));
         let any_exact = |text: &str| exact(text) || self.repo_allow_commands.iter().any(|r| risk::canonical(r) == text);
         let covers = |words: &[String]| self.allow_commands.iter().chain(&self.repo_allow_commands).any(|r| matches_rule(r, words));
         for p in &pipes {
@@ -536,6 +536,20 @@ fn worst(findings: &[RiskFinding]) -> Option<&RiskFinding> {
 /// and writes outside the repo are never covered (`allow_paths` opens a folder instead).
 fn waivable(f: &RiskFinding) -> bool {
     !matches!(f.category, RiskCategory::SecretAccess | RiskCategory::ScopeEscape) && !matches!(f.kind, "mkfs" | "dd of=")
+}
+
+/// The exact allow rule `rule` names the command whose [`risk::canonical`] text is `text`, in the
+/// call's command line `raw`. Canonical text drops quoting, so `'$OUT'`, `"$OUT"` and `$OUT` read
+/// alike though a shell expands them differently. When `text` holds anything an expansion,
+/// quoting or a redirection could change (`$`, a backtick, a glob, `~`, a quote, a backslash,
+/// braces, `>`), the rule must be the whole command line as written, byte for byte; otherwise
+/// the call needs review. (A stand-in for an expansion-aware `risk::same_command`.)
+fn same_command(rule: &str, text: &str, raw: &str) -> bool {
+    if risk::canonical(rule) != text {
+        return false;
+    }
+    let plain = text.chars().all(|c| c.is_ascii_alphanumeric() || " -_./:=@%+,|;".contains(c));
+    plain || rule.trim() == raw.trim()
 }
 
 /// `rule` covers the command `words`: word by word, `*` inside a word is any text, and a last word
