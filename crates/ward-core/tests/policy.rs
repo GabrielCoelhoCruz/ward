@@ -818,7 +818,10 @@ fn an_exact_exception_never_covers_another_expansion_of_its_words() {
         let c = PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() };
         assert!(matches!(bash(&c, cmd), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "rule {rule} let `{cmd}` run: {:?}", bash(&c, cmd));
     };
-    let ok = |rule: &str, cmd: &str| allowed(&bash(&PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() }, cmd));
+    let ok = |rule: &str, cmd: &str| {
+        let v = bash(&PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() }, cmd);
+        assert!(matches!(v, Verdict::Allow { .. }), "rule {rule} did not allow `{cmd}`: {v:?}");
+    };
     for cmd in ["rm -rf $OUT", "rm -rf \"$OUT\"", "rm -rf ${OUT}", "rm -rf $(echo $OUT)", "rm -rf `echo x`", "rm -rf \\$OUT"] {
         red("rm -rf '$OUT'", cmd);
     }
@@ -827,9 +830,17 @@ fn an_exact_exception_never_covers_another_expansion_of_its_words() {
     red("rm -rf '~/build'", "rm -rf ~/build");
     red("rm -rf 'dist*'", "rm -rf dist*");
     red("git reset --hard '$REV'", "git reset --hard $REV");
-    // The same text, and plain words however they are quoted, still match.
-    ok("rm -rf '$OUT'", "rm -rf '$OUT'");
-    ok("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
+    red("git reset --hard \"$REV\"", "git reset --hard $REV");
+    red("git reset --hard \"$REV\"", "git reset --hard '$REV'");
+    red("git reset --hard \"$REV\"", "git reset --hard $\"REV\"");
+    // A write to a path with a `$` in it is an unknown destination, which no rule waives, even
+    // its own (risk reads `'$OUT'` that way too).
+    red("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
+    red("rm -rf '$OUT'", "rm -rf '$OUT'");
+    // The same text, and plain words however they are quoted, still match; so do spacing and a
+    // comment around an expansion quoted the same way.
+    ok("git reset --hard \"$REV\"", "git reset --hard \"$REV\"");
+    ok("git reset --hard \"$REV\"", "git reset  --hard \"$REV\"  # back");
     ok("rm -rf dist", "rm -rf 'dist'");
     ok("rm -rf \"dist\"", "rm  -rf dist");
     ok("git reset --hard", "git reset --hard");
