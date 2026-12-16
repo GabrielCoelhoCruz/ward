@@ -234,58 +234,101 @@ fn encode(text: &str) -> String {
 // ---------------------------------------------------------------- the feed thread
 
 /// The feed: off with no key; else polls, and says when the key is rejected or Capy is out of
-/// reach.
+/// reach. It reads the Keychain again at least every [`OFF_POLL`], so a `ward capy logout` in
+/// another process turns it off within 30 s and no call goes out after.
 pub fn run(sink: Sink) {
     let mut feed = Feed::default();
-    let mut backoff = POLL;
-    let mut first = true;
+    let mut pace = Pace::default();
     loop {
-        let key = lock(&KEY).clone().or_else(|| keychain::load().ok().flatten());
-        let Some(key) = key else {
-            sink(Box::new(|b, _| apply_off(b, Tool::Capy, off())));
-            first = true;
-            wait(OFF_POLL);
-            continue;
-        };
-        *lock(&KEY) = Some(key.clone());
-        let api = Api::live(key.clone());
-        let wait_for = match feed.poll(&api, crate::feeds::now_ms()) {
-            Ok(threads) => {
-                backoff = POLL;
-                let live = !first;
-                first = false;
-                let projects = feed.projects().clone();
-                let answered = {
-                    let mut answered = lock(&ANSWERED);
-                    // An ask the rail answered stays off while Capy still says it needs you.
-                    let now = crate::feeds::now_ms();
-                    let current: BTreeSet<String> = threads.iter().filter(|f| capy::needs_you(&f.thread, now)).map(capy::ask_id).collect();
-                    answered.retain(|id| current.contains(id));
-                    answered.clone()
-                };
-                sink(Box::new(move |b, now| {
-                    capy::apply(b, threads, &projects, &answered, live, now);
-                    apply_health(b, Tool::Capy, Ok(()), now);
-                }));
-                POLL
-            }
-            Err(CallError::RateLimited { retry_after_s }) => {
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                retry_after_s.map_or(backoff, |s| Duration::from_secs(s).clamp(POLL, MAX_BACKOFF))
-            }
-            Err(e) => {
-                if e == CallError::Unauthorized {
-                    // A new `ward capy login` stores another key; read it again next time.
-                    lock(&KEY).take();
-                }
-                let reason = problem(&e);
-                sink(Box::new(move |b, now| apply_health(b, Tool::Capy, Err(reason), now)));
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                backoff
-            }
-        };
-        wait(wait_for);
+        let d = cycle(&mut feed, &mut pace, &sink, keychain::load, Api::live, std::time::Instant::now());
+        if wait(d) {
+            pace.due = None;
+        }
     }
+}
+
+/// When the feed polls next, and how it backs off.
+struct Pace {
+    backoff: Duration,
+    first: bool,
+    due: Option<std::time::Instant>,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { backoff: POLL, first: true, due: None }
+    }
+}
+
+/// The key to call with: the one `load` finds now. None once it is gone, which also drops the
+/// copy in memory; the copy in memory when the Keychain cannot be read.
+fn current_key(load: impl FnOnce() -> Result<Option<ApiKey>, String>) -> Option<ApiKey> {
+    let mut cached = lock(&KEY);
+    match load() {
+        Ok(Some(key)) => {
+            *cached = Some(key.clone());
+            Some(key)
+        }
+        Ok(None) => {
+            *cached = None;
+            None
+        }
+        Err(_) => cached.clone(),
+    }
+}
+
+/// One look: off with no key, else a poll when one is due. Returns how long to wait, never more
+/// than [`OFF_POLL`] so the key is read again in time.
+fn cycle(feed: &mut Feed, pace: &mut Pace, sink: &Sink, load: impl FnOnce() -> Result<Option<ApiKey>, String>, api_for: impl FnOnce(ApiKey) -> Api, now: std::time::Instant) -> Duration {
+    let Some(key) = current_key(load) else {
+        sink(Box::new(|b, _| apply_off(b, Tool::Capy, off())));
+        pace.first = true;
+        pace.due = None;
+        return OFF_POLL;
+    };
+    if let Some(due) = pace.due
+        && now < due
+    {
+        return (due - now).min(OFF_POLL);
+    }
+    let api = api_for(key);
+    let wait_for = match feed.poll(&api, crate::feeds::now_ms()) {
+        Ok(threads) => {
+            pace.backoff = POLL;
+            let live = !pace.first;
+            pace.first = false;
+            let projects = feed.projects().clone();
+            let answered = {
+                let mut answered = lock(&ANSWERED);
+                // An ask the rail answered stays off while Capy still says it needs you.
+                let now = crate::feeds::now_ms();
+                let current: BTreeSet<String> = threads.iter().filter(|f| capy::needs_you(&f.thread, now)).map(capy::ask_id).collect();
+                answered.retain(|id| current.contains(id));
+                answered.clone()
+            };
+            sink(Box::new(move |b, now| {
+                capy::apply(b, threads, &projects, &answered, live, now);
+                apply_health(b, Tool::Capy, Ok(()), now);
+            }));
+            POLL
+        }
+        Err(CallError::RateLimited { retry_after_s }) => {
+            pace.backoff = (pace.backoff * 2).min(MAX_BACKOFF);
+            retry_after_s.map_or(pace.backoff, |s| Duration::from_secs(s).clamp(POLL, MAX_BACKOFF))
+        }
+        Err(e) => {
+            if e == CallError::Unauthorized {
+                // A new `ward capy login` stores another key; read it again next time.
+                lock(&KEY).take();
+            }
+            let reason = problem(&e);
+            sink(Box::new(move |b, now| apply_health(b, Tool::Capy, Err(reason), now)));
+            pace.backoff = (pace.backoff * 2).min(MAX_BACKOFF);
+            pace.backoff
+        }
+    };
+    pace.due = Some(now + wait_for);
+    wait_for.min(OFF_POLL)
 }
 
 /// Why the feed is off: no key yet. No fix line, since Capy is opt-in.
@@ -300,12 +343,12 @@ fn problem(e: &CallError) -> Problem {
     }
 }
 
-/// Sleeps `d`, or less when a send pokes the feed.
-fn wait(d: Duration) {
+/// Sleeps `d`, or less when a send pokes the feed. True when poked.
+fn wait(d: Duration) -> bool {
     let (flag, cv) = &POKE;
     let guard = lock(flag);
     let (mut guard, _) = cv.wait_timeout_while(guard, d, |poked| !*poked).unwrap_or_else(|p| p.into_inner());
-    *guard = false;
+    std::mem::replace(&mut *guard, false)
 }
 
 fn poke() {
@@ -318,8 +361,13 @@ fn poke() {
 
 /// Sends a typed reply to an idle thread, queued behind any work that started meanwhile.
 pub fn send(out: &Outgoing) -> Result<(), ReplyError> {
-    let key = lock(&KEY).clone().or_else(|| keychain::load().ok().flatten()).ok_or_else(|| ReplyError::Failed("no Capy key; run ward capy login".into()))?;
-    send_to(&Api::live(key), out, &client_key())
+    send_with(out, keychain::load, Api::live)
+}
+
+/// Sends with the key `load` finds now, so nothing goes out after `ward capy logout`.
+fn send_with(out: &Outgoing, load: impl FnOnce() -> Result<Option<ApiKey>, String>, api_for: impl FnOnce(ApiKey) -> Api) -> Result<(), ReplyError> {
+    let key = current_key(load).ok_or_else(|| ReplyError::Failed("no Capy key; run ward capy login".into()))?;
+    send_to(&api_for(key), out, &client_key())
 }
 
 fn send_to(api: &Api, out: &Outgoing, client_key: &str) -> Result<(), ReplyError> {
@@ -664,6 +712,55 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or_default()).unwrap();
         assert_eq!(body, serde_json::json!({ "text": "Yes, bump it.", "delivery": "queue", "clientKey": "ward-k1" }));
         assert!(lock(&ANSWERED).contains("evt_x"), "the ask stays off until the thread moves on");
+    }
+
+    /// Tests that read or write the key the feed keeps in memory.
+    static KEY_TESTS: Mutex<()> = Mutex::new(());
+
+    fn board_sink() -> (Sink, Arc<Mutex<ward_core::Board>>) {
+        let board = Arc::new(Mutex::new(ward_core::Board::default()));
+        let b = board.clone();
+        (Arc::new(move |change| change(&mut lock(&b), NOW)), board)
+    }
+
+    #[test]
+    fn a_logout_in_another_process_stops_the_running_feed_within_30_s() {
+        let _one = lock(&KEY_TESTS);
+        let (url, seen) = mock(vec![("/threads?limit=50&cursor=", 200, PAGE2), ("/threads?limit=50", 200, PAGE1), ("/projects", 200, PROJECTS)]);
+        let (sink, board) = board_sink();
+        let (mut feed, mut pace) = (Feed::default(), Pace::default());
+        let key = || Ok(Some(ApiKey::parse(SECRET).unwrap()));
+        let t0 = std::time::Instant::now();
+        assert_eq!(cycle(&mut feed, &mut pace, &sink, key, |k| Api::at(&url, k, false), t0), POLL);
+        let polled = lock(&seen).len();
+        assert!(polled > 0, "logged in: the feed reads Capy");
+        // A Keychain that cannot be read keeps the key the feed had.
+        cycle(&mut feed, &mut pace, &sink, || Err("locked".into()), |k| Api::at(&url, k, false), t0 + POLL);
+        let polled = lock(&seen).len();
+        // `ward capy logout` ran elsewhere: the next look, at most 30 s on even in a long backoff,
+        // turns Capy off and sends nothing.
+        pace.due = Some(t0 + MAX_BACKOFF);
+        assert_eq!(cycle(&mut feed, &mut pace, &sink, key, |_| unreachable!("not due"), t0 + POLL * 2), OFF_POLL, "a long wait is cut to 30 s");
+        assert_eq!(cycle(&mut feed, &mut pace, &sink, || Ok(None), |k| Api::at(&url, k, false), t0 + POLL * 2 + OFF_POLL), OFF_POLL);
+        assert_eq!(lock(&seen).len(), polled, "no call after the key is gone");
+        assert!(matches!(lock(&board).health(Tool::Capy), ward_core::Health::Off { .. }), "Capy shows off");
+        assert!(lock(&KEY).is_none(), "the copy in memory is gone");
+        // A failing Keychain read now has no key to fall back on.
+        cycle(&mut feed, &mut pace, &sink, || Err("locked".into()), |k| Api::at(&url, k, false), t0 + POLL * 4);
+        assert_eq!(lock(&seen).len(), polled);
+    }
+
+    #[test]
+    fn a_reply_after_logout_sends_nothing() {
+        let _one = lock(&KEY_TESTS);
+        let (url, seen) = mock(vec![("/threads/jam_01idleunread/message", 200, ADMIT)]);
+        *lock(&KEY) = Some(ApiKey::parse(SECRET).unwrap());
+        let to = Reply { route: Route::Capy { thread: "jam_01idleunread".into(), ask: "evt_y".into() }, shape: Shape::Question { question: String::new(), field: String::new(), choices: vec![], custom: true } };
+        let out = Outgoing::Answer { to, answer: Answer::Text("Yes.".into()) };
+        let err = send_with(&out, || Ok(None), |k| Api::at(&url, k, false)).unwrap_err();
+        assert_eq!(err, ReplyError::Failed("no Capy key; run ward capy login".into()));
+        assert!(lock(&seen).is_empty(), "nothing reached Capy");
+        assert!(lock(&KEY).is_none());
     }
 
     #[test]
