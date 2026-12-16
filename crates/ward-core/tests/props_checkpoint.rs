@@ -2,7 +2,8 @@
 //! folders. Random file operations (files, folders, symlinks, exec bits, odd names, staged and
 //! ignored files, a file that turns into a folder) run before and after a checkpoint; then:
 //! a checkpoint leaves git exactly as it was, an undo puts the checkpointed files back and keeps
-//! the index and the ignored files, and undoing the undo gives back the tree it replaced.
+//! the index and the ignored files (or, where it would lose one, changes nothing and names it),
+//! and undoing the undo gives back the tree it replaced.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -310,24 +311,33 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         let state_pre = sb.git_state()[1..].to_vec();
         cx.collect(if pre_undo_tree == sb.tree() && seen_at_cp == sb.split().0 { "no change" } else { "changed" });
 
+        let refs_pre = git(&sb.repo, &["for-each-ref", "refs/ward/"]);
         let res = checkpoint::restore(&sb.repo, Some(&cp.id), 2_000);
+        // An undo that would lose content no checkpoint holds changes nothing and names it.
+        if let Err(checkpoint::CheckpointError::Unsafe { paths, .. }) = &res {
+            cx.collect("refused");
+            prop_assert!(!paths.is_empty());
+            for path in paths {
+                let holds_ignored = ignored_pre.keys().any(|p| p == path || p.starts_with(&format!("{path}/")));
+                prop_assert!(holds_ignored, "{path:?} is named, but holds nothing ignored: {res:?}");
+            }
+            prop_assert_eq!(sb.tree(), pre_undo_tree, "a refused undo changes no file");
+            prop_assert_eq!(git(&sb.repo, &["ls-files", "-s", "-z"]), index_pre);
+            prop_assert_eq!(sb.git_state()[1..].to_vec(), state_pre);
+            prop_assert_eq!(git(&sb.repo, &["for-each-ref", "refs/ward/"]), refs_pre, "and saves nothing");
+            return;
+        }
         prop_assert!(res.is_ok(), "restore failed: {res:?}");
         let res = res.unwrap();
-        let (seen_now, ignored_now) = sb.split();
+        let (_, ignored_now) = sb.split();
         let now = sb.tree();
         for (path, entry) in &seen_at_cp {
             prop_assert_eq!(now.get(path), Some(entry), "{path:?} is back as the checkpoint saved it");
         }
-        let mut clobbered = Vec::new();
         // A file ignored before the undo, or under the rules the undo puts back, stays as it was.
         for (path, entry) in pre_undo_tree.iter().filter(|(p, _)| !seen_at_cp.contains_key(*p)) {
-            // Where the checkpoint has a file at a parent folder, that file wins (a design question).
-            let under_a_file = Path::new(path).ancestors().skip(1).any(|a| seen_at_cp.contains_key(a.to_str().unwrap()));
             let ignored = ignored_pre.contains_key(path) || ignored_now.contains_key(path) || ignored_at_cp.contains_key(path);
-            if under_a_file && ignored {
-                clobbered.push(path.clone());
-            }
-            if !under_a_file && ignored {
+            if ignored {
                 prop_assert_eq!(now.get(path), Some(entry), "ignored {path:?} stays");
             }
         }
@@ -335,7 +345,6 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         for path in now.keys().filter(|p| !seen_at_cp.contains_key(*p)) {
             prop_assert!(ignored_pre.contains_key(path) || ignored_now.contains_key(path), "{path:?} is new since the checkpoint but stays");
         }
-        let _ = seen_now;
         prop_assert_eq!(git(&sb.repo, &["ls-files", "-s", "-z"]), index_pre, "the index is untouched");
         prop_assert_eq!(sb.git_state()[1..].to_vec(), state_pre, "log, stash, refs and HEAD are untouched");
         prop_assert!(sb.outside_untouched());
@@ -344,9 +353,7 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         if let Some(safety) = res.safety_checkpoint {
             let back = checkpoint::restore(&sb.repo, Some(&safety.id), 3_000);
             prop_assert!(back.is_ok(), "undo of undo failed: {back:?}");
-            let mut want = pre_undo_tree.clone();
-            want.retain(|p, _| !clobbered.contains(p));
-            prop_assert_eq!(sb.tree(), want, "undoing the undo");
+            prop_assert_eq!(sb.tree(), pre_undo_tree, "undoing the undo");
             prop_assert!(sb.outside_untouched());
         }
     })
@@ -395,5 +402,50 @@ fn checkpoints_taken_at_once_all_survive_with_unique_ids() {
     })
     .total_generation_timeout_ms(Some(600_000))
     .slow_case_ms(None)
+    .check();
+}
+
+/// Commands that carry a credential where `{}` stands, as an agent would run them.
+const CREDENTIAL_TEMPLATES: [&str; 21] = [
+    "shell: curl -u {}: https://api.stripe.example",
+    "shell: curl -H 'token: {}' https://x.example",
+    "shell: curl -H \"PRIVATE-TOKEN: {}\" https://gitlab.example",
+    "shell: curl -u deploy:{} https://api.example.com",
+    "shell: curl --user=deploy:{} https://api.example.com",
+    "shell: git remote add o https://deploy:{}@git.example.com/r.git",
+    "shell: git clone https://{}@github.com/o/r.git",
+    "shell: curl -H \"Authorization: Bearer {}\" https://x.example",
+    "shell: curl -H 'authorization:token {}' https://x.example",
+    "shell: curl -H \"X-API-Key:{}\" https://x.example",
+    "shell: curl -H 'X-Auth-Token: {}' https://x.example",
+    "shell: mysql -h db -uadmin -p{} shop",
+    "shell: mysqladmin -p\"{}\" status",
+    "shell: pg_dump --password={} shop",
+    "shell: PGPASSWORD={} psql -h db",
+    "shell: cd app && NPM_TOKEN={} npm publish",
+    "shell: export DB_PASSWORD='{}'; ./run",
+    "shell: env SLACK_SECRET={} STRIPE_API_KEY={} node x.js",
+    "shell: curl -d '{\"username\":\"u\",\"password\":\"{}\"}' https://x.example",
+    "shell: http POST x.example access_token:={} '{\"api_key\": \"{}\"}'",
+    "shell: terraform apply -var token={} --token {}",
+];
+
+/// The summary a checkpoint persists never holds a credential the command carried.
+#[tear_pbt::test(runs = 2000)]
+fn a_persisted_summary_never_holds_the_credential_its_command_carried() {
+    // Letters and digits, and the `+,-.=_` of base64 and token formats (a `/` in a URL's
+    // password would end it, so a real one is percent-encoded).
+    let char = gens::frequency([(8, gens::char_from(Charset::Alphanumeric)), (1, gens::char_range('+'..='.')), (1, gens::char_range('='..='=')), (1, gens::char_range('_'..='_'))]);
+    let secret = gens::string_of(char, 6..=24).filter(|s| s.chars().any(|c| c.is_ascii_alphanumeric()));
+    property((gens::usize_range(0..=CREDENTIAL_TEMPLATES.len() - 1), secret), |cx, (t, secret)| {
+        let template = CREDENTIAL_TEMPLATES[t];
+        cx.collect(template.split_whitespace().nth(1).unwrap_or_default());
+        if template.contains(secret.as_str()) {
+            return;
+        }
+        let command = template.replace("{}", &secret);
+        let shown = checkpoint::redact(&command);
+        prop_assert!(!shown.contains(secret.as_str()), "{command:?} persisted as {shown:?}");
+    })
     .check();
 }
