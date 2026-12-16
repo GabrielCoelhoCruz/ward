@@ -14,7 +14,7 @@ use ward_cli::policy_eval::{self, Escalate, HookEnv, RedZone, evaluate_claude_pr
 use ward_core::claude_hook::HookReply;
 use ward_core::policy::PolicyConfig;
 use ward_core::pre_tool::PreToolReply;
-use ward_core::risk::RiskCategory;
+use ward_core::risk::{RiskCategory, RiskLevel};
 
 /// A Claude Code session in a terminal, with no global policy file and no terminal to ask on.
 fn env(home: &Scratch) -> HookEnv {
@@ -217,7 +217,7 @@ fn codex_blocks_red_zone_unless_its_terminal_allows_it() {
 }
 
 fn red(category: RiskCategory) -> RedZone {
-    RedZone { category, summary: "git reset --hard".into(), reason: "discards uncommitted work".into() }
+    RedZone { level: RiskLevel::RedZone, category, summary: "git reset --hard".into(), reason: "discards uncommitted work".into() }
 }
 
 fn answer(typed: &str, red: &RedZone) -> (PreToolReply, String) {
@@ -245,7 +245,7 @@ fn prompt_decision_reads_one_line() {
 
 #[test]
 fn prompt_decision_shows_control_characters_escaped() {
-    let sneaky = RedZone { category: RiskCategory::DestructiveFs, summary: "rm -rf x\u{1b}[2K".into(), reason: "r".into() };
+    let sneaky = RedZone { level: RiskLevel::RedZone, category: RiskCategory::DestructiveFs, summary: "rm -rf x\u{1b}[2K".into(), reason: "r".into() };
     let (_, shown) = answer("\n", &sneaky);
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
 }
@@ -563,6 +563,57 @@ fn agent_prompts_and_file_names_are_ordinary_work_but_agent_config_is_not() {
         let d = both(&home, |mode| bash(repo.path(), mode, command));
         assert_eq!(d.1.as_deref(), Some("deny"), "{command}");
     }
+}
+
+// ---- Strict mode: the policy file's mode holds, and an unseen strict ask never just runs ------
+
+#[test]
+fn a_strict_policy_file_stays_strict_under_a_plain_ward_run_or_a_guard_override() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(home.path().join("policy.toml"), "mode = \"strict\"\n").unwrap();
+    for over in [None, Some("guard")] {
+        let (policy, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), repo.path(), over);
+        assert_eq!(policy.mode, ward_core::policy::PolicyMode::Strict, "override {over:?} never loosens the file");
+    }
+}
+
+fn strict_home() -> Scratch {
+    let home = Scratch::new("ward-cli-home");
+    fs::write(home.path().join("policy.toml"), "mode = \"strict\"\n").unwrap();
+    home
+}
+
+#[test]
+fn strict_mode_denies_an_edit_an_autonomous_session_would_run_unseen() {
+    let (home, repo) = (strict_home(), repo());
+    let edit = claude_input(repo.path(), "bypassPermissions", "Edit", json!({ "file_path": repo.path().join("src/a.rs"), "old_string": "a", "new_string": "b" }));
+    let out = evaluate_claude_pre_tool(&edit, &env(&home), NO_RAIL).unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("strict mode"), "the reason names strict mode: {reason}");
+    assert_eq!(checkpoints(repo.path()), 0, "a denied call takes no checkpoint");
+
+    let asked = claude_input(repo.path(), "default", "Edit", json!({ "file_path": repo.path().join("src/a.rs"), "old_string": "a", "new_string": "b" }));
+    assert_eq!(decision(evaluate_claude_pre_tool(&asked, &env(&home), NO_RAIL)).as_deref(), Some("ask"), "outside bypass, Claude's own dialog asks");
+
+    let guard = Scratch::new("ward-cli-home");
+    assert_eq!(decision(evaluate_claude_pre_tool(&edit, &env(&guard), NO_RAIL)).as_deref(), Some("allow"), "guard mode allows an in-repo edit");
+}
+
+#[test]
+fn strict_mode_denies_a_codex_edit_no_rail_answers_unless_its_terminal_allows_it() {
+    let (home, repo) = (strict_home(), repo());
+    let patch = format!("*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch", repo.path().join("src/a.rs").display());
+    let input = json!({ "hook_event_name": "PreToolUse", "session_id": "c1", "cwd": repo.str(), "tool_name": "apply_patch", "tool_input": { "command": patch } }).to_string();
+    let codex = HookEnv { global_policy: home.path().join("policy.toml"), ..HookEnv::default() };
+    let out: Value = serde_json::from_str(&evaluate_codex_pre_tool(&input, &codex, NO_RAIL).unwrap()).unwrap();
+    assert_eq!(out["decision"], "block");
+
+    let tty = terminal(&home, "y\n");
+    let allowed = HookEnv { terminal: Some(tty.clone()), ..codex };
+    assert_eq!(evaluate_codex_pre_tool(&input, &allowed, NO_RAIL), None, "allowed once at the terminal");
+    assert!(shown(&tty).contains("[ward] Strict mode (unclassified): "), "{}", shown(&tty));
 }
 
 #[test]

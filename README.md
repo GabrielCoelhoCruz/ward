@@ -55,6 +55,8 @@ ward run --strict claude   # ask before every edit and non-routine command
 
 `ward run` creates a temporary settings overlay, cleans it up automatically on exit, checkpoints your git working tree before mutations, auto-allows safe in-repo work, and stops Red Zone commands even when the HUD isn't running: it asks in the terminal ([below](#global-hook-setup-optional)).
 
+`--strict` makes the run strict; without it, the `mode` in your policy files holds (a `mode = "strict"` in `~/.config/ward/policy.toml` stays strict). In strict mode, an edit or unknown command that an autonomous session (`bypassPermissions`, `auto`, `acceptEdits`, `dontAsk`, every Codex session) would run unseen is held like a Red Zone call: the HUD or the terminal must allow it, else it is denied. Keep the HUD open when you pair strict mode with one of those modes.
+
 ## Policy as code: `.ward.toml`
 
 Run `ward init` in any git repo to create a check-in-able `.ward.toml` (merged over `~/.config/ward/policy.toml`):

@@ -751,16 +751,24 @@ fn live(start: Instant) {
             rail.update(move |r, _| r.context_loaded(&ask, context));
         });
     });
-    // Allow-for-repo: appends the command rule into `<repo>/.ward.toml` off the UI thread.
+    // Allow-for-repo: appends the command rule into `<repo>/.ward.toml` off the UI thread, then
+    // says on the row whether it was saved.
     let allow_rail = rail.clone();
     let repo_allower: ui::RepoAllower = Arc::new(move |key: &Key, command: &str| {
         let (key, command, rail) = (key.clone(), command.to_owned(), allow_rail.clone());
+        let done_rail = rail.clone();
         rail.update(move |r, _| {
-            let Some(cwd) = r.board.get(&key).map(|s| s.dir.clone()).filter(|d| !d.is_empty()) else { return };
+            let Some(cwd) = r.board.get(&key).map(|s| s.dir.clone()).filter(|d| !d.is_empty()) else {
+                r.repo_saved(&key, Err("the session has no folder".into()));
+                return;
+            };
             std::thread::spawn(move || {
-                if let Err(e) = policy_eval::save_repo_allow_command(std::path::Path::new(&cwd), &command) {
+                let saved = policy_eval::save_repo_allow_command(std::path::Path::new(&cwd), &command)
+                    .and_then(|_| policy_eval::repo_allow_rule(&command));
+                if let Err(e) = &saved {
                     eprintln!("ward: could not save repo allow rule: {e}");
                 }
+                done_rail.update(move |r, _| r.repo_saved(&key, saved));
             });
         });
     });

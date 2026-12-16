@@ -130,11 +130,24 @@ pub fn from_codex_rollout(jsonl: &str) -> Option<Context> {
     finish(asked, said, None)
 }
 
-/// The change of Claude Code's `Edit`, `MultiEdit` or `Write` call in the session at `cwd`.
+/// The change of Claude Code's `Edit`, `MultiEdit` or `Write` call in the session at `cwd`. An
+/// `Edit` with `replace_all` diffs the file on disk against every replacement made.
 pub fn claude_change(name: &str, input: &Value, cwd: &str) -> Option<Change> {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     let path = s("file_path")?.to_owned();
     match name {
+        // Every replacement shows: the whole file before and after, read from disk. A file the
+        // rail cannot read has no diff, so the ask opens the session.
+        "Edit" if input.get("replace_all").and_then(Value::as_bool) == Some(true) => {
+            let (old, new) = (s("old_string")?, s("new_string")?);
+            match before(&path, cwd) {
+                Before::Text(text) if !old.is_empty() && text.contains(old) => {
+                    let after = text.replace(old, new);
+                    Some(change(path, &[(&text, &after)]))
+                }
+                _ => None,
+            }
+        }
         "Edit" => Some(change(path, &[(s("old_string")?, s("new_string")?)])),
         "MultiEdit" => {
             let edits: Vec<(&str, &str)> = input.get("edits")?.as_array()?.iter().filter_map(|e| Some((e.get("old_string")?.as_str()?, e.get("new_string")?.as_str()?))).collect();
@@ -612,5 +625,29 @@ mod tests {
             assert_eq!(claude_change("Write", &json!({ "file_path": path, "content": "short\n" }), cwd), None, "{path:?} in {cwd:?}");
         }
         std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn an_edit_with_replace_all_shows_every_replacement_in_the_file() {
+        let f = Folder::new("all");
+        let path = f.put("a.rs", "let x = 1;\nkeep\nlet x = 2;\nkeep\nkeep\nkeep\nkeep\nlet x = 3;\n");
+        let e = claude_change("Edit", &json!({ "file_path": path, "old_string": "let x", "new_string": "let y", "replace_all": true }), "/").expect("a diff");
+        assert_eq!((e.added, e.removed), (3, 3), "{:?}", e.lines);
+        for n in 1..=3 {
+            assert!(e.lines.contains(&DiffLine::Del(format!("let x = {n};"))) && e.lines.contains(&DiffLine::Add(format!("let y = {n};"))), "{:?}", e.lines);
+        }
+        let once = claude_change("Edit", &json!({ "file_path": path, "old_string": "let x", "new_string": "let y", "replace_all": false }), "/").unwrap();
+        assert_eq!((once.added, once.removed), (1, 1), "without replace_all, one replacement");
+    }
+
+    #[test]
+    fn an_edit_with_replace_all_on_a_file_the_rail_cannot_read_has_no_diff() {
+        let f = Folder::new("all-unknown");
+        let binary = f.put("bin.dat", b"let x\0");
+        let missing = format!("{}/gone.rs", f.dir());
+        for path in [binary.as_str(), missing.as_str(), "~/a.rs"] {
+            let input = json!({ "file_path": path, "old_string": "let x", "new_string": "let y", "replace_all": true });
+            assert_eq!(claude_change("Edit", &input, "/"), None, "{path:?}");
+        }
     }
 }

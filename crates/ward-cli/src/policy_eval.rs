@@ -5,7 +5,7 @@
 //!
 //! An escalated call goes to the `escalate` callback first (the app's rail; `ward-cli` has none).
 //! With no answer there, a RedZone call that the tool would run unseen (a bypass session, or
-//! Codex) is denied, unless it runs under `ward run` in a terminal: then the terminal asks
+//! Codex) is denied, and so is any escalated call in strict mode, unless it runs under `ward run` in a terminal: then the terminal asks
 //! ([`prompt_decision`]). `claude -p`, `dontAsk`, CI and a session with no terminal stay denied.
 //! A repo's `.ward.toml` never waives a RedZone call, so the terminal offers no "Allow for repo".
 
@@ -74,7 +74,8 @@ pub fn global_policy_path() -> PathBuf {
 /// The policy for `cwd`: `global` merged with `<repo_root>/.ward.toml` ([`PolicyConfig::merge`]:
 /// the repo file may not open paths outside the repo or drop a protected branch), then
 /// `mode_override` (`guard` | `strict`). A `strict` override counts as the user's own strict mode,
-/// so the repo's allow rules are ignored under it. Returns `(policy, repo_root)`. A rule either file had to
+/// so the repo's allow rules are ignored under it; any other override changes nothing, so a
+/// plain `ward run` never loosens a strict file. Returns `(policy, repo_root)`. A rule either file had to
 /// ignore is in `warnings`, named `<file>: line N: …`, and printed on stderr.
 ///
 /// A missing global file reads as the defaults. One that exists but cannot be read or parsed sets
@@ -111,10 +112,9 @@ fn load(global: &Path, cwd: &Path, mode_override: Option<&str>, extra_rule: Opti
         }
         None => global,
     };
-    match mode_override {
-        Some(m) if m.eq_ignore_ascii_case("strict") => effective.mode = PolicyMode::Strict,
-        Some(m) if m.eq_ignore_ascii_case("guard") => effective.mode = PolicyMode::Guard,
-        _ => {}
+    // The override only tightens: a plain `ward run` or a stray `guard` never loosens a strict file.
+    if mode_override.is_some_and(|m| m.eq_ignore_ascii_case("strict")) {
+        effective.mode = PolicyMode::Strict;
     }
     (effective, repo_root)
 }
@@ -135,11 +135,11 @@ fn load_policy_file(path: &Path) -> Result<PolicyConfig, String> {
     Ok(policy)
 }
 
-/// Adds `command` (a bare command, or a summary such as `shell: docker compose up`) to
-/// `allow_commands` in the repo's `.ward.toml`, writing a starter file when there is none. Refuses
-/// a rule made only of wildcards (`* *`), which would cover every command, and one a repo file may
-/// not hold ([`repo_rule_problem`]: `python *`).
-pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, String> {
+/// The rule [`save_repo_allow_command`] saves for `command` (a bare command, or a summary such as
+/// `shell: docker compose up`): the command alone, trimmed. Refuses an empty command, one made
+/// only of wildcards (`* *`), a Red Zone one, and one a repo file may not hold
+/// ([`repo_rule_problem`]: `python *`).
+pub fn repo_allow_rule(command: &str) -> Result<String, String> {
     let cmd = match command.split_once(": ") {
         Some((tool, rest)) if ToolKind::of(tool) == ToolKind::Shell => rest,
         _ => command,
@@ -157,6 +157,15 @@ pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, Str
     if let Some(why) = repo_rule_problem(cmd) {
         return Err(format!("{why}, and a repo's .ward.toml may not hold it. If you trust it everywhere, add it to allow_commands in {}", global_policy_path().display()));
     }
+    Ok(cmd.to_owned())
+}
+
+/// Adds `command` (a bare command, or a summary such as `shell: docker compose up`) to
+/// `allow_commands` in the repo's `.ward.toml`, writing a starter file when there is none, under
+/// the checks of [`repo_allow_rule`].
+pub fn save_repo_allow_command(cwd: &Path, command: &str) -> Result<PathBuf, String> {
+    let cmd = repo_allow_rule(command)?;
+    let cmd = cmd.as_str();
     let root = checkpoint::repo_root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let path = root.join(".ward.toml");
     let existing = match std::fs::read_to_string(&path) {
@@ -241,21 +250,32 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
         Some(HookReply::Pass | HookReply::Answer { .. }) | None => {}
     }
     let unseen = req.agent == PreToolAgent::Codex || req.may_run_unseen();
-    if level == RiskLevel::RedZone && unseen {
+    // Strict mode asks before every edit and unknown command: one the session would run unseen
+    // is held like a RedZone call, so it never runs without an answer.
+    if unseen && (level == RiskLevel::RedZone || strict_at(req, env)) {
         let terminal = env.terminal.as_deref().filter(|_| interactive && req.mode() != PermissionMode::DontAsk);
-        let red = RedZone { category, summary: shown_call(req), reason };
+        let red = RedZone { level, category, summary: shown_call(req), reason };
         return match terminal {
             Some(tty) => ask_terminal(tty, red),
-            None if hint && waivable => blocked(&red.reason),
+            None if (hint && waivable) || red.level != RiskLevel::RedZone => blocked(&red),
             None => PreToolReply::Deny { reason: format!("ward blocked: {}", red.reason) },
         };
     }
     if req.agent == PreToolAgent::Claude && !req.is_autonomous() { PreToolReply::Ask { reason: Some(reason) } } else { PreToolReply::Pass }
 }
 
-fn blocked(reason: &str) -> PreToolReply {
+/// The effective policy at `req`'s folder is strict.
+fn strict_at(req: &PreToolRequest, env: &HookEnv) -> bool {
+    load_effective_policy(&env.global_policy, Path::new(&req.cwd), env.policy_mode.as_deref()).0.mode == PolicyMode::Strict
+}
+
+fn blocked(red: &RedZone) -> PreToolReply {
+    let (reason, global) = (&red.reason, global_policy_path());
     PreToolReply::Deny {
-        reason: format!("ward blocked ({reason}). Open Ward, or allow the exact command in {}.", global_policy_path().display()),
+        reason: match red.level {
+            RiskLevel::RedZone => format!("ward blocked ({reason}). Open Ward, or allow the exact command in {}.", global.display()),
+            _ => format!("ward blocked ({reason}): strict mode never runs an unanswered call unseen. Open Ward, or add an allow rule to .ward.toml or {}.", global.display()),
+        },
     }
 }
 
@@ -265,9 +285,11 @@ fn shown_call(req: &PreToolRequest) -> String {
     command.unwrap_or_else(|| req.summary())
 }
 
-/// A RedZone call no rail answered, as the terminal shows it.
+/// A RedZone call no rail answered, as the terminal shows it, or (at [`RiskLevel::Caution`]) a
+/// call strict mode holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedZone {
+    pub level: RiskLevel,
     pub category: RiskCategory,
     /// The command, or the call's summary.
     pub summary: String,
@@ -278,7 +300,8 @@ pub struct RedZone {
 /// once; anything else or end of input denies. There is no "Allow for repo": a rule in the repo's
 /// `.ward.toml` never waives a RedZone call.
 pub fn prompt_decision(input: &mut dyn BufRead, out: &mut dyn Write, red: &RedZone) -> PreToolReply {
-    let _ = write!(out, "[ward] RedZone ({}): {}\n[ward] {}\n[ward] Allow once [y] or Deny [N]? ", red.category.label(), printable(&red.summary), printable(&red.reason));
+    let heading = if red.level == RiskLevel::RedZone { "RedZone" } else { "Strict mode" };
+    let _ = write!(out, "[ward] {heading} ({}): {}\n[ward] {}\n[ward] Allow once [y] or Deny [N]? ", red.category.label(), printable(&red.summary), printable(&red.reason));
     let _ = out.flush();
     let mut line = String::new();
     let _ = input.read_line(&mut line);
@@ -306,15 +329,15 @@ fn ask_terminal(tty: &Path, red: RedZone) -> PreToolReply {
         let out = std::fs::OpenOptions::new().append(true).open(tty)?;
         Ok((input, out.try_clone()?, out))
     });
-    let Ok((input, mut prompt_out, mut out)) = opened else { return blocked(&red.reason) };
+    let Ok((input, mut prompt_out, mut out)) = opened else { return blocked(&red) };
     let (tx, rx) = mpsc::channel();
-    let reason = red.reason.clone();
+    let shown = red.clone();
     std::thread::spawn(move || {
         let _ = tx.send(prompt_decision(&mut BufReader::new(Enter(input)), &mut prompt_out, &red));
     });
     rx.recv_timeout(TERMINAL_WAIT).unwrap_or_else(|_| {
         let _ = writeln!(out, "\n[ward] No answer in {} s. Denied.", TERMINAL_WAIT.as_secs());
-        blocked(&reason)
+        blocked(&shown)
     })
 }
 

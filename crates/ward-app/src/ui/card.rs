@@ -197,8 +197,8 @@ impl Rail {
                 }
                 buttons.push(button("card-deny", say::deny(step), CardPress::Deny));
                 buttons.push(button("card-reason", say::DENY_REASON, CardPress::Type));
-                if self.offers_repo(s) {
-                    buttons.push(CardButton { help: Some(say::ALLOW_REPO_HELP.into()), ..button("card-allow-repo", say::ALLOW_REPO, CardPress::AllowRepo) });
+                if let Some(rule) = self.repo_rule(s) {
+                    buttons.push(CardButton { help: Some(say::allow_repo_help(&rule)), ..button("card-allow-repo", say::ALLOW_REPO, CardPress::AllowRepo) });
                 }
                 DraftTarget::Reason { to: reply.clone() }
             }
@@ -1224,9 +1224,9 @@ mod tests {
             key(&mut rt, K::Tab);
             order.push(focus(&rt).unwrap());
         }
-        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", "card-allow-repo", CARD_HEAD]);
+        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD, "card-allow"]);
         shift_tab(&mut rt);
-        assert_eq!(focus(&rt).as_deref(), Some("card-allow-repo"));
+        assert_eq!(focus(&rt).as_deref(), Some(CARD_HEAD));
     }
 
     #[test]
@@ -1393,7 +1393,7 @@ mod tests {
             key(&mut rt, K::Tab);
             order.push(focus(&rt).unwrap());
         }
-        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", "card-allow-repo", CARD_HEAD]);
+        assert_eq!(order, [CARD_HEAD, "card-allow", "card-deny", "card-reason", CARD_HEAD, "card-allow"]);
         enter_on(&mut rt, "card-allow");
         assert_eq!(pressed(), [on("oc1-a", CardPress::Allow)], "Return presses the focused button");
 
@@ -1405,17 +1405,23 @@ mod tests {
     }
 
     #[test]
-    fn the_card_offers_allow_repo_only_where_allow_sends_at_once() {
+    fn the_card_offers_allow_repo_only_on_a_claude_or_codex_command_whose_allow_sends_at_once() {
         thread_local! {
             static REPO: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         }
-        let mut r = demo::stakes_rail();
+        let mut r = demo::claude_rail();
         r.repo_allower = Arc::new(|_, command| REPO.with(|c| c.borrow_mut().push(command.to_owned())));
         let mut rt = rail(r);
         open_card(&mut rt);
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card-allow-repo")).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Allow this, and add `cargo test -p ward-core` to allow_commands in this repo's .ward.toml"));
         enter_on(&mut rt, "card-allow-repo");
         assert_eq!(REPO.with(|c| c.borrow().clone()), ["shell: cargo test -p ward-core"]);
-        assert_eq!(sent(), [allow("oc1")]);
+        assert_eq!(sent().len(), 1);
+
+        let mut rt = rail(demo::stakes_rail());
+        open_card(&mut rt);
+        assert!(rt.find("card-allow-repo").is_none(), "an OpenCode ask offers none: ward's policy never sees it");
 
         let mut rt = rail(rm1_only());
         open_card(&mut rt);
