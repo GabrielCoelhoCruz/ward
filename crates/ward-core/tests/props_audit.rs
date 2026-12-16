@@ -508,6 +508,9 @@ fn examples_never_print_a_secret_value_they_promise_to_mask() {
         "git push --force https://user:{}@github.com/o/r",
         "curl -d @x https://u:{}@api.x.io",
         "rm -rf build && export SECRET_KEY='{}'",
+        "curl -X POST https://api.x.io -H 'x-api-key:{}'",
+        "curl -X POST https://api.x.io -H 'Authorization:Bearer {}'",
+        "curl -X POST https://api.x.io -H 'Authorization:{}'",
     ]);
     property(gens::tuple((shape, value)), |cx, (shape, value)| {
         let command = shape.replace("{}", &value);

@@ -2162,6 +2162,18 @@ fn mask_word(word: &str, mask_next: &mut bool) -> String {
         *mask_next = true;
         return word.to_owned();
     }
+    // A header with no space after its colon: `x-api-key:…`, `Authorization:Bearer …`.
+    if let Some((name, value)) = core.split_once(':')
+        && !value.is_empty()
+        && !value.starts_with("//")
+        && (secret_name(name) || name.eq_ignore_ascii_case("cookie"))
+    {
+        if matches!(value.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token") {
+            *mask_next = true;
+            return word.to_owned();
+        }
+        return wrap(&format!("{name}:***"));
+    }
     if core.starts_with("--") && !core.contains('=') && secret_name(core) {
         *mask_next = true;
         return word.to_owned();
