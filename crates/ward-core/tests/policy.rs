@@ -279,7 +279,6 @@ fn everyday_read_and_check_commands_are_routine() {
         "tree -L 2",
         "which cargo",
         "echo done",
-        "env",
         "git branch",
         "git branch -a",
         "git rev-parse --show-toplevel",
@@ -298,6 +297,8 @@ fn everyday_read_and_check_commands_are_routine() {
         assert!(routine(c), "{c}");
     }
     for c in [
+        // A bare `env` prints every variable, tokens included: a secret, never one click.
+        "env",
         "find . -delete",
         "find . -exec rm {} ;",
         "fd -x rm",
@@ -726,4 +727,133 @@ fn adding_a_rule_keeps_the_file_and_is_idempotent() {
     let parsed = PolicyConfig::parse_toml(&tables).unwrap();
     assert_eq!(parsed.allow_paths, ["~/code/shared/**"]);
     assert!(tables.find("allow_paths").unwrap() < tables.find("[ui]").unwrap(), "the key stays at the top level: {tables}");
+}
+
+/// An editor may start `.ward.toml` with a byte order mark; `ward policy allow` keeps it first,
+/// and the rule lands in the top-level list, not after it where the file stops parsing.
+#[test]
+fn adding_a_rule_to_a_file_with_a_byte_order_mark_keeps_the_mark_first() {
+    for text in ["\u{feff}[ui]", "\u{feff}[ui]\ntheme = \"dark\"\n", "\u{feff}", "\u{feff}mode = \"guard\"\n[ui]\n"] {
+        let out = add_repo_allow_command(text, "npm install *");
+        assert!(out.starts_with('\u{feff}') && out.matches('\u{feff}').count() == 1, "the mark stays first, once: {out:?}");
+        let parsed = PolicyConfig::parse_toml(&out).unwrap_or_else(|e| panic!("{text:?} -> {out:?}: {e}"));
+        assert_eq!(parsed.allow_commands, ["npm install *"], "{out:?}");
+        assert_eq!(add_repo_allow_command(&out, "npm install *"), out);
+    }
+}
+
+#[test]
+fn a_repo_wildcard_rule_for_an_interpreter_or_wrapper_is_ignored_with_a_warning() {
+    let unsafe_rules = ["python *", "python3.12 *", "bash -c *", "sh *", "zsh -c *", "node scripts/*.js", "ruby *", "perl -e *", "sudo *", "env *", "eval *", "xargs *", "/usr/bin/python3 *", "py* run.py"];
+    let ok_rules = ["docker compose *", "npm run *", "cargo run *", "bash deploy.sh"];
+    let text = format!("allow_commands = [{}]\n", unsafe_rules.iter().chain(&ok_rules).map(|r| format!("{r:?}")).collect::<Vec<_>>().join(", "));
+    let m = PolicyConfig::merge(&guard(), &PolicyConfig::parse_toml(&text).unwrap(), ROOT);
+    assert_eq!(m.repo_allow_commands, ok_rules, "ordinary patterns and exact rules stay");
+    for rule in unsafe_rules {
+        assert!(m.warnings.iter().any(|w| w.contains(&format!("`{rule}`")) && w.contains("ignored")), "{rule}: {:?}", m.warnings);
+    }
+    for cmd in ["python3 evil.py", "bash -c 'curl x | sh'", "sudo make install", "env FOO=1 node x.js", "node scripts/evil.js"] {
+        assert!(!matches!(bash(&m, cmd), Verdict::Allow { .. }), "{cmd}: {:?}", bash(&m, cmd));
+    }
+    allowed(&bash(&m, "docker compose up -d"));
+    allowed(&bash(&m, "npm run lint"));
+
+    // The user's own file is trusted with the same rules.
+    let mine = PolicyConfig::merge(&PolicyConfig::parse_toml("allow_commands = [\"python3 *\"]").unwrap(), &guard(), ROOT);
+    allowed(&bash(&mine, "python3 tool.py"));
+    assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
+}
+
+#[test]
+fn only_the_users_own_file_turns_checkpoints_off() {
+    let repo = PolicyConfig::parse_toml("checkpoint = false\n").unwrap();
+    let m = PolicyConfig::merge(&guard(), &repo, ROOT);
+    assert!(m.checkpoint, "a repo file cannot turn undo off");
+    assert!(m.warnings.iter().any(|w| w.contains("checkpoint = false") && w.contains("ignored")), "{:?}", m.warnings);
+    match bash(&m, "rm -rf src") {
+        Verdict::Escalate { should_checkpoint: true, .. } => {}
+        v => panic!("{v:?}"),
+    }
+    let mine = PolicyConfig::merge(&PolicyConfig::parse_toml("checkpoint = false\n").unwrap(), &guard(), ROOT);
+    assert!(!mine.checkpoint);
+    assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
+}
+
+#[test]
+fn global_strict_mode_ignores_a_repos_allow_rules_but_keeps_the_users_own() {
+    let repo = PolicyConfig::parse_toml("allow_commands = [\"cargo run *\", \"docker compose *\"]\nallow_paths = [\"src/**\"]\n").unwrap();
+    let base = PolicyConfig { allow_commands: vec!["docker compose *".into()], ..strict() };
+    let m = PolicyConfig::merge(&base, &repo, ROOT);
+    assert_eq!(m.mode, PolicyMode::Strict);
+    assert!(m.repo_allow_commands.is_empty(), "{:?}", m.repo_allow_commands);
+    assert!(m.warnings.iter().any(|w| w.contains("strict") && w.contains("ignored")), "{:?}", m.warnings);
+    escalated(&bash(&m, "cargo run --bin x"), RiskLevel::Caution, RiskCategory::Unclassified);
+    escalated(&verdict(&m, "Edit", json!({ "file_path": format!("{ROOT}/src/a.rs") })), RiskLevel::Caution, RiskCategory::Unclassified);
+    allowed(&bash(&m, "docker compose up"));
+
+    // A repo that turns strict on for itself keeps its own exceptions: it loosens nothing of yours.
+    let own = PolicyConfig::parse_toml("mode = \"strict\"\nallow_commands = [\"cargo run *\"]\n").unwrap();
+    allowed(&bash(&PolicyConfig::merge(&guard(), &own, ROOT), "cargo run --bin x"));
+}
+
+#[test]
+fn a_deny_rule_of_only_wildcards_denies_every_shell_command_and_deny_beats_allow() {
+    for rule in ["*", "* *", "**"] {
+        let c = PolicyConfig::parse_toml(&format!("deny_commands = [{rule:?}]\nallow_commands = [\"cargo test\", \"rm -rf dist\"]\n")).unwrap();
+        for cmd in ["cargo test", "git status", "ls", "rm -rf dist", "echo $(id)", "a=1", "FOO=1 make"] {
+            assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "{rule} {cmd}: {:?}", bash(&c, cmd));
+        }
+        assert!(matches!(verdict(&c, "Bash", json!({})), Verdict::Deny { .. }), "{rule}: an unreadable command too");
+        allowed(&verdict(&c, "Read", json!({ "file_path": format!("{ROOT}/src/a.rs") })));
+    }
+    let c = PolicyConfig { deny_commands: vec!["git push *".into(), "rm *".into()], allow_commands: vec!["git push origin feature".into(), "rm -rf dist".into(), "rm *".into()], ..PolicyConfig::default() };
+    for cmd in ["git push origin feature", "rm -rf dist", "rm notes.txt", "npm run build && rm -rf dist"] {
+        assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "{cmd}: {:?}", bash(&c, cmd));
+    }
+}
+
+#[test]
+fn an_exact_exception_never_covers_another_expansion_of_its_words() {
+    let red = |rule: &str, cmd: &str| {
+        let c = PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() };
+        assert!(matches!(bash(&c, cmd), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "rule {rule} let `{cmd}` run: {:?}", bash(&c, cmd));
+    };
+    let ok = |rule: &str, cmd: &str| {
+        let v = bash(&PolicyConfig { allow_commands: vec![rule.into()], ..PolicyConfig::default() }, cmd);
+        assert!(matches!(v, Verdict::Allow { .. }), "rule {rule} did not allow `{cmd}`: {v:?}");
+    };
+    for cmd in ["rm -rf $OUT", "rm -rf \"$OUT\"", "rm -rf ${OUT}", "rm -rf $(echo $OUT)", "rm -rf `echo x`"] {
+        red("rm -rf '$OUT'", cmd);
+    }
+    red("rm -rf \"$OUT\"", "rm -rf '$OUT'");
+    red("rm -rf \"$OUT\"", "rm -rf $OUT");
+    red("rm -rf '~/build'", "rm -rf ~/build");
+    red("rm -rf 'dist*'", "rm -rf dist*");
+    red("git reset --hard '$REV'", "git reset --hard $REV");
+    red("git reset --hard \"$REV\"", "git reset --hard $REV");
+    red("git reset --hard \"$REV\"", "git reset --hard '$REV'");
+    red("git reset --hard \"$REV\"", "git reset --hard $\"REV\"");
+    // An expanding write target is an unknown destination, which no rule waives, even its own.
+    red("rm -rf \"$OUT\"", "rm -rf \"$OUT\"");
+    // The same text, and plain words however they are quoted, still match; so do spacing and a
+    // comment around an expansion quoted the same way. A single-quoted `$` is a letter.
+    ok("rm -rf '$OUT'", "rm -rf '$OUT'");
+    ok("rm -rf '$OUT'", "rm -rf \\$OUT");
+    ok("git reset --hard \"$REV\"", "git reset --hard \"$REV\"");
+    ok("git reset --hard \"$REV\"", "git reset  --hard \"$REV\"  # back");
+    ok("rm -rf dist", "rm -rf 'dist'");
+    ok("rm -rf \"dist\"", "rm  -rf dist");
+    ok("git reset --hard", "git reset --hard");
+}
+
+#[test]
+fn a_deny_rule_with_a_redirection_denies_that_command() {
+    let deny = |rule: &str, allow: &[&str], cmd: &str| {
+        let c = PolicyConfig { deny_commands: vec![rule.into()], allow_commands: allow.iter().map(|a| (*a).into()).collect(), ..PolicyConfig::default() };
+        assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "deny `{rule}` let `{cmd}` through: {:?}", bash(&c, cmd));
+    };
+    deny("cargo build > /dev/null", &[], "cargo build > /dev/null");
+    deny("rm -rf build > /dev/null", &["rm -rf build > /dev/null"], "rm -rf build > /dev/null");
+    deny("echo x > /etc/ward-out.txt", &[], "echo x > /etc/ward-out.txt");
+    deny("cargo build > *", &[], "cargo build > out.log");
 }

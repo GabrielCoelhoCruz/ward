@@ -70,7 +70,21 @@ const RUNS: &[&str] = &[
 #[tear_pbt::test(runs = 200)]
 fn git_options_before_the_subcommand_do_not_hide_it() {
     let opts = gens::vec(gens::constant_from(vec!["-C ../repo", "-c core.x=y", "--git-dir .git", "--git-dir=.git", "--work-tree .", "--namespace ns", "--no-pager", "-P"]), 0..=3);
-    let sub = gens::constant_from(vec!["push --force", "push -f origin main", "reset --hard", "clean -fd"]);
+    let sub = gens::constant_from(vec![
+        "push --force",
+        "push -f origin main",
+        "reset --hard",
+        "clean -fd",
+        "config --global user.name x",
+        "config core.hooksPath .h",
+        "rm -rf .",
+        "update-ref -d refs/heads/x",
+        "filter-branch --tree-filter x HEAD",
+        "filter-repo --path src",
+        "gc --prune=now",
+        "worktree remove --force ../w",
+        "reflog expire --expire=now --all",
+    ]);
     property(gens::tuple((opts, sub)), |_cx, (opts, sub)| {
         let command = format!("git {} {sub}", opts.join(" "));
         prop_assert!(destructive(&command), "missed: {command}");
@@ -110,12 +124,23 @@ fn a_destructive_command_stays_destructive_in_every_context_that_runs_it() {
 #[tear_pbt::test(runs = 500)]
 fn a_safe_command_stays_safe_in_every_context_that_runs_it() {
     property(nest(RUNS, SAFE), |_cx, command| {
+        // `env FOO=1 (ls)` is a syntax error that runs nothing: a `(` opens a subshell only where
+        // a command may start.
+        assume!(!subshell_after_a_word(&command));
         // A plain `rm` is destructive when it runs privileged or over many inputs (`xargs`,
         // `find -exec`): what it deletes is not the one file the line names.
         let wide_rm = ["sudo", "doas", "xargs", "-exec"].iter().any(|w| command.contains(w)) && command.contains("rm ");
         prop_assert!(wide_rm || !destructive(&command), "flagged: {command}");
     })
     .check();
+}
+
+/// A `(` right after an argument (`env FOO=1 (…)`), where the shell reads a syntax error.
+fn subshell_after_a_word(command: &str) -> bool {
+    command.match_indices(" (").any(|(i, _)| {
+        let before = command[..i].split_whitespace().last().unwrap_or("");
+        !before.is_empty() && !matches!(before, "then" | "do" | "else" | "if" | "while" | "until" | "!" | "{" | "&&" | "||" | "|" | "(") && !before.ends_with(';')
+    })
 }
 
 #[tear_pbt::test(runs = 300)]
@@ -154,3 +179,48 @@ fn any_text_is_judged_without_a_panic() {
     .check();
 }
 
+
+/// Plain words and the operators between them.
+const PLAIN: &[&str] = &["rm", "-rf", "dist", "git", "push", "origin", "main", "cat", "a.txt", "--force", "&&", ";", "|", "||"];
+
+/// `word` quoted one of the ways that leaves its text as it is.
+fn requote(word: &str, how: usize) -> String {
+    if matches!(word, "&&" | ";" | "|" | "||") {
+        return word.to_owned();
+    }
+    match how {
+        0 => word.to_owned(),
+        1 => format!("'{word}'"),
+        2 => format!("\"{word}\""),
+        _ => format!("\\{word}"),
+    }
+}
+
+#[tear_pbt::test(runs = 500)]
+fn quoting_plain_words_keeps_the_same_command_and_the_same_risk() {
+    use ward_core::risk::{kinds, same_command};
+    let g = gens::vec(gens::tuple((gens::constant_from(PLAIN.to_vec()), gens::usize_range(0..=3))), 1..=8);
+    property(g, |cx, words| {
+        let a = words.iter().map(|(w, _)| *w).collect::<Vec<_>>().join(" ");
+        let b = words.iter().map(|(w, how)| requote(w, *how)).collect::<Vec<_>>().join("  ");
+        cx.collect(if a == b.replace("  ", " ") { "unchanged" } else { "requoted" });
+        prop_assert!(same_command(&a, &b), "{a:?} vs {b:?}");
+        prop_assert_eq!(kinds(&a), kinds(&b), "{a:?} vs {b:?}");
+    })
+    .check();
+}
+
+#[tear_pbt::test(runs = 500)]
+fn quoting_an_expansion_differently_is_another_command() {
+    use ward_core::risk::same_command;
+    let special = gens::constant_from(vec!["$OUT", "${OUT}", "dist*", "~/x", "{a,b}", "$(date)", "`date`", "a?b", "[ab]"]);
+    let ways = gens::constant_from(vec![("{}", "'{}'"), ("{}", "\"{}\""), ("'{}'", "\"{}\"")]);
+    property(gens::tuple((special, ways, gens::constant_from(vec!["echo {}", "rm -rf {}", "cat {} > out", "ls && rm {}"]))), |cx, (word, (x, y), line)| {
+        // Single and double quotes differ only for what double quotes still expand.
+        assume!(x == "{}" || word.contains(['$', '`']));
+        let (a, b) = (line.replace("{}", &x.replace("{}", word)), line.replace("{}", &y.replace("{}", word)));
+        cx.collect(format!("{x} vs {y}"));
+        prop_assert!(!same_command(&a, &b), "{a:?} vs {b:?}");
+    })
+    .check();
+}

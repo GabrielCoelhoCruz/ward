@@ -1,0 +1,4 @@
+--settings
+$SB/tmp/ward-run-81815-1797406071231709000-0/claude-settings.json
+-p
+hi

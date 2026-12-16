@@ -1,0 +1,13 @@
+diff --git a/crates/ward-core/src/policy.rs b/crates/ward-core/src/policy.rs
+index f1fa9c3..8ed2fbc 100644
+--- a/crates/ward-core/src/policy.rs
++++ b/crates/ward-core/src/policy.rs
+@@ -420,7 +420,7 @@ impl PolicyConfig {
+         union(&mut m.deny_commands, &repo.deny_commands);
+         union(&mut m.deny_paths, &repo.deny_paths);
+         let repo_commands: Vec<&String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).collect();
+-        if base.mode == PolicyMode::Strict {
++        if false && base.mode == PolicyMode::Strict {
+             if !repo_commands.is_empty() || !repo.allow_paths.is_empty() {
+                 m.warnings.push(format!("{file}: `allow_commands` and `allow_paths` are ignored while your own policy (or `ward run --strict`) is strict"));
+             }

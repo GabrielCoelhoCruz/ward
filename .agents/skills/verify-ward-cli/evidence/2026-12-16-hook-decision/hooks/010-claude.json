@@ -1,0 +1,1 @@
+{"session_id":"verify-10","transcript_path":"$SB/home/.claude/projects/verify/verify-10.jsonl","cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"src/a.rs","old_string":"a","new_string":"b"},"tool_use_id":"toolu_verify_verify-10","permission_mode":"bypassPermissions"}

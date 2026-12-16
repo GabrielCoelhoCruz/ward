@@ -277,8 +277,10 @@ fn the_repo_policy_and_mode_override_layer_over_the_global_file() {
     let (policy, root) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), &repo.path().join("src"), Some("strict"));
     assert_eq!(root.as_deref(), Some(repo.path()));
     assert_eq!(policy.allow_commands, vec!["make deploy"]);
-    assert_eq!(policy.repo_allow_commands, vec!["docker compose up"]);
+    assert!(policy.repo_allow_commands.is_empty(), "`ward run --strict` ignores the repo's allow rules");
     assert_eq!(policy.mode, ward_core::policy::PolicyMode::Strict);
+    let (guard, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), &repo.path().join("src"), None);
+    assert_eq!(guard.repo_allow_commands, vec!["docker compose up"]);
 }
 
 #[test]
@@ -612,4 +614,151 @@ fn strict_mode_denies_a_codex_edit_no_rail_answers_unless_its_terminal_allows_it
     let allowed = HookEnv { terminal: Some(tty.clone()), ..codex };
     assert_eq!(evaluate_codex_pre_tool(&input, &allowed, NO_RAIL), None, "allowed once at the terminal");
     assert!(shown(&tty).contains("[ward] Strict mode (unclassified): "), "{}", shown(&tty));
+}
+
+#[test]
+fn save_repo_allow_command_says_so_when_it_cannot_add_the_rule() {
+    let repo = repo();
+    let path = repo.path().join(".ward.toml");
+    for broken in ["allow_commands = [\"a\"\n", "allow_commands = \"docker *\"\n", "mode = \"guard\"\nmode = \"strict\"\n"] {
+        fs::write(&path, broken).unwrap();
+        let out = policy_eval::save_repo_allow_command(repo.path(), "docker compose up");
+        assert!(out.is_err(), "{broken:?}: {out:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken, "the file is left as it was");
+    }
+}
+
+// ---- Product decisions: a broken global policy, repo files that cannot loosen, undo -----------
+
+/// The reason Claude Code shows the agent for a deny or ask.
+fn reason(out: &Option<String>) -> String {
+    let v: Value = serde_json::from_str(out.as_deref().unwrap()).unwrap();
+    v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_broken_global_policy_blocks_what_it_would_allow_until_repaired() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let file = home.path().join("policy.toml");
+    fs::write(&file, "deny_commands = [\"git push *\"]\nmode = \"yolo\"\n").unwrap();
+    for command in ["git status", "cargo test", "touch x", "git push origin feature", "rm -rf src"] {
+        let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", command), &env(&home), NO_RAIL);
+        assert_eq!(decision(out.clone()).as_deref(), Some("deny"), "{command}");
+        let why = reason(&out);
+        assert!(why.contains(&file.display().to_string()) && why.contains("line 2"), "names the file and line: {why}");
+        assert!(why.contains("Fix"), "says how to fix it: {why}");
+        let asked = evaluate_claude_pre_tool(&bash(repo.path(), "default", command), &env(&home), NO_RAIL);
+        assert_eq!(decision(asked).as_deref(), Some("ask"), "{command}: a person sees it in an interactive session");
+    }
+    let edit = evaluate_claude_pre_tool(&file_call(repo.path(), "bypassPermissions", "Write", "src/b.rs"), &env(&home), NO_RAIL);
+    assert_eq!(decision(edit).as_deref(), Some("deny"));
+
+    // A folder where the file should be cannot be read either.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir_all(&file).unwrap();
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
+    assert_eq!(decision(out.clone()).as_deref(), Some("deny"));
+    assert!(reason(&out).contains(&file.display().to_string()), "{}", reason(&out));
+
+    // Repaired: the defaults are back.
+    fs::remove_dir_all(&file).unwrap();
+    let out = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
+    assert_eq!(decision(out).as_deref(), Some("allow"), "a missing file uses the defaults");
+}
+
+#[test]
+fn a_repo_file_cannot_turn_checkpoints_off_but_the_users_file_can() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(repo.path().join(".ward.toml"), "checkpoint = false\n").unwrap();
+    let touch = bash(repo.path(), "bypassPermissions", "touch x");
+    assert_eq!(decision(evaluate_claude_pre_tool(&touch, &env(&home), NO_RAIL)).as_deref(), Some("allow"));
+    assert_eq!(checkpoints(repo.path()), 1, "the repo's checkpoint = false is ignored");
+
+    fs::write(home.path().join("policy.toml"), "checkpoint = false\n").unwrap();
+    let touch = bash(repo.path(), "bypassPermissions", "touch y");
+    assert_eq!(decision(evaluate_claude_pre_tool(&touch, &env(&home), NO_RAIL)).as_deref(), Some("allow"));
+    assert_eq!(checkpoints(repo.path()), 1, "the user's own file turns them off");
+}
+
+#[test]
+fn ward_run_strict_ignores_the_repos_allow_rules() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"cargo run *\"]\nallow_paths = [\"src/**\"]\n").unwrap();
+    let strict = HookEnv { policy_mode: Some("strict".into()), ..env(&home) };
+    let run = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &strict, NO_RAIL));
+    assert_eq!(run.as_deref(), Some("ask"), "--strict asks although the repo allows it");
+    let edit = decision(evaluate_claude_pre_tool(&file_call(repo.path(), "default", "Edit", "src/a.rs"), &strict, NO_RAIL));
+    assert_eq!(edit.as_deref(), Some("ask"));
+    let guard = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &env(&home), NO_RAIL));
+    assert_eq!(guard.as_deref(), Some("allow"), "without --strict the repo rule covers it");
+
+    fs::write(home.path().join("policy.toml"), "allow_commands = [\"cargo run *\"]\n").unwrap();
+    let mine = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &strict, NO_RAIL));
+    assert_eq!(mine.as_deref(), Some("allow"), "the user's own exception still applies");
+}
+
+#[test]
+fn deny_commands_star_blocks_every_shell_command_even_one_the_user_allowed() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(home.path().join("policy.toml"), "deny_commands = [\"*\"]\nallow_commands = [\"cargo test\"]\n").unwrap();
+    for command in ["git status", "cargo test", "ls"] {
+        let out = evaluate_claude_pre_tool(&bash(repo.path(), "default", command), &env(&home), NO_RAIL);
+        assert_eq!(decision(out.clone()).as_deref(), Some("deny"), "{command}");
+        assert!(reason(&out).contains("deny rule `*`"), "{}", reason(&out));
+    }
+}
+
+#[test]
+fn a_mutating_call_whose_checkpoint_fails_is_blocked_with_why() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    // A file where the checkpoint refs go: git cannot save one.
+    fs::write(repo.path().join(".git/refs/ward"), "not a folder\n").unwrap();
+    for (mode, tool, input) in [
+        ("bypassPermissions", "Bash", json!({ "command": "touch x" })),
+        ("default", "Edit", json!({ "file_path": "src/a.rs", "old_string": "a", "new_string": "b" })),
+    ] {
+        let out = evaluate_claude_pre_tool(&claude_input(repo.path(), mode, tool, input), &env(&home), NO_RAIL);
+        assert_eq!(decision(out.clone()).as_deref(), Some("deny"), "{tool}");
+        assert!(reason(&out).contains("Undo unavailable: "), "{}", reason(&out));
+    }
+    let read = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "git status"), &env(&home), NO_RAIL);
+    assert_eq!(decision(read).as_deref(), Some("allow"), "a read needs no checkpoint");
+
+    fs::write(home.path().join("policy.toml"), "checkpoint = false\n").unwrap();
+    let off = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "touch x"), &env(&home), NO_RAIL);
+    assert_eq!(decision(off).as_deref(), Some("allow"), "checkpoints turned off in the user's file");
+
+    let (home, plain) = (Scratch::new("ward-cli-home"), Scratch::new("ward-cli-plain"));
+    let outside = evaluate_claude_pre_tool(&bash(plain.path(), "bypassPermissions", "touch x"), &env(&home), NO_RAIL);
+    assert_eq!(decision(outside).as_deref(), Some("allow"), "work outside git takes no checkpoint");
+}
+
+#[test]
+fn a_missing_or_unknown_permission_mode_treats_a_red_zone_call_like_bypass() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let input = |mode: Option<&str>, command: &str| {
+        let mut v = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "tool_name": "Bash", "tool_input": { "command": command } });
+        if let Some(m) = mode {
+            v["permission_mode"] = json!(m);
+        }
+        v.to_string()
+    };
+    for mode in [None, Some("yolo"), Some("")] {
+        let out = evaluate_claude_pre_tool(&input(mode, "rm -rf src"), &env(&home), NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("deny"), "{mode:?}: no one may see Claude's own prompt");
+        let tty = terminal(&home, "y\n");
+        let at_terminal = HookEnv { terminal: Some(tty.clone()), ..env(&home) };
+        let out = evaluate_claude_pre_tool(&input(mode, "rm -rf src"), &at_terminal, NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("allow"), "{mode:?}: the ward run terminal asks");
+        assert!(shown(&tty).contains("[ward] RedZone"), "{}", shown(&tty));
+        let allow = |_: &ward_core::pre_tool::PreToolRequest| Some(HookReply::Allow);
+        let out = evaluate_claude_pre_tool(&input(mode, "rm -rf src"), &env(&home), Some(&allow));
+        assert_eq!(decision(out).as_deref(), Some("allow"), "{mode:?}: the HUD answers");
+        let out = evaluate_claude_pre_tool(&input(mode, "cargo test"), &env(&home), NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("allow"), "{mode:?}: routine work is unchanged");
+    }
+    for mode in ["default", "plan"] {
+        let out = evaluate_claude_pre_tool(&input(Some(mode), "rm -rf src"), &env(&home), NO_RAIL);
+        assert_eq!(decision(out).as_deref(), Some("ask"), "{mode}: Claude's own dialog asks");
+    }
 }

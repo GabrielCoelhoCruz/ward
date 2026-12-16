@@ -1,0 +1,1 @@
+{"session_id":"verify-4","transcript_path":"$SB/home/.claude/projects/verify/verify-4.jsonl","cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cargo test"},"tool_use_id":"toolu_verify_verify-4","permission_mode":"bypassPermissions"}
