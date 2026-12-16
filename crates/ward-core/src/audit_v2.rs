@@ -712,14 +712,18 @@ fn positionals<'a>(args: &[&'a str]) -> Vec<&'a str> {
     args.iter().copied().filter(|a| !a.starts_with('-') && !a.starts_with('+')).collect()
 }
 
-/// The program and its arguments, after wrappers (`sudo`, `env`, `xargs`, `npx`, …) and their
-/// options and `NAME=value` assignments. `true` when `sudo` (or `doas`) ran it.
+/// Shell words that open or close a compound command; the command after one still runs.
+const KEYWORDS: [&str; 13] = ["{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac"];
+
+/// The program and its arguments, after shell keywords (`if`, `then`, `do`, `{`, `!`), wrappers
+/// (`sudo`, `env`, `xargs`, `npx`, …) and their options and `NAME=value` assignments. `true` when
+/// `sudo` (or `doas`) ran it.
 fn unwrap(words: &[String]) -> (bool, Vec<&str>) {
     let mut i = 0;
     let mut sudo = false;
     while let Some(w) = words.get(i) {
         let name = program_name(w);
-        if w.contains('=') && !w.starts_with('-') && !w.starts_with('=') {
+        if KEYWORDS.contains(&w.as_str()) || (w.contains('=') && !w.starts_with('-') && !w.starts_with('=')) {
             i += 1;
         } else if matches!(name.as_str(), "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "xargs" | "npx" | "pnpx" | "bunx" | "timeout") {
             sudo |= matches!(name.as_str(), "sudo" | "doas");
