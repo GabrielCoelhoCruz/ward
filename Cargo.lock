@@ -4064,6 +4064,7 @@ name = "ward-cli"
 version = "0.3.0"
 dependencies = [
  "serde_json",
+ "tear-pbt",
  "ward-core",
 ]
 
