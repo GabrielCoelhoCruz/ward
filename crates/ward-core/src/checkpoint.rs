@@ -526,7 +526,7 @@ fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str
     if existing.first().is_some_and(|c| c.tree_oid == tree) {
         return Ok(None);
     }
-    let summary = noted(summary, &snap.uncovered);
+    let summary = noted(&redact(summary), &snap.uncovered);
     let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.clone(), uncovered: snap.uncovered.clone() };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
     let subject = summary.lines().next().unwrap_or_default();
@@ -718,4 +718,204 @@ fn plain(path: PathBuf) -> PathBuf {
         return PathBuf::from(rest);
     }
     path
+}
+
+/// `summary` with every credential it seems to carry replaced by `***`, before it goes into a
+/// checkpoint's commit message: the password in `-u user:pass`, `--user user:pass` and
+/// `scheme://user:pass@` (the whole user part when there is no password), the value of an
+/// `Authorization:`, `Cookie:` or `*-key:`/`*-token:` header (to the end of the line when it is
+/// not quoted), `mysql -pSECRET`, a `--password=`/`--token`-style flag's value, a
+/// `*_TOKEN=`/`*_SECRET=`/`*_API_KEY=`/`*PASSWORD=` assignment, a JSON `"password"`/`"token"`/
+/// `"secret"` field, and the word after `Bearer` or `Basic`. Where the end of a value is unclear it
+/// masks more, never less.
+pub fn redact(summary: &str) -> String {
+    let b = summary.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    url_userinfo(b, &mut spans);
+    headers(b, &mut spans);
+    json_fields(b, &mut spans);
+    flags_and_assignments(b, &mut spans);
+    if spans.is_empty() {
+        return summary.to_owned();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(summary.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        if end <= at {
+            continue;
+        }
+        let start = start.max(at);
+        out.push_str(&summary[at..start]);
+        out.push_str("***");
+        at = end;
+    }
+    out.push_str(&summary[at..]);
+    out
+}
+
+/// Words in a name that mark its value as a credential.
+fn sensitive(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    ["password", "passwd", "token", "secret", "api_key", "apikey", "private_key", "credential", "auth", "cookie", "session"].iter().any(|w| name.contains(w))
+        || name == "pwd"
+        || name.ends_with("_pwd")
+        || name.ends_with("key")
+}
+
+/// Where a value that starts at `start` ends: inside its quotes when quoted (the span excludes
+/// them), else at the next blank. A quoted value with no closing quote runs to the end.
+fn value_span(b: &[u8], start: usize) -> (usize, usize) {
+    match b.get(start) {
+        Some(&q @ (b'"' | b'\'')) => {
+            let end = (start + 1..b.len()).find(|&i| b[i] == q && (q == b'\'' || b[i - 1] != b'\\')).unwrap_or(b.len());
+            (start + 1, end)
+        }
+        Some(b'\\') if b.get(start + 1) == Some(&b'"') => {
+            let end = (start + 2..b.len()).find(|&i| b[i] == b'\\' && b.get(i + 1) == Some(&b'"')).unwrap_or(b.len());
+            (start + 2, end)
+        }
+        _ => (start, (start..b.len()).find(|&i| b[i].is_ascii_whitespace()).unwrap_or(b.len())),
+    }
+}
+
+fn push(spans: &mut Vec<(usize, usize)>, (start, end): (usize, usize)) {
+    if end > start {
+        spans.push((start, end));
+    }
+}
+
+fn url_userinfo(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    for i in (0..b.len().saturating_sub(2)).filter(|&i| &b[i..i + 3] == b"://") {
+        let start = i + 3;
+        let Some(len) = b[start..].iter().position(|c| matches!(c, b'@' | b'/' | b'?' | b'#' | b'"' | b'\'' | b' ' | b'\t' | b'\n')) else { continue };
+        if b[start + len] != b'@' {
+            continue;
+        }
+        let user = &b[start..start + len];
+        match user.iter().position(|&c| c == b':') {
+            Some(colon) => push(spans, (start + colon + 1, start + len)),
+            None if user != b"git" => push(spans, (start, start + len)),
+            None => {}
+        }
+    }
+}
+
+/// `Name: value` where `Name` reads as a credential header.
+fn headers(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    let name_char = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+    for colon in (0..b.len()).filter(|&i| b[i] == b':') {
+        if b[colon + 1..].starts_with(b"//") {
+            continue;
+        }
+        let start = (0..colon).rev().take_while(|&i| name_char(b[i])).last().unwrap_or(colon);
+        let name = &summary_str(b)[start..colon];
+        let before = start.checked_sub(1).map(|i| b[i]);
+        if name.is_empty() || !before.is_none_or(|c| c.is_ascii_whitespace() || c == b'"' || c == b'\'') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let header = matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie")
+            || (lower.contains('-') || lower.starts_with('x') || matches!(before, Some(b'"' | b'\''))) && sensitive(&lower);
+        if !header {
+            continue;
+        }
+        let value = (colon + 1..b.len()).find(|&i| b[i] != b' ').unwrap_or(b.len());
+        let end = match before {
+            Some(q @ (b'"' | b'\'')) => (value..b.len()).find(|&i| b[i] == q).unwrap_or(b.len()),
+            _ => (value..b.len()).find(|&i| b[i] == b'\n').unwrap_or(b.len()),
+        };
+        push(spans, (value, end));
+    }
+}
+
+fn summary_str(b: &[u8]) -> &str {
+    std::str::from_utf8(b).unwrap_or_default()
+}
+
+/// `"name": value` (also with `\"` quotes) where `name` reads as a credential.
+fn json_fields(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    let s = summary_str(b);
+    for open in (0..b.len()).filter(|&i| b[i] == b'"') {
+        let Some(len) = b[open + 1..].iter().position(|&c| c == b'"') else { continue };
+        let mut name_end = open + 1 + len;
+        let mut after = name_end + 1;
+        if b[name_end - 1] == b'\\' {
+            name_end -= 1;
+        }
+        let name = &s[open + 1..name_end];
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '\\') || !sensitive(name) {
+            continue;
+        }
+        while b.get(after) == Some(&b' ') {
+            after += 1;
+        }
+        if b.get(after) != Some(&b':') {
+            continue;
+        }
+        let value = (after + 1..b.len()).find(|&i| b[i] != b' ').unwrap_or(b.len());
+        let span = match b.get(value) {
+            Some(b'"') | Some(b'\\') => value_span(b, value),
+            _ => (value, (value..b.len()).find(|&i| matches!(b[i], b',' | b'}' | b' ' | b'\n')).unwrap_or(b.len())),
+        };
+        push(spans, span);
+    }
+}
+
+/// `-u user:pass`, `-pSECRET` (for mysql tools), `--name=value` and `--name value` flags,
+/// `NAME=value` assignments, and the word after `Bearer` or `Basic`.
+fn flags_and_assignments(b: &[u8], spans: &mut Vec<(usize, usize)>) {
+    let s = summary_str(b);
+    let words: Vec<(usize, &str)> = s.split_ascii_whitespace().map(|w| (w.as_ptr() as usize - s.as_ptr() as usize, w)).collect();
+    let mysql = words.iter().any(|(_, w)| w.trim_start_matches(['(', '"', '\'']).starts_with("mysql") || w.starts_with("mariadb"));
+    // The password after the colon; the whole value when there is none (`-u sk_live_xxx:`).
+    let colon_password = |start: usize| {
+        let (from, end) = value_span(b, start);
+        (from..end).find(|&i| b[i] == b':').map(|c| if c + 1 == end { (from, end) } else { (c + 1, end) })
+    };
+    for (n, &(at, word)) in words.iter().enumerate() {
+        let next = words.get(n + 1).map(|&(a, _)| a);
+        if word == "-u" || word == "--user" {
+            if let Some(span) = next.and_then(colon_password) {
+                push(spans, span);
+            }
+        } else if let Some(rest) = word.strip_prefix("--user=") {
+            if let Some(span) = colon_password(at + word.len() - rest.len()) {
+                push(spans, span);
+            }
+        } else if word.len() > 2 && word.starts_with("-u") && !word.starts_with("--") && word.contains(':') {
+            if let Some(span) = colon_password(at + 2) {
+                push(spans, span);
+            }
+        } else if mysql && word.len() > 2 && word.starts_with("-p") && !word.starts_with("--") {
+            push(spans, value_span(b, at + 2));
+        } else if let Some(flag) = word.strip_prefix("--") {
+            match flag.split_once('=') {
+                Some((name, _)) if sensitive(name) => push(spans, value_span(b, at + 2 + name.len() + 1)),
+                // The next word, even one that looks like a flag; switches take none.
+                None if sensitive(flag) && !flag.starts_with("with") && !flag.starts_with("no-") && !flag.ends_with("-stdin") => {
+                    if let Some(next) = next {
+                        push(spans, value_span(b, next));
+                    }
+                }
+                _ => {}
+            }
+        } else if (word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
+            && let Some(next) = next
+        {
+            push(spans, value_span(b, next));
+        }
+        // `NAME=value` (and httpie's `name:=value`), also after `export` or `env`, or glued to
+        // `;`, `&&` or `(`.
+        let assign = word.trim_start_matches([';', '&', '|', '(']);
+        if let Some((raw_name, _)) = assign.split_once('=')
+            && let name = raw_name.strip_suffix(':').unwrap_or(raw_name)
+            && !name.is_empty()
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !name.as_bytes()[0].is_ascii_digit()
+            && sensitive(name)
+        {
+            push(spans, value_span(b, at + (word.len() - assign.len()) + raw_name.len() + 1));
+        }
+    }
 }

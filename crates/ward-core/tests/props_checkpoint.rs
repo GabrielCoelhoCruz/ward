@@ -404,3 +404,48 @@ fn checkpoints_taken_at_once_all_survive_with_unique_ids() {
     .slow_case_ms(None)
     .check();
 }
+
+/// Commands that carry a credential where `{}` stands, as an agent would run them.
+const CREDENTIAL_TEMPLATES: [&str; 21] = [
+    "shell: curl -u {}: https://api.stripe.example",
+    "shell: curl -H 'token: {}' https://x.example",
+    "shell: curl -H \"PRIVATE-TOKEN: {}\" https://gitlab.example",
+    "shell: curl -u deploy:{} https://api.example.com",
+    "shell: curl --user=deploy:{} https://api.example.com",
+    "shell: git remote add o https://deploy:{}@git.example.com/r.git",
+    "shell: git clone https://{}@github.com/o/r.git",
+    "shell: curl -H \"Authorization: Bearer {}\" https://x.example",
+    "shell: curl -H 'authorization:token {}' https://x.example",
+    "shell: curl -H \"X-API-Key:{}\" https://x.example",
+    "shell: curl -H 'X-Auth-Token: {}' https://x.example",
+    "shell: mysql -h db -uadmin -p{} shop",
+    "shell: mysqladmin -p\"{}\" status",
+    "shell: pg_dump --password={} shop",
+    "shell: PGPASSWORD={} psql -h db",
+    "shell: cd app && NPM_TOKEN={} npm publish",
+    "shell: export DB_PASSWORD='{}'; ./run",
+    "shell: env SLACK_SECRET={} STRIPE_API_KEY={} node x.js",
+    "shell: curl -d '{\"username\":\"u\",\"password\":\"{}\"}' https://x.example",
+    "shell: http POST x.example access_token:={} '{\"api_key\": \"{}\"}'",
+    "shell: terraform apply -var token={} --token {}",
+];
+
+/// The summary a checkpoint persists never holds a credential the command carried.
+#[tear_pbt::test(runs = 2000)]
+fn a_persisted_summary_never_holds_the_credential_its_command_carried() {
+    // Letters and digits, and the `+,-.=_` of base64 and token formats (a `/` in a URL's
+    // password would end it, so a real one is percent-encoded).
+    let char = gens::frequency([(8, gens::char_from(Charset::Alphanumeric)), (1, gens::char_range('+'..='.')), (1, gens::char_range('='..='=')), (1, gens::char_range('_'..='_'))]);
+    let secret = gens::string_of(char, 6..=24).filter(|s| s.chars().any(|c| c.is_ascii_alphanumeric()));
+    property((gens::usize_range(0..=CREDENTIAL_TEMPLATES.len() - 1), secret), |cx, (t, secret)| {
+        let template = CREDENTIAL_TEMPLATES[t];
+        cx.collect(template.split_whitespace().nth(1).unwrap_or_default());
+        if template.contains(secret.as_str()) {
+            return;
+        }
+        let command = template.replace("{}", &secret);
+        let shown = checkpoint::redact(&command);
+        prop_assert!(!shown.contains(secret.as_str()), "{command:?} persisted as {shown:?}");
+    })
+    .check();
+}
