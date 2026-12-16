@@ -627,3 +627,75 @@ fn undo_refuses_to_write_into_a_nested_repository_it_cannot_snapshot() {
     assert_eq!(repo.read("d/f.txt").as_deref(), Some("nested work\n"));
     assert_eq!(repo.ward_refs(), refs);
 }
+
+/// Every file under the repo (not `.git`) with its bytes, to see that nothing on disk moved.
+fn disk(repo: &Repo) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![repo.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path == repo.path().join(".git") {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((path.strip_prefix(repo.path()).unwrap().to_string_lossy().into_owned(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn undo_refuses_to_replace_a_folder_that_holds_an_ignored_file() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n*.log\n");
+    repo.write("a", "a file\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "mkdir a", 1_000).unwrap().unwrap();
+    fs::remove_file(repo.path().join("a")).unwrap();
+    repo.write("a/k.log", "only copy\n");
+    repo.write("a/inner", "saved anyway\n");
+    let (files, state, refs) = (disk(&repo), repo.observable(), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["a/k.log"]);
+    assert!(err.to_string().contains("a/k.log") && err.to_string().contains("ignored"), "{err}");
+    assert_eq!((disk(&repo), repo.observable(), repo.ward_refs()), (files, state, refs), "nothing changed");
+}
+
+#[test]
+fn undo_refuses_to_overwrite_an_ignored_file_no_checkpoint_holds() {
+    let repo = Repo::seeded();
+    repo.write("x.log", "checkpointed\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "ignore logs", 1_000).unwrap().unwrap();
+    repo.write(".gitignore", "target/\n*.log\n");
+    repo.write("x.log", "newer, only copy\n");
+    repo.write("README.md", "agent\n");
+    let (files, refs) = (disk(&repo), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["x.log"]);
+    assert_eq!((disk(&repo), repo.ward_refs()), (files, refs), "nothing changed");
+}
+
+#[test]
+fn undo_replaces_a_folder_whose_files_the_safety_checkpoint_holds_and_can_be_undone() {
+    let repo = Repo::seeded();
+    repo.write("a", "a file\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "mkdir a", 1_000).unwrap().unwrap();
+    fs::remove_file(repo.path().join("a")).unwrap();
+    repo.write("a/inner", "new\n");
+
+    let res = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read("a").as_deref(), Some("a file\n"));
+
+    checkpoint::restore(repo.path(), Some(&res.safety_checkpoint.unwrap().id), 3_000).unwrap();
+    assert_eq!(repo.read("a/inner").as_deref(), Some("new\n"));
+}

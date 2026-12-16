@@ -2,7 +2,8 @@
 //! folders. Random file operations (files, folders, symlinks, exec bits, odd names, staged and
 //! ignored files, a file that turns into a folder) run before and after a checkpoint; then:
 //! a checkpoint leaves git exactly as it was, an undo puts the checkpointed files back and keeps
-//! the index and the ignored files, and undoing the undo gives back the tree it replaced.
+//! the index and the ignored files (or, where it would lose one, changes nothing and names it),
+//! and undoing the undo gives back the tree it replaced.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -310,24 +311,33 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         let state_pre = sb.git_state()[1..].to_vec();
         cx.collect(if pre_undo_tree == sb.tree() && seen_at_cp == sb.split().0 { "no change" } else { "changed" });
 
+        let refs_pre = git(&sb.repo, &["for-each-ref", "refs/ward/"]);
         let res = checkpoint::restore(&sb.repo, Some(&cp.id), 2_000);
+        // An undo that would lose content no checkpoint holds changes nothing and names it.
+        if let Err(checkpoint::CheckpointError::Unsafe { paths, .. }) = &res {
+            cx.collect("refused");
+            prop_assert!(!paths.is_empty());
+            for path in paths {
+                let holds_ignored = ignored_pre.keys().any(|p| p == path || p.starts_with(&format!("{path}/")));
+                prop_assert!(holds_ignored, "{path:?} is named, but holds nothing ignored: {res:?}");
+            }
+            prop_assert_eq!(sb.tree(), pre_undo_tree, "a refused undo changes no file");
+            prop_assert_eq!(git(&sb.repo, &["ls-files", "-s", "-z"]), index_pre);
+            prop_assert_eq!(sb.git_state()[1..].to_vec(), state_pre);
+            prop_assert_eq!(git(&sb.repo, &["for-each-ref", "refs/ward/"]), refs_pre, "and saves nothing");
+            return;
+        }
         prop_assert!(res.is_ok(), "restore failed: {res:?}");
         let res = res.unwrap();
-        let (seen_now, ignored_now) = sb.split();
+        let (_, ignored_now) = sb.split();
         let now = sb.tree();
         for (path, entry) in &seen_at_cp {
             prop_assert_eq!(now.get(path), Some(entry), "{path:?} is back as the checkpoint saved it");
         }
-        let mut clobbered = Vec::new();
         // A file ignored before the undo, or under the rules the undo puts back, stays as it was.
         for (path, entry) in pre_undo_tree.iter().filter(|(p, _)| !seen_at_cp.contains_key(*p)) {
-            // Where the checkpoint has a file at a parent folder, that file wins (a design question).
-            let under_a_file = Path::new(path).ancestors().skip(1).any(|a| seen_at_cp.contains_key(a.to_str().unwrap()));
             let ignored = ignored_pre.contains_key(path) || ignored_now.contains_key(path) || ignored_at_cp.contains_key(path);
-            if under_a_file && ignored {
-                clobbered.push(path.clone());
-            }
-            if !under_a_file && ignored {
+            if ignored {
                 prop_assert_eq!(now.get(path), Some(entry), "ignored {path:?} stays");
             }
         }
@@ -335,7 +345,6 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         for path in now.keys().filter(|p| !seen_at_cp.contains_key(*p)) {
             prop_assert!(ignored_pre.contains_key(path) || ignored_now.contains_key(path), "{path:?} is new since the checkpoint but stays");
         }
-        let _ = seen_now;
         prop_assert_eq!(git(&sb.repo, &["ls-files", "-s", "-z"]), index_pre, "the index is untouched");
         prop_assert_eq!(sb.git_state()[1..].to_vec(), state_pre, "log, stash, refs and HEAD are untouched");
         prop_assert!(sb.outside_untouched());
@@ -344,9 +353,7 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         if let Some(safety) = res.safety_checkpoint {
             let back = checkpoint::restore(&sb.repo, Some(&safety.id), 3_000);
             prop_assert!(back.is_ok(), "undo of undo failed: {back:?}");
-            let mut want = pre_undo_tree.clone();
-            want.retain(|p, _| !clobbered.contains(p));
-            prop_assert_eq!(sb.tree(), want, "undoing the undo");
+            prop_assert_eq!(sb.tree(), pre_undo_tree, "undoing the undo");
             prop_assert!(sb.outside_untouched());
         }
     })

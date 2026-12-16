@@ -11,6 +11,7 @@
 //! pointer with none of its files. An undo leaves such paths alone, and refuses to run where it
 //! would have to change one.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -197,7 +198,7 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     };
     let current = snapshot(&root)?;
     let changes = changed_paths(&root, &current.tree, &target.tree_oid)?;
-    preflight(&target, &current, &changes)?;
+    preflight(&root, &target, &current, &changes)?;
     let safety_checkpoint = record(&root, &current, "ward", UNDO_TOOL, UNDO_SUMMARY, now_ms)?;
     let (removed, written): (Vec<&Change>, Vec<&Change>) = changes.iter().partition(|c| c.removed);
     if !written.is_empty() {
@@ -221,9 +222,10 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len(), uncovered })
 }
 
-/// Refuses an undo that would put an empty folder where a nested repository was, or change files
-/// inside one that the safety checkpoint cannot hold.
-fn preflight(target: &Checkpoint, current: &Snapshot, changes: &[Change]) -> Result<()> {
+/// Checks the whole undo before it changes anything. Refuses one that would put an empty folder
+/// where a nested repository was, change files inside one, or overwrite or delete (as a file in
+/// the way, or inside a folder in the way) anything the safety checkpoint does not hold.
+fn preflight(root: &Path, target: &Checkpoint, current: &Snapshot, changes: &[Change]) -> Result<()> {
     let pointers: Vec<String> = changes.iter().filter(|c| c.gitlink).map(|c| c.path.clone()).collect();
     if !pointers.is_empty() {
         let why = format!("checkpoint {} saved each nested git repository here only as a commit pointer, not its files, so undo cannot put them back", target.id);
@@ -239,7 +241,48 @@ fn preflight(target: &Checkpoint, current: &Snapshot, changes: &[Change]) -> Res
         let why = "undo would write into these nested git repositories, which no checkpoint can hold, so the undo could not itself be undone";
         return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: nested });
     }
+    let listed = run(git(root).args(["ls-tree", "-r", "-z", "--name-only", &current.tree]))?;
+    let saved: HashSet<&[u8]> = listed.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+    let mut lost = BTreeSet::new();
+    for change in changes.iter().filter(|c| !c.removed) {
+        lost.extend(in_the_way(root, &change.path).into_iter().filter(|p| !saved.contains(p.as_bytes())));
+    }
+    if !lost.is_empty() {
+        let why = "undo would overwrite or delete these, and no checkpoint holds them (ignored files, or files inside a folder in the way); move them out of the way first";
+        return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: lost.into_iter().collect() });
+    }
     Ok(())
+}
+
+/// What writing the file `rel` would replace: a file or link at a parent (where git puts a
+/// folder), or what is at `rel` itself, every file and link inside it when it is a folder.
+/// Never follows a link.
+fn in_the_way(root: &Path, rel: &str) -> Vec<String> {
+    let mut at = String::new();
+    for part in rel.split('/') {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(part);
+        match fs::symlink_metadata(root.join(&at)) {
+            Err(_) => return Vec::new(),
+            Ok(m) if m.is_dir() && at != rel => continue,
+            Ok(m) if m.is_dir() => break,
+            Ok(_) => return vec![at],
+        }
+    }
+    let mut found = Vec::new();
+    let mut stack = vec![at];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(root.join(&dir)).into_iter().flatten().flatten() {
+            let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(path),
+                _ => found.push(path),
+            }
+        }
+    }
+    found
 }
 
 /// Whether `path` is `top` or inside it.
