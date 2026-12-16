@@ -764,3 +764,20 @@ fn only_the_users_own_file_turns_checkpoints_off() {
     assert!(!mine.checkpoint);
     assert!(mine.warnings.is_empty(), "{:?}", mine.warnings);
 }
+
+#[test]
+fn global_strict_mode_ignores_a_repos_allow_rules_but_keeps_the_users_own() {
+    let repo = PolicyConfig::parse_toml("allow_commands = [\"cargo run *\", \"docker compose *\"]\nallow_paths = [\"src/**\"]\n").unwrap();
+    let base = PolicyConfig { allow_commands: vec!["docker compose *".into()], ..strict() };
+    let m = PolicyConfig::merge(&base, &repo, ROOT);
+    assert_eq!(m.mode, PolicyMode::Strict);
+    assert!(m.repo_allow_commands.is_empty(), "{:?}", m.repo_allow_commands);
+    assert!(m.warnings.iter().any(|w| w.contains("strict") && w.contains("ignored")), "{:?}", m.warnings);
+    escalated(&bash(&m, "cargo run --bin x"), RiskLevel::Caution, RiskCategory::Unclassified);
+    escalated(&verdict(&m, "Edit", json!({ "file_path": format!("{ROOT}/src/a.rs") })), RiskLevel::Caution, RiskCategory::Unclassified);
+    allowed(&bash(&m, "docker compose up"));
+
+    // A repo that turns strict on for itself keeps its own exceptions: it loosens nothing of yours.
+    let own = PolicyConfig::parse_toml("mode = \"strict\"\nallow_commands = [\"cargo run *\"]\n").unwrap();
+    allowed(&bash(&PolicyConfig::merge(&guard(), &own, ROOT), "cargo run --bin x"));
+}

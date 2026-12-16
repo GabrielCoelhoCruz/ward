@@ -72,7 +72,8 @@ pub fn global_policy_path() -> PathBuf {
 
 /// The policy for `cwd`: `global` merged with `<repo_root>/.ward.toml` ([`PolicyConfig::merge`]:
 /// the repo file may not open paths outside the repo or drop a protected branch), then
-/// `mode_override` (`guard` | `strict`). Returns `(policy, repo_root)`. A rule either file had to
+/// `mode_override` (`guard` | `strict`). A `strict` override counts as the user's own strict mode,
+/// so the repo's allow rules are ignored under it. Returns `(policy, repo_root)`. A rule either file had to
 /// ignore is in `warnings`, named `<file>: line N: …`, and printed on stderr.
 ///
 /// A missing global file reads as the defaults. One that exists but cannot be read or parsed sets
@@ -80,10 +81,14 @@ pub fn global_policy_path() -> PathBuf {
 /// ignored with a message on stderr.
 pub fn load_effective_policy(global: &Path, cwd: &Path, mode_override: Option<&str>) -> (PolicyConfig, Option<PathBuf>) {
     let repo_root = checkpoint::repo_root(cwd).ok();
-    let global = load_policy_file(global).unwrap_or_else(|e| PolicyConfig {
+    let mut global = load_policy_file(global).unwrap_or_else(|e| PolicyConfig {
         broken: Some(format!("your policy file {e}. Fix it, or move it away to use the defaults; until then ward asks before every call")),
         ..PolicyConfig::default()
     });
+    // `ward run --strict` is the user's own word, so the repo's exceptions yield to it too.
+    if mode_override.is_some_and(|m| m.eq_ignore_ascii_case("strict")) {
+        global.mode = PolicyMode::Strict;
+    }
     let mut effective = match repo_root.as_deref() {
         Some(root) => {
             let repo = load_policy_file(&root.join(".ward.toml")).unwrap_or_else(|e| {

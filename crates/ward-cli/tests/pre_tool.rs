@@ -277,8 +277,10 @@ fn the_repo_policy_and_mode_override_layer_over_the_global_file() {
     let (policy, root) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), &repo.path().join("src"), Some("strict"));
     assert_eq!(root.as_deref(), Some(repo.path()));
     assert_eq!(policy.allow_commands, vec!["make deploy"]);
-    assert_eq!(policy.repo_allow_commands, vec!["docker compose up"]);
+    assert!(policy.repo_allow_commands.is_empty(), "`ward run --strict` ignores the repo's allow rules");
     assert_eq!(policy.mode, ward_core::policy::PolicyMode::Strict);
+    let (guard, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), &repo.path().join("src"), None);
+    assert_eq!(guard.repo_allow_commands, vec!["docker compose up"]);
 }
 
 #[test]
@@ -625,4 +627,21 @@ fn a_repo_file_cannot_turn_checkpoints_off_but_the_users_file_can() {
     let touch = bash(repo.path(), "bypassPermissions", "touch y");
     assert_eq!(decision(evaluate_claude_pre_tool(&touch, &env(&home), NO_RAIL)).as_deref(), Some("allow"));
     assert_eq!(checkpoints(repo.path()), 1, "the user's own file turns them off");
+}
+
+#[test]
+fn ward_run_strict_ignores_the_repos_allow_rules() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"cargo run *\"]\nallow_paths = [\"src/**\"]\n").unwrap();
+    let strict = HookEnv { policy_mode: Some("strict".into()), ..env(&home) };
+    let run = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &strict, NO_RAIL));
+    assert_eq!(run.as_deref(), Some("ask"), "--strict asks although the repo allows it");
+    let edit = decision(evaluate_claude_pre_tool(&file_call(repo.path(), "default", "Edit", "src/a.rs"), &strict, NO_RAIL));
+    assert_eq!(edit.as_deref(), Some("ask"));
+    let guard = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &env(&home), NO_RAIL));
+    assert_eq!(guard.as_deref(), Some("allow"), "without --strict the repo rule covers it");
+
+    fs::write(home.path().join("policy.toml"), "allow_commands = [\"cargo run *\"]\n").unwrap();
+    let mine = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &strict, NO_RAIL));
+    assert_eq!(mine.as_deref(), Some("allow"), "the user's own exception still applies");
 }

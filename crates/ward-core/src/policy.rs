@@ -397,7 +397,9 @@ impl PolicyConfig {
     /// it: its `protected_branches` add to the base's, and its `allow_paths` stay inside
     /// `repo_root` (a rule that names a place outside it, `~`, or `..` is dropped; a bare name
     /// such as `*.log` matches only under the repo), and its `allow_commands` land in
-    /// `repo_allow_commands`, where none waives a red-zone command.
+    /// `repo_allow_commands`, where none waives a red-zone command. When `base` is strict, the
+    /// repo's `allow_commands` and `allow_paths` are ignored with a warning: a cloned repo never
+    /// lowers what the user asked to approve.
     pub fn merge(base: &PolicyConfig, repo: &PolicyConfig, repo_root: &str) -> PolicyConfig {
         let mut m = base.clone();
         if repo.mode != PolicyMode::default() {
@@ -411,18 +413,25 @@ impl PolicyConfig {
         if !repo.checkpoint {
             m.warnings.push(format!("{file}: `checkpoint = false` is ignored; only your own policy file may turn checkpoints off"));
         }
+        union(&mut m.deny_commands, &repo.deny_commands);
+        union(&mut m.deny_paths, &repo.deny_paths);
+        let repo_commands: Vec<&String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).collect();
+        if base.mode == PolicyMode::Strict {
+            if !repo_commands.is_empty() || !repo.allow_paths.is_empty() {
+                m.warnings.push(format!("{file}: `allow_commands` and `allow_paths` are ignored while your own policy (or `ward run --strict`) is strict"));
+            }
+            return m;
+        }
         let mut repo_rules = Vec::new();
-        for r in repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)) {
+        for r in repo_commands {
             match repo_rule_problem(r) {
                 Some(why) => m.warnings.push(format!("{file}: allow rule {why}, so it is ignored; only your own policy file may hold it")),
                 None => repo_rules.push(r.clone()),
             }
         }
         union(&mut m.repo_allow_commands, &repo_rules);
-        union(&mut m.deny_commands, &repo.deny_commands);
         let root = risk::normalize(repo_root);
         union(&mut m.allow_paths, &repo.allow_paths.iter().filter_map(|r| in_repo(r, &root)).collect::<Vec<_>>());
-        union(&mut m.deny_paths, &repo.deny_paths);
         m
     }
 }
