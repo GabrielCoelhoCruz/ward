@@ -61,6 +61,7 @@ const RUNS: &[&str] = &[
     "cat <({})",
     "eval '{}'",
     "bash -c '{}'",
+    "sh -c -- '{}'",
     "zsh -lc '{}'",
     "sudo {}",
     "sudo -u root {}",

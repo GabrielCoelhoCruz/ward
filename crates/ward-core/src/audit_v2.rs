@@ -1115,7 +1115,7 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" => {
-            if let Some(script) = args.iter().position(|a| shell_c_flag(a)).and_then(|i| args.get(i + 1)) {
+            if let Some(script) = args.iter().position(|a| shell_c_flag(a)).and_then(|i| args[i + 1..].iter().find(|a| **a != "--")) {
                 shell_findings(script, base, cwd, out, depth + 1);
             }
         }
