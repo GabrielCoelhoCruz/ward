@@ -988,7 +988,7 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
             "function" => i += 2,
             "for" | "case" | "select" | "in" => return (words.len(), sudo, many),
             "command" if matches!(words.get(i + 1), Some(&("-v" | "-V"))) => return (words.len(), sudo, many),
-            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" => {
+            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "coproc" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" => {
                 sudo |= matches!(name, "sudo" | "doas");
                 many |= name == "xargs";
                 i += 1;

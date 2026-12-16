@@ -224,6 +224,8 @@ const WRAPPERS: &[&str] = &[
     "env -u HOME {}",
     "ionice -c 3 {}",
     "function f { {}; }",
+    "coproc {}",
+    "builtin eval '{}'",
 ];
 
 #[tear_pbt::test(runs = 400)]
