@@ -822,3 +822,15 @@ fn an_exact_exception_never_covers_another_expansion_of_its_words() {
     ok("rm -rf \"dist\"", "rm  -rf dist");
     ok("git reset --hard", "git reset --hard");
 }
+
+#[test]
+fn a_deny_rule_with_a_redirection_denies_that_command() {
+    let deny = |rule: &str, allow: &[&str], cmd: &str| {
+        let c = PolicyConfig { deny_commands: vec![rule.into()], allow_commands: allow.iter().map(|a| (*a).into()).collect(), ..PolicyConfig::default() };
+        assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "deny `{rule}` let `{cmd}` through: {:?}", bash(&c, cmd));
+    };
+    deny("cargo build > /dev/null", &[], "cargo build > /dev/null");
+    deny("rm -rf build > /dev/null", &["rm -rf build > /dev/null"], "rm -rf build > /dev/null");
+    deny("echo x > /etc/ward-out.txt", &[], "echo x > /etc/ward-out.txt");
+    deny("cargo build > *", &[], "cargo build > out.log");
+}

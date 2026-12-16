@@ -241,6 +241,19 @@ impl PolicyConfig {
                 return Verdict::Deny { category, reason: format!("`{}` matches the deny rule `{rule}`", c.text) };
             }
         }
+        // A rule that names a redirection matches the command or pipeline as written, with it.
+        let written = |text: &str| {
+            let words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+            self.deny_commands.iter().find(|r| matches_rule(r, &words) || matches_rule(&glue_redirects(r), &words))
+        };
+        for p in &pipes {
+            for text in p.commands.iter().map(|c| &c.text).chain([&p.text]) {
+                if let Some(rule) = written(text) {
+                    let category = p.commands.iter().filter_map(|c| worst(&c.findings)).map(|f| f.category).next().unwrap_or(RiskCategory::Unclassified);
+                    return Verdict::Deny { category, reason: format!("`{text}` matches the deny rule `{rule}`") };
+                }
+            }
+        }
 
         // Only the user's own exact rule waives the red zone; any rule covers what is left.
         let exact = |text: &str| self.allow_commands.iter().any(|r| same_command(r, text, &command));
@@ -1163,4 +1176,19 @@ fn list_tail(text: &str, at: usize) -> Option<(usize, bool)> {
         }
         last = last.map(|(end, _)| (end, true));
     }
+}
+
+/// `rule` with each redirection joined to its target (`> /dev/null` → `>/dev/null`), the way
+/// [`risk::canonical`] writes a command.
+fn glue_redirects(rule: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut glue = false;
+    for w in rule.split_whitespace() {
+        match out.last_mut() {
+            Some(last) if glue => last.push_str(w),
+            _ => out.push(w.to_owned()),
+        }
+        glue = !w.is_empty() && w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').chars().all(|c| matches!(c, '>' | '<' | '|')) && w.contains(['>', '<']);
+    }
+    out.join(" ")
 }
