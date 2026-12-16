@@ -186,12 +186,11 @@ cleanup after every failed attempt too, then start a fresh sandbox. Leftovers fr
 | `stub-agent.sh` | not run directly; copied to `bin/claude` and `bin/codex` (`STUB_EXIT=N` sets its exit code) |
 | `lib.sh` | sourced by the others |
 
-## Known findings (2026-12-16, d6d98f4)
+## Known findings
 
-- The bypass/Codex deny reason always says "allow the exact command in
-  `~/.config/ward/policy.toml`", even when `XDG_CONFIG_HOME` is set and ward reads
-  `$XDG_CONFIG_HOME/ward/policy.toml`. A rule added to the named file has no effect.
-  `ward policy test` names the right path. Evidence: `evidence/2026-12-16-hook-decision/transcript.txt`
-  (case "finding").
+None open. Fixed: the deny reason named `~/.config/ward/policy.toml` even under
+`XDG_CONFIG_HOME` (found 2026-12-16 at d6d98f4, evidence
+`evidence/2026-12-16-hook-decision/transcript.txt` case "finding"; fixed in ae41e61, test
+`a_blocked_call_names_the_policy_file_ward_actually_reads`).
 
 Keep the map honest as the app changes with `/maintain-verification-skill`.
