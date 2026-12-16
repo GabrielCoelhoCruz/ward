@@ -1,6 +1,10 @@
 //! `ward doctor` on a Mac with no agent tool set up: an empty HOME and a PATH with only the
 //! system folders. How it fails: a tool the user does not use reads as something to fix, so a
 //! one-tool user never sees "Nothing to fix." and the command exits 1.
+//!
+//! macOS only: the terminals check looks for Mac apps (Ghostty, Rex), so it is always a fix
+//! elsewhere.
+#![cfg(target_os = "macos")]
 
 use std::process::Command;
 

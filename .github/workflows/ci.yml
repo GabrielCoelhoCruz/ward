@@ -42,6 +42,8 @@ jobs:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Libraries the app links on Linux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev dash
       - name: Check, test, clippy
         run: scripts/check
       - name: Installer tests (sh and dash)
