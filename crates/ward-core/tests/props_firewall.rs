@@ -230,6 +230,16 @@ const WRAPPERS: &[&str] = &[
     "function f { {}; }",
     "coproc {}",
     "builtin eval '{}'",
+    "watch -n 1 {}",
+    "watch '{}'",
+    "parallel '{}' ::: x",
+    "su -c '{}'",
+    "su root --command='{}'",
+    "script -c '{}' /dev/null",
+    "script -q /dev/null {}",
+    "busybox {}",
+    "flock /tmp/l {}",
+    "flock -w 5 /tmp/l -c '{}'",
 ];
 
 #[tear_pbt::test(runs = 400)]

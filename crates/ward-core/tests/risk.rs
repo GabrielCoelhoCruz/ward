@@ -357,3 +357,97 @@ fn a_push_that_cannot_be_resolved_is_red_zone_when_it_might_reach_a_protected_br
     // With no protected branch nothing can be one.
     assert!(analyze_shell("git push", Some(ROOT), Some(ROOT), &[]).iter().all(|f| f.level != RiskLevel::RedZone));
 }
+
+// ---- 4d: payloads other programs run -----------------------------------------------------------
+
+#[test]
+fn a_payload_run_by_another_program_is_classified_like_any_command() {
+    for (command, kind) in [
+        ("watch rm -rf target", "rm -r"),
+        ("watch -n 5 'rm -rf target'", "rm -r"),
+        ("watch -n5 git reset --hard", "git reset --hard"),
+        ("watch -x rm -rf target", "rm -r"),
+        ("parallel rm -rf ::: a b", "rm -r"),
+        ("parallel -j4 'git reset --hard' ::: x", "git reset --hard"),
+        ("parallel ::: 'rm -rf a' ls", "rm -r"),
+        ("su -c 'rm -rf /srv/x'", "rm -r"),
+        ("su root -c 'git reset --hard'", "git reset --hard"),
+        ("su - root --command='rm -rf x'", "rm -r"),
+        ("su -lc 'rm -rf x' root", "rm -r"),
+        ("script -c 'rm -rf x' /dev/null", "rm -r"),
+        ("script -q /dev/null rm -rf x", "rm -r"),
+        ("busybox rm -rf x", "rm -r"),
+        ("busybox sh -c 'rm -rf x'", "rm -r"),
+        ("flock /tmp/l rm -rf x", "rm -r"),
+        ("flock -w 5 /tmp/l git reset --hard", "git reset --hard"),
+        ("flock /tmp/l -c 'rm -rf x'", "rm -r"),
+        ("osascript -e 'do shell script \"rm -rf ~/x\"'", "rm -r"),
+        ("osascript -e 'tell app \"Finder\"' -e 'do shell script \"git reset --hard\"' -e 'end tell'", "git reset --hard"),
+        ("awk 'BEGIN { system(\"rm -rf x\") }'", "rm -r"),
+        ("gawk 'BEGIN { print \"git reset --hard\" | \"sh\" }'", "git reset --hard"),
+    ] {
+        red_kind(command, kind);
+    }
+}
+
+#[test]
+fn a_payload_that_cannot_be_read_is_red_zone() {
+    for command in [
+        "awk '{ print | \"sh\" }' cmds.txt",
+        "awk '{ system($0) }' cmds.txt",
+        "awk '{ system(\"rm \" $1) }' list",
+        "osascript -e 'do shell script cmd'",
+    ] {
+        red_kind(command, "hidden payload");
+    }
+}
+
+#[test]
+fn encoded_data_piped_into_a_shell_is_red_zone() {
+    for command in [
+        "echo cm0gLXJmIC8K | base64 -d | sh",
+        "base64 --decode payload.txt | bash",
+        "base64 -D <<< cm0K | zsh",
+        "xxd -r -p x.hex | bash",
+        "openssl enc -d -aes256 -in x.enc | sh",
+        "openssl base64 -d -in x | sh",
+        "bash -c \"$(echo cm0K | base64 -d)\"",
+        "sh <(base64 -d x.b64)",
+        "echo cHJpbnQoMSkK | base64 -d | python3",
+    ] {
+        red_kind(command, "decoded script | sh");
+    }
+    for command in ["base64 -d x.b64 > out.bin", "echo aGkK | base64 -d", "xxd -r -p a.hex > b.bin", "base64 -d x | tar x"] {
+        assert!(findings(command).iter().all(|f| f.kind != "decoded script | sh"), "{command}");
+    }
+}
+
+#[test]
+fn renaming_the_machine_is_red_zone_and_asking_its_name_is_not() {
+    for command in ["sudo hostname evil", "hostname evil", "sudo scutil --set HostName evil", "scutil --set ComputerName x", "hostnamectl set-hostname x", "sudo hostname -F /tmp/name"] {
+        red_kind(command, "hostname change");
+    }
+    for command in ["hostname", "hostname -f", "hostname -s", "scutil --get HostName", "hostnamectl status"] {
+        not_red(command);
+    }
+}
+
+#[test]
+fn ordinary_payloads_stay_out_of_the_red_zone() {
+    for command in [
+        "watch -n 1 git status",
+        "watch ls",
+        "parallel gzip ::: a b",
+        "su -c 'ls'",
+        "script -q /dev/null ls",
+        "busybox ls",
+        "flock /tmp/l cargo build",
+        "osascript -e 'display notification \"hi\"'",
+        "osascript -e 'do shell script \"ls\"'",
+        "awk '{ print $1 }' f.txt",
+        "awk 'BEGIN { system(\"date\") }'",
+        "awk -F: '{ print $1 | \"sort\" }' f",
+    ] {
+        not_red(command);
+    }
+}

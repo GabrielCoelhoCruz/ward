@@ -1107,7 +1107,7 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
             "function" => i += 2,
             "for" | "case" | "select" | "in" => return (words.len(), sudo, many),
             "command" if matches!(words.get(i + 1), Some(&("-v" | "-V"))) => return (words.len(), sudo, many),
-            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "coproc" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" => {
+            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "coproc" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" | "busybox" => {
                 sudo |= matches!(name, "sudo" | "doas");
                 many |= name == "xargs";
                 i += 1;
@@ -1188,6 +1188,204 @@ fn fetches(subs: &[String]) -> bool {
             program_of(&words).is_some_and(|p| DOWNLOADERS.contains(&p))
         })
     })
+}
+
+/// `words` decode data: `base64 -d`, `xxd -r`, `openssl enc -d`, `gpg -d`, `uudecode`.
+fn decoder(words: &[&str]) -> bool {
+    let (start, _, _) = program_start(words);
+    let Some((program, args)) = words.get(start..).and_then(<[&str]>::split_first) else { return false };
+    let flag = |f: char, long_name: &str| args.iter().any(|a| short(a, f) || *a == long_name);
+    match base(program) {
+        "base64" | "gbase64" | "basenc" | "base32" => flag('d', "--decode") || flag('D', "--decode"),
+        "xxd" => flag('r', "-revert"),
+        "openssl" => matches!(args.first().copied(), Some("enc" | "base64")) && args.contains(&"-d"),
+        "gpg" => flag('d', "--decrypt"),
+        "uudecode" => true,
+        _ => false,
+    }
+}
+
+/// A substitution in `subs` decodes data (`$(echo … | base64 -d)`).
+fn decodes(subs: &[String]) -> bool {
+    subs.iter().any(|body| {
+        lex(body).iter().any(|s| {
+            let words = s.texts();
+            decoder(&words.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+    })
+}
+
+fn decoded_script(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::Unclassified, "decoded script | sh", "runs a script hidden in encoded data");
+}
+
+fn hostname_change(out: &mut Vec<RiskFinding>) {
+    red(out, RiskCategory::InfraProd, "hostname change", "renames this machine");
+}
+
+fn hidden_payload(out: &mut Vec<RiskFinding>, detail: &str) {
+    red(out, RiskCategory::Unclassified, "hidden payload", detail.to_owned());
+}
+
+/// The command another program runs: `watch`, `parallel`, `su -c`, `script`, `flock`, and the
+/// `do shell script` of `osascript`. Each is read like any command line.
+fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    // The value of `-c`, `--command x` or `--command=x`, also in a cluster (`su -lc`).
+    let command_flag = || {
+        args.iter().enumerate().find_map(|(i, a)| match *a {
+            "-c" | "--command" => args.get(i + 1).copied(),
+            a if a.starts_with("--command=") => a.strip_prefix("--command="),
+            a if short(a, 'c') && a.ends_with('c') && name == "su" => args.get(i + 1).copied(),
+            _ => None,
+        })
+    };
+    // The words after the options, where `valued` options take the next word.
+    let after = |valued: &[&str]| {
+        let mut i = 0;
+        while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+            i += if valued.contains(a) { 2 } else { 1 };
+        }
+        &args[i.min(args.len())..]
+    };
+    match name {
+        "watch" => {
+            // `watch` joins its words with spaces for `sh -c`, losing their quotes; they are read
+            // both as that line and as the words they were.
+            let rest = after(&["-n", "--interval", "-q", "--equexit"]);
+            if !rest.is_empty() {
+                nested_words(rest, false, ctx, at, depth, out);
+                if !args.iter().any(|a| matches!(*a, "-x" | "--exec")) {
+                    nested(&rest.join(" "), ctx, at, depth, out);
+                }
+            }
+        }
+        "parallel" => {
+            let rest = after(&["-j", "-J", "-S", "-a", "-N", "-n", "-L", "-d", "-I", "-E", "--jobs", "--sshlogin", "--arg-file", "--delay", "--timeout", "--joblog", "--results", "--colsep", "--delimiter", "--tagstring", "--workdir", "--env", "--halt"]);
+            let end = rest.iter().position(|a| a.starts_with(":::")).unwrap_or(rest.len());
+            if end > 0 {
+                nested_words(&rest[..end], false, ctx, at, depth, out);
+                nested(&rest[..end].join(" "), ctx, at, depth, out);
+            } else {
+                for a in rest.iter().skip(1).filter(|a| !a.starts_with(":::")) {
+                    nested(a, ctx, at, depth, out);
+                }
+            }
+        }
+        "su" => {
+            if let Some(c) = command_flag() {
+                nested(c, ctx, at, depth, out);
+            }
+        }
+        // `script -c cmd file` (util-linux) or `script [-q] file cmd …` (BSD, macOS); `flock lock
+        // cmd …` or `flock lock -c cmd`. A `-c` may belong to the command that follows the file,
+        // so both readings count.
+        "script" | "flock" => {
+            if let Some(c) = command_flag() {
+                nested(c, ctx, at, depth, out);
+            }
+            let valued: &[&str] = if name == "script" { &["-t", "-T", "-I", "-O", "-B", "--timing", "-E", "--echo", "-m", "--logging-format"] } else { &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"] };
+            if let Some(cmd) = after(valued).get(1..).filter(|c| !c.is_empty()) {
+                nested_words(cmd, false, ctx, at, depth, out);
+            }
+        }
+        "osascript" => {
+            let script: Vec<&str> = args.windows(2).filter(|w| w[0] == "-e").map(|w| w[1]).collect();
+            let script = script.join("\n");
+            let lower = script.to_ascii_lowercase();
+            for (i, _) in lower.match_indices("do shell script") {
+                let rest = script[i + "do shell script".len()..].trim_start();
+                match rest.strip_prefix('"').map(applescript_string) {
+                    Some(text) => nested(&text, ctx, at, depth, out),
+                    None => hidden_payload(out, "runs a shell command built at run time"),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The text of an AppleScript string whose opening `"` was just read, its `\"` and `\\` escapes
+/// applied.
+fn applescript_string(rest: &str) -> String {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An awk program: the commands its `system("…")` calls and the text it prints into a shell
+/// (`print … | "sh"`) are read like any command line. A command built from input data cannot be
+/// read, so it is Red Zone.
+fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    let mut programs = Vec::new();
+    let mut i = 0;
+    let mut from_file = false;
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        match a {
+            "-e" | "--source" => programs.extend(args.get(i).copied()),
+            "-f" | "--file" => from_file = true,
+            "-F" | "-v" | "--field-separator" | "--assign" => {}
+            "--" => {
+                if !from_file && programs.is_empty() {
+                    programs.extend(args.get(i).copied());
+                }
+                break;
+            }
+            a if a.starts_with('-') && a.len() > 1 => continue,
+            a => {
+                if !from_file && programs.is_empty() {
+                    programs.push(a);
+                }
+                break;
+            }
+        }
+        if matches!(a, "-e" | "--source" | "-f" | "--file" | "-F" | "-v" | "--field-separator" | "--assign") {
+            i += 1;
+        }
+    }
+    for program in programs {
+        let to_shell = program.match_indices('|').any(|(k, _)| {
+            let rest = program[k + 1..].trim_start();
+            SHELLS.iter().any(|sh| rest.strip_prefix('"').is_some_and(|r| r.strip_prefix(sh).is_some_and(|r| r.starts_with([' ', '"']))))
+        });
+        let mut calls = Vec::new();
+        for (k, _) in program.match_indices("system(") {
+            let body = &program[k + "system(".len()..];
+            let mut depth_paren = 1;
+            let end = body.char_indices().find(|&(_, c)| {
+                depth_paren += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth_paren == 0
+            });
+            calls.push(end.map_or(body, |(e, _)| &body[..e]).trim());
+        }
+        if to_shell {
+            for lit in literals(program) {
+                nested(&lit, ctx, at, depth, out);
+            }
+            hidden_payload(out, "pipes text an awk program builds into a shell");
+        }
+        for call in calls {
+            let lits = literals(call);
+            for lit in &lits {
+                nested(lit, ctx, at, depth, out);
+            }
+            let whole = lits.len() == 1 && call.starts_with('"') && call.ends_with('"') && call.len() == lits[0].len() + 2;
+            if !whole {
+                hidden_payload(out, "runs a command an awk program builds at run time");
+            }
+        }
+    }
 }
 
 /// What reaches the command's standard input as text: a heredoc, a `<<<` string, or the words an
@@ -1314,6 +1512,9 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             if wargs.iter().any(|w| fetches(&w.subs)) {
                 red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
             }
+            if wargs.iter().any(|w| decodes(&w.subs)) {
+                decoded_script(out);
+            }
         }
         "eval" | "source" | "." => {
             if name == "eval" {
@@ -1321,6 +1522,9 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             }
             if wargs.iter().any(|w| fetches(&w.subs)) {
                 red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
+            }
+            if wargs.iter().any(|w| decodes(&w.subs)) {
+                decoded_script(out);
             }
         }
         p if lang(p).is_some() => {
@@ -1330,6 +1534,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             }
         }
         p if SQL.contains(&p) => sql(&args, s, prev, stdin.as_deref(), out),
+        "watch" | "parallel" | "su" | "script" | "flock" | "osascript" => payload(name, &args, ctx, at, depth, out),
+        "awk" | "gawk" | "mawk" | "nawk" => awk(&args, ctx, at, depth, out),
+        "hostname" if args.iter().any(|a| !a.starts_with('-') || matches!(*a, "-F" | "--file")) => hostname_change(out),
+        "scutil" if has("--set") => hostname_change(out),
+        "hostnamectl" if matches!(pos.first().copied(), Some("set-hostname" | "hostname")) && pos.len() > 1 => hostname_change(out),
         p if p.eq_ignore_ascii_case("drop") => drops(&format!("{p} {}", args.join(" ")), out),
         "redis-cli" if args.iter().any(|a| a.eq_ignore_ascii_case("flushall") || a.eq_ignore_ascii_case("flushdb")) => {
             red(out, C::DatabaseDestructive, "redis flush", "deletes every key in the database");
@@ -1344,8 +1553,12 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         let texts = prev.texts();
         let words: Vec<&str> = texts.iter().map(String::as_str).collect();
         let from = program_of(&words);
-        if from.is_some_and(|p| DOWNLOADERS.contains(&p)) && (SHELLS.contains(&name) || lang(name).is_some() || name == "php") {
+        let runs_code = SHELLS.contains(&name) || lang(name).is_some() || name == "php";
+        if from.is_some_and(|p| DOWNLOADERS.contains(&p)) && runs_code {
             red(&mut found.pipe, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
+        }
+        if runs_code && decoder(&words) {
+            decoded_script(&mut found.pipe);
         }
         if from.is_some_and(|p| matches!(p, "env" | "printenv" | "set" | "export" | "declare")) && NETWORK.contains(&name) {
             red(&mut found.pipe, C::NetworkExfil, "env to network", "sends environment variables, often tokens, over the network");
