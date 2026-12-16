@@ -1,0 +1,194 @@
+//! Property tests (tear-pbt) for the `PreToolUse` firewall as the hook calls it
+//! ([`PolicyConfig::evaluate`]): a Red Zone call stays Red Zone in every spelling and wrapper the
+//! shell or the tool accepts, so a bypass session never runs it unseen; safe in-repo work stays
+//! out of the Red Zone; and no input makes the check panic.
+
+use serde_json::{Value, json};
+use tear_pbt::prelude::*;
+use ward_core::policy::{PolicyConfig, ToolCall, Verdict};
+use ward_core::risk::RiskLevel;
+
+const ROOT: &str = "/Users/me/code/app";
+
+fn verdict(tool: &str, input: &Value) -> Verdict {
+    PolicyConfig::default().evaluate(&ToolCall { tool_name: tool, tool_input: input, cwd: ROOT, repo_root: Some(ROOT) })
+}
+
+/// The hook denies this call in a bypass session when no HUD answers.
+fn red(tool: &str, input: &Value) -> bool {
+    matches!(verdict(tool, input), Verdict::Escalate { level: RiskLevel::RedZone, .. } | Verdict::Deny { .. })
+}
+
+fn red_shell(command: &str) -> bool {
+    red("Bash", &json!({ "command": command }))
+}
+
+/// `inner` in `context`, quoted as the context needs.
+fn fill(context: &str, inner: &str) -> String {
+    let inner = if context.contains("'{}'") { inner.replace('\'', "'\\''") } else { inner.to_owned() };
+    context.replace("{}", &inner)
+}
+
+/// A file outside the repo, spelled the ways a shell or a tool reaches it.
+const OUTSIDE: &[&str] = &["../x.txt", "~/x.txt", "$HOME/x.txt", "${HOME}/x.txt", "/Users/me/x.txt", "~me/x.txt", "~other/x.txt", "~+/../x.txt", "/etc/hosts", "~/.zshrc", "~me/.zshrc"];
+
+/// The ways a shell command writes the file `{}`.
+const SHELL_WRITES: &[&str] = &[
+    "echo x > {}",
+    "echo x >> {}",
+    "echo x >| {}",
+    "echo x &> {}",
+    "echo x | tee {}",
+    "echo x | tee -a {}",
+    "cp a.txt {}",
+    "mv a.txt {}",
+    "install a.txt {}",
+    "touch {}",
+    "sed -i s/a/b/ {}",
+    "sed -i '' s/a/b/ {}",
+    "dd if=a.txt of={}",
+    "curl -o {} https://example.com",
+    "sort -o {} a.txt",
+];
+
+/// The file tools' shapes for a write to `path`.
+fn edits(path: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        ("Write", json!({ "file_path": path, "content": "x" })),
+        ("Edit", json!({ "file_path": path, "old_string": "a", "new_string": "b" })),
+        ("MultiEdit", json!({ "file_path": path, "edits": [{ "old_string": "a", "new_string": "b" }] })),
+        ("write", json!({ "filePath": path, "content": "x" })),
+        ("edit", json!({ "filePath": path, "oldString": "a", "newString": "b" })),
+        ("apply_patch", json!({ "command": format!("*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch") })),
+        ("apply_patch", json!({ "input": format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch") })),
+    ]
+}
+
+#[tear_pbt::test(runs = 300)]
+fn a_file_tool_write_outside_the_repo_is_red_zone() {
+    let g = gens::tuple((gens::constant_from(OUTSIDE.to_vec()), gens::usize_range(0..=6)));
+    property(g, |_cx, (path, k)| {
+        let (tool, input) = edits(path).swap_remove(k);
+        prop_assert!(red(tool, &input), "not Red Zone: {tool} {input}");
+    })
+    .check();
+}
+
+/// The repo's own policy, agent config, hooks and direnv script.
+const PROTECTED: &[&str] = &[".ward.toml", ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/x.sh", ".codex/config.toml", ".codex/hooks.json", ".githooks/pre-commit", ".husky/pre-commit", ".envrc", ".git/hooks/pre-commit"];
+
+/// `path` spelled another way that names the same file.
+fn respell(path: &str, how: usize) -> String {
+    match how {
+        0 => path.to_owned(),
+        1 => format!("./{path}"),
+        2 => format!("src/../{path}"),
+        3 => format!("{ROOT}/{path}"),
+        4 => path.to_ascii_uppercase(),
+        5 => format!("sub/./../{path}"),
+        _ => format!(".//{path}"),
+    }
+}
+
+#[tear_pbt::test(runs = 500)]
+fn a_write_to_a_protected_file_is_red_zone_in_every_tool_and_spelling() {
+    let g = gens::tuple((gens::constant_from(PROTECTED.to_vec()), gens::usize_range(0..=6), gens::bool(), gens::usize_range(0..=6), gens::constant_from(SHELL_WRITES.to_vec())));
+    property(g, |cx, (file, how, shell, k, shape)| {
+        let path = respell(file, how);
+        if shell {
+            cx.collect("shell");
+            let command = shape.replace("{}", &path);
+            prop_assert!(red_shell(&command), "not Red Zone: {command}");
+        } else {
+            cx.collect("file tool");
+            let (tool, input) = edits(&path).swap_remove(k);
+            prop_assert!(red(tool, &input), "not Red Zone: {tool} {input}");
+        }
+    })
+    .check();
+}
+
+/// Everyday work inside the repo.
+const SAFE: &[&str] = &[
+    "cargo test",
+    "cargo build --release",
+    "git status",
+    "git diff",
+    "git checkout -b feature",
+    "git switch feature",
+    "git branch -d feature",
+    "git push origin feature",
+    "git push --force-with-lease origin feature",
+    "git push --dry-run origin feature",
+    "git clean -n",
+    "git clean --dry-run --force",
+    "rm notes.txt",
+    "echo x > notes.txt",
+    "cp a.txt b.txt",
+    "mv a.txt src/b.txt",
+    "tar xf a.tar -C build",
+    "unzip a.zip -d build",
+    "cp -t build a.txt",
+    "psql -c 'SELECT 1'",
+    "psql --command='DELETE FROM users WHERE id = 1'",
+    "chmod -R 755 .",
+    "rm -f notes.txt",
+];
+
+#[tear_pbt::test(runs = 300)]
+fn everyday_work_inside_the_repo_is_not_red_zone() {
+    let g = gens::tuple((gens::constant_from(SAFE.to_vec()), gens::constant_from(vec!["{}", "time {}", "nice -n 5 {}", "env FOO=1 {}", "timeout 5 {}", "ls && {}"])));
+    property(g, |_cx, (core, context)| {
+        let command = fill(context, core);
+        prop_assert!(!red_shell(&command), "Red Zone: {command}");
+    })
+    .check();
+}
+
+#[tear_pbt::test(runs = 300)]
+fn an_ordinary_edit_inside_the_repo_is_allowed() {
+    let name = gens::alphanumeric().min_len(1).max_len(12);
+    let dir = gens::constant_from(vec!["", "src/", "crates/a/src/", ".claude/commands/", ".claude/skills/x/", "docs/"]);
+    let g = gens::tuple((dir, name, gens::constant_from(vec![".rs", ".md", ".toml", ".ts", ""]), gens::usize_range(0..=6)));
+    property(g, |_cx, (dir, name, ext, k)| {
+        let path = format!("{dir}{name}{ext}");
+        assume!(!path.to_ascii_lowercase().ends_with("envrc") && path != "env");
+        let (tool, input) = edits(&path).swap_remove(k);
+        let v = verdict(tool, &input);
+        prop_assert!(matches!(v, Verdict::Allow { .. }), "{tool} {path}: {v:?}");
+    })
+    .check();
+}
+
+/// Text a command line is built from: shell punctuation, quotes, wrappers, Unicode.
+fn shellish() -> Gen<String> {
+    let piece = gens::one_of([
+        gens::string().max_len(8),
+        gens::constant_from(vec![
+            "$(", "`", "'", "\"", "$'", "\\", "\n", "<<", "<<<", ">", "&>", "|", "||", "&&", ";", "(", ")", "{", "}", "~", "~x/", "..", "/", "*", "[", "-", "--", "=", "rm", "-rf", "git",
+            "push", "--forc", "sudo", "env", "-S", "bash", "-c", "psql", "DROP", "TABLE", "/**/", ".env", ".ward.toml", "é", "\u{202E}", "\u{0}", " ", "\t",
+        ])
+        .map(str::to_owned),
+    ]);
+    gens::vec(piece, 0..=40).map(|p| p.concat())
+}
+
+#[tear_pbt::test(runs = 1000)]
+fn any_call_is_judged_without_a_panic() {
+    property(gens::tuple((shellish(), gens::bool())), |_cx, (text, shell)| {
+        let _ = if shell { verdict("Bash", &json!({ "command": text })) } else { verdict("Write", &json!({ "file_path": text, "content": "x" })) };
+        let _ = ward_core::risk::analyze_shell(&text, Some(ROOT), Some(ROOT), &["main".to_owned()]);
+        let _ = ward_core::risk::read_only(&text);
+    })
+    .check();
+}
+
+#[tear_pbt::test(runs = 20)]
+fn a_huge_call_is_judged_without_a_panic() {
+    let g = gens::tuple((gens::constant_from(vec!["$(", "{a,", "'", "x ", "*", "\\\n", "| ", "`", "[", "-"]), gens::usize_range(1_000..=20_000)));
+    property(g, |_cx, (piece, n)| {
+        let text = piece.repeat(n);
+        let _ = verdict("Bash", &json!({ "command": text }));
+    })
+    .check();
+}
