@@ -222,6 +222,10 @@ impl PolicyConfig {
     // ---- Shell -------------------------------------------------------------------------------
 
     fn shell(&self, call: &ToolCall<'_>) -> Verdict {
+        // A deny rule of only wildcards (`*`) is every shell command, however it is written.
+        if let Some(rule) = self.deny_commands.iter().find(|r| only_wildcards(r)) {
+            return Verdict::Deny { category: RiskCategory::Unclassified, reason: format!("every shell command matches the deny rule `{rule}`") };
+        }
         let Some(command) = shell_command(call.tool_input) else {
             return caution(RiskCategory::Unclassified, "cannot read the command", None, false);
         };

@@ -645,3 +645,14 @@ fn ward_run_strict_ignores_the_repos_allow_rules() {
     let mine = decision(evaluate_claude_pre_tool(&bash(repo.path(), "default", "cargo run --bin x"), &strict, NO_RAIL));
     assert_eq!(mine.as_deref(), Some("allow"), "the user's own exception still applies");
 }
+
+#[test]
+fn deny_commands_star_blocks_every_shell_command_even_one_the_user_allowed() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(home.path().join("policy.toml"), "deny_commands = [\"*\"]\nallow_commands = [\"cargo test\"]\n").unwrap();
+    for command in ["git status", "cargo test", "ls"] {
+        let out = evaluate_claude_pre_tool(&bash(repo.path(), "default", command), &env(&home), NO_RAIL);
+        assert_eq!(decision(out.clone()).as_deref(), Some("deny"), "{command}");
+        assert!(reason(&out).contains("deny rule `*`"), "{}", reason(&out));
+    }
+}

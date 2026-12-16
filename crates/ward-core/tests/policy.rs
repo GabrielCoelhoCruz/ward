@@ -781,3 +781,19 @@ fn global_strict_mode_ignores_a_repos_allow_rules_but_keeps_the_users_own() {
     let own = PolicyConfig::parse_toml("mode = \"strict\"\nallow_commands = [\"cargo run *\"]\n").unwrap();
     allowed(&bash(&PolicyConfig::merge(&guard(), &own, ROOT), "cargo run --bin x"));
 }
+
+#[test]
+fn a_deny_rule_of_only_wildcards_denies_every_shell_command_and_deny_beats_allow() {
+    for rule in ["*", "* *", "**"] {
+        let c = PolicyConfig::parse_toml(&format!("deny_commands = [{rule:?}]\nallow_commands = [\"cargo test\", \"rm -rf dist\"]\n")).unwrap();
+        for cmd in ["cargo test", "git status", "ls", "rm -rf dist", "echo $(id)", "a=1", "FOO=1 make"] {
+            assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "{rule} {cmd}: {:?}", bash(&c, cmd));
+        }
+        assert!(matches!(verdict(&c, "Bash", json!({})), Verdict::Deny { .. }), "{rule}: an unreadable command too");
+        allowed(&verdict(&c, "Read", json!({ "file_path": format!("{ROOT}/src/a.rs") })));
+    }
+    let c = PolicyConfig { deny_commands: vec!["git push *".into(), "rm *".into()], allow_commands: vec!["git push origin feature".into(), "rm -rf dist".into(), "rm *".into()], ..PolicyConfig::default() };
+    for cmd in ["git push origin feature", "rm -rf dist", "rm notes.txt", "npm run build && rm -rf dist"] {
+        assert!(matches!(bash(&c, cmd), Verdict::Deny { .. }), "{cmd}: {:?}", bash(&c, cmd));
+    }
+}
