@@ -2,7 +2,8 @@
 //! It makes a throwaway project in a fresh /tmp folder and one thread in it (Claude Haiku,
 //! approval required), and touches nothing else. It proves: the row shows a pending command that
 //! arrived as a live delta, Allow runs it, Deny with a reason reaches the model, a question is
-//! answered, and a message from the rail starts a turn. It deletes the thread and the project and
+//! answered, a message from the rail starts a turn, Steer now reaches a running turn by its run
+//! id, and Queue for later reaches an idle thread. It deletes the thread and the project and
 //! revokes the rail's token at the end, passed or not.
 //!
 //! Run: `cargo test -p ward-app --test live_t3 -- --ignored --nocapture`
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ward_app::{feeds, t3_feed};
-use ward_core::{Answer, AskKind, Board, Health, Key, Outgoing, PromptTo, Reply, Shape, State, Tool};
+use ward_core::{Answer, AskKind, Board, Delivery, Health, Key, Outgoing, PromptTo, Reply, Shape, State, Tool};
 use serde_json::json;
 
 fn t3() -> PathBuf {
@@ -95,9 +96,14 @@ fn turn_done(board: &Arc<Mutex<Board>>, thread: &str, what: &str) {
 }
 
 fn prompt(thread: &str, text: &str) {
-    let out = Outgoing::Prompt { to: PromptTo::T3 { thread: thread.into() }, text: text.into() };
-    feeds::send(&out).expect("the rail's message");
-    log(&format!("sent from the rail: {text:?}"));
+    deliver(thread, text, Delivery::Queue).expect("the rail's message");
+}
+
+fn deliver(thread: &str, text: &str, delivery: Delivery) -> Result<(), feeds::ReplyError> {
+    let out = Outgoing::Prompt { to: PromptTo::T3 { thread: thread.into() }, text: text.into(), delivery: delivery.clone() };
+    let sent = feeds::send(&out);
+    log(&format!("sent from the rail as {delivery:?}: {text:?} -> {sent:?}"));
+    sent
 }
 
 fn transcript(thread: &str) -> String {
@@ -194,7 +200,26 @@ fn live_t3() {
     assert_eq!(feeds::send(&Outgoing::Answer { to: again, answer: Answer::Allow }).map_err(|e| e.to_string()), Err("already answered".into()));
     log("a second answer reads \"already answered\"");
 
-    // 8. The thread's deletion reaches the board as a delta.
+    // 8. Steer now: a running turn takes a message into its run, by the run id the row carries.
+    prompt(&thread, "Without using any tools, write a numbered list of 60 short facts about lighthouses, one per line.");
+    let run: String = wait(&board, "the running turn's active run id", 60, |b| b.get(&Key::new(Tool::T3, &thread)).filter(|s| s.state() == State::Running).and_then(|s| s.run.clone()));
+    log(&format!("row: {} | run {run}", row_line(&board.lock().unwrap(), &thread)));
+    deliver(&thread, "Stop the list now. Reply only with the word RAIL-STEERED-OK.", Delivery::Steer { run: run.clone() }).expect("the steer");
+    turn_done(&board, &thread, "turn done after the steer");
+    assert_eq!(board.lock().unwrap().get(&Key::new(Tool::T3, &thread)).and_then(|s| s.run.clone()), None, "a finished thread has no run");
+    let shown = transcript(&thread);
+    log(&format!("transcript after the steer:\n{shown}"));
+    assert!(shown.contains("RAIL-STEERED-OK"), "the steer reached the running turn");
+
+    // 9. Queue for later: an idle thread takes the message as its next turn.
+    deliver(&thread, "Reply only with the word RAIL-QUEUED-OK.", Delivery::Queue).expect("the queued message");
+    wait(&board, "the queued message started a turn", 60, |b| b.get(&Key::new(Tool::T3, &thread)).filter(|s| s.state() != State::Done).map(|_| ()));
+    turn_done(&board, &thread, "turn done after the queued message");
+    let shown = transcript(&thread);
+    log(&format!("transcript after the queued message:\n{shown}"));
+    assert!(shown.contains("RAIL-QUEUED-OK"), "the queued message started a turn");
+
+    // 10. The thread's deletion reaches the board as a delta.
     t3_feed::command(json!({ "type": "thread.delete", "commandId": format!("{thread}-delete"), "threadId": thread })).expect("thread.delete");
     cleanup.thread = None;
     wait(&board, "the deleted thread's row left the board", 30, |b| b.get(&Key::new(Tool::T3, &thread)).is_none().then_some(()));

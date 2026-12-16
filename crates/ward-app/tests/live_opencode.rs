@@ -264,7 +264,7 @@ fn allow_always_saves_a_rule_that_lets_the_next_matching_command_run() {
 fn a_message_reaches_the_session() {
     let s = TestSession::new("prompt");
     let text = format!("ward e2e message {}", std::process::id());
-    feeds::send(&Outgoing::Prompt { to: PromptTo::OpenCode { session: s.id.clone() }, text: text.clone() }).expect("the rail's message");
+    feeds::send(&Outgoing::Prompt { to: PromptTo::OpenCode { session: s.id.clone() }, text: text.clone(), delivery: ward_core::Delivery::Queue }).expect("the rail's message");
     // The message lands in the history once the run it starts takes it, then the run stops.
     let start = Instant::now();
     let stored = loop {
@@ -281,7 +281,7 @@ fn a_message_reaches_the_session() {
     eprintln!("prompt: stored after {stored:?}, after the interrupt: type {} {}", user["type"], user.to_string().chars().take(160).collect::<String>());
     assert_eq!(user["type"], "user", "{messages}");
     // A message to a session that does not exist says so.
-    let gone = Outgoing::Prompt { to: PromptTo::OpenCode { session: "ses_doesnotexist0000000000000".into() }, text: "hi".into() };
+    let gone = Outgoing::Prompt { to: PromptTo::OpenCode { session: "ses_doesnotexist0000000000000".into() }, text: "hi".into(), delivery: ward_core::Delivery::Queue };
     let err = feeds::send(&gone).unwrap_err();
     eprintln!("prompt: to a missing session -> {err}");
     assert!(matches!(err, feeds::ReplyError::Failed(_)), "{err}");

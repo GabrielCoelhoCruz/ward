@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::opencode::Refused;
-use crate::{Answer, Ask, AskKind, Base, Board, Choice, DONE_TTL_MS, Jump, Key, Millis, Outgoing, PromptTo, Reply, Route, Session, Shape, Tool};
+use crate::{Answer, Ask, AskKind, Base, Board, Choice, DONE_TTL_MS, Delivery, Jump, Key, Millis, Outgoing, PromptTo, Reply, Route, Session, Shape, Tool};
 
 // ---------------------------------------------------------------- what the server sends
 
@@ -77,6 +77,8 @@ pub struct Thread {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub deleted_at: Option<String>,
+    #[serde(default)]
+    pub active_run_id: Option<String>,
 }
 
 /// The runtime request a thread waits on.
@@ -294,15 +296,27 @@ pub fn link(environment: &str, thread: &str) -> String {
 pub fn command(out: &Outgoing, id: &str) -> Result<Value, Refused> {
     let text = |t: &str| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
     match out {
-        Outgoing::Prompt { to: PromptTo::T3 { thread }, text: t } => {
+        Outgoing::Prompt { to: PromptTo::T3 { thread }, text: t, delivery } => {
             (!thread.is_empty()).then_some(()).ok_or(Refused::BadId)?;
             let t = text(t).ok_or(Refused::Empty)?;
-            // As `t3 thread send` does: a busy thread takes it as its next turn.
-            Ok(json!({
-                "type": "message.dispatch", "commandId": id, "threadId": thread, "messageId": id, "text": t,
-                "attachments": [], "dispatchMode": { "type": "queue_after_active" }, "explicitQueue": true,
-                "createdBy": "user", "creationSource": "web",
-            }))
+            let mut body = json!({
+                "type": "message.dispatch", "commandId": id, "threadId": thread, "messageId": id, "text": t, "attachments": [],
+            });
+            match delivery {
+                // As `t3 thread send` does: a busy thread takes it as its next turn.
+                Delivery::Queue => {
+                    body["dispatchMode"] = json!({ "type": "queue_after_active" });
+                    body["explicitQueue"] = json!(true);
+                }
+                // Into the run the user chose to steer; T3 Code refuses it once that run ended.
+                Delivery::Steer { run } => {
+                    (!run.is_empty()).then_some(()).ok_or(Refused::BadId)?;
+                    body["dispatchMode"] = json!({ "type": "steer_active", "targetRunId": run });
+                }
+            }
+            body["createdBy"] = json!("user");
+            body["creationSource"] = json!("web");
+            Ok(body)
         }
         Outgoing::Answer { to: Reply { route: Route::T3 { thread, request }, shape }, answer } => {
             (!thread.is_empty() && !request.is_empty()).then_some(()).ok_or(Refused::BadId)?;
@@ -446,6 +460,7 @@ fn upsert(board: &mut Board, t: Thread, live: bool, now: Millis) -> Option<Strin
     s.dir = dir;
     s.jump = Jump::T3 { thread: t.id.clone() };
     s.prompt = Some(PromptTo::T3 { thread: t.id.clone() });
+    s.run = t.active_run_id.clone().filter(|r| !r.is_empty());
     if s.base != base {
         s.set_base(base, since);
     } else if s.since != since {

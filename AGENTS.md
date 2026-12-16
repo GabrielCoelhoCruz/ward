@@ -78,7 +78,11 @@ This file is the engineering contract for ward. `README.md` describes what users
   hotkey panel with 0 animating frames at rest; the screen-edge strip (`LayoutMode::EdgeRail`) is
   opt-in through the tray menu or `--edge`.
 - A typed prompt goes only to an idle session: stash the draft, paste once, check idle again
-  before Enter.
+  before Enter. The one exception is T3 Code: a running thread's message box offers **Steer now**
+  and **Queue for later**, opens on Queue, and steers only when the user picks Steer now. A steer
+  is pinned to the run that was active when it was picked (`Delivery::Steer { run }`, sent as
+  `steer_active` with `targetRunId`); if that run ended or changed, nothing is sent and it never
+  falls back to a queue. `feeds::send` refuses a steer to any other tool.
 - The rail never takes the keyboard from the editor. Only the answer card and the reason box take
   keys, and Escape gives them back.
 - No telemetry and no network beyond loopback, the tools' own CLIs, and the tool APIs the user

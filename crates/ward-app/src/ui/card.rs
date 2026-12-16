@@ -489,7 +489,7 @@ pub(super) fn card_view<S: CardHost>(p: Palette, k: &Kit, card: &Card, edit: &Te
     if let Some(target) = &card.typing {
         let request = card.request.clone();
         let submit = move |s: &mut S, tx: &mut Tx| card_submit(s, request.clone(), tx);
-        content = content.child(draft_input(p, k, target, edit, S::card_edit, submit, S::card_close));
+        content = content.child(draft_input(p, k, (target, None), edit, S::card_edit, submit, S::card_close));
     }
     if let Some(message) = &card.failed {
         content = content.child(send_failure(p, ("card-failure".into(), "card-error".into()), say::ANSWER_NOT_SENT, message, 3));
@@ -1234,13 +1234,13 @@ mod tests {
         let mut rt = linked(demo::stakes_rail());
         rt.update(|r, _| {
             r.open = true;
-            r.open_draft(DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc3".into() } });
+            r.open_draft(DraftTarget::message(PromptTo::OpenCode { session: "oc3".into() }));
         });
         settle(&mut rt);
         open_card(&mut rt);
         assert!(rt.state.draft.is_none(), "the card closes the row's text box");
         assert_eq!(BOXES.with(|b| b.borrow().last().cloned()), Some(None));
-        rt.update(|r, _| r.open_draft(DraftTarget::Prompt { to: PromptTo::OpenCode { session: "oc3".into() } }));
+        rt.update(|r, _| r.open_draft(DraftTarget::message(PromptTo::OpenCode { session: "oc3".into() })));
         settle(&mut rt);
         assert!(rt.state.card().is_none(), "a row's text box closes the card");
         open_card(&mut rt);

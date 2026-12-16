@@ -534,7 +534,7 @@ fn call(server: &Server, token: &str, frame: String, timeout: Duration) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ward_core::{Answer, Board, Health, Key, PromptTo, Reply, Route, Shape, State};
+    use ward_core::{Answer, Board, Delivery, Health, Key, PromptTo, Reply, Route, Shape, State};
     use serde_json::json;
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -810,8 +810,29 @@ mod tests {
 
         let gone = json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": { "message": "No orchestration projection exists for thread t1." } }] });
         let (server, _) = answering(gone);
-        let prompt = Outgoing::Prompt { to: PromptTo::T3 { thread: "t1".into() }, text: "hi".into() };
+        let prompt = Outgoing::Prompt { to: PromptTo::T3 { thread: "t1".into() }, text: "hi".into(), delivery: Delivery::Queue };
         assert_eq!(send_to(&server, "tok", &prompt, REPLY_TIMEOUT), Err(Sent::Reply(ReplyError::Failed("no such thread".into()))));
+    }
+
+    #[test]
+    fn a_queued_and_a_steered_message_reach_t3_code_with_their_exact_dispatch_mode_and_thread() {
+        let message = |delivery| Outgoing::Prompt { to: PromptTo::T3 { thread: "t9".into() }, text: " go on ".into(), delivery };
+        let ok = json!({ "_tag": "Success", "value": { "sequence": 1 } });
+        let (server, seen) = answering(ok.clone());
+        assert_eq!(send_to(&server, "tok", &message(Delivery::Queue), REPLY_TIMEOUT), Ok(()));
+        let sent: Value = serde_json::from_str(&seen.lock().unwrap().texts[0]).unwrap();
+        assert_eq!(sent["tag"], "orchestration.dispatchCommand");
+        assert_eq!(sent["payload"]["threadId"], "t9");
+        assert_eq!(sent["payload"]["text"], "go on");
+        assert_eq!(sent["payload"]["dispatchMode"], json!({ "type": "queue_after_active" }));
+        assert_eq!(sent["payload"]["explicitQueue"], true);
+
+        let (server, seen) = answering(ok);
+        assert_eq!(send_to(&server, "tok", &message(Delivery::Steer { run: "run:t9:4".into() }), REPLY_TIMEOUT), Ok(()));
+        let sent: Value = serde_json::from_str(&seen.lock().unwrap().texts[0]).unwrap();
+        assert_eq!(sent["payload"]["threadId"], "t9");
+        assert_eq!(sent["payload"]["dispatchMode"], json!({ "type": "steer_active", "targetRunId": "run:t9:4" }));
+        assert!(sent["payload"].get("explicitQueue").is_none());
     }
 
     #[test]

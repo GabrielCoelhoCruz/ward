@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
 use ward_core::problem::{self, Unreachable};
-use ward_core::{Board, Health, Millis, Outgoing, Problem, Tool, claude, opencode, rex};
+use ward_core::{Board, Delivery, Health, Millis, Outgoing, Problem, Tool, claude, opencode, rex};
 use serde_json::Value;
 
 use crate::rex_cli;
@@ -575,6 +575,10 @@ pub fn can_send(tool: Tool) -> bool {
 /// Sends an answer or a message to its tool. Blocks up to 5 s; call it off the UI thread.
 pub fn send(out: &Outgoing) -> Result<(), ReplyError> {
     let tool = out.tool();
+    // Only T3 Code can steer a running turn; no other tool gets the message at all.
+    if tool != Tool::T3 && matches!(out, Outgoing::Prompt { delivery: Delivery::Steer { .. }, .. }) {
+        return Err(ReplyError::Unsupported(tool));
+    }
     sender(tool).ok_or(ReplyError::Unsupported(tool))?(out)
 }
 
@@ -583,7 +587,7 @@ pub fn send(out: &Outgoing) -> Result<(), ReplyError> {
 fn send_claude(out: &Outgoing) -> Result<(), ReplyError> {
     match out {
         Outgoing::Answer { to, answer } => crate::claude_hook::server().ok_or_else(|| ReplyError::Failed("the rail's Claude Code hook server is not running".into()))?.answer(to, answer),
-        Outgoing::Prompt { to, text } => crate::claude_hook::prompt(std::path::Path::new(&std::env::var("HOME").unwrap_or_default()), to, text),
+        Outgoing::Prompt { to, text, .. } => crate::claude_hook::prompt(std::path::Path::new(&std::env::var("HOME").unwrap_or_default()), to, text),
     }
 }
 
@@ -1176,7 +1180,7 @@ mod tests {
     }
 
     fn prompt(session: &str, text: &str) -> Outgoing {
-        Outgoing::Prompt { to: PromptTo::OpenCode { session: session.into() }, text: text.into() }
+        Outgoing::Prompt { to: PromptTo::OpenCode { session: session.into() }, text: text.into(), delivery: Delivery::Queue }
     }
 
     fn to_per(answer: Answer) -> Outgoing {
@@ -1254,6 +1258,19 @@ mod tests {
         let claude = Reply { route: Route::Claude { session: "c1".into(), ask: "a1".into() }, shape: Shape::Permission { always: vec![] } };
         assert!(matches!(send(&Outgoing::Answer { to: claude, answer: Answer::Allow }), Err(ReplyError::Failed(m)) if m.contains("not running")));
         assert_eq!(ReplyError::Unsupported(Tool::Rex).to_string(), "Rex replies are not supported yet");
+    }
+
+    #[test]
+    fn a_steer_is_unsupported_for_every_tool_but_t3_and_sends_nothing() {
+        // The Claude prompt would type into a terminal and OpenCode's would post to its server;
+        // a refused steer reaches neither, so no hook server or service is needed here.
+        for (to, tool) in [
+            (PromptTo::OpenCode { session: "ses_1".into() }, Tool::OpenCode),
+            (PromptTo::Claude { session: "c1".into(), pid: None, config: None }, Tool::Claude),
+        ] {
+            let steer = Outgoing::Prompt { to, text: "stop".into(), delivery: Delivery::Steer { run: "r1".into() } };
+            assert_eq!(send(&steer), Err(ReplyError::Unsupported(tool)));
+        }
     }
 
     fn oc_api(args: &[&str]) -> Value {

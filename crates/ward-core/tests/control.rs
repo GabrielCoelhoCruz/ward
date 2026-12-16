@@ -23,7 +23,7 @@ fn form(custom: bool) -> Reply {
 }
 
 fn prompt(session: &str, text: &str) -> Outgoing {
-    Outgoing::Prompt { to: PromptTo::OpenCode { session: session.into() }, text: text.into() }
+    Outgoing::Prompt { to: PromptTo::OpenCode { session: session.into() }, text: text.into(), delivery: ward_core::Delivery::Queue }
 }
 
 fn answer(to: Reply, answer: Answer) -> Result<(String, serde_json::Value), Refused> {
@@ -56,7 +56,7 @@ fn allow_always_without_patterns_is_refused() {
 fn an_answer_or_message_for_another_tool_is_not_an_opencode_call() {
     let claude = Reply { route: Route::Claude { session: "c1".into(), ask: "a1".into() }, shape: Shape::Permission { always: vec![] } };
     assert_eq!(answer(claude, Answer::Allow), Err(Refused::OtherTool));
-    let t3 = Outgoing::Prompt { to: PromptTo::T3 { thread: "t1".into() }, text: "hi".into() };
+    let t3 = Outgoing::Prompt { to: PromptTo::T3 { thread: "t1".into() }, text: "hi".into(), delivery: ward_core::Delivery::Queue };
     assert_eq!(opencode::request(&t3).map(|r| r.path), Err(Refused::OtherTool));
 }
 

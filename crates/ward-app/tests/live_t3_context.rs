@@ -81,7 +81,7 @@ fn live_t3_context() {
     log(&format!("project {project}, thread {thread}"));
 
     let prompt = "First write exactly this sentence: I am switching the greeting to hi. Then use the Edit tool on README.md to replace 'hello world' with 'hi world'.";
-    feeds::send(&Outgoing::Prompt { to: PromptTo::T3 { thread: thread.clone() }, text: prompt.into() }).expect("prompt");
+    feeds::send(&Outgoing::Prompt { to: PromptTo::T3 { thread: thread.clone() }, text: prompt.into(), delivery: ward_core::Delivery::Queue }).expect("prompt");
 
     let start = Instant::now();
     let session = loop {
