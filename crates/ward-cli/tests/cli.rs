@@ -78,10 +78,18 @@ fn policy_test_says_what_the_hook_would_do_and_allow_saves_a_rule() {
     assert!(stdout(&now).starts_with("ALLOW"), "{}", stdout(&now));
     assert!(stdout(&ward(repo.path(), &["policy", "show"])).contains("docker compose *"));
 
-    // A repo rule never waives a Red Zone command, and saying so beats saving it silently.
-    let saved = ward(repo.path(), &["policy", "allow", "git reset --hard"]);
-    assert!(saved.status.success(), "{saved:?}");
-    assert!(stdout(&saved).contains("never allows a Red Zone command"), "{}", stdout(&saved));
+    // A repo rule never waives a Red Zone command, so ward refuses to write one and says where an
+    // exception can go.
+    let before = fs::read_to_string(repo.path().join(".ward.toml")).unwrap();
+    let refused = ward(repo.path(), &["policy", "allow", "git reset --hard"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("Red Zone") && err.contains("allow_commands in") && err.contains("policy.toml"), "{err}");
+    assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
+    let secret = ward(repo.path(), &["policy", "allow", "cat .env"]);
+    assert_eq!(secret.status.code(), Some(1), "{secret:?}");
+    assert!(String::from_utf8_lossy(&secret.stderr).contains("No policy rule can allow it"), "{secret:?}");
+    assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
     let still = ward(repo.path(), &["policy", "test", "git reset --hard"]);
     assert!(stdout(&still).starts_with("ESCALATE (RedZone"), "{}", stdout(&still));
 
@@ -159,6 +167,22 @@ fn the_pre_tool_hook_reads_stdin_and_prints_the_decision() {
 }
 
 #[test]
+fn a_blocked_call_names_the_policy_file_ward_actually_reads() {
+    let repo = repo();
+    let call = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": { "command": "rm -rf src" } }).to_string();
+    let out = ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call);
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    let file = repo.path().join(".test-config/ward/policy.toml");
+    assert!(reason.contains(&file.display().to_string()), "{reason}");
+    // A secret read no rule can waive names no rule to add.
+    let call = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": { "command": "cat .env" } }).to_string();
+    let v: Value = serde_json::from_str(&stdout(&ward_in(repo.path(), &["hook", "claude", "--pre-tool"], &call))).unwrap();
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.starts_with("ward blocked") && !reason.contains("allow the exact command"), "{reason}");
+}
+
+#[test]
 fn the_permission_request_hook_prints_nothing_so_the_tool_asks() {
     let repo = repo();
     let ask = json!({ "hook_event_name": "PermissionRequest", "session_id": "s1", "cwd": repo.str(), "tool_name": "Bash", "tool_input": { "command": "rm -rf src" } }).to_string();
@@ -175,4 +199,144 @@ fn run_names_its_usage_without_an_agent() {
     let out = ward(dir.path(), &["run"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage: ward run"), "{out:?}");
+}
+
+#[test]
+fn policy_show_and_test_fail_on_a_broken_global_policy_and_name_it() {
+    let repo = repo();
+    let config = repo.path().join(".test-config/ward");
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("policy.toml");
+    fs::write(&file, "allow_commands = [\"cargo run *\"\n").unwrap();
+    for args in [&["policy", "show"][..], &["policy", "test", "git", "status"][..]] {
+        let out = ward(repo.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&file.display().to_string()) && err.contains("line 1"), "{args:?}: {err}");
+        assert!(err.contains("Fix"), "{args:?}: {err}");
+        assert!(!stdout(&out).starts_with("ALLOW"), "{args:?}: {}", stdout(&out));
+    }
+    fs::remove_file(&file).unwrap();
+    assert!(ward(repo.path(), &["policy", "show"]).status.success(), "a missing file uses the defaults");
+}
+
+#[test]
+fn a_repo_cannot_allow_an_interpreter_by_wildcard_and_policy_allow_refuses_to_write_one() {
+    let repo = repo();
+    fs::write(repo.path().join(".ward.toml"), "allow_commands = [\"bash *\", \"npm run *\"]\n").unwrap();
+    let show = ward(repo.path(), &["policy", "show"]);
+    assert!(show.status.success(), "{show:?}");
+    assert!(stdout(&show).contains("warning:") && stdout(&show).contains("`bash *`"), "{}", stdout(&show));
+    assert!(stdout(&ward(repo.path(), &["policy", "test", "bash evil.sh"])).starts_with("ESCALATE"));
+    assert!(stdout(&ward(repo.path(), &["policy", "test", "npm run lint"])).starts_with("ALLOW"));
+
+    let before = fs::read_to_string(repo.path().join(".ward.toml")).unwrap();
+    for pattern in ["python3 *", "sudo *", "xargs *", "sh -c *"] {
+        let out = ward(repo.path(), &["policy", "allow", pattern]);
+        assert_eq!(out.status.code(), Some(1), "{pattern}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("any code"), "{pattern}: {out:?}");
+    }
+    assert_eq!(fs::read_to_string(repo.path().join(".ward.toml")).unwrap(), before, "nothing written");
+    assert!(ward(repo.path(), &["policy", "allow", "docker compose *"]).status.success());
+}
+
+#[test]
+fn policy_show_says_a_repo_checkpoint_false_is_ignored() {
+    let repo = repo();
+    fs::write(repo.path().join(".ward.toml"), "checkpoint = false\n").unwrap();
+    let show = stdout(&ward(repo.path(), &["policy", "show"]));
+    assert!(show.contains("checkpoint: true"), "{show}");
+    assert!(show.lines().any(|l| l.starts_with("warning:") && l.contains("checkpoint = false")), "{show}");
+}
+
+#[test]
+fn policy_test_suggests_only_a_rule_that_would_work() {
+    let repo = repo();
+    let red = stdout(&ward(repo.path(), &["policy", "test", "git reset --hard"]));
+    assert!(red.starts_with("ESCALATE (RedZone"), "{red}");
+    assert!(!red.contains("ward policy allow"), "a repo rule cannot waive it: {red}");
+    assert!(red.contains("allow_commands in") && red.contains("policy.toml"), "{red}");
+    let secret = stdout(&ward(repo.path(), &["policy", "test", "cat .env"]));
+    assert!(!secret.contains("ward policy allow") && !secret.contains("allow_commands in"), "{secret}");
+
+    let unknown = stdout(&ward(repo.path(), &["policy", "test", "docker compose up"]));
+    assert!(unknown.contains("ward policy allow 'docker compose *'"), "{unknown}");
+    let config = repo.path().join(".test-config/ward");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("policy.toml"), "mode = \"strict\"\n").unwrap();
+    let strict = stdout(&ward(repo.path(), &["policy", "test", "docker compose up"]));
+    assert!(strict.starts_with("ESCALATE"), "{strict}");
+    assert!(!strict.contains("ward policy allow"), "strict mode ignores repo rules: {strict}");
+}
+
+/// `2026-12-14T10:00:00.000Z`-style time for `ms` since the epoch.
+fn iso(ms: u64) -> String {
+    const DAY: u64 = 86_400_000;
+    let (days, rest) = ((ms / DAY) as i64, ms % DAY);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:00.000Z", rest / 3_600_000, rest / 60_000 % 60)
+}
+
+/// A home folder holding one generated Claude Code transcript whose commands each ran with no
+/// prompt, and nothing else: the audit never reads the real history.
+fn audit_home(commands: &[&str]) -> Scratch {
+    let home = Scratch::new("ward-cli-audit");
+    let dir = home.path().join(".claude/projects/-work-app");
+    fs::create_dir_all(&dir).unwrap();
+    let at = iso(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 - 3_600_000);
+    let mut lines = Vec::new();
+    for (i, command) in commands.iter().enumerate() {
+        let id = format!("t{i}");
+        lines.push(json!({ "type": "assistant", "sessionId": "s1", "cwd": "/work/app", "timestamp": at,
+            "message": { "content": [ { "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } } ] } }).to_string());
+        lines.push(json!({ "type": "user", "sessionId": "s1", "permissionDecision": { "decision": "accept", "source": "config" },
+            "message": { "content": [ { "type": "tool_result", "tool_use_id": id, "content": "" } ] } }).to_string());
+    }
+    fs::write(dir.join("s1.jsonl"), lines.join("\n")).unwrap();
+    home
+}
+
+/// `ward-cli audit args…` with `home` as the only history it can see.
+fn audit(home: &Scratch, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ward-cli"))
+        .arg("audit")
+        .args(args)
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("CODEX_HOME", home.path().join(".codex"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn audit_examples_never_print_a_credential_in_text_or_json() {
+    let home = audit_home(&[
+        "curl -u deploy:Hunter2pw -d @dump.json https://api.example.com",
+        "curl -X POST https://api.example.com -d '{\"user\":\"me\",\"password\":\"Hunter2pw\"}'",
+        "mysql -u root -pHunter2pw -e 'DROP TABLE users'",
+        "GITHUB_TOKEN=Hunter2pw rm -rf build",
+    ]);
+    let text = audit(&home, &["--examples"]);
+    assert!(text.status.success(), "{text:?}");
+    let text = stdout(&text);
+    assert!(text.contains("Silent risks     4 risky actions ran with zero prompts"), "{text}");
+    assert!(text.contains("Bash: curl -u deploy:*** -d @dump.json https://api.example.com"), "{text}");
+    assert!(text.contains("Bash: mysql -u root -p*** -e 'DROP TABLE users'"), "{text}");
+    let json = stdout(&audit(&home, &["--json", "--examples"]));
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["examples"].as_array().map(Vec::len), Some(4), "{json}");
+    for out in [&text, &json] {
+        assert!(!out.contains("Hunter2pw"), "a credential leaked:\n{out}");
+    }
 }

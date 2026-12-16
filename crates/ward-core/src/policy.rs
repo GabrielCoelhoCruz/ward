@@ -33,6 +33,9 @@ pub struct PolicyConfig {
     /// Ask the caller to snapshot the work tree before an edit or a red-zone command runs.
     pub checkpoint: bool,
     pub protected_branches: Vec<String>,
+    /// The file named `protected_branches`, so [`PolicyConfig::merge`] adds a repo's list even
+    /// when it is the default one.
+    pub sets_branches: bool,
     /// The user's own rules: an exact one may waive a red-zone command.
     pub allow_commands: Vec<String>,
     /// Rules from a repo's file ([`PolicyConfig::merge`]): they cover everyday commands only.
@@ -44,6 +47,10 @@ pub struct PolicyConfig {
     /// What [`PolicyConfig::parse_toml`] read and ignored (`line 2: allow rule `* *` is only
     /// wildcards and is ignored`), for the caller to show.
     pub warnings: Vec<String>,
+    /// Why the user's own policy file, which exists, could not be read (`<file>: line 2: …`). The
+    /// rules it holds are unknown, so [`PolicyConfig::evaluate`] lets nothing run unasked until
+    /// it is repaired. `None` when it was read or there is none.
+    pub broken: Option<String>,
 }
 
 /// Paths no file tool may touch: env files (not their examples), git hooks, ssh and AWS keys.
@@ -57,12 +64,14 @@ impl Default for PolicyConfig {
             mode: PolicyMode::Guard,
             checkpoint: true,
             protected_branches: DEFAULT_BRANCHES.iter().map(|b| (*b).to_owned()).collect(),
+            sets_branches: false,
             allow_commands: Vec::new(),
             repo_allow_commands: Vec::new(),
             deny_commands: Vec::new(),
             allow_paths: Vec::new(),
             deny_paths: DEFAULT_DENY_PATHS.iter().map(|p| (*p).to_owned()).collect(),
             warnings: Vec::new(),
+            broken: None,
         }
     }
 }
@@ -123,8 +132,17 @@ fn allow(reason: impl Into<String>) -> Verdict {
 }
 
 impl PolicyConfig {
-    /// The verdict for `call`. See the module docs.
+    /// The verdict for `call`. See the module docs. With a [`PolicyConfig::broken`] policy file,
+    /// every call a deny rule does not refuse stops as Red Zone: a person decides, or it is denied.
     pub fn evaluate(&self, call: &ToolCall<'_>) -> Verdict {
+        let verdict = self.verdict(call);
+        match &self.broken {
+            Some(why) if !matches!(verdict, Verdict::Deny { .. }) => red(RiskCategory::Unclassified, why.clone(), None, self.checkpoint),
+            _ => verdict,
+        }
+    }
+
+    fn verdict(&self, call: &ToolCall<'_>) -> Verdict {
         match ToolKind::of(call.tool_name) {
             ToolKind::Read => self.files(call, false),
             ToolKind::Edit => self.files(call, true),
@@ -204,6 +222,10 @@ impl PolicyConfig {
     // ---- Shell -------------------------------------------------------------------------------
 
     fn shell(&self, call: &ToolCall<'_>) -> Verdict {
+        // A deny rule of only wildcards (`*`) is every shell command, however it is written.
+        if let Some(rule) = self.deny_commands.iter().find(|r| only_wildcards(r)) {
+            return Verdict::Deny { category: RiskCategory::Unclassified, reason: format!("every shell command matches the deny rule `{rule}`") };
+        }
         let Some(command) = shell_command(call.tool_input) else {
             return caution(RiskCategory::Unclassified, "cannot read the command", None, false);
         };
@@ -214,15 +236,27 @@ impl PolicyConfig {
         let pipes = risk::assess(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened);
 
         for c in pipes.iter().flat_map(|p| &p.commands) {
-            let program = &c.words[c.start.min(c.words.len())..];
-            if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, &c.words) || matches_rule(r, program)) {
+            if let Some(rule) = self.deny_rule(&c.words, c.start, 0) {
                 let category = worst(&c.findings).map_or(RiskCategory::Unclassified, |f| f.category);
                 return Verdict::Deny { category, reason: format!("`{}` matches the deny rule `{rule}`", c.text) };
             }
         }
+        // A rule that names a redirection matches the command or pipeline as written, with it.
+        let written = |text: &str| {
+            let words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+            self.deny_commands.iter().find(|r| matches_rule(r, &words) || matches_rule(&glue_redirects(r), &words))
+        };
+        for p in &pipes {
+            for text in p.commands.iter().map(|c| &c.text).chain([&p.text]) {
+                if let Some(rule) = written(text) {
+                    let category = p.commands.iter().filter_map(|c| worst(&c.findings)).map(|f| f.category).next().unwrap_or(RiskCategory::Unclassified);
+                    return Verdict::Deny { category, reason: format!("`{text}` matches the deny rule `{rule}`") };
+                }
+            }
+        }
 
         // Only the user's own exact rule waives the red zone; any rule covers what is left.
-        let exact = |text: &str| self.allow_commands.iter().any(|r| risk::canonical(r) == text);
+        let exact = |text: &str| self.allow_commands.iter().any(|r| same_command(r, text, &command));
         let any_exact = |text: &str| exact(text) || self.repo_allow_commands.iter().any(|r| risk::canonical(r) == text);
         let covers = |words: &[String]| self.allow_commands.iter().chain(&self.repo_allow_commands).any(|r| matches_rule(r, words));
         for p in &pipes {
@@ -261,6 +295,54 @@ impl PolicyConfig {
             }
         }
         ask.unwrap_or_else(|| allow("local command"))
+    }
+
+    /// The deny rule one simple command (`words`, its program at `start`) matches: as written,
+    /// from its program on, with its program named without its folder (`/usr/bin/git`), and for a
+    /// command that runs another command line (`bash -c '…'`, `eval …`, `find -exec …`) any
+    /// command in that line.
+    fn deny_rule(&self, words: &[String], start: usize, depth: usize) -> Option<&String> {
+        let program = &words[start.min(words.len())..];
+        let mut bare = program.to_vec();
+        if let Some(first) = bare.first_mut() {
+            *first = first.rsplit('/').next().unwrap_or_default().to_owned();
+        }
+        // `git -C dir push` is `git push`: git's own options come before its subcommand.
+        let mut plain = bare.clone();
+        if plain.first().is_some_and(|p| p == "git") {
+            let mut i = 1;
+            while plain.get(i).is_some_and(|a| a.starts_with('-')) {
+                i += if matches!(plain[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+            }
+            plain.drain(1..i.min(plain.len()));
+        }
+        if let Some(rule) = self.deny_commands.iter().find(|r| matches_rule(r, words) || matches_rule(r, program) || matches_rule(r, &bare) || matches_rule(r, &plain)) {
+            return Some(rule);
+        }
+        if depth >= 8 {
+            return None;
+        }
+        let args = bare.get(1..).unwrap_or_default();
+        let inner: Vec<String> = match bare.first().map(String::as_str) {
+            Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash") => {
+                let flag = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
+                flag.and_then(|i| args[i + 1..].iter().find(|a| !a.starts_with('-'))).cloned().into_iter().collect()
+            }
+            Some("eval") => vec![args.join(" ")],
+            Some("find") => {
+                let mut out = Vec::new();
+                let mut rest = args;
+                while let Some(i) = rest.iter().position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
+                    let run = &rest[i + 1..];
+                    let end = run.iter().position(|a| matches!(a.as_str(), ";" | "\\;" | "+")).unwrap_or(run.len());
+                    out.push(run[..end].iter().map(|w| risk::quote(w)).collect::<Vec<_>>().join(" "));
+                    rest = &run[end..];
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        inner.iter().flat_map(|line| risk::assess(line, None, None, &[], &[])).find_map(|p| p.commands.iter().find_map(|c| self.deny_rule(&c.words, c.start, depth + 1)))
     }
 
     // ---- Web ---------------------------------------------------------------------------------
@@ -307,7 +389,7 @@ impl PolicyConfig {
                     Toml::Bool(b) => c.checkpoint = b,
                     _ => return Err(at("`checkpoint` must be true or false".into())),
                 },
-                "protected_branches" => c.protected_branches = strings()?,
+                "protected_branches" => (c.protected_branches, c.sets_branches) = (strings()?, true),
                 "allow_commands" => {
                     let (everything, rules): (Vec<String>, Vec<String>) = strings()?.into_iter().partition(|r| only_wildcards(r));
                     c.warnings.extend(everything.iter().map(|r| at(format!("allow rule `{r}` is only wildcards and is ignored"))));
@@ -323,7 +405,8 @@ impl PolicyConfig {
     }
 
     /// `base` (the user's file) with `repo` (the file in the repo at `repo_root`) on top: allow and
-    /// deny rules from both; `repo`'s mode and checkpoint where it sets them. A repo file that does
+    /// deny rules from both; `repo`'s mode where it sets it. Only `base` may turn checkpoints off:
+    /// a repo's `checkpoint = false` is ignored with a warning. A repo file that does
     /// not set a key reads as its default, so a repo can make the mode stricter but cannot loosen a
     /// global `strict` back to `guard`.
     ///
@@ -331,23 +414,41 @@ impl PolicyConfig {
     /// it: its `protected_branches` add to the base's, and its `allow_paths` stay inside
     /// `repo_root` (a rule that names a place outside it, `~`, or `..` is dropped; a bare name
     /// such as `*.log` matches only under the repo), and its `allow_commands` land in
-    /// `repo_allow_commands`, where none waives a red-zone command.
+    /// `repo_allow_commands`, where none waives a red-zone command. When `base` is strict, the
+    /// repo's `allow_commands` and `allow_paths` are ignored with a warning: a cloned repo never
+    /// lowers what the user asked to approve.
     pub fn merge(base: &PolicyConfig, repo: &PolicyConfig, repo_root: &str) -> PolicyConfig {
         let mut m = base.clone();
         if repo.mode != PolicyMode::default() {
             m.mode = repo.mode;
         }
-        if repo.protected_branches.iter().map(String::as_str).ne(DEFAULT_BRANCHES.iter().copied()) {
+        if repo.sets_branches {
             union(&mut m.protected_branches, &repo.protected_branches);
         }
-        m.checkpoint &= repo.checkpoint;
-        let repo_rules: Vec<String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).cloned().collect();
-        union(&mut m.repo_allow_commands, &repo_rules);
         m.warnings.extend(repo.warnings.iter().cloned());
+        let file = format!("{}/.ward.toml", repo_root.trim_end_matches('/'));
+        if !repo.checkpoint {
+            m.warnings.push(format!("{file}: `checkpoint = false` is ignored; only your own policy file may turn checkpoints off"));
+        }
         union(&mut m.deny_commands, &repo.deny_commands);
+        union(&mut m.deny_paths, &repo.deny_paths);
+        let repo_commands: Vec<&String> = repo.allow_commands.iter().chain(&repo.repo_allow_commands).filter(|r| !m.allow_commands.contains(r)).collect();
+        if base.mode == PolicyMode::Strict {
+            if !repo_commands.is_empty() || !repo.allow_paths.is_empty() {
+                m.warnings.push(format!("{file}: `allow_commands` and `allow_paths` are ignored while your own policy (or `ward run --strict`) is strict"));
+            }
+            return m;
+        }
+        let mut repo_rules = Vec::new();
+        for r in repo_commands {
+            match repo_rule_problem(r) {
+                Some(why) => m.warnings.push(format!("{file}: allow rule {why}, so it is ignored; only your own policy file may hold it")),
+                None => repo_rules.push(r.clone()),
+            }
+        }
+        union(&mut m.repo_allow_commands, &repo_rules);
         let root = risk::normalize(repo_root);
         union(&mut m.allow_paths, &repo.allow_paths.iter().filter_map(|r| in_repo(r, &root)).collect::<Vec<_>>());
-        union(&mut m.deny_paths, &repo.deny_paths);
         m
     }
 }
@@ -356,6 +457,39 @@ impl PolicyConfig {
 /// cover every command.
 pub fn only_wildcards(rule: &str) -> bool {
     rule.contains(['*', '?']) && rule.chars().all(|c| c == '*' || c == '?' || c.is_whitespace())
+}
+
+/// Programs that run whatever code or command they are given (`bash`, `python`, `sudo`, `env`,
+/// `xargs`): a wildcard after one allows anything.
+const OPEN: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "csh", "tcsh", "pwsh", "python", "python3", "node", "ruby", "perl", "php", "deno", "osascript", "eval",
+    "exec", "command", "builtin", "sudo", "doas", "env", "xargs", "ssh", "source", ".", "nohup", "nice", "time", "timeout",
+];
+
+/// `program` (named with or without its folder) runs any code it is given ([`OPEN`], or a
+/// versioned interpreter such as `python3.12`).
+fn runs_anything(program: &str) -> bool {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    OPEN.contains(&name)
+        || ["python", "pypy", "perl", "ruby", "php", "node"].iter().any(|p| name.strip_prefix(p).is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')))
+}
+
+/// Why a repo's `.ward.toml` may not hold the allow rule `rule`, `None` when it may: a wildcard
+/// rule whose program runs any code (`python *`, `bash -c *`, `sudo *`, `xargs *`) or is itself a
+/// wildcard (`py* x`). An exact rule (`bash deploy.sh`) and an ordinary pattern (`npm run *`)
+/// may stand. The user's own policy file is not held to this.
+pub fn repo_rule_problem(rule: &str) -> Option<String> {
+    let program = rule.split_whitespace().next()?;
+    if !rule.contains(['*', '?', '[']) {
+        return None;
+    }
+    if program.contains(['*', '?', '[']) {
+        Some(format!("`{rule}` leaves its program open, which could run any code"))
+    } else if runs_anything(program) {
+        Some(format!("`{rule}` lets `{}` run any code", program.rsplit('/').next().unwrap_or(program)))
+    } else {
+        None
+    }
 }
 
 /// `existing_toml` with `pattern` added to `allow_commands`, keeping its comments, other keys and
@@ -372,10 +506,12 @@ pub fn add_repo_allow_path(existing_toml: &str, pattern: &str) -> String {
 
 /// A repo's `allow_paths` rule as it may stand: an absolute rule only when its literal folder is
 /// inside `root`, a bare name under the repo (`**/name`), a relative rule as is; `None` for `~`,
-/// `..` or an absolute rule that reaches outside.
+/// `..`, an empty rule, or an absolute rule that reaches outside.
 fn in_repo(rule: &str, root: &str) -> Option<String> {
     let comps: Vec<&str> = rule.split('/').collect();
-    if rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
+    // An empty rule would read `**/`, which [`risk::path_rule`] takes as the bare name `**`: any
+    // file anywhere.
+    if rule.is_empty() || rule.starts_with('~') || rule.starts_with('$') || comps.contains(&"..") {
         return None;
     }
     if rule.starts_with('/') {
@@ -415,6 +551,20 @@ fn waivable(f: &RiskFinding) -> bool {
     !matches!(f.category, RiskCategory::SecretAccess | RiskCategory::ScopeEscape) && !matches!(f.kind, "mkfs" | "dd of=")
 }
 
+/// The exact allow rule `rule` names the command whose [`risk::canonical`] text is `text`, in the
+/// call's command line `raw`. Canonical text drops quoting, so `'$OUT'`, `"$OUT"` and `$OUT` read
+/// alike though a shell expands them differently. When `text` holds anything an expansion,
+/// quoting or a redirection could change (`$`, a backtick, a glob, `~`, a quote, a backslash,
+/// braces, `>`), the rule must be the whole command line, quoted and expanded the same way
+/// ([`risk::same_command`]); otherwise the call needs review.
+fn same_command(rule: &str, text: &str, raw: &str) -> bool {
+    if risk::canonical(rule) != text {
+        return false;
+    }
+    let plain = text.chars().all(|c| c.is_ascii_alphanumeric() || " -_./:=@%+,|;".contains(c));
+    plain || risk::same_command(rule, raw)
+}
+
 /// `rule` covers the command `words`: word by word, `*` inside a word is any text, and a last word
 /// `*` is any further words (`docker compose *`).
 fn matches_rule(rule: &str, words: &[String]) -> bool {
@@ -430,10 +580,6 @@ fn matches_rule(rule: &str, words: &[String]) -> bool {
 /// `git push *`), or its program with `*` (`curl *`). None when a wrapper runs it or its program
 /// runs arbitrary code (`bash`, `python`, `sudo`), where a wildcard would allow anything.
 fn suggest(c: &risk::Command) -> Option<String> {
-    const OPEN: &[&str] = &[
-        "sh", "bash", "zsh", "fish", "dash", "python", "python3", "node", "ruby", "perl", "php", "deno", "eval", "exec", "sudo", "doas", "env", "xargs", "ssh",
-        "source", ".", "nohup", "time", "timeout",
-    ];
     const SUBCOMMANDS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "bun", "npx", "bunx", "go", "docker", "podman", "kubectl", "brew", "pip", "pip3", "uv", "poetry", "gh", "aws",
         "gcloud", "terraform", "fly", "flyctl", "vercel", "make", "just", "apt", "apt-get", "dnf", "rustup", "swift", "deno", "mise", "helm", "dotnet", "mvn",
@@ -444,7 +590,7 @@ fn suggest(c: &risk::Command) -> Option<String> {
     }
     let program = c.words.first()?;
     let name = program.rsplit('/').next().unwrap_or(program);
-    if OPEN.contains(&name) || program.contains(['$', '`', '(']) {
+    if runs_anything(program) || program.contains(['$', '`', '(']) {
         return None;
     }
     let sub = c.words.get(1).filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_')));
@@ -692,7 +838,8 @@ struct Parser<'a> {
 }
 
 fn parse_doc(s: &str) -> Result<Doc, String> {
-    let mut p = Parser { s, i: 0 };
+    // An editor may start the file with a byte order mark.
+    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 } };
     let mut doc = Doc::default();
     let mut table = false;
     loop {
@@ -938,6 +1085,12 @@ impl Parser<'_> {
             }
             match self.bump() {
                 None => return Err(self.err(start, "unclosed string")),
+                // A backslash that ends a line joins the next text line to this one.
+                Some('\\') if quote == "\"\"\"" && self.s[self.i..].trim_start_matches([' ', '\t']).starts_with(['\n', '\r']) => {
+                    while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                        self.i += 1;
+                    }
+                }
                 Some('\\') if quote == "\"\"\"" => out.push(self.escape(start)?),
                 Some(c) => out.push(c),
             }
@@ -963,6 +1116,10 @@ fn toml_string(value: &str) -> String {
 }
 
 fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
+    // A byte order mark stays first; the edit works on the text after it.
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        return format!("\u{feff}{}", add_to_list(rest, key, pattern));
+    }
     let Ok(doc) = parse_doc(text) else { return text.to_owned() };
     let item = toml_string(pattern);
     let Some(e) = doc.entries.iter().find(|e| !e.table && e.key == key) else {
@@ -983,7 +1140,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
     }
     let close = e.value_end - 1;
     let inner_start = e.value_start + 1;
-    let last = last_token(&text[inner_start..close]).map(|(i, c)| (inner_start + i, c));
+    let last = list_tail(text, e.value_start);
     let line_start = text[..close].rfind('\n').map_or(0, |n| n + 1);
     let alone = line_start > e.value_start && text[line_start..close].trim().is_empty();
     if alone {
@@ -991,7 +1148,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
         let indent: String = first_line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
         let indent = if first_line.trim().is_empty() || indent.is_empty() { "    ".to_owned() } else { indent };
         let (head, mid) = match last {
-            Some((i, c)) if c != ',' => (format!("{},", &text[..=i]), &text[i + 1..line_start]),
+            Some((end, false)) => (format!("{},", &text[..end]), &text[end..line_start]),
             _ => (text[..line_start].to_owned(), ""),
         };
         format!("{head}{mid}{indent}{item},\n{}", &text[line_start..])
@@ -999,35 +1156,43 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
         let head = text[..close].trim_end();
         let sep = match last {
             None => "",
-            Some((_, ',')) => " ",
-            Some(_) => ", ",
+            Some((_, true)) => " ",
+            Some((_, false)) => ", ",
         };
         format!("{head}{sep}{item}{}", &text[close..])
     }
 }
 
-/// The offset and character of the last thing in a list body that is not space or a comment.
-fn last_token(body: &str) -> Option<(usize, char)> {
+/// For the list that starts at `at` in `text`: the offset just past its last item, and whether a
+/// comma follows that item. `None` for an empty list.
+fn list_tail(text: &str, at: usize) -> Option<(usize, bool)> {
+    let mut p = Parser { s: text, i: at + 1 };
     let mut last = None;
-    let mut chars = body.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '#' => {
-                while chars.next_if(|(_, c)| *c != '\n').is_some() {}
-            }
-            '"' | '\'' => {
-                while let Some((j, d)) = chars.next() {
-                    if d == '\\' && c == '"' {
-                        chars.next();
-                    } else if d == c {
-                        last = Some((j, d));
-                        break;
-                    }
-                }
-            }
-            c if c.is_whitespace() => {}
-            c => last = Some((i, c)),
+    loop {
+        p.blank();
+        if p.peek().is_none_or(|c| c == ']') || p.value().is_err() {
+            return last;
         }
+        last = Some((p.i, false));
+        p.blank();
+        if !p.eat(',') {
+            return last;
+        }
+        last = last.map(|(end, _)| (end, true));
     }
-    last
+}
+
+/// `rule` with each redirection joined to its target (`> /dev/null` → `>/dev/null`), the way
+/// [`risk::canonical`] writes a command.
+fn glue_redirects(rule: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut glue = false;
+    for w in rule.split_whitespace() {
+        match out.last_mut() {
+            Some(last) if glue => last.push_str(w),
+            _ => out.push(w.to_owned()),
+        }
+        glue = !w.is_empty() && w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&').chars().all(|c| matches!(c, '>' | '<' | '|')) && w.contains(['>', '<']);
+    }
+    out.join(" ")
 }

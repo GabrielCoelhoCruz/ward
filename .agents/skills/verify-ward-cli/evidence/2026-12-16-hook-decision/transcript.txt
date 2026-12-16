@@ -1,0 +1,150 @@
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/001-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 0 -> 0 | reason: ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/002-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 0 -> 0 | reason: ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/003-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"rm -r: deletes a folder and everything in it"}}
+--- stderr
+--- exit 0
+
+DECISION ask | exit 0 | checkpoints 0 -> 1 | reason: rm -r: deletes a folder and everything in it
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/004-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"local command"}}
+--- stderr
+--- exit 0
+
+DECISION allow | exit 0 | checkpoints 1 -> 1 | reason: local command
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/005-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"local command"}}
+--- stderr
+--- exit 0
+
+DECISION allow | exit 0 | checkpoints 1 -> 1 | reason: local command
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/006-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (env file: touches .env). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 1 -> 1 | reason: ward blocked (env file: touches .env). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/007-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"env file: touches .env"}}
+--- stderr
+--- exit 0
+
+DECISION ask | exit 0 | checkpoints 1 -> 1 | reason: env file: touches .env
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/008-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked: .env matches the deny rule `.env`"}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 1 -> 1 | reason: ward blocked: .env matches the deny rule `.env`
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/009-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (git reset --hard: throws away uncommitted changes). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 1 -> 1 | reason: ward blocked (git reset --hard: throws away uncommitted changes). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/010-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"edits inside the repo"}}
+--- stderr
+--- exit 0
+
+DECISION allow | exit 0 | checkpoints 1 -> 1 | reason: edits inside the repo
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/011-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (ward policy write: .ward.toml). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 1 -> 1 | reason: ward blocked (ward policy write: .ward.toml). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ CLAUDE_CODE_ENTRYPOINT=sdk-cli ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/012-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"rm -r: deletes a folder and everything in it"}}
+--- stderr
+--- exit 0
+
+DECISION ask | exit 0 | checkpoints 1 -> 1 | reason: rm -r: deletes a folder and everything in it
+
+$ ward-cli hook codex --pre-tool   # cwd: repo, stdin: hooks/013-codex.json
+--- stdout
+{"decision":"block","reason":"ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}
+--- stderr
+--- exit 0
+
+DECISION block | exit 0 | checkpoints 1 -> 1 | reason: ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli hook codex --pre-tool   # cwd: repo, stdin: hooks/014-codex.json
+--- stdout
+--- stderr
+--- exit 0
+
+DECISION silent | exit 0 | checkpoints 1 -> 1 | reason: (no output: the agent's own rules decide)
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/015-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (git push --force: rewrites history on the remote). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 1 -> 1 | reason: ward blocked (git push --force: rewrites history on the remote). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/garbage.txt
+--- stdout
+--- stderr
+--- exit 0
+
+## finding: follow the deny hint literally (~/.config/ward/policy.toml) with XDG_CONFIG_HOME set
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/017-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml."}}
+--- stderr
+--- exit 0
+
+DECISION deny | exit 0 | checkpoints 1 -> 1 | reason: ward blocked (rm -r: deletes a folder and everything in it). Open Ward, or allow the exact command in ~/.config/ward/policy.toml.
+
+$ ward-cli policy test rm -rf target   # cwd: repo
+--- stdout
+ESCALATE (RedZone · DestructiveFs): rm -r: deletes a folder and everything in it
+  checkpoint: yes
+  To allow exactly this command, add it to allow_commands in $SB/xdg-config/ward/policy.toml.
+--- stderr
+--- exit 0
+
+## same rule in $XDG_CONFIG_HOME/ward/policy.toml
+$ ward-cli hook claude --pre-tool   # cwd: repo, stdin: hooks/018-claude.json
+--- stdout
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"local command"}}
+--- stderr
+--- exit 0
+
+DECISION allow | exit 0 | checkpoints 1 -> 1 | reason: local command
+

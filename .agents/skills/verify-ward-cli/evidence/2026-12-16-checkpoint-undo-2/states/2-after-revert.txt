@@ -1,0 +1,18 @@
+## head
+b2110c1845f2f9f3a464349d76a3e8d5dc7d6080
+refs/heads/main
+## status
+ M src/a.rs
+?? src/b.rs
+## index
+100644 ca05282d78fc4edbdc73e5ec2ce1fe1e16725e42 0	src/a.rs
+## stash
+## log
+b2110c1 init
+## ward refs
+refs/ward/checkpoints/1797406047193-0 ward checkpoint: before agent
+refs/ward/checkpoints/1797406050253-0 ward checkpoint: pre-undo safety snapshot
+refs/ward/checkpoints/1797406053985-0 ward checkpoint: pre-undo safety snapshot
+## files
+779b9b718fb3  ./src/a.rs
+7aa7a5359173  ./src/b.rs

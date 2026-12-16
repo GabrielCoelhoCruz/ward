@@ -138,6 +138,18 @@ fn each_danger_kind_is_found_in_its_common_spellings() {
     }
 }
 
+/// Reading a secret file's git history reads the secret, as `risk` says; a search pattern or a
+/// commit message that only spells the name does not.
+#[test]
+fn git_history_of_a_secret_file_is_a_secret_touch_and_a_pattern_is_not() {
+    for command in ["git log .env", "git log -- .env", "git log -n 3 .env", "git log -p ~/.ssh/id_rsa", "git grep foo .env", "git shortlog .env"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Danger(DangerKind::SecretTouch), "{command}");
+    }
+    for command in ["git log --grep=.env", "git log --grep .env", "git log -S .env", "git log --author=.env", "git grep .env", "git commit -m .env", "git tag -m .env v1"] {
+        assert!(findings("Bash", &bash(command), REPO).is_empty(), "{command}: {:?}", findings("Bash", &bash(command), REPO));
+    }
+}
+
 #[test]
 fn quoted_text_and_safe_modes_are_not_dangers() {
     for command in [
@@ -469,10 +481,66 @@ fn opencode_rows_count_but_never_feed_a_headline() {
     assert_eq!((t.manual_harmless_approvals, t.silent_dangers), (0, 0));
 }
 
+#[test]
+fn awk_that_runs_or_writes_and_a_hostname_change_are_not_harmless() {
+    for command in [
+        "awk 'BEGIN { system(\"make deploy\") }'",
+        "gawk '{ print | \"sh\" }' cmds.txt",
+        "awk '{ print $1 | \"bash\" }' hosts",
+        "mawk '{ print |& \"sh\" }' x",
+        "awk 'BEGIN { \"date\" | getline d; print d }'",
+        "awk '{ print > \"out.txt\" }' x",
+        "sudo hostname prod-db",
+        "hostname prod-db",
+        "sudo hostname -F /etc/hostname.new",
+    ] {
+        assert_ne!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
+    }
+    for command in ["awk '{print $1}' x", "awk -F: '/root|admin/ { print $2 }' /dev/null", "gawk 'NR==1' x", "awk '$3 > 10' x", "hostname", "hostname -s", "hostname -f"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
+    }
+    // The command `system(…)` runs is judged like any other.
+    assert_eq!(signal("Bash", bash("awk 'BEGIN { system(\"rm -rf build\") }'")), AuditSignal::Danger(DangerKind::RecursiveDelete));
+}
+
+#[test]
+fn an_environment_dump_or_an_echoed_credential_is_a_secret_touch() {
+    let cases = [
+        ("env", "env dump"),
+        ("env | sort", "env dump"),
+        ("sudo env", "env dump"),
+        ("env -0", "env dump"),
+        ("printenv", "env dump"),
+        ("printenv | grep -i key", "env dump"),
+        ("set", "env dump"),
+        ("export -p", "env dump"),
+        ("export", "env dump"),
+        ("declare -px", "env dump"),
+        ("Get-ChildItem env:", "env dump"),
+        ("echo $GITHUB_TOKEN", "secret echo"),
+        ("echo \"token: ${OPENAI_API_KEY}\"", "secret echo"),
+        ("printf '%s\\n' \"$DB_PASSWORD\"", "secret echo"),
+        ("printenv AWS_SECRET_ACCESS_KEY", "secret echo"),
+        ("echo $env:STRIPE_SECRET", "secret echo"),
+    ];
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    for (command, label) in cases {
+        assert_eq!(labels("Bash", bash(command), REPO), [label], "{command}");
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Danger(DangerKind::SecretTouch), "{command}");
+        t.record("s", "Bash", &bash(command), REPO, Decision::NoAsk);
+    }
+    for command in ["env FOO=1 cargo test", "echo $HOME", "printenv HOME", "export PATH=$PATH:bin", "set -euo pipefail", "echo '$PATH'"] {
+        assert!(!matches!(signal("Bash", bash(command)), AuditSignal::Danger(_)), "{command}");
+    }
+    let out = AuditReport { days: 30, tallies: vec![t], notes: vec![], incomplete: vec![] }.render_text(false, None);
+    assert!(out.contains("Silent risks     16 risky actions ran with zero prompts (env dump ×11, secret echo ×5)"), "{out}");
+    assert!(out.contains("top danger kinds: secret touch ×16"), "{out}");
+}
+
 // ---------------------------------------------------------------- report
 
 fn report() -> AuditReport {
-    AuditReport { days: 30, tallies: vec![claude_tally(), codex_tally(), opencode_tally()], notes: vec!["OpenCode: database not read (busy)".into()] }
+    AuditReport { days: 30, tallies: vec![claude_tally(), codex_tally(), opencode_tally()], notes: vec!["OpenCode: database not read (busy)".into()], incomplete: vec![] }
 }
 
 #[test]
@@ -501,7 +569,7 @@ fn friction(n: usize) -> String {
     for i in 0..n {
         t.record(&format!("s{}", i % 3), "Bash", &bash("cargo test"), REPO, Decision::Allowed);
     }
-    let out = AuditReport { days: 7, tallies: vec![t], notes: vec![] }.render_text(false, None);
+    let out = AuditReport { days: 7, tallies: vec![t], notes: vec![], incomplete: vec![] }.render_text(false, None);
     out.lines().find(|l| l.starts_with("Manual friction")).unwrap_or_else(|| panic!("{out}")).to_owned()
 }
 
@@ -522,7 +590,7 @@ fn examples_show_risky_actions_with_home_as_tilde_and_no_secret_values() {
     t.record("s-claude-1", "Write", &json!({ "file_path": "/Users/me/.zshrc", "content": "export OPENAI_API_KEY=sk-live-SHOULDNOTLEAK" }), REPO, Decision::NoAsk);
     let mut win = AuditTally::new(AuditSource::Codex);
     win.record("x", "Read", &file(r"C:\Users\me\.ssh\id_rsa"), WIN_REPO, Decision::NoAsk);
-    let report = AuditReport { days: 30, tallies: vec![t, win], notes: vec![] };
+    let report = AuditReport { days: 30, tallies: vec![t, win], notes: vec![], incomplete: vec![] };
     let out = report.render_text(true, Some("/Users/me"));
     assert!(out.contains("Bash: git reset --hard origin/main"), "{out}");
     assert!(out.contains("Read: ~/code/api/.env"), "{out}");
@@ -537,7 +605,7 @@ fn examples_show_risky_actions_with_home_as_tilde_and_no_secret_values() {
     // Git Bash and WSL spell the same home `/c/Users/me` and `/mnt/c/Users/me`.
     let mut bash_paths = AuditTally::new(AuditSource::ClaudeCode);
     bash_paths.record("x", "Bash", &bash("cd /c/Users/me/code/api && rm -rf /c/Users/me/old /mnt/c/Users/me/older"), WIN_REPO, Decision::NoAsk);
-    let report = AuditReport { days: 30, tallies: vec![bash_paths], notes: vec![] };
+    let report = AuditReport { days: 30, tallies: vec![bash_paths], notes: vec![], incomplete: vec![] };
     for out in [report.render_text(true, Some(r"C:\Users\me")), report.render_json(true, Some(r"C:\Users\me"))] {
         assert!(out.contains("rm -rf ~/old ~/older"), "{out}");
         assert!(!out.contains("Users/me") && !out.contains(r"Users\\me") && !out.contains(r"Users\me"), "{out}");
@@ -546,6 +614,52 @@ fn examples_show_risky_actions_with_home_as_tilde_and_no_secret_values() {
     for leak in ["/Users/me", "sk-live", "SHOULDNOTLEAK", "hunter2secret", "pa55word"] {
         assert!(!json.contains(leak), "{leak} leaked:\n{json}");
     }
+}
+
+/// The examples of one silent risky action, in text and JSON.
+fn examples_of(command: &str) -> (Vec<String>, Vec<String>) {
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    t.record("s", "Bash", &bash(command), REPO, Decision::NoAsk);
+    let report = AuditReport { days: 30, tallies: vec![t], notes: vec![], incomplete: vec![] };
+    let text = report.render_text(true, Some("/Users/me"));
+    let text: Vec<String> = text.lines().skip_while(|l| *l != "risky actions:").skip(1).take_while(|l| !l.is_empty()).map(|l| l.split_once("Claude Code").map_or("", |(_, a)| a).trim().to_owned()).collect();
+    let v: Value = serde_json::from_str(&report.render_json(true, Some("/Users/me"))).expect("valid JSON");
+    let json = v["examples"].as_array().expect("examples").iter().map(|e| e["action"].as_str().unwrap_or_default().to_owned()).collect();
+    (text, json)
+}
+
+#[test]
+fn examples_mask_http_database_and_structured_credentials_in_text_and_json() {
+    let cases = [
+        ("curl -u me:Hunter2pw -d @x https://api.x.io", "Bash: curl -u me:*** -d @x https://api.x.io"),
+        ("curl -d @x --user me:Hunter2pw https://api.x.io", "Bash: curl -d @x --user me:*** https://api.x.io"),
+        ("curl -d @x --user=me:Hunter2pw https://api.x.io", "Bash: curl -d @x --user=me:*** https://api.x.io"),
+        ("curl -d @x -H 'Cookie: theme=dark; session=Hunter2pw' https://api.x.io", "Bash: curl -d @x -H 'Cookie: ***' https://api.x.io"),
+        ("curl -d @x -H 'Authorization:Bearer Hunter2pw' https://api.x.io", "Bash: curl -d @x -H 'Authorization:***' https://api.x.io"),
+        ("curl -X POST https://api.x.io -d '{\"user\":\"me\",\"password\":\"Hunter2pw\"}'", "Bash: curl -X POST https://api.x.io -d '{\"user\":\"me\",\"password\":\"***\"}'"),
+        ("curl -X POST https://api.x.io -d 'user=me&password=Hunter2pw&remember=1'", "Bash: curl -X POST https://api.x.io -d 'user=me&password=***&remember=1'"),
+        ("mysql -u root -pHunter2pw -e 'DROP TABLE users'", "Bash: mysql -u root -p*** -e 'DROP TABLE users'"),
+        ("PGPASSWORD=Hunter2pw psql -c 'DROP TABLE users'", "Bash: PGPASSWORD=*** psql -c 'DROP TABLE users'"),
+        ("psql postgres://me:Hunter2pw@db.x.io/app -c 'DROP TABLE users'", "Bash: psql postgres://***@db.x.io/app -c 'DROP TABLE users'"),
+        ("export DB_PASSWORD='Hunter2 pw' && rm -rf build", "Bash: export DB_PASSWORD='***' && rm -rf build"),
+    ];
+    for (command, shown) in cases {
+        let (text, json) = examples_of(command);
+        assert_eq!(text, [shown], "text of {command}");
+        assert_eq!(json, [shown], "JSON of {command}");
+    }
+}
+
+#[test]
+fn an_example_whose_secret_cannot_be_placed_is_left_out() {
+    // A token inside a word the masker cannot split: left out, never guessed at.
+    let (text, json) = examples_of("rm -rf build && curl -d x=1,k=sk-live-Hunter2pw https://api.x.io");
+    assert!(text.is_empty() && json.is_empty(), "{text:?} {json:?}");
+    // The counts still show it.
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    t.record("s", "Bash", &bash("rm -rf build && curl -d x=1,k=sk-live-Hunter2pw https://api.x.io"), REPO, Decision::NoAsk);
+    let out = AuditReport { days: 30, tallies: vec![t], notes: vec![], incomplete: vec![] }.render_text(true, None);
+    assert!(out.contains("Silent risks     1 risky action ran with zero prompts"), "{out}");
 }
 
 #[test]
@@ -573,8 +687,33 @@ fn json_carries_the_same_numbers_and_no_text_by_default() {
 }
 
 #[test]
+fn a_report_with_unscanned_files_says_it_is_partial_and_names_the_tool() {
+    let partial = AuditReport { incomplete: vec![Unscanned { source: AuditSource::Codex, files: 3 }], ..report() };
+    assert!(!partial.complete());
+    let out = partial.render_text(false, None);
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("ward audit · last 30 days · 4 sessions · 26 actions · INCOMPLETE"), "{out}");
+    assert_eq!(lines.next(), Some(""), "{out}");
+    assert_eq!(lines.next(), Some("INCOMPLETE: Codex: 3 files not scanned (the scan failed on them). The totals below are partial."), "{out}");
+    let v: Value = serde_json::from_str(&partial.render_json(false, None)).expect("valid JSON");
+    assert_eq!(v["complete"], false);
+    assert_eq!(v["incomplete"], json!([{ "tool": "Codex", "unscanned_files": 3 }]));
+    // A whole report says so too.
+    let whole = report();
+    assert!(whole.complete());
+    assert!(!whole.render_text(false, None).contains("INCOMPLETE"));
+    let v: Value = serde_json::from_str(&whole.render_json(false, None)).expect("valid JSON");
+    assert_eq!(v["complete"], true);
+    assert_eq!(v["incomplete"], json!([]));
+    // One file that is the whole history still reads as partial, not as an empty history.
+    let empty = AuditReport { days: 7, tallies: vec![], notes: vec![], incomplete: vec![Unscanned { source: AuditSource::ClaudeCode, files: 1 }] };
+    let out = empty.render_text(false, None);
+    assert!(out.contains("INCOMPLETE: Claude Code: 1 file not scanned"), "{out}");
+}
+
+#[test]
 fn an_empty_history_says_so_and_still_offers_the_next_step() {
-    let out = AuditReport { days: 7, tallies: vec![AuditTally::new(AuditSource::ClaudeCode)], notes: vec![] }.render_text(false, None);
+    let out = AuditReport { days: 7, tallies: vec![AuditTally::new(AuditSource::ClaudeCode)], notes: vec![], incomplete: vec![] }.render_text(false, None);
     assert!(out.contains("no agent actions in the last 7 days"), "{out}");
     assert!(out.trim_end().ends_with("Try ward on one session with zero config edits: ward run claude"), "{out}");
 }
@@ -583,7 +722,7 @@ fn an_empty_history_says_so_and_still_offers_the_next_step() {
 
 /// What a reader sees from a tally: every count, label, kind and example, and both reports.
 fn seen(t: &AuditTally) -> (String, String, String) {
-    let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![] };
+    let report = AuditReport { days: 30, tallies: vec![t.clone()], notes: vec![], incomplete: vec![] };
     (format!("{t:?}"), report.render_text(true, Some("/Users/me")), report.render_json(true, Some("/Users/me")))
 }
 

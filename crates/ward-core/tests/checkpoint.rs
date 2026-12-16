@@ -486,3 +486,407 @@ fn checkpoints_round_trip_through_json() {
     let back: checkpoint::Checkpoint = serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap();
     assert_eq!(back, cp);
 }
+
+#[test]
+fn undo_puts_back_the_exact_bytes_even_where_gitattributes_would_convert_line_endings() {
+    let repo = Repo::seeded();
+    repo.write(".gitattributes", "* text=auto\n");
+    repo.write("tracked.txt", "kept\r\nas is\r\n");
+    repo.commit_all("crlf");
+    // git stored `tracked.txt` with LF; the work tree still has CRLF and is stat-clean.
+    repo.write("new.txt", "windows\r\nfile\r\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "crlf", 1_000).unwrap().unwrap();
+
+    repo.write("tracked.txt", "agent\n");
+    repo.write("new.txt", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read("tracked.txt").as_deref(), Some("kept\r\nas is\r\n"));
+    assert_eq!(repo.read("new.txt").as_deref(), Some("windows\r\nfile\r\n"));
+}
+
+/// git staged the file through an untracked `.gitattributes`, so the index holds its LF form; a
+/// checkpoint taken once that entry is no longer racily clean still holds the CRLF bytes.
+#[test]
+fn a_checkpoint_holds_the_exact_bytes_of_a_file_staged_through_an_untracked_gitattributes() {
+    let repo = Repo::empty();
+    repo.write(".gitattributes", "* text=auto\n");
+    repo.write("a", "two\r\nlines\r\n");
+    // An hour old, so git trusts the index entry's stat instead of hashing the file again.
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options().write(true).open(repo.path().join("a")).unwrap().set_modified(hour_ago).unwrap();
+    repo.git(&["add", "a"]);
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "crlf", 1_000).unwrap().unwrap();
+
+    repo.write("a", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read("a").as_deref(), Some("two\r\nlines\r\n"));
+}
+
+/// The first undo keeps `.env` because the `.gitignore` it restores ignores it; undoing that undo
+/// writes the same `.env` back over itself, which loses nothing.
+#[test]
+fn an_undo_that_kept_a_newly_ignored_file_can_itself_be_undone() {
+    let repo = Repo::empty();
+    repo.write(".gitignore", ".env\n");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "before", 1_000).unwrap().unwrap();
+    repo.write(".gitignore", "");
+
+    let undo = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read(".gitignore").as_deref(), Some(".env\n"));
+    let safety = undo.safety_checkpoint.expect("a safety snapshot");
+    checkpoint::restore(repo.path(), Some(&safety.id), 3_000).expect("undoing the undo");
+    assert_eq!(repo.read(".gitignore").as_deref(), Some(""));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
+/// A file in the way that differs from what the undo would write is still refused.
+#[test]
+fn undoing_an_undo_still_refuses_to_overwrite_a_changed_ignored_file() {
+    let repo = Repo::empty();
+    repo.write(".gitignore", ".env\n");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "before", 1_000).unwrap().unwrap();
+    repo.write(".gitignore", "");
+
+    let safety = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap().safety_checkpoint.unwrap();
+    repo.write(".env", "SECRET=2\n");
+    let err = checkpoint::restore(repo.path(), Some(&safety.id), 3_000).unwrap_err();
+    assert!(matches!(&err, CheckpointError::Unsafe { paths, .. } if paths == &[".env".to_owned()]), "{err:?}");
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=2\n"));
+}
+
+#[test]
+fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n.env\n");
+    repo.commit_all("ignore .env");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit .gitignore", 1_000).unwrap().unwrap();
+
+    repo.write(".gitignore", "target/\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
+impl Repo {
+    /// A git repository of its own at `rel`, holding `f.txt`; with `commit`, `f.txt` is committed.
+    fn nested(&self, rel: &str, commit: bool) {
+        let dir = self.dir.join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        git_in(&dir, &["init", "-q"]);
+        fs::write(dir.join("f.txt"), "nested work\n").unwrap();
+        if commit {
+            git_in(&dir, &["add", "f.txt"]);
+            git_in(&dir, &["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "n"]);
+        }
+    }
+
+    /// The refs under `refs/ward/`, to see whether anything was saved.
+    fn ward_refs(&self) -> String {
+        self.git(&["for-each-ref", "refs/ward/"])
+    }
+}
+
+fn paths_of(uncovered: &[checkpoint::Uncovered]) -> Vec<&str> {
+    uncovered.iter().map(|u| u.path.as_str()).collect()
+}
+
+#[test]
+fn a_nested_repository_is_named_as_not_covered_and_the_rest_is_saved() {
+    let repo = Repo::seeded();
+    repo.write("notes.txt", "scratch\n");
+    repo.nested("vendor/unborn", false);
+    repo.nested("vendor/done", true);
+    let before = repo.observable();
+
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "cargo build", 1_000).unwrap().expect("the rest of the tree is saved");
+
+    assert_eq!(repo.files_in(&cp.commit_oid), [".gitignore", "README.md", "notes.txt", "src/lib.rs", "src/main.rs"]);
+    assert_eq!(paths_of(&cp.uncovered), ["vendor/done", "vendor/unborn"]);
+    assert!(cp.uncovered.iter().all(|u| u.why.contains("nested git repository")), "{:?}", cp.uncovered);
+    assert!(cp.summary.starts_with("cargo build"), "{}", cp.summary);
+    assert!(cp.summary.contains("not covered") && cp.summary.contains("vendor/done") && cp.summary.contains("vendor/unborn"), "{}", cp.summary);
+    assert_eq!(checkpoint::list(repo.path(), 1).unwrap()[0], cp);
+    assert_eq!(repo.observable(), before);
+}
+
+#[test]
+fn undo_leaves_a_nested_repository_alone_and_names_it() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "git clone", 1_000).unwrap().unwrap();
+    repo.nested("vendor/lib", true);
+    repo.write("README.md", "agent\n");
+
+    let res = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read("README.md").as_deref(), Some("# demo\n"));
+    assert_eq!(repo.read("vendor/lib/f.txt").as_deref(), Some("nested work\n"));
+    assert_eq!(paths_of(&res.uncovered), ["vendor/lib"]);
+}
+
+#[test]
+fn undo_refuses_to_restore_a_nested_repository_saved_only_as_a_pointer() {
+    let repo = Repo::seeded();
+    repo.nested("vendor/lib", true);
+    // What ward before 0.3.1 saved: the nested repository as a bare commit pointer.
+    let index = repo.path().join(".git/ward-test-index");
+    let index_env = |args: &[&str]| {
+        let out = Command::new("git").current_dir(repo.path()).env("GIT_INDEX_FILE", &index).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    index_env(&["add", "-A"]);
+    let tree = index_env(&["write-tree"]);
+    fs::remove_file(&index).unwrap();
+    assert!(repo.git(&["ls-tree", "-r", &tree]).contains("160000 commit"), "the old pointer");
+    let meta = r#"{"created_ms":1000,"session":"s","tool":"Bash","summary":"old"}"#;
+    let commit = repo.git(&["commit-tree", &tree, "-p", "HEAD", "-m", &format!("ward checkpoint: old\n\n{meta}")]);
+    repo.git(&["update-ref", "refs/ward/checkpoints/1000-0", commit.trim()]);
+
+    fs::remove_dir_all(repo.path().join("vendor")).unwrap();
+    repo.write("README.md", "agent\n");
+    let (before, refs) = (repo.observable(), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some("1000-0"), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["vendor/lib"]);
+    let shown = err.to_string();
+    assert!(shown.starts_with("Undo unavailable until safe") && shown.contains("vendor/lib") && shown.contains("nested git repository"), "{shown}");
+    assert!(!repo.path().join("vendor").exists(), "no empty folder claims to be the repository");
+    assert_eq!(repo.read("README.md").as_deref(), Some("agent\n"), "nothing else changed either");
+    assert_eq!((repo.observable(), repo.ward_refs()), (before, refs));
+}
+
+#[test]
+fn undo_refuses_to_write_into_a_nested_repository_it_cannot_snapshot() {
+    let repo = Repo::seeded();
+    repo.write("d/x", "saved\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "git init d", 1_000).unwrap().unwrap();
+    fs::remove_dir_all(repo.path().join("d")).unwrap();
+    repo.nested("d", false);
+    let refs = repo.ward_refs();
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["d"]);
+    assert!(!repo.path().join("d/x").exists());
+    assert_eq!(repo.read("d/f.txt").as_deref(), Some("nested work\n"));
+    assert_eq!(repo.ward_refs(), refs);
+}
+
+/// Every file under the repo (not `.git`) with its bytes, to see that nothing on disk moved.
+fn disk(repo: &Repo) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![repo.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path == repo.path().join(".git") {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((path.strip_prefix(repo.path()).unwrap().to_string_lossy().into_owned(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn undo_refuses_to_replace_a_folder_that_holds_an_ignored_file() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n*.log\n");
+    repo.write("a", "a file\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "mkdir a", 1_000).unwrap().unwrap();
+    fs::remove_file(repo.path().join("a")).unwrap();
+    repo.write("a/k.log", "only copy\n");
+    repo.write("a/inner", "saved anyway\n");
+    let (files, state, refs) = (disk(&repo), repo.observable(), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["a/k.log"]);
+    assert!(err.to_string().contains("a/k.log") && err.to_string().contains("ignored"), "{err}");
+    assert_eq!((disk(&repo), repo.observable(), repo.ward_refs()), (files, state, refs), "nothing changed");
+}
+
+#[test]
+fn undo_refuses_to_overwrite_an_ignored_file_no_checkpoint_holds() {
+    let repo = Repo::seeded();
+    repo.write("x.log", "checkpointed\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "ignore logs", 1_000).unwrap().unwrap();
+    repo.write(".gitignore", "target/\n*.log\n");
+    repo.write("x.log", "newer, only copy\n");
+    repo.write("README.md", "agent\n");
+    let (files, refs) = (disk(&repo), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["x.log"]);
+    assert_eq!((disk(&repo), repo.ward_refs()), (files, refs), "nothing changed");
+}
+
+#[test]
+fn undo_replaces_a_folder_whose_files_the_safety_checkpoint_holds_and_can_be_undone() {
+    let repo = Repo::seeded();
+    repo.write("a", "a file\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "mkdir a", 1_000).unwrap().unwrap();
+    fs::remove_file(repo.path().join("a")).unwrap();
+    repo.write("a/inner", "new\n");
+
+    let res = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read("a").as_deref(), Some("a file\n"));
+
+    checkpoint::restore(repo.path(), Some(&res.safety_checkpoint.unwrap().id), 3_000).unwrap();
+    assert_eq!(repo.read("a/inner").as_deref(), Some("new\n"));
+}
+
+impl Repo {
+    /// `$GIT_DIR/info/attributes` holding `lines`, and a filter `up` (upper-cases) and a diff
+    /// driver `conv` that each leave `.git/ran-<what>` behind when git runs them.
+    fn info_attributes(&self, lines: &str) {
+        fs::create_dir_all(self.dir.join(".git/info")).unwrap();
+        fs::write(self.dir.join(".git/info/attributes"), lines).unwrap();
+        let ran = |what: &str| format!("touch '{}'", self.dir.join(format!(".git/ran-{what}")).display());
+        self.git(&["config", "filter.up.clean", &format!("{}; tr a-z A-Z", ran("clean"))]);
+        self.git(&["config", "filter.up.smudge", &format!("{}; tr a-z A-Z", ran("smudge"))]);
+        self.git(&["config", "diff.conv.textconv", &format!("{}; cat", ran("textconv"))]);
+    }
+
+    fn ran(&self, what: &str) -> bool {
+        self.dir.join(format!(".git/ran-{what}")).exists()
+    }
+}
+
+#[test]
+fn a_checkpoint_leaves_out_files_info_attributes_would_transform_and_runs_no_filter() {
+    let repo = Repo::seeded();
+    repo.info_attributes("secret.txt filter=up\nREADME.md ident\ndata.bin binary\n# lf.txt eol=lf\n");
+    repo.write("secret.txt", "lower\n");
+    repo.write("data.bin", "raw\r\n");
+    repo.write("lf.txt", "kept\r\n");
+    let before = repo.observable();
+
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit", 1_000).unwrap().unwrap();
+
+    assert!(!repo.ran("clean"), "no clean filter ran");
+    assert_eq!(paths_of(&cp.uncovered), ["README.md", "secret.txt"]);
+    let why = |p: &str| cp.uncovered.iter().find(|u| u.path == p).unwrap().why.clone();
+    assert!(why("secret.txt").contains("filter=up") && why("secret.txt").contains("info/attributes"), "{}", why("secret.txt"));
+    assert!(why("README.md").contains("ident"), "{}", why("README.md"));
+    assert!(cp.summary.contains("secret.txt"), "{}", cp.summary);
+    assert_eq!(repo.files_in(&cp.commit_oid), [".gitignore", "data.bin", "lf.txt", "src/lib.rs", "src/main.rs"]);
+    assert_eq!(repo.git(&["show", &format!("{}:data.bin", cp.commit_oid)]), "raw\r\n");
+    assert_eq!(repo.observable(), before);
+
+    // An undo leaves the files it could not save as they are.
+    repo.write("secret.txt", "agent\n");
+    repo.write("lf.txt", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(repo.read("lf.txt").as_deref(), Some("kept\r\n"));
+    assert_eq!(repo.read("secret.txt").as_deref(), Some("agent\n"));
+    assert!(!repo.ran("clean") && !repo.ran("smudge"));
+}
+
+#[test]
+fn undo_refuses_to_write_a_file_info_attributes_would_transform_and_runs_no_filter() {
+    let repo = Repo::seeded();
+    repo.write("notes.txt", "lower\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "rm notes.txt", 1_000).unwrap().unwrap();
+    fs::remove_file(repo.path().join("notes.txt")).unwrap();
+    repo.write("README.md", "agent\n");
+    repo.info_attributes("notes.txt filter=up\n");
+    let (files, refs) = (disk(&repo), repo.ward_refs());
+
+    let err = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap_err();
+
+    let CheckpointError::Unsafe { paths, .. } = &err else { panic!("{err:?}") };
+    assert_eq!(paths, &["notes.txt"]);
+    assert!(err.to_string().contains("filter=up") && err.to_string().contains("info/attributes"), "{err}");
+    assert!(!repo.ran("smudge"), "no smudge filter ran");
+    assert_eq!((disk(&repo), repo.ward_refs()), (files, refs), "nothing changed");
+}
+
+#[test]
+fn diff_runs_no_textconv_command_from_attributes() {
+    let repo = Repo::seeded();
+    repo.write("notes.txt", "one\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit", 1_000).unwrap().unwrap();
+    repo.info_attributes("*.txt diff=conv\n");
+    repo.write(".gitattributes", "*.md diff=conv\n");
+    repo.write("notes.txt", "two\n");
+    repo.write("README.md", "agent\n");
+
+    let diff = checkpoint::diff_against_worktree(repo.path(), &cp.id).unwrap();
+    checkpoint::stats_since(repo.path(), &cp.id).unwrap();
+
+    assert!(diff.contains("+two") && diff.contains("+agent"), "{diff}");
+    assert!(!repo.ran("textconv"), "no textconv ran");
+}
+
+/// Commands that carry a credential, each with the secret it must not persist.
+const SECRET_COMMANDS: [(&str, &str); 22] = [
+    ("shell: curl -u alice:hunter2pw https://api.example.com/v1", "hunter2pw"),
+    ("shell: curl -ualice:pw1secret https://api.example.com", "pw1secret"),
+    ("shell: curl --user alice:pw2secret https://api.example.com", "pw2secret"),
+    ("shell: git clone https://bob:ghp_tok123@github.com/o/r.git", "ghp_tok123"),
+    ("shell: git clone https://ghp_lonetok@github.com/o/r.git", "ghp_lonetok"),
+    ("shell: curl -H \"Authorization: Bearer abc.def.ghi\" https://x.example", "abc.def.ghi"),
+    ("shell: curl -H 'x-api-key:k3yv4lue' https://x.example", "k3yv4lue"),
+    ("shell: curl -H \"X-Api-Key: k3y2value\" https://x.example", "k3y2value"),
+    ("shell: curl -H Authorization:Basic-dXNlcjpw https://x.example", "dXNlcjpw"),
+    ("shell: mysql -uroot -pMyDbPass1 app", "MyDbPass1"),
+    ("shell: mysqldump -u root -p'quoted pass' app", "quoted pass"),
+    ("shell: psql --password=pgpass99 -h db", "pgpass99"),
+    ("shell: PGPASSWORD=pgsecret7 psql -h db", "pgsecret7"),
+    ("shell: MYSQL_PWD=mysqlpwd8 mysql app", "mysqlpwd8"),
+    ("shell: curl -d '{\"user\":\"a\",\"password\":\"jsonpw1\"}' https://x.example", "jsonpw1"),
+    ("shell: curl -d '{\"token\": \"jsontok2\", \"n\": 1}' https://x.example", "jsontok2"),
+    ("shell: curl -d \"{\\\"client_secret\\\":\\\"esc4ped\\\"}\" https://x.example", "esc4ped"),
+    ("shell: GITHUB_TOKEN=ghp_envtok npm publish", "ghp_envtok"),
+    ("shell: export AWS_SECRET_ACCESS_KEY=awssec1 && aws s3 ls", "awssec1"),
+    ("shell: OPENAI_API_KEY=\"sk-quoted value\" node x.js", "sk-quoted value"),
+    ("shell: gh auth login --with-token --token tok_space_9", "tok_space_9"),
+    ("shell: docker login --password=dockpw5 registry", "dockpw5"),
+];
+
+#[test]
+fn an_automatic_checkpoint_never_persists_a_credential_from_the_command() {
+    let repo = Repo::seeded();
+    for (i, (command, secret)) in SECRET_COMMANDS.iter().enumerate() {
+        repo.write("counter.txt", &i.to_string());
+        let cp = checkpoint::create(repo.path(), "s", "Bash", command, 1_000 + i as u64).unwrap().unwrap();
+        let message = repo.git(&["cat-file", "commit", &cp.commit_oid]);
+        assert!(!message.contains(secret) && !cp.summary.contains(secret), "{secret} kept in {message}");
+        assert!(cp.summary.contains("***"), "{}", cp.summary);
+        let program = command.split_whitespace().skip(1).find(|w| w.chars().all(|c| c.is_ascii_lowercase())).unwrap();
+        assert!(cp.summary.contains(program), "the command still reads as itself: {}", cp.summary);
+    }
+}
+
+#[test]
+fn redaction_leaves_commands_without_credentials_as_they_are() {
+    for command in [
+        "shell: git push -u origin main",
+        "shell: sort -u names.txt",
+        "shell: ssh -p 22 host.example",
+        "shell: mysql -p app",
+        "shell: curl https://example.com/path?q=1",
+        "shell: cargo test -p ward-core",
+        "shell: echo \"token count: 5\" > out.txt && git status",
+        "Edit: src/main.rs",
+    ] {
+        assert_eq!(checkpoint::redact(command), command);
+    }
+}
