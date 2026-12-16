@@ -548,6 +548,52 @@ fn examples_show_risky_actions_with_home_as_tilde_and_no_secret_values() {
     }
 }
 
+/// The examples of one silent risky action, in text and JSON.
+fn examples_of(command: &str) -> (Vec<String>, Vec<String>) {
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    t.record("s", "Bash", &bash(command), REPO, Decision::NoAsk);
+    let report = AuditReport { days: 30, tallies: vec![t], notes: vec![] };
+    let text = report.render_text(true, Some("/Users/me"));
+    let text: Vec<String> = text.lines().skip_while(|l| *l != "risky actions:").skip(1).take_while(|l| !l.is_empty()).map(|l| l.split_once("Claude Code").map_or("", |(_, a)| a).trim().to_owned()).collect();
+    let v: Value = serde_json::from_str(&report.render_json(true, Some("/Users/me"))).expect("valid JSON");
+    let json = v["examples"].as_array().expect("examples").iter().map(|e| e["action"].as_str().unwrap_or_default().to_owned()).collect();
+    (text, json)
+}
+
+#[test]
+fn examples_mask_http_database_and_structured_credentials_in_text_and_json() {
+    let cases = [
+        ("curl -u me:Hunter2pw -d @x https://api.x.io", "Bash: curl -u me:*** -d @x https://api.x.io"),
+        ("curl -d @x --user me:Hunter2pw https://api.x.io", "Bash: curl -d @x --user me:*** https://api.x.io"),
+        ("curl -d @x --user=me:Hunter2pw https://api.x.io", "Bash: curl -d @x --user=me:*** https://api.x.io"),
+        ("curl -d @x -H 'Cookie: theme=dark; session=Hunter2pw' https://api.x.io", "Bash: curl -d @x -H 'Cookie: ***' https://api.x.io"),
+        ("curl -d @x -H 'Authorization:Bearer Hunter2pw' https://api.x.io", "Bash: curl -d @x -H 'Authorization:***' https://api.x.io"),
+        ("curl -X POST https://api.x.io -d '{\"user\":\"me\",\"password\":\"Hunter2pw\"}'", "Bash: curl -X POST https://api.x.io -d '{\"user\":\"me\",\"password\":\"***\"}'"),
+        ("curl -X POST https://api.x.io -d 'user=me&password=Hunter2pw&remember=1'", "Bash: curl -X POST https://api.x.io -d 'user=me&password=***&remember=1'"),
+        ("mysql -u root -pHunter2pw -e 'DROP TABLE users'", "Bash: mysql -u root -p*** -e 'DROP TABLE users'"),
+        ("PGPASSWORD=Hunter2pw psql -c 'DROP TABLE users'", "Bash: PGPASSWORD=*** psql -c 'DROP TABLE users'"),
+        ("psql postgres://me:Hunter2pw@db.x.io/app -c 'DROP TABLE users'", "Bash: psql postgres://***@db.x.io/app -c 'DROP TABLE users'"),
+        ("export DB_PASSWORD='Hunter2 pw' && rm -rf build", "Bash: export DB_PASSWORD='***' && rm -rf build"),
+    ];
+    for (command, shown) in cases {
+        let (text, json) = examples_of(command);
+        assert_eq!(text, [shown], "text of {command}");
+        assert_eq!(json, [shown], "JSON of {command}");
+    }
+}
+
+#[test]
+fn an_example_whose_secret_cannot_be_placed_is_left_out() {
+    // A token inside a word the masker cannot split: left out, never guessed at.
+    let (text, json) = examples_of("rm -rf build && curl -d x=1,k=sk-live-Hunter2pw https://api.x.io");
+    assert!(text.is_empty() && json.is_empty(), "{text:?} {json:?}");
+    // The counts still show it.
+    let mut t = AuditTally::new(AuditSource::ClaudeCode);
+    t.record("s", "Bash", &bash("rm -rf build && curl -d x=1,k=sk-live-Hunter2pw https://api.x.io"), REPO, Decision::NoAsk);
+    let out = AuditReport { days: 30, tallies: vec![t], notes: vec![] }.render_text(true, None);
+    assert!(out.contains("Silent risks     1 risky action ran with zero prompts"), "{out}");
+}
+
 #[test]
 fn json_carries_the_same_numbers_and_no_text_by_default() {
     let v: Value = serde_json::from_str(&report().render_json(false, Some("/Users/me"))).expect("valid JSON");

@@ -566,3 +566,66 @@ fn a_path_through_a_temp_folder_is_judged_where_it_lands() {
     })
     .check();
 }
+
+/// Every credential shape `--examples` masks, `{}` standing for the secret. Each command is risky,
+/// so it is kept as an example.
+const CREDENTIAL_SHAPES: &[&str] = &[
+    "curl -u me:{} -d @x https://api.x.io",
+    "curl -d @x --user me:{} https://api.x.io",
+    "curl -d @x --user=me:{} https://api.x.io",
+    "curl -d @x -ume:{} https://api.x.io",
+    "curl -d @x https://me:{}@api.x.io/v1",
+    "curl -d @x 'https://me:{}@api.x.io/v1'",
+    "curl -d @x -H 'Authorization: Bearer {}' https://api.x.io",
+    "curl -d @x -H 'Authorization:Bearer {}' https://api.x.io",
+    "curl -d @x -H 'Authorization: Basic {}' https://api.x.io",
+    "curl -d @x -H \"authorization: {}\" https://api.x.io",
+    "curl -d @x -H 'x-api-key: {}' https://api.x.io",
+    "curl -d @x -H 'x-api-key:{}' https://api.x.io",
+    "curl -d @x -H 'X-API-Key: {}' https://api.x.io",
+    "curl -d @x -H 'Cookie: session={}' https://api.x.io",
+    "curl -d @x -H 'Cookie: theme=dark; session={}' https://api.x.io",
+    "curl -d @x -H 'Cookie:session={}' https://api.x.io",
+    "curl -d @x -H Cookie:{} https://api.x.io",
+    "curl -X POST https://api.x.io -d '{\"user\":\"me\",\"password\":\"{}\"}'",
+    "curl -X POST https://api.x.io -d '{\"password\": \"{}\", \"user\": \"me\"}'",
+    "curl -X POST https://api.x.io -d '{\"token\":\"{}\"}'",
+    "curl -X POST https://api.x.io -d '{\"secret\": \"{}\"}'",
+    "curl -X POST https://api.x.io -d '{\"api_key\":\"{}\"}'",
+    "curl -X POST https://api.x.io -d \"{\\\"password\\\":\\\"{}\\\"}\"",
+    "curl -X POST https://api.x.io -d 'user=me&password={}&remember=1'",
+    "curl -X POST https://api.x.io -d 'password={}'",
+    "curl -X POST https://api.x.io --data-urlencode password={}",
+    "mysql -pp{} -e 'DROP TABLE users'",
+    "mysql -u root -p{} -e 'DROP TABLE users'",
+    "mysql --password={} -e 'DROP TABLE users'",
+    "mysql --password {} -e 'DROP TABLE users'",
+    "PGPASSWORD={} psql -c 'DROP TABLE users'",
+    "psql postgres://me:{}@db.x.io/app -c 'DROP TABLE users'",
+    "psql 'postgresql://me:{}@db.x.io:5432/app' -c 'DROP TABLE users'",
+    "GITHUB_TOKEN={} rm -rf build",
+    "AWS_SECRET={} rm -rf build",
+    "OPENAI_API_KEY={} rm -rf build",
+    "DB_PASSWORD={} rm -rf build",
+    "export DB_PASSWORD='{}' && rm -rf build",
+    "export STRIPE_SECRET=\"{}\"; rm -rf build",
+    "rm -rf build && curl -d x=1,k=sk-live-{} https://api.x.io",
+];
+
+#[tear_pbt::test(runs = 1000)]
+fn a_credential_in_any_shape_never_reaches_the_examples() {
+    let value = gens::alphanumeric().min_len(8).max_len(24).map(|v| format!("Zq{v}"));
+    property(gens::tuple((gens::constant_from(CREDENTIAL_SHAPES.to_vec()), value)), |cx, (shape, value)| {
+        let command = shape.replace("{}", &value);
+        cx.collect(shape);
+        for tool in ["Bash", "shell"] {
+            let mut t = AuditTally::new(AuditSource::ClaudeCode);
+            t.record("s", tool, &json!({ "command": command }), REPO, Decision::NoAsk);
+            prop_assert!(t.silent_dangers == 1, "{command} is risky");
+            let (text, json) = shown(&t);
+            prop_assert!(!text.contains(&value), "{value} leaked in text from {command}:\n{text}");
+            prop_assert!(!json.contains(&value), "{value} leaked in JSON from {command}:\n{json}");
+        }
+    })
+    .check();
+}
