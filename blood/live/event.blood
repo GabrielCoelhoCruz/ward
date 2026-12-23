@@ -1,0 +1,70 @@
+/// What the live side tells the thread that owns the board. Nothing here holds a token or a key.
+namespace ward.live
+
+/// A change to the board, or news about something the app asked for. Only `Link.take` applies them,
+/// on the thread that owns the board.
+pub enum Event {
+    /// A hook holds an ask.
+    Asked { req: ward.feeds.HookRequest, id: str }
+    /// ward's answer reached the hook that held `id`.
+    HookAnswered { id: str, rejected: bool }
+    /// The hook that held `id` went away.
+    HookGone { id: str }
+    /// `ward try` asked for the demo.
+    Demo
+    /// The user answered the demo ask `ask`.
+    DemoAnswered { ticket: u64, ask: str, answer: ward.feeds.Answer }
+    /// `tool` works, or why it doesn't.
+    Health { tool: ward.feeds.Tool, problem: Option<ward.feeds.Problem> }
+    /// `tool` isn't there, so its rows go away.
+    Off { tool: ward.feeds.Tool, reason: ward.feeds.Problem }
+    /// What a send came to: `.None` when the tool took it.
+    Sent { ticket: u64, failed: Option<NotSent> }
+    /// Everything OpenCode runs and waits for, read after a connect.
+    OpenCodeSync { active: std.json.Value, details: Vec<ward.feeds.OpenCodeDetail> }
+    /// One line of OpenCode's event stream.
+    OpenCodeLine { line: str }
+    OpenCodeSummary { session: str, messages: std.json.Value }
+    OpenCodeInfo { info: std.json.Value }
+    /// What `claude agents` said for each config dir as of `taken`. `hidden`: the sessions T3 Code runs.
+    ClaudeRead { reads: Vec<ward.feeds.ClaudeRead>, hidden: Vec<str>, taken: u64 }
+    RexSync { blocks: Vec<ward.feeds.BlockSnapshot> }
+    RexLine { line: str }
+    /// A chunk of T3 Code's stream. `first`: the connection's first, so the feed works.
+    T3Items { items: Vec<ward.feeds.Item>, first: bool }
+    T3Card { thread: str, request: str, value: std.json.Value }
+    /// One read of Capy. `live`: not the feed's first.
+    Capy { threads: Vec<ward.feeds.Fetched>, projects: Map<str, str>, answered: Set<str>, live: bool }
+    JumpFailed { why: str }
+    Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
+}
+
+/// Why an answer or a message didn't go.
+@derive(Eq, Show)
+pub enum NotSent {
+    /// Someone answered it, here or in the session.
+    AlreadyAnswered
+    Failed { why: str }
+    /// ward can't send this to the tool. Nothing went out.
+    Unsupported { tool: ward.feeds.Tool }
+}
+
+pub fn NotSent.text(n: NotSent) -> str {
+    match n {
+        .AlreadyAnswered => "already answered"
+        .Failed(why) => "failed: $why"
+        .Unsupported(tool) => "${tool.label()} replies are not supported yet"
+    }
+}
+
+/// Wakes the app's loop, which then calls `Link.take`. The app gives the layer.
+pub shareable service Wake { fn wake() }
+
+/// For tests and for a loop that looks on its own.
+pub layer Wake.Never: Wake { fn wake() {} }
+
+/// Queues `e` for the board's owner. After the app stops listening it goes nowhere.
+fn tell(out: std.sync.Sink<Event>, move e: Event) needs { Wake } {
+    let _ = out.send(move e)
+    Wake.wake()
+}

@@ -47,7 +47,7 @@ pub struct ToolCall { pub tool: str, pub input: std.json.Value, pub cwd: str, pu
 /// A policy file that does not read: `line 3: …`.
 pub struct BadPolicy { pub why: str }
 
-pub service Rules {
+pub shareable service Rules {
     /// `PolicyConfig::default()`.
     fn defaults() -> Policy
     /// `PolicyConfig::parse_toml`.

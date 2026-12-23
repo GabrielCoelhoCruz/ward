@@ -1,0 +1,53 @@
+/// The login item, the alerts' words and the saved choices.
+namespace ward.live
+
+test "the login item opens the app, changes once, and leaves no file" {
+    provide { Machine } {
+        let home = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let bin = "/Applications/Ward Blood.app/Contents/MacOS/ward-blood"
+        assert set_login_item(home, true, bin)?.contains("next login")
+        let text = text_of(login_plist_path(home)) ?? ""
+        assert text.contains("\t\t<string>/usr/bin/open</string>\n\t\t<string>-a</string>\n\t\t<string>/Applications/Ward Blood.app</string>\n")
+        assert text.starts_with("<?xml") && text.contains("<key>RunAtLoad</key>\n\t<true/>") && text.contains("<string>dev.ward.blood</string>")
+        assert set_login_item(home, true, bin)?.contains("already")
+        assert set_login_item(home, false, bin)?.contains("removed")
+        assert set_login_item(home, false, bin)?.contains("nothing to remove")
+        let bare = login_plist("/repo/a&b/ward-blood")
+        assert bare.contains("<string>/repo/a&amp;b/ward-blood</string>") && !bare.contains("/usr/bin/open")
+    }
+}
+
+test "a finished run's alert says the agent's last paragraph, cut at a word, or the place" {
+    assert finished_body(.Some("I read the feed.\n\nAll 212 tests pass and\nthe reconnect path now retries."), "~/code/ward") == "All 212 tests pass and the reconnect path now retries."
+    assert finished_body(.Some("Done.\n\n"), "~/code/ward") == "Done."
+    let long = finished_body(.Some(std.text.join(["word, " for _ in 0..60u64], "")), "~/code/ward")
+    assert ward.feeds.char_count(long) <= WORDS_CHARS && long.ends_with("word…")
+    assert finished_body(.None, "/Users/me/code/ward") == "In ward"
+    assert finished_body(.Some("  \n\n "), "/Users/me/code/ward") == "In ward"
+}
+
+test "a clicked alert names its session, and a new-ask alert names none" {
+    for key in [ward.feeds.Key.new(.Claude, "cc-1"), ward.feeds.Key.new(.T3, "t3-a"), ward.feeds.Key.new(.OpenCode, "ses_1")] { assert alert_session(alert_tag(key)) == .Some(key.clone()) }
+    assert alert_session("ward-ask-1").is_none()
+    assert ask_alert([]).is_none()
+    assert ask_alert(["Fix it: shell: ls", "b"]) == .Some(Alert { title: "Needs you", body: "Fix it: shell: ls (+1 more)" })
+}
+
+test "choices come back, a broken file keeps the defaults, and the app's other keys stay" {
+    provide { Machine } {
+        let p = Places.under(short_dir()?)
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        assert Settings.load(p) == Settings {}
+        let chosen = Settings { layout: .EdgeRail, edge: .Left, alert: false }
+        std.sys.Fs.make_dir_all(p.data)?
+        std.sys.write_text(settings_path(p), "{\"grants\":{\"a\":[\"b\"]},\"alert\":true}")?
+        chosen.save(p)?
+        assert Settings.load(p) == chosen
+        assert text_of(settings_path(p)) == .Some("{\"grants\":{\"a\":[\"b\"]},\"alert\":false,\"layout\":\"edge\",\"edge\":\"left\"}")
+        for text in ["", "not json", "[]", "{\"edge\":\"top\"}", "{\"edge\":3,\"alert\":\"no\",\"layout\":1}"] { assert Settings.from_json(text) == Settings {} }
+        assert chosen.for_run(["ward"]) == chosen
+        assert Settings {}.for_run(["ward", "--edge", "left"]) == Settings { layout: .EdgeRail, edge: .Left }
+        assert chosen.for_run(["ward", "--edge", "top"]) == chosen
+    }
+}

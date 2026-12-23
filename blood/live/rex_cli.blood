@@ -1,0 +1,88 @@
+/// The `rex` command line, ward's only way to reach Rex. Every call passes `--autostart=false`, so
+/// ward never starts a Rex server.
+namespace ward.live
+
+/// Where Rex keeps its CLI when it isn't on PATH, under the home folder.
+priv const APP_CLI: str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+
+/// A call that runs longer fails, so a hung Rex never stalls the feed or a jump.
+priv const REX_WITHIN: u64 = 10 * SECOND
+
+pub enum RexStatus {
+    Up
+    /// Not installed or not running: nothing to show, nothing stale.
+    Off(ward.feeds.Problem)
+    Down(str)
+}
+
+pub fn rex_bin(p: Places) -> Option<str> needs { std.sys.Fs } {
+    if p.find("rex") is .Some(b) { return .Some(b) }
+    let app = std.path.join(p.home, APP_CLI)
+    if is_file(app) { .Some(app) } else { .None }
+}
+
+/// `rex --autostart=false args…`.
+fn rex_command(p: Places, args: Vec<str>) -> Option<std.sys.Command> needs { std.sys.Fs } {
+    let all: Vec<str> = ["--autostart=false"]
+    for a in args { all.push(a.clone()) }
+    .Some(program(rex_bin(p)?, all))
+}
+
+/// What the call printed, or its first error line.
+fn rex_output(p: Places, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let cmd = rex_command(p, args) ?? fail Failed { why: "Rex is not installed" }
+    let what = args[0].clone()
+    let done = try { run_within(cmd, REX_WITHIN, OUTPUT_CAP)? } catch { Failed { why } => fail Failed { why: "rex $what: $why" } }
+    if done.ok() { return done.out }
+    for l in ward.feeds.lines(done.err) {
+        if !ward.feeds.is_blank(l) { fail Failed { why: "rex $what: ${ward.feeds.past(l, "Error: ") ?? l}" } }
+    }
+    fail Failed { why: "rex $what: failed" }
+}
+
+fn rex_json(p: Places, args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let text = rex_output(p, args)?
+    try { ward.feeds.parse_json(text)? } catch { ward.feeds.JsonError { why } => fail Failed { why: "rex ${args[0]}: not JSON: $why" } }
+}
+
+pub fn rex_status(p: Places) -> RexStatus needs { std.sys.Fs, std.sys.Process } {
+    if rex_bin(p).is_none() { return .Off(ward.feeds.rex_missing()) }
+    try {
+        let _ = rex_output(p, ["server", "status"])?
+        .Up
+    } catch {
+        Failed { why } => if why.contains("not running") { .Off(ward.feeds.Problem.plain("Rex server is not running")) } else { .Down(why.clone()) }
+    }
+}
+
+/// Every block, as its session and its id.
+priv fn each_block(p: Places) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let out: Vec<(str, str)> = []
+    for s in ward.feeds.rex_sessions(rex_json(p, ["ls", "--json"])?) {
+        for block in ward.feeds.rex_blocks(rex_json(p, ["block", "ls", "-s", s.0.clone(), "--json"])?) { out.push((s.0.clone(), block.clone())) }
+    }
+    out
+}
+
+priv fn block_call(p: Places, at: (str, str), method: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    rex_json(p, ["block", "call", method.clone(), "-s", at.0.clone(), "-b", at.1.clone()])?
+}
+
+/// Every block's records and process.
+pub fn rex_snapshot(p: Places) -> Vec<ward.feeds.BlockSnapshot> needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let out: Vec<ward.feeds.BlockSnapshot> = []
+    for at in each_block(p)? {
+        out.push(ward.feeds.BlockSnapshot { session: at.0.clone(), block: at.1.clone(), process: block_call(p, at, "process")?, status: block_call(p, at, "program_status")? })
+    }
+    out
+}
+
+/// The processes each block runs. A block whose process can't be read is closing, and skipped.
+fn rex_block_pids(p: Places) -> Vec<ward.feeds.BlockPids> needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let out: Vec<ward.feeds.BlockPids> = []
+    for at in each_block(p)? {
+        let .Some(process) = (try block_call(p, at, "process")).ok() else { continue }
+        out.push(ward.feeds.BlockPids { session: at.0.clone(), block: at.1.clone(), pids: ward.feeds.rex_process_pids(process) })
+    }
+    out
+}

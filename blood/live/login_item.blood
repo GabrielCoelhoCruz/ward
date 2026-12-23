@@ -1,0 +1,57 @@
+/// `ward login-item on|off`: opens ward at login through a LaunchAgent, one file that `off` removes.
+/// From the app it runs `open -a <app>`, so ward starts as the app; else it runs the program.
+namespace ward.live
+
+pub const LOGIN_LABEL: str = "dev.ward.blood"
+
+pub fn login_plist_path(home: str) -> str { std.path.join(home, "Library/LaunchAgents/$LOGIN_LABEL.plist") }
+
+/// The `.app` that `binary` runs from.
+pub fn app_bundle(binary: str) -> Option<str> {
+    let parts = binary.split("/")
+    let n = parts.len()
+    if n < 4 || parts[n - 2] != "MacOS" || parts[n - 3] != "Contents" || !parts[n - 4].ends_with(".app") || parts[n - 4] == ".app" { return .None }
+    .Some(std.text.join(parts.slice(0, n - 3), "/"))
+}
+
+pub fn login_plist(binary: str) -> str {
+    let args: Vec<str> = if app_bundle(binary) is .Some(app) { ["/usr/bin/open", "-a", app.clone()] } else { [binary.clone()] }
+    let lines = std.text.join(["\t\t<string>${xml(a)}</string>\n" for a in args], "")
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+    \t<key>Label</key>
+    \t<string>$LOGIN_LABEL</string>
+    \t<key>ProgramArguments</key>
+    \t<array>
+    $lines\t</array>
+    \t<key>RunAtLoad</key>
+    \t<true/>
+    \t<key>ProcessType</key>
+    \t<string>Interactive</string>
+    </dict>
+    </plist>
+
+    """
+}
+
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// Writes or removes the LaunchAgent under `home`, for the next login. What changed, in a line.
+pub fn set_login_item(home: str, on: bool, binary: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let path = login_plist_path(home)
+    try {
+        if on {
+            let text = login_plist(binary)
+            if text_of(path) == .Some(text.clone()) { return "$path: already opens ward at login" }
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.Fs.write_atomic(path, text)?
+            return "$path: ward opens at your next login"
+        }
+        if !std.sys.Fs.exists(path)? { return "$path: nothing to remove" }
+        std.sys.Fs.remove(path)?
+        "$path: removed; ward no longer opens at login"
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: "$path: ${io_words(kind)}" } }
+}

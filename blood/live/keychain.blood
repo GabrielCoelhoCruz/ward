@@ -1,0 +1,93 @@
+/// Where the Capy key rests: the login Keychain, under this ward's own name, so it never touches the
+/// shipped app's key.
+namespace ward.live
+
+pub shareable service KeyStore {
+    fn load() -> Option<ward.feeds.ApiKey> fails { Failed }
+    fn store(key: ward.feeds.ApiKey) fails { Failed }
+    fn delete() fails { Failed }
+}
+
+/// No key, and nowhere to put one.
+pub layer KeyStore.Empty: KeyStore {
+    fn load() -> Option<ward.feeds.ApiKey> fails { Failed } { .None }
+    fn store(_key: ward.feeds.ApiKey) fails { Failed } { fail Failed { why: "no Keychain here" } }
+    fn delete() fails { Failed } {}
+}
+
+@derive(Copy, Eq) @repr(transparent)
+pub struct CfRef { priv raw: u64 }
+
+/// A query is a property list, so its keys are the values of `kSecClass` and the like, and no address
+/// of a C constant is needed.
+pub shareable extern service KeySys {
+    fn data(alloc: Option<CfRef>, bytes: [u8]) -> Option<CfRef> = "CFDataCreate"
+    fn plist(alloc: Option<CfRef>, data: CfRef, options: u64, format: Option<CfRef>, error: Option<CfRef>) -> Option<CfRef> = "CFPropertyListCreateWithData"
+    fn len(data: CfRef) -> i64 = "CFDataGetLength"
+    fn start(data: CfRef) -> CfRef = "CFDataGetBytePtr"
+    fn copy(@ptr mut to: [u8], from: CfRef, n: u64) -> CfRef = "memcpy"
+    fn release(o: CfRef) = "CFRelease"
+    fn find(query: CfRef, @ptr mut out: [u64]) -> i32 = "SecItemCopyMatching"
+    fn add(item: CfRef, result: Option<CfRef>) -> i32 = "SecItemAdd"
+    fn update(query: CfRef, change: CfRef) -> i32 = "SecItemUpdate"
+    fn remove(query: CfRef) -> i32 = "SecItemDelete"
+}
+
+priv const NOT_FOUND: i32 = -25_300
+priv const DUPLICATE: i32 = -25_299
+/// The service each item is under.
+pub const KEY_SERVICE: str = "dev.ward.blood"
+
+/// The login Keychain. `service` names the item: a test uses its own.
+pub layer KeyStore.Login(service: str): KeyStore needs { KeySys } {
+    fn load() -> Option<ward.feeds.ApiKey> fails { Failed } {
+        let .Some(q) = key_plist("${key_item(service)}<key>r_Data</key><true/>") else { fail odd_query() }
+        defer KeySys.release(q)
+        let out: [u64; 1] = [0]
+        let code = KeySys.find(q, mut out[0..1])
+        if code == NOT_FOUND { return .None }
+        if code != 0 || out[0] == 0 { fail Failed { why: "Keychain error $code" } }
+        let data = CfRef { raw: out[0] }
+        defer KeySys.release(data)
+        let n = KeySys.len(data)
+        if n <= 0 || n > 4_096 { return .None }
+        let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0)
+        let _ = KeySys.copy(mut bytes.items.slice_mut(0, n.to_u64()), KeySys.start(data), n.to_u64())
+        (try ward.feeds.ApiKey.parse(std.text.from_utf8_lossy(bytes))).ok()
+    }
+    fn store(key: ward.feeds.ApiKey) fails { Failed } {
+        let value = "<key>v_Data</key><data>${std.enc.base64_str(std.bytes.of_str(key.expose()), .Standard)}</data>"
+        let .Some(item) = key_plist("${key_item(service)}$value") else { fail odd_query() }
+        defer KeySys.release(item)
+        let code = KeySys.add(item, .None)
+        if code == DUPLICATE {
+            let .Some(q) = key_plist(key_item(service)) else { fail odd_query() }
+            defer KeySys.release(q)
+            let .Some(change) = key_plist(value) else { fail odd_query() }
+            defer KeySys.release(change)
+            code = KeySys.update(q, change)
+        }
+        if code != 0 { fail Failed { why: "cannot store the key in the Keychain (error $code)" } }
+    }
+    fn delete() fails { Failed } {
+        let .Some(q) = key_plist(key_item(service)) else { fail odd_query() }
+        defer KeySys.release(q)
+        let code = KeySys.remove(q)
+        if code != 0 && code != NOT_FOUND { fail Failed { why: "cannot remove the key from the Keychain (error $code)" } }
+    }
+}
+
+/// The item's `kSecClass`, `kSecAttrService` and `kSecAttrAccount`.
+priv fn key_item(service: str) -> str { "<key>class</key><string>genp</string><key>svce</key><string>$service</string><key>acct</key><string>capy-api-key</string>" }
+
+/// A dictionary the caller releases.
+priv fn key_plist(fields: str) -> Option<CfRef> needs { KeySys } {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>$fields</dict></plist>"
+    let .Some(data) = KeySys.data(.None, xml) else { return .None }
+    let made = KeySys.plist(.None, data, 0, .None, .None)
+    KeySys.release(data)
+    made
+}
+
+/// The error doesn't repeat the query, which may hold the key.
+priv fn odd_query() -> Failed { Failed { why: "the Keychain query is malformed" } }

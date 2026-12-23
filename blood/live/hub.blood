@@ -1,0 +1,114 @@
+/// What the feeds and the senders share while `run` runs.
+namespace ward.live
+
+/// A read done on the side, so no feed or answer waits for it.
+pub enum Chore {
+    OpenCodeSummary { session: str }
+    /// The title and folder of a session first seen in the stream.
+    OpenCodeInfo { session: str }
+    /// Why a session asks.
+    Explain { session: ward.feeds.Session }
+    /// Tell T3 Code to forget tokens ward no longer uses.
+    RevokeTokens
+}
+
+struct ToSend { ticket: u64, out: ward.feeds.Outgoing }
+struct ToOpen { jump: ward.feeds.Jump, title: str }
+
+pub struct Hub {
+    pub places: Places
+    out: std.sync.Sink<Event>
+    chores: std.sync.Channel<Chore>
+    t3: std.sync.Mutex<T3Tokens>
+    capy: std.sync.Mutex<CapyMemory>
+    /// A send asks the Capy feed to look now.
+    capy_poke: std.sync.Channel<bool>
+    /// Two prompts never type at once.
+    typing: std.sync.Mutex<u64>
+    sends: std.sync.Channel<ToSend>
+    jumps: std.sync.Channel<ToOpen>
+    /// A session is opening.
+    jumping: std.sync.Atomic<bool>
+}
+
+fn Hub.new(places: Places, move out: std.sync.Sink<Event>) -> Hub {
+    Hub {
+        places: places.clone(), out, chores: std.sync.Channel.unbounded(), t3: std.sync.Mutex.new(T3Tokens {}), capy: std.sync.Mutex.new(CapyMemory {}), capy_poke: std.sync.Channel.unbounded()
+        typing: std.sync.Mutex.new(0), sends: std.sync.Channel.unbounded(), jumps: std.sync.Channel.unbounded(), jumping: std.sync.Atomic.new(false)
+    }
+}
+
+/// Once every worker ended: revokes the T3 Code token and lets go of the rest.
+fn Hub.close(move h: Hub) needs { std.sys.Fs, std.sys.Process } {
+    let Hub { places, out, chores, sends, jumps, t3, capy, capy_poke, typing, .. } = move h
+    let held = std.sync.Mutex.into_inner(move t3)
+    held.retire()
+    for session in held.old { t3_revoke(places, session) }
+    let _ = std.sync.Mutex.into_inner(move capy)
+    let _ = std.sync.Mutex.into_inner(move typing)
+    let _ = std.sync.Channel.into_vec(move chores)
+    let _ = std.sync.Channel.into_vec(move sends)
+    let _ = std.sync.Channel.into_vec(move capy_poke)
+    let _ = std.sync.Channel.into_vec(move jumps)
+    out.release()
+}
+
+fn Hub.tell(h: Hub, move e: Event) needs { Wake } { ward.live.tell(h.out, move e) }
+
+/// Ends the workers once what they were given is done: nothing more goes in.
+fn Hub.stop(h: Hub) {
+    h.sends.close()
+    h.jumps.close()
+    h.chores.close()
+    h.capy_poke.close()
+}
+
+/// Sends answers and messages until the channel closes.
+fn do_sends(h: Hub) needs { Socket, Wake, std.sys.Fs, std.sys.Process, KeyStore } {
+    loop {
+        let job = try { h.sends.recv()? } catch { std.sync.ChannelClosed {} => return }
+        h.tell(.Sent { ticket: job.ticket, failed: send_now(h, job.out) })
+    }
+}
+
+/// Sends `out` to its tool, which can take some seconds. The hooks' answers never come here.
+priv fn send_now(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { Socket, std.sys.Fs, std.sys.Process, KeyStore } {
+    match sender(out.tool()) {
+        .T3 => t3_send(h, out)
+        .OpenCode => opencode_send(h.places, out, CALL_MS)
+        .Capy => capy_send(h, out)
+        .Claude => {
+            let .Prompt { to, text, .. } = out else { return .Some(.Failed("no hook holds this ask")) }
+            try {
+                h.typing.with_try { mut n => {
+                    n += 1
+                    type_prompt(h.places, to, text)?
+                } }
+                .None
+            } catch { Failed { why } => .Some(.Failed(why.clone())) }
+        }
+        .Codex | .Nobody => .Some(.Unsupported(out.tool()))
+    }
+}
+
+/// Opens sessions, one at a time, until the channel closes.
+fn do_jumps(h: Hub) needs { Shell, Wake } {
+    loop {
+        let job = try { h.jumps.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if (try open_session(h.places, job.jump, job.title)).err() is .Some(e) { h.tell(.JumpFailed(e.why.clone())) }
+        h.jumping.store(false, .Release)
+    }
+}
+
+/// Does side reads until the channel closes.
+fn do_chores(h: Hub) needs { Socket, Wake, std.sys.Fs, std.sys.Process } {
+    loop {
+        let chore = try { h.chores.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match chore {
+            .OpenCodeSummary(session) => if (try opencode_messages(h.places, session, "limit=5&type=assistant")).ok() is .Some(messages) { h.tell(.OpenCodeSummary { session: session.clone(), messages }) }
+            .OpenCodeInfo(session) => if (try opencode_read_info(h.places, session)).ok() is .Some(info) { h.tell(.OpenCodeInfo(info)) }
+            .Explain(session) => h.tell(.Why { key: session.key.clone(), ask: if session.top_ask() is .Some(a) { .Some(a.id.clone()) } else { .None }, context: why(h, session) })
+            .RevokeTokens => for s in h.t3.with({ mut t => std.mem.take(mut t.old) }) { t3_revoke(h.places, s) }
+        }
+    }
+}

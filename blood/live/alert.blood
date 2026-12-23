@@ -1,0 +1,39 @@
+/// What ward's notifications say. The app posts them, or plays a sound when macOS lets it post none.
+namespace ward.live
+
+@derive(Eq, Show)
+pub struct Alert { pub title: str, pub body: str }
+
+/// One alert for new asks, each `title: request`.
+pub fn ask_alert(asks: Vec<str>) -> Option<Alert> {
+    let first = asks.get_view(0)?.to_owned()
+    .Some(Alert { title: "Needs you", body: if asks.len() == 1 { first } else { "$first (+${asks.len() - 1} more)" } })
+}
+
+/// The longest body of a finished run's alert, in characters, with its `…`.
+pub const WORDS_CHARS: u64 = 140
+
+/// `s`, a long run, finished, with what the agent `said` last.
+pub fn finished_alert(s: ward.feeds.Session, said: Option<str>) -> Alert { Alert { title: "${s.title} finished", body: finished_body(said, s.dir) } }
+
+/// The agent's last paragraph on one line, cut at a word; the session's place when it said nothing.
+fn finished_body(said: Option<str>, dir: str) -> str {
+    let last = ""
+    for p in (said ?? "").split("\n\n") { if !ward.feeds.is_blank(p) { last = p.clone() } }
+    let words = std.text.join(ward.feeds.words(last), " ")
+    if words.is_empty() { return "In ${ward.feeds.place_name(dir)}" }
+    if ward.feeds.char_count(words) <= WORDS_CHARS { return words }
+    let fits = ward.feeds.take_chars(words, WORDS_CHARS - 1)
+    let cut = if ward.feeds.rsplit_once(fits, " ") is .Some(p) && !p.0.is_empty() { p.0.clone() } else { fits }
+    "${ward.feeds.trim_end_set(cut, ",;:.")}…"
+}
+
+/// What an alert carries to name its session, for a click: `<tool label>\n<session id>`.
+pub fn alert_tag(key: ward.feeds.Key) -> str { "${key.tool.label()}\n${key.id}" }
+
+/// The session a clicked alert names; `.None` for a new-ask alert, which names none.
+pub fn alert_session(tag: str) -> Option<ward.feeds.Key> {
+    let p = ward.feeds.split_once(tag, "\n")?
+    for t in [ward.feeds.Tool.OpenCode, .Claude, .Rex, .T3, .Codex, .Demo, .Capy] { if t.label() == p.0 { return .Some(ward.feeds.Key.new(t, p.1)) } }
+    .None
+}

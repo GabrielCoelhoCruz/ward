@@ -1,0 +1,46 @@
+/// Unix sockets for workers: `std.sys.Unix` can't be used off the thread that provides it.
+namespace ward.live
+
+pub shareable service Sock {
+    /// A listener at `path`, which must not exist yet.
+    fn listen(path: str) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn connect(path: str) -> std.os.Fd from {} fails { std.sys.IoError }
+    /// The next connection; `WouldBlock` when none waits.
+    fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError }
+    /// The user at the other end.
+    fn peer_uid(fd: std.os.Fd) -> u32 fails { std.sys.IoError }
+    /// The user this process runs as.
+    fn own_uid() -> u32 fails { std.sys.IoError }
+    /// Sets who may read and write the file.
+    fn set_mode(path: str, mode: u32) fails { std.sys.IoError }
+}
+
+/// `std` changes the mode of an open file only, and a socket can't be opened as one.
+pub shareable extern service ModeSys {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn geteuid() -> u32 = "geteuid"
+}
+
+pub layer Sock.Live: Sock needs { std.os.Libc, ModeSys } {
+    fn listen(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_listen(path, 128)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_connect(path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_accept(listener)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    fn peer_uid(fd: std.os.Fd) -> u32 fails { std.sys.IoError } {
+        try { std.os.unix_peer(fd)?.uid() } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    fn own_uid() -> u32 fails { std.sys.IoError } { ModeSys.geteuid() }
+    fn set_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        provide { std.mem.Arena } {
+            try { let _ = ModeSys.chmod(std.ffi.CStr.from_str(path)?, mode)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path)
+                std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+            }
+        }
+    }
+}

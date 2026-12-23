@@ -1,0 +1,316 @@
+/// The hooks and the server that holds them, over a real socket. Failure modes: an answer never
+/// reaches the tool, or reaches it twice; a question is answered with what it doesn't offer; an ask
+/// stays after its hook went, or goes with its wait uncounted; a hook hangs with no ward, a slow ward
+/// or a deaf one; another user is heard; input that isn't an ask shows or stops something.
+namespace ward.live
+
+/// What a live test may use.
+bundle Live = { Host, std.sys.Env, std.sys.Random }
+
+/// Policy rules that know no call to be safe, so every one waits for an answer.
+layer ward.guard.Rules.AllRed: ward.guard.Rules {
+    fn defaults() -> ward.guard.Policy { ward.guard.Policy {} }
+    fn parse(_toml: str) -> ward.guard.Policy fails { ward.guard.BadPolicy } { ward.guard.Policy {} }
+    fn merge(base: ward.guard.Policy, _repo: ward.guard.Policy, _root: str) -> ward.guard.Policy { base.clone() }
+    fn judge(_policy: ward.guard.Policy, _call: ward.guard.ToolCall) -> ward.guard.Verdict {
+        .Escalate { level: .RedZone, category: ward.guard.Category { name: "Unclassified", label: "unclassified" }, reason: "this build has no policy engine yet", rule: .None, checkpoint: true }
+    }
+    fn kind(_tool: str) -> ward.guard.ToolKind { .Other }
+    fn shell_command(_input: std.json.Value) -> Option<str> { .None }
+    fn read_only(_command: str) -> bool { false }
+    fn destructive(_command: str) -> bool { true }
+    fn only_wildcards(_rule: str) -> bool { true }
+    fn repo_rule_problem(_rule: str) -> Option<str> { .None }
+    fn add_repo_allow(toml: str, _rule: str) -> str { toml.clone() }
+}
+
+/// The real machine, with an environment that workers may read.
+pub bundle Machine = { OnMac, Wake.Never, KeyStore.Empty, ward.guard.Rules.AllRed }
+
+/// The app in a test: a board, and the link that fills it.
+struct App { board: ward.feeds.Board, news: Vec<News> = [] }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000 }
+
+/// Takes what came in until `ok`, for at most `within`. Whether it came true.
+fn App.until(mut a: App, link: Link, ok: App -> bool, within: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + within
+    loop {
+        for n in move link.take(mut a.board, now_ms(), { _ => true }) { a.news.push(move n) }
+        if ok(a) { return true }
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+}
+
+/// What the send `ticket` came to: `sent`, or why not. `-` when nothing says in 5 s.
+fn App.outcome(mut a: App, link: Link, ticket: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let _ = a.until(link, { a => result_of(a, ticket) != "-" }, 5 * SECOND)
+    result_of(a, ticket)
+}
+
+priv fn result_of(a: App, ticket: u64) -> str {
+    for n in a.news { if n is .Sent { ticket: t, failed } && t == ticket { return if failed is .Some(f) { f.text() } else { "sent" } } }
+    "-"
+}
+
+/// The first ask of `session`, when it can be answered.
+fn App.reply(a: App, tool: ward.feeds.Tool, session: str) -> Option<ward.feeds.Reply> { a.board.get(ward.feeds.Key.new(tool, session))?.top_ask()?.reply.clone() }
+
+fn App.asks(a: App, tool: ward.feeds.Tool, session: str) -> u64 { if a.board.get(ward.feeds.Key.new(tool, session)) is .Some(s) { s.asks.len() } else { 0 } }
+
+/// A fresh folder with a short name: a socket path must fit in 104 bytes, and `TMPDIR`'s may not.
+/// The caller removes it.
+fn short_dir() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "/private/tmp/wl-${std.sys.Process.pid()}-${std.sys.Fs.temp_seed("wl").1 % 1_000_000_000}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+/// Runs `body` with a live ward in its own folder, and gives its log; or why ward didn't start.
+fn with_ward(body: (mut App, Link, Places) -> Vec<str> from { body }) -> Vec<str> needs { Live } fails { std.sys.IoError } {
+    let top = short_dir()?
+    defer { let _ = try std.sys.Fs.remove_tree(top) }
+    let places = Places.under(top)
+    let link = Link.new()
+    let app = App { board: ward.feeds.Board.new() }
+    let log: Vec<str> = scope {
+        let live = fork { run(link, places, Feeds.none())? }
+        let log: Vec<str> = if until_listening(places.socket) { body(mut app, link, places) } else { ["ward did not start"] }
+        link.stop()
+        if live.join() is .Err(e) { log.push("ward: ${e.why}") }
+        log
+    }
+    link.close()
+    log
+}
+
+/// A ward listens at `socket`, within 5 s.
+fn until_listening(socket: str) -> bool needs { Sock, std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 5 * SECOND
+    while !listening(socket) {
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    true
+}
+
+priv fn quoted(s: str) -> str { ward.feeds.json_str(s).encode() }
+
+/// What Claude Code gives its hook for a call of `tool`.
+fn hook_input(session: str, tool: str, input: str) -> str {
+    "{\"session_id\":${quoted(session)},\"transcript_path\":\"/t.jsonl\",\"cwd\":\"/work/app\",\"permission_mode\":\"default\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":${quoted(tool)},\"tool_input\":$input,\"permission_suggestions\":[]}"
+}
+
+fn bash(command: str) -> str { "{\"command\":${quoted(command)}}" }
+
+fn terminal_env() -> ward.guard.HookEnv { ward.guard.HookEnv { entrypoint: .Some("cli"), pid: .Some(4242), global_policy: "" } }
+
+/// The decision in what a hook printed: `allow`, `deny: use cargo clean`, or `nothing`.
+fn decision(out: Option<str>) -> str {
+    let .Some(text) = out else { return "nothing" }
+    let .Some(v) = ward.feeds.json_of(text) else { return "not JSON: $text" }
+    let d = "/hookSpecificOutput/decision"
+    let behavior = ward.feeds.str_path(v, "$d/behavior") ?? "?"
+    if ward.feeds.str_path(v, "$d/message") is .Some(m) { "$behavior: $m" } else { behavior }
+}
+
+priv fn answer(to: ward.feeds.Reply, answer: ward.feeds.Answer) -> ward.feeds.Outgoing { .Answer { to: to.clone(), answer: answer.clone() } }
+
+/// `ok`, or what didn't happen in time.
+fn came(ok: bool, what: str) -> str { if ok { "ok" } else { "timed out waiting for $what" } }
+
+fn nowhere() -> ward.feeds.Reply { ward.feeds.opencode_permission("", "", []) }
+
+fn App.wait_ask(mut a: App, link: Link, tool: ward.feeds.Tool, session: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    came(a.until(link, { a => a.reply(tool, session).is_some() }, 5 * SECOND), "the ask")
+}
+
+test "allow and deny reach Claude, clear the ask, count its wait, and a second answer is refused" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, places =>
+            let log: Vec<str> = []
+            scope {
+                let hook = fork { hook_claude(hook_input("s1", "Bash", bash("ls -la")), terminal_env(), places.socket) }
+                log.push(app.wait_ask(link, .Claude, "s1"))
+                let s = app.board.sessions[0].clone()
+                log.push("${s.state()} ${s.asks[0].summary} ${s.jump is .ClaudeSession { pid: .Some(4242), .. }}")
+                let sent = link.send(answer(app.reply(.Claude, "s1") ?? nowhere(), .Allow))
+                log.push(decision(hook.join_ok()))
+                log.push("${app.outcome(link, sent)}, ${app.asks(.Claude, "s1")} asks, ${app.board.take_answered().len()} wait")
+
+                let second = fork { hook_claude(hook_input("s1", "Bash", bash("rm -rf build")), terminal_env(), places.socket) }
+                log.push(app.wait_ask(link, .Claude, "s1"))
+                let to = app.reply(.Claude, "s1") ?? nowhere()
+                let sent = link.send(answer(to, .Deny(.Some("use cargo clean"))))
+                let again = link.send(answer(to, .Allow))
+                log.push(decision(second.join_ok()))
+                log.push("${app.outcome(link, sent)}, ${app.outcome(link, again)}, denied: ${app.board.sessions[0].denied.is_some()}")
+            }
+            log
+        })?
+        assert log == ["ok", "State.NeedsApproval shell: ls -la true", "allow", "sent, 0 asks, 1 wait", "ok", "deny: use cargo clean", "sent, already answered, denied: true"]
+    }
+}
+
+/// Sends `line` to the ward at `socket` as any program could, and gives its reply, `-` for none in 2 s.
+priv fn says(socket: str, line: str) -> str needs { Wire } {
+    let fd = (try Sock.connect(socket)).ok() ?? return "no ward"
+    defer std.sys.Net.close_quiet(move fd)
+    exchange(fd, "$line\n", .Some(std.sys.Clock.now() + 2 * SECOND)) ?? "-"
+}
+
+test "a question is answered by its label, and one ward can't answer goes back at once" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, places =>
+            let log: Vec<str> = []
+            let one = "{\"questions\":[{\"question\":\"Which edge?\",\"multiSelect\":false,\"options\":[{\"label\":\"Left\"},{\"label\":\"Right\"}]}]}"
+            scope {
+                let hook = fork { hook_claude(hook_input("s1", "AskUserQuestion", one), terminal_env(), places.socket) }
+                log.push(app.wait_ask(link, .Claude, "s1"))
+                let to = app.reply(.Claude, "s1") ?? nowhere()
+                log.push(app.outcome(link, link.send(answer(to, .Choose("Up")))))
+                let sent = link.send(answer(to, .Choose("Right")))
+                let v = ward.feeds.json_of(hook.join_ok() ?? "") ?? .Null
+                let picked = ward.feeds.at_path(v, "/hookSpecificOutput/decision/updatedInput/answers")
+                log.push(if picked is .Some(p) { p.encode() } else { "none" })
+                log.push(app.outcome(link, sent))
+            }
+            scope {
+                let hook = fork { hook_claude(hook_input("s2", "AskUserQuestion", one.replace("false", "true")), terminal_env(), places.socket) }
+                let _ = app.until(link, { _ => false }, SECOND / 5)
+                log.push("${decision(hook.join_ok())}, ${app.asks(.Claude, "s2")} asks")
+            }
+            log
+        })?
+        assert log == ["ok", "failed: that answer does not fit this request", "{\"Which edge?\":\"Right\"}", "sent", "nothing, 0 asks"]
+    }
+}
+
+test "two asks in one session are answered apart" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, places =>
+            let log: Vec<str> = []
+            scope {
+                let first = fork { hook_claude(hook_input("s1", "Bash", bash("ls")), terminal_env(), places.socket) }
+                log.push(app.wait_ask(link, .Claude, "s1"))
+                let one = app.reply(.Claude, "s1") ?? nowhere()
+                let second = fork { hook_claude(hook_input("s1", "Bash", bash("pwd")), terminal_env(), places.socket) }
+                log.push(came(app.until(link, { a => a.asks(.Claude, "s1") == 2 }, 5 * SECOND), "both asks"))
+                let _ = link.send(answer(one, .Deny(.None)))
+                log.push(decision(first.join_ok()))
+                log.push(came(app.until(link, { a => a.asks(.Claude, "s1") == 1 }, 5 * SECOND), "the first to go"))
+                let two = app.reply(.Claude, "s1") ?? nowhere()
+                log.push("another ask: ${two.request() != one.request()}")
+                let _ = link.send(answer(two, .Allow))
+                log.push(decision(second.join_ok()))
+            }
+            log
+        })?
+        assert log == ["ok", "ok", "deny: The user denied this from ward.", "ok", "another ask: true", "allow"]
+    }
+}
+
+test "a killed hook takes its ask off the board, and an answer in the terminal ends the hook silently" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, places =>
+            let log: Vec<str> = []
+            let fd = (try Sock.connect(places.socket)).ok() ?? return ["no ward"]
+            let _ = try std.sys.Net.send(fd, "${hook_input("s1", "Bash", bash("ls"))}\n")
+            log.push(app.wait_ask(link, .Claude, "s1"))
+            let to = app.reply(.Claude, "s1") ?? nowhere()
+            std.sys.Net.close_quiet(move fd)
+            log.push(came(app.until(link, { a => a.asks(.Claude, "s1") == 0 }, 5 * SECOND), "the ask to go"))
+            log.push(app.outcome(link, link.send(answer(to, .Allow))))
+            scope {
+                let hook = fork { hook_claude(hook_input("s2", "Bash", bash("ls")), terminal_env(), places.socket) }
+                log.push(app.wait_ask(link, .Claude, "s2"))
+                for status in ["waiting", "busy"] {
+                    let poll = "[{\"kind\":\"interactive\",\"cwd\":\"/work/app\",\"startedAt\":1,\"pid\":4242,\"sessionId\":\"s2\",\"status\":\"$status\",\"waitingFor\":\"permission prompt\"}]"
+                    let _ = try ward.feeds.claude_apply_one(mut app.board, poll, now_ms())
+                }
+                let _ = app.until(link, { _ => true }, SECOND)
+                log.push("${decision(hook.join_ok())}, ${app.asks(.Claude, "s2")} asks")
+            }
+            log
+        })?
+        assert log == ["ok", "ok", "already answered", "ok", "nothing, 0 asks"]
+    }
+}
+
+test "input that is no ask gets a pass and shows nothing, and ward try shows the demo" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, places =>
+            let pass = "{\"decision\":\"pass\"}"
+            let log: Vec<str> = []
+            for line in ["{\"cwd\": 3}", "", "not json", "[]", "{\"ward\":\"what\"}", "{\"session_id\":\"s1\",\"tool_name\":7}", "\u{0}\u{1}"] {
+                let got = says(places.socket, line)
+                if got != pass { log.push("$line: $got") }
+            }
+            let _ = app.until(link, { _ => true }, SECOND)
+            log.push("${app.board.sessions.len()} rows")
+            log.push(try { try_demo(places.socket)?; "shown" } catch { Failed { why } => why.clone() })
+            let _ = app.until(link, { a => !a.news.is_empty() }, SECOND)
+            log.push("${app.board.sessions.len()} rows, ${app.board.sessions[0].title}")
+            let to = app.reply(.Demo, ward.feeds.DEMO_ID) ?? nowhere()
+            log.push(app.outcome(link, link.send(answer(to, .Allow))))
+            log.push(app.outcome(link, link.send(answer(to, .Allow))))
+            log
+        })?
+        assert log == ["0 rows", "shown", "1 rows, ${ward.feeds.DEMO_TITLE}", "sent", "already answered"]
+    }
+}
+
+test "a session outside a terminal is left alone, and with no ward a hook prints nothing at once" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, places =>
+            let log: Vec<str> = []
+            for entry in ["t3-code", "sdk-cli", "sdk-ts", "claude-vscode"] {
+                let env = terminal_env()
+                env.entrypoint = .Some(entry.clone())
+                log.push(decision(hook_claude(hook_input("s1", "Bash", bash("ls")), env, places.socket)))
+            }
+            let start = std.sys.Clock.now()
+            log.push(decision(hook_claude("not json", terminal_env(), places.socket)))
+            log.push(decision(hook_claude(hook_input("s1", "Bash", bash("ls")), terminal_env(), "${places.home}/absent.sock")))
+            let stale = "${places.home}/stale.sock"
+            if (try Sock.listen(stale)).ok() is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            log.push(decision(hook_claude(hook_input("s1", "Bash", bash("ls")), terminal_env(), stale)))
+            log.push(try { try_demo(stale)?; "shown" } catch { Failed { why } => why.clone() })
+            log.push("at once: ${std.sys.Clock.now() - start < SECOND}")
+            let _ = app.until(link, { _ => true }, SECOND)
+            log.push("${app.board.sessions.len()} rows")
+            log
+        })?
+        assert log == ["nothing", "nothing", "nothing", "nothing", "nothing", "nothing", "nothing", "Ward Blood is not running. Open it, then run: ward-blood try", "at once: true", "0 rows"]
+    }
+}
+
+test "only the owner reaches the socket, and a second ward takes a stale socket but not a live one" {
+    provide { Machine } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        let path = "$top/sub/w.sock"
+        let me = Sock.own_uid()?
+        let log: Vec<str> = []
+        let first = HookServer.open(path, .Some(me + 1))?
+        log.push("${std.sys.Fs.stat(path)?.mode & 0o777} ${std.sys.Fs.stat("$top/sub")?.mode & 0o777}")
+        log.push(try { let s = HookServer.open(path, .None)?; close_raw(s.listener); "opened" } catch { Failed { why } => why.clone() })
+        close_raw(first.listener)
+        log.push(try { let s = HookServer.open(path, .None)?; close_raw(s.listener); "opened" } catch { Failed { why } => why.clone() })
+        assert log == ["${0o600u16} ${0o700u16}", "$path: another ward is listening", "opened"]
+
+        let places = Places.under(top)
+        let link = Link.new()
+        let heard = scope {
+            let live = fork { run_as(link, places, Feeds.none(), .Some(me + 1))? }
+            let _ = until_listening(places.socket)
+            let got = says(places.socket, hook_input("s1", "Bash", bash("ls")))
+            link.stop()
+            let _ = live.join()
+            got
+        }
+        link.close()
+        assert heard == "-"
+    }
+}

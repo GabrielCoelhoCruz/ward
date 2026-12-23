@@ -1,0 +1,72 @@
+/// The Rex feed: `rex events` as it prints, after a snapshot of every block.
+namespace ward.live
+
+/// How often to look again while Rex isn't there.
+priv const REX_OFF: u64 = 5 * SECOND
+
+enum RexEnd { Off { problem: ward.feeds.Problem }, Down { why: str } }
+
+/// `optional`: the user didn't name Rex, so a Mac without it isn't told how to install it.
+fn rex_off(problem: ward.feeds.Problem, optional: bool) -> ward.feeds.Problem { if optional { ward.feeds.Problem.plain(problem.what) } else { problem.clone() } }
+
+fn rex_feed(h: Hub, optional: bool) needs { Wake, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let backoff = SECOND
+    // The board hears when Rex turns off, not on every look while it stays off.
+    let off = false
+    loop {
+        let end = rex_connection(h)
+        if std.tasks.scope_cancelled() { return }
+        match end {
+            .Off(problem) => {
+                if !off { h.tell(.Off { tool: .Rex, reason: rex_off(problem, optional) }) }
+                off = true
+                backoff = SECOND
+                if !rest(REX_OFF) { return }
+            }
+            .Down(why) => {
+                off = false
+                h.tell(.Health { tool: .Rex, problem: .Some(ward.feeds.Problem.plain(why)) })
+                if !rest(backoff) { return }
+                backoff = next_backoff(backoff, false)
+            }
+        }
+    }
+}
+
+/// One connection: starts `rex events`, takes a snapshot, so nothing between the two is lost, then
+/// sends each line until the stream ends.
+fn rex_connection(h: Hub) -> RexEnd needs { Wake, std.sys.Fs, std.sys.Process } {
+    match rex_status(h.places) {
+        .Up => {}
+        .Off(problem) => return .Off(problem.clone())
+        .Down(why) => return .Down(why.clone())
+    }
+    let .Some(cmd) = rex_command(h.places, ["events", "--all", "--json"]) else { return .Off(ward.feeds.rex_missing()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    let end = try {
+        let child = std.sys.spawn_io(cmd, options)?
+        defer child.abort()
+        try {
+            h.tell(.RexSync(rex_snapshot(h.places)?))
+            let rx = std.bytes.Bytes.new()
+            // A cancelled scope ends the wait.
+            while child.read_stdout_some(mut rx)? > 0 {
+                let done: u64 = 0
+                while newline_from(rx, done) is .Some(end) {
+                    h.tell(.RexLine(std.text.from_utf8_lossy(rx.view_of()[done..end])))
+                    done = end + 1
+                }
+                rx.consume(done)
+                if rx.len() > LINE_CAP { break }
+            }
+            "event stream closed"
+        } catch { Failed { why } => why.clone(), _ => ? }
+    } catch { std.sys.IoError { kind, .. } => "rex events: ${io_words(kind)}" }
+    // The stream also ends when the server stops; that is off, not down.
+    match rex_status(h.places) {
+        .Off(problem) => .Off(problem.clone())
+        _ => .Down(end)
+    }
+}
