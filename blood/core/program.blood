@@ -194,37 +194,135 @@ pub fn wrapped_in(words: Vec<str>) -> Vec<str> {
     dirs
 }
 
-/// The options of the wrapper `name` that take a value.
+/// The options of the wrapper `name` that take a value, from its macOS, BSD and GNU (util-linux) man
+/// pages. One whose value may only stand in the same word (`xargs --eof[=x]`) is not among them.
 priv fn valued(name: str) -> str {
     match name {
         "sudo" => "-u -g -C -D -p -h -r -t -T -R -U --user --group --close-from --chdir --prompt --host --role --type --command-timeout --chroot --other-user"
-        "doas" => "-u -C"
-        "env" => "-u -C -S -P --unset --chdir --split-string"
+        "doas" => "-u -C -a"
+        "env" => "-u -C -S -P -a -L -U --unset --chdir --split-string --argv0"
         "nice" => "-n --adjustment"
         "ionice" => "-n -c -p --class --classdata --pid"
-        "xargs" => "-I -n -P -L -d -a -s -E -J -R -S --max-args --max-lines --max-procs --delimiter --arg-file --max-chars --eof"
+        "xargs" => "-I -n -P -L -d -a -s -E -J -R -S --max-args --max-procs --delimiter --arg-file --max-chars --process-slot-var"
         "timeout" => "-s -k --signal --kill-after"
         "exec" => "-a"
         "time" => "-o -f --output --format"
         "caffeinate" => "-t -w"
         "stdbuf" => "-i -o -e --input --output --error"
-        "arch" => "-arch -e"
+        "arch" => "-arch -e -d"
         "sandbox-exec" => "-f -n -p -D"
-        "taskpolicy" => "-c -d -g -t -l -m -p -j"
+        "taskpolicy" => "-c -d -g -t -l -m -p -j -S"
         "xcrun" => "-sdk --sdk -toolchain --toolchain"
-        "chroot" => "-u -g -G"
+        "chroot" => "-u -g -G --userspec --groups"
         "taskset" => "-p"
-        "chrt" => "-T -P -D"
-        "strace" => "-e -o -p -s -u -E -a -O -S -P -I -b -X"
+        "chrt" => "-T -P -D --sched-runtime --sched-period --sched-deadline"
+        "strace" => "-e -o -p -s -u -E -a -O -S -P -I -b -X -U --trace --abbrev --verbose --raw --signal --status --read --write --fault --inject --attach --env --user --output --string-limit --columns --trace-path --interruptible --detach-on --summary-sort-by --summary-columns --argv0"
         "dtruss" => "-n -p -t -b"
         _ => ""
     }
 }
 
-/// The command line an `env -S '…'` (`--split-string`) among the wrappers `words` splits and runs.
-pub fn split_string(words: Vec<str>) -> Option<str> {
-    let env = words.find_index({ w => program_name(w) == "env" })?
-    values_of(tail(words, env + 1), "-S --split-string", valued("env")).get_cloned(0)
+/// An `env -S text` (`--split-string`) among the wrappers of a command: its words from `at` up to `next`
+/// stand for the options before the `-S` in the same word (`-iS`) and what `text` splits into.
+pub struct Split { pub at: u64, pub next: u64, pub options: str, pub text: str }
+
+pub fn split_string(words: Vec<str>) -> Option<Split> {
+    let now = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let at = i
+        let word = words[i].clone()
+        i += 1
+        if option(word, valued(now), clustered(now)) is .Some(o) {
+            let text = o.value.clone()
+            if text is .None {
+                text = words.get_cloned(i)
+                i += 1
+            }
+            if now == "env" && among(o.name, "-S --split-string") {
+                let .Some(t) = text else { return .None }
+                let held = if o.value is .Some(v) { v.len() } else { 0 }
+                let options = if word.starts_with("--") { "" } else { word[..word.len() - held - 1].clone() }
+                return .Some(Split { at, next: i, options: if options.len() > 1 { options } else { "" }, text: t.clone() })
+            }
+        } else if is_wrapper(program_name(word)) {
+            now = program_name(word)
+        }
+    }
+    .None
+}
+
+/// The words `env -S` splits `text` into: at spaces and `\_`, with quotes and backslashes, and no other
+/// character a shell would act on.
+priv fn env_words(text: str) -> Vec<Word> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quoted: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        let ends = quoted == 0 && one_of(c, " \t\n\r\u{c}")
+        if quoted == 0 && one_of(c, "'\"") {
+            quoted = c
+            open = true
+            continue
+        }
+        if quoted != 0 && c == quoted {
+            quoted = 0
+            continue
+        }
+        if c == '\\' && i < text.len() {
+            c = text.byte(i)
+            i += 1
+            if c == '_' && quoted != '\'' {
+                ends = quoted == 0
+                c = ' '
+            } else if quoted == '\'' && !one_of(c, "'\\") {
+                word.push_byte('\\')
+            } else if one_of(c, "tnrfv") {
+                c = '\t'
+            }
+        }
+        if ends {
+            if open { words.push(std.text.from_utf8_lossy(word)) }
+            word.clear()
+            open = false
+        } else {
+            word.push_byte(c)
+            open = true
+        }
+    }
+    if open { words.push(std.text.from_utf8_lossy(word)) }
+    [Word { text: w.clone(), vars: var_names(w) } for w in words]
+}
+
+/// `s` as `env -S` runs it, the text split in its place, so options of `env` that lead the text and the
+/// words after it are read like any others. `.None` when it has no `env -S`.
+pub fn split_form(s: Simple) -> Option<Simple> {
+    let texts = s.texts()
+    let .Some(split) = split_string(head(texts, program_start(texts).at)) else { return .None }
+    let inner = env_words(split.text)
+    // What the shell expands in the text, and what it runs to make it.
+    if !inner.is_empty() {
+        for i in split.at..split.next {
+            inner[0].vars.append_cloned(s.words[i].vars)
+            inner[0].subs.append_cloned(s.words[i].subs)
+        }
+    }
+    let out = s.clone()
+    out.words = s.words.slice(0, split.at)
+    if !split.options.is_empty() { out.words.push(Word { text: split.options.clone() }) }
+    out.words.append_cloned(inner)
+    out.words.append_cloned(s.words.slice(split.next, s.words.len()))
+    .Some(out)
+}
+
+/// `words` hold an `env -S`, and the command line it runs.
+pub fn split_line(words: Vec<str>) -> Option<str> {
+    let .Some(s) = split_form(Simple { words: [Word { text: w.clone() } for w in words] }) else { return .None }
+    .Some(std.text.join([quote(w) for w in s.texts()], " "))
 }
 
 /// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the

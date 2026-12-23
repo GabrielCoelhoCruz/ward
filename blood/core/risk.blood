@@ -222,7 +222,10 @@ priv fn merge(mut out: Vec<Finding>, pipes: Vec<Pipeline>) {
     }
 }
 
-priv fn too_deep(mut out: Vec<Finding>) { red(mut out, .Unclassified, "nested too deep", "runs a command nested too deep to read") }
+/// The kind of the finding for a command nested deeper than `DEPTH`.
+pub const TOO_DEEP: str = "nested too deep"
+
+priv fn too_deep(mut out: Vec<Finding>) { red(mut out, .Unclassified, TOO_DEEP, "runs a command nested too deep to read") }
 
 /// Reads `line` into `out`. Its substitutions come first, each from where the command runs.
 pub fn Run.pipelines(mut r: Run, line: str, mut out: Vec<Pipeline>) needs { std.sys.Fs } {
@@ -349,12 +352,30 @@ priv fn Run.judge(mut r: Run, s: Simple, prev: Option<Simple>, each: bool, mut f
         too_deep(mut found.mine)
         return start
     }
-    if split_string(head(words, start)) is .Some(split) {
-        let rest: Vec<str> = [quote(w) for w in tail(words, start)]
-        r.nested("${split} ${std.text.join(rest, " ")}", mut found.mine)
+    // The command before the pipe as `env -S` runs it; each step takes one `-S` away.
+    let before = prev.clone()
+    for _ in 0..DEPTH {
+        let .Some(p) = before.clone() else { break }
+        let .Some(split) = split_form(p) else { break }
+        before = .Some(split)
+    }
+    if split_form(s) is .Some(run) {
+        if split_string(head(words, start)) is .Some(split) { r.split_text(words, split, mut found.mine) }
+        if r.budget.spent { return start }
+        let dir = r.dir.clone()
+        let moved = r.moved
+        let lost = r.lost
+        r.depth += 1
+        let _ = r.judge(run, before, each || begin.many, mut found)
+        r.depth -= 1
+        r.dir = dir
+        r.moved = moved
+        r.lost = lost
+        // The text may be empty or hold only options (`env -S "$X" touch f`), so what follows it is read
+        // as a command too.
     }
     if start < words.len() && fetches(s.words[start].subs) { fetched_script(mut found.mine) }
-    // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
+    // `env` with no command prints the environment.
     let bare = start >= words.len()
     if bare && !bare_env(words) {
         r.paths("", [], s, mut found.mine)
@@ -377,17 +398,17 @@ priv fn Run.judge(mut r: Run, s: Simple, prev: Option<Simple>, each: bool, mut f
     let lost = r.lost
     for d in folders { r.enter(d) }
     let args = tail(words, start + 1)
-    let stdin = stdin_text(s, prev)
+    let stdin = stdin_text(s, before)
     if among(name, "rm unlink") {
         let ops: Vec<Word> = []
         for i in start + 1..s.words.len() { if !flagged(s.words[i].text) { ops.push(s.words[i].clone()) } }
         removes(name, args, ops, begin.sudo, each || begin.many, mut found.mine)
     } else {
-        r.program(name, args, s, start, prev, stdin, mut found.mine)
+        r.program(name, args, s, start, before, stdin, mut found.mine)
     }
     network(name, args, mut found.mine)
     if name == "ssh" { r.over_ssh(args, mut found.mine) }
-    if prev is .Some(p) { piped_into(name, p.texts(), mut found.pipe) }
+    if before is .Some(p) { piped_into(name, p.texts(), mut found.pipe) }
     r.paths(name, args, inner, mut found.mine)
     secret_vars(s, mut found.mine)
     if apart {
@@ -396,6 +417,28 @@ priv fn Run.judge(mut r: Run, s: Simple, prev: Option<Simple>, each: bool, mut f
         r.lost = lost
     }
     start
+}
+
+/// `env` gives a `;` or a `*` in the text it splits to the program as it is. Ward reads the text as a
+/// shell line too.
+priv fn Run.split_text(mut r: Run, words: Vec<str>, split: Split, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    if !r.budget.spend(split.text.len()) || !shell_marks(split.text) { return }
+    let before: Vec<str> = [quote(w) for w in head(words, split.at)]
+    let rest: Vec<str> = [quote(w) for w in tail(words, split.next)]
+    r.nested("${std.text.join(before, " ")} ${split.options} ${split.text} ${std.text.join(rest, " ")}", mut out)
+}
+
+priv fn shell_marks(text: str) -> bool {
+    for i in 0..text.len() { if !(is_alpha(text.byte(i)) || is_digit(text.byte(i)) || one_of(text.byte(i), " -_./:=,+@%'\"")) { return true } }
+    false
+}
+
+/// The folder `cd` goes to with the operands `pos`. zsh reads `cd old new` as the working folder with
+/// `old` replaced, and `+1` is a folder of its stack.
+priv fn cd_target(pos: Vec<str>) -> str {
+    if pos.is_empty() { return "~" }
+    let count = after(pos[0], "+") ?? "x"
+    if pos.len() > 1 || (!count.is_empty() && trim_start_of(count, "0123456789").is_empty()) { "-" } else { pos[0].clone() }
 }
 
 /// Follows a `cd` to `target`.
@@ -443,7 +486,7 @@ priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64
     let pos = positionals(args)
     let rest = s.words.slice(std.num.min(start + 1, s.words.len()), s.words.len())
     match name {
-        "cd" | "pushd" => r.enter(if pos.is_empty() { "~" } else { pos[0].clone() })
+        "cd" | "pushd" => r.enter(cd_target(pos))
         "popd" => r.enter("-")
         "shred" => red(mut out, .DestructiveFs, "shred", "overwrites files so they cannot be recovered")
         "env" => env_dump(mut out)

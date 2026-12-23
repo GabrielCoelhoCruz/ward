@@ -172,9 +172,9 @@ pub fn Run.infra(mut r: Run, name: str, args: Vec<str>, pos: Vec<str>, mut out: 
             red(mut out, .InfraProd, "npm publish", "publishes a package for everyone")
         } else if among(first, "dlx exec x") {
             let rest = tail(args, (index_of(args, first) ?? 0) + 1)
-            r.nested_words(tail(rest, options_end(rest, "")), false, mut out)
+            r.package_runner(rest, mut out)
         }
-        "npx" | "bunx" => r.nested_words(tail(args, options_past(args, "-p --package")), false, mut out)
+        "npx" | "bunx" => r.package_runner(args, mut out)
         "twine" | "gem" | "poetry" | "uv" if among(first, "upload push publish") => red(mut out, .InfraProd, "package publish", "publishes a package for everyone")
         "docker" | "podman" => {
             let sub = if first == "compose" { second } else { first }
@@ -182,7 +182,7 @@ pub fn Run.infra(mut r: Run, name: str, args: Vec<str>, pos: Vec<str>, mut out: 
                 red(mut out, .InfraProd, "docker push", "publishes an image to a registry")
             } else if sub == "exec" {
                 let rest = tail(args, (index_of(args, "exec") ?? args.len()) + 1)
-                let at = options_past(rest, "-e --env -u --user -w --workdir --env-file --index")
+                let at = options_past(rest, "-e --env -u --user -w --workdir --env-file --index --detach-keys")
                 // The container's name stands before the command.
                 if at < rest.len() { r.elsewhere(std.text.join(tail(rest, at + 1), " "), mut out) }
             }
@@ -192,6 +192,26 @@ pub fn Run.infra(mut r: Run, name: str, args: Vec<str>, pos: Vec<str>, mut out: 
         "gpg" if any_starts(args, "--export-secret") => red(mut out, .SecretAccess, "gpg secret keys", "exports private keys")
         _ => {}
     }
+}
+
+/// What `npx`, `bunx`, `npm exec` and `pnpm dlx` run: the words after their options, or the line `-c`
+/// gives a shell.
+priv fn Run.package_runner(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") {
+        if option(args[i], "-p --package -c --call -w --workspace --registry --cache --userconfig --prefix", true) is .Some(o) {
+            let value = if o.value is .None { args.get_cloned(i + 1) } else { o.value.clone() }
+            if among(o.name, "-c --call") { if value is .Some(line) { r.nested(line, mut out) } }
+            // Not each of them gives these a value (`pnpm dlx -c`, `pnpm exec -w`): the next word may be
+            // the program.
+            if o.value is .None {
+                r.nested_words(tail(args, i + 1), false, mut out)
+                i += 1
+            }
+        }
+        i += 1
+    }
+    r.nested_words(tail(args, i), false, mut out)
 }
 
 priv fn github(args: Vec<str>, first: str, second: str, mut out: Vec<Finding>) {
@@ -251,6 +271,6 @@ priv fn curl_uploads(args: Vec<str>) -> bool {
 
 /// The command `ssh` runs on the host it names.
 pub fn Run.over_ssh(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
-    let host = options_past(args, "-p -i -l -o -F -J -L -R -D -E -b -c -e -m -O -Q -S -W -w -B -I")
+    let host = options_past(args, "-p -i -l -o -F -J -L -R -D -E -b -c -e -m -O -Q -S -W -w -B -I -P")
     if host + 1 < args.len() { r.elsewhere(std.text.join(tail(args, host + 1), " "), mut out) }
 }

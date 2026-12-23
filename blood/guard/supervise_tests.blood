@@ -58,3 +58,25 @@ test "a child that reads nothing or never answers is stopped in time" {
         assert std.sys.Clock.now() - started < 10_000_000_000
     }
 }
+
+test "a child a judgement is done with is stopped, with what it started" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent, Fault.Hurried } {
+        let child = start_child(["/bin/sh", "-c", "sleep 60 & echo $$$$ $$!; wait"])?
+        let heard = std.bytes.Bytes.new()
+        let pids = hear(mut child, "", mut heard, 20000)
+        assert pids.split(" ").len() == 2
+        std.sys.IoChild.abort(move child)
+        // The system reaps the program it started, a moment later. A dead child nobody reaped would
+        // still answer.
+        let until = std.sys.Clock.now() + 10_000_000_000
+        while alive(pids)? && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+        assert !alive(pids)?
+    }
+}
+
+/// One of the processes `pids` answers.
+priv fn alive(pids: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "for p in $pids; do kill -0 $$p 2>/dev/null && echo yes; done; true"]
+    std.sys.Process.run(cmd)?.stdout.contains("yes")
+}

@@ -329,7 +329,8 @@ priv fn text_flags(name: str) -> str {
         "curl" => CURL_TEXT
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => "-e --regexp -g --glob -t --type -T -A -B -C -m --include --exclude --exclude-dir"
         "find" => "-name -iname -path -ipath -wholename -iwholename -regex -iregex -lname -ilname"
-        "scp" | "sftp" | "rsync" => "-i -o -P -e -F -J"
+        "scp" | "sftp" => "-i -o -P -e -F -J"
+        "rsync" => "-e --rsh"
         n if !(lang(n) is .None) => "-c -e -E --eval -p --print -m -W -X"
         n if is_sql(n) => "-c --command -e --execute -Q -q -U -h -H -u --user --host"
         _ => ""
@@ -344,11 +345,17 @@ priv fn other_flags(name: str) -> str {
         "grep" | "egrep" | "fgrep" | "rg" => "-f --file"
         "sort" => "-k -S -t -T"
         "tar" => "-f -T -X -b -g -I -K -L -N -V -F -H"
-        "cp" | "mv" | "ln" | "install" => "-S -m -o -g"
+        "cp" | "mv" | "ln" => "-S --suffix"
+        "install" => "-S -m -o -g -B -D -f -h -l -M -T --suffix --mode --owner --group --strip-program"
+        "rsync" => RSYNC_VALUED
+        "git" => "-C -j -o -u --git-dir --work-tree --namespace --depth --branch --origin --config --jobs --filter --shallow-since --shallow-exclude --reference --reference-if-able --separate-git-dir --template --upload-pack --server-option --bundle-uri --revision --reason"
         "unzip" => "-x -P"
         _ => ""
     }
 }
+
+/// The options of `rsync` that take a value and name no file it writes here.
+const RSYNC_VALUED: str = "-f -T -B -M --exclude --include --filter --exclude-from --include-from --files-from --temp-dir --block-size --remote-option --backup-dir --bwlimit --chmod --chown --suffix --timeout --contimeout --port --log-file --log-file-format --out-format --max-size --min-size --max-delete --max-alloc --partial-dir --compare-dest --copy-dest --link-dest --rsync-path --password-file --compress-level --compress-choice --checksum-choice --checksum-seed --modify-window --skip-compress --info --debug --iconv --address --sockopts --groupmap --usermap --protocol --read-batch --write-batch --only-write-batch --stop-after --stop-at --early-input --copy-as"
 
 /// Sorts the arguments of `name` into the files it reads and the files it writes.
 priv fn roles(name: str, args: Vec<str>, mut b: Budget, mut f: Files) {
@@ -362,16 +369,23 @@ priv fn roles(name: str, args: Vec<str>, mut b: Budget, mut f: Files) {
     let skipped = text_flags(name)
     let valued = "${written} ${skipped} ${other_flags(name)}"
     let clusters = !among(name, "cc gcc clang c++ g++ clang++ rustc go find openssl")
+    // Each operand; `sure` leaves out a word that may be the value of the option before it. BSD and GNU
+    // give some letters (`cp -S`) a value and some none, so where an operand's place decides what it is,
+    // both lists count.
     let pos: Vec<str> = []
+    let sure: Vec<str> = []
+    let value_at = args.len()
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if a == "--" {
-            for rest in tail(args, i) { pos.push(rest.clone()) }
+            pos.append_cloned(tail(args, i))
+            sure.append_cloned(tail(args, i))
             break
         }
         if !flagged(a) {
+            if value_at != i - 1 { sure.push(a.clone()) }
             pos.push(a)
             continue
         }
@@ -379,7 +393,10 @@ priv fn roles(name: str, args: Vec<str>, mut b: Budget, mut f: Files) {
             i += 1
             continue
         }
-        if option(a, valued, clusters) is .Some(o) {
+        // `rsync` takes no long option cut short: its `--partial` is not `--partial-dir`.
+        let hit: Option<Opt> = if name == "rsync" && a.starts_with("--") && !among(until(a, "="), valued) { .None } else { option(a, valued, clusters) }
+        if hit is .Some(o) {
+            if o.value is .None { value_at = i }
             if among(o.name, written) {
                 if o.value is .Some(v) {
                     f.writes.push(after(v, "=") ?? v.clone())
@@ -414,11 +431,18 @@ priv fn roles(name: str, args: Vec<str>, mut b: Budget, mut f: Files) {
     }
     match name {
         "rm" | "unlink" | "rmdir" | "shred" | "mv" | "touch" | "mkdir" | "truncate" | "tee" => f.writes.append_cloned(pos)
-        "cp" | "ln" | "install" | "rsync" => if pos.try_pop() is .Some(last) {
-            f.writes.push(last)
+        "cp" | "ln" | "install" | "rsync" => {
+            let last = pos.try_pop()
+            if last is .Some(to) { f.writes.push(to.clone()) }
+            if sure.try_pop() is .Some(to) { f.writes.push(to) }
             if name != "ln" || !(args.contains("--symbolic") || any_short(args, "s")) { f.reads.append_cloned(pos) }
         }
-        "chmod" | "chown" | "chgrp" => f.writes.append_cloned(tail(pos, 1))
+        "chmod" | "chown" | "chgrp" => {
+            // The mode or owner is the first operand, unless an option gives it (`chmod -x f`) or none is
+            // needed (`chmod -N f`).
+            let given = args.any({ a => a.starts_with("--ref") && a.contains("=") }) || (name == "chmod" && any_short(args, "rwxXstugoENCIi"))
+            f.writes.append_cloned(if given { pos } else { tail(pos, 1) })
+        }
         "perl" => {
             let files = if args.contains("-f") || any_short(args, "eE") { pos } else { tail(pos, 1) }
             if any_short(args, "i") || args.any({ a => a.starts_with("--in-place") }) { f.writes.append_cloned(files) } else { f.reads.append_cloned(files) }
@@ -438,8 +462,11 @@ priv fn roles(name: str, args: Vec<str>, mut b: Budget, mut f: Files) {
             f.reads.append_cloned(tail(pos, if sub == "grep" { 2 } else { 1 }))
             // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
             // `git mv` and `git rm` change the files they name.
-            if pos.len() > 2 && (sub == "clone" || (sub == "worktree" && pos[1] == "add")) { f.writes.push(pos[2].clone()) }
-            if among(sub, "mv rm") { f.writes.append_cloned(tail(pos, 1)) }
+            for words in [pos.clone(), sure] {
+                let verb = nth(words, 0)
+                if words.len() > 2 && (verb == "clone" || (verb == "worktree" && words[1] == "add")) { f.writes.push(words[2].clone()) }
+                if among(verb, "mv rm") { f.writes.append_cloned(tail(words, 1)) }
+            }
         }
         _ => f.reads.append_cloned(pos)
     }
