@@ -201,11 +201,15 @@ test "a repo rule is saved once checked, into the repo's root" {
     }
 }
 
-test "with no policy engine linked, nothing runs unseen" {
-    provide { std.sys.Host, Rules.Missing, Rail.Absent } {
+test "the real policy engine decides through the hook" {
+    provide { std.sys.Host, Rules.Core, Rail.Absent } {
         in_repo(true) { r =>
-            assert decided(r, "bypassPermissions", "git status", terminal_env(r)) == "deny ward blocked: this build has no policy engine yet"
-            assert decided(r, "default", "git status", terminal_env(r)) == "ask this build has no policy engine yet"
+            let env = terminal_env(r)
+            assert decided(r, "bypassPermissions", "git status", env).starts_with("allow")
+            assert decided(r, "default", "git reset --hard", env).starts_with("ask git reset --hard")
+            for c in ["git reset --hard", "git reset --hard; timeout", "cat .env", "echo x > '/etc/a b'", "ward claude-hook uninstall", "ward policy allow 'x *'"] {
+                assert decided(r, "bypassPermissions", c, env).starts_with("deny ward blocked")
+            }
         }?
     }
 }

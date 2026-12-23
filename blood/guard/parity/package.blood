@@ -1,7 +1,0 @@
-/// The Blood `ward-cli` for `scripts/blood-guard-parity`, with the policy engine answered by the Rust
-/// one. Never shipped.
-Package {
-    name: "ward.parity"
-    entry: "ward.parity.main"
-    deps: [Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }, Dep { name: "ward.core" }]
-}

@@ -14,7 +14,7 @@ pub fn Run.paths(mut r: Run, name: str, args: Vec<str>, s: Simple, mut out: Vec<
         if x.op.contains(">") { f.writes.push(t) } else { f.reads.push(t) }
     }
     // The arguments of these are text, never paths.
-    if !name.is_empty() && !among(name, "echo printf true false : cd pushd popd export ssh") { roles(name, args, mut f) }
+    if !name.is_empty() && !among(name, "echo printf true false : cd pushd popd export ssh tr") { roles(name, args, mut f) }
     // `rsync` writes to another machine too; every other write names a file here, whatever
     // characters its name holds.
     if name == "rsync" { f.writes.retain({ w => pathish(w) }) }
@@ -296,7 +296,9 @@ priv fn roles(name: str, args: Vec<str>, mut f: Files) {
         "chmod" | "chown" | "chgrp" => f.writes.append_cloned(tail(pos, 1))
         "sed" | "perl" => {
             let given = any_among(args, "-e --expression -f") || (name == "perl" && any_short(args, "eE"))
-            let files = if given { pos } else { tail(pos, 1) }
+            // `sed -i '' …` on macOS: the empty word is the backup suffix, not the program.
+            let words = if nth(pos, 0).is_empty() && has_suffix_word(args) { tail(pos, 1) } else { pos.clone() }
+            let files = if given { words } else { tail(words, 1) }
             if any_short(args, "i") || args.any({ a => a.starts_with("--in-place") }) { f.writes.append_cloned(files) } else { f.reads.append_cloned(files) }
         }
         "dd" => for a in args {
@@ -319,6 +321,15 @@ priv fn roles(name: str, args: Vec<str>, mut f: Files) {
         }
         _ => f.reads.append_cloned(pos)
     }
+}
+
+/// An empty word follows a short option that ends in `i`.
+priv fn has_suffix_word(args: Vec<str>) -> bool {
+    for i in 1..args.len() {
+        let flag = args[i - 1].clone()
+        if args[i].is_empty() && flag.starts_with("-") && !flag.starts_with("--") && flag.ends_with("i") { return true }
+    }
+    false
 }
 
 /// A word a command reads that can name a local file: no URL, no `host:path`, no `NAME=value`. A

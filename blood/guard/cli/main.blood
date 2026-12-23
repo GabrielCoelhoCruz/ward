@@ -2,5 +2,5 @@
 namespace ward.cli
 
 pub fn main() -> u8 needs { ward.guard.Machine, std.sys.Stdio, std.sys.Signals } {
-    provide { ward.guard.Rules.Missing, ward.guard.Rail.Absent } { ward.guard.cli(std.os.args()) }
+    provide { ward.guard.Rules.Core, ward.guard.Rail.Absent } { ward.guard.cli(std.os.args()) }
 }

@@ -1,6 +1,5 @@
-/// What the guard needs from the policy engine, which `ward.core` ports from
-/// `crates/ward-core/src/{policy,risk}.rs`. The types mirror the Rust ones field for field, so the
-/// layer that joins the two only renames.
+/// What the guard needs from the policy engine. `Rules.Core` answers with `ward.core`; tests put a
+/// small table in its place.
 namespace ward.guard
 
 @derive(Copy, Eq, Show)
@@ -71,24 +70,6 @@ pub service Rules {
     fn repo_rule_problem(rule: str) -> Option<str>
     /// `policy::add_repo_allow_command`.
     fn add_repo_allow(toml: str, rule: str) -> str
-}
-
-/// Stands in until `ward.core` has the policy engine: it knows no call to be safe, so every one is
-/// Red Zone, which asks or is denied and never runs unseen.
-pub layer Rules.Missing: Rules {
-    fn defaults() -> Policy { Policy {} }
-    fn parse(_toml: str) -> Policy fails { BadPolicy } { Policy {} }
-    fn merge(base: Policy, _repo: Policy, _root: str) -> Policy { base.clone() }
-    fn judge(_policy: Policy, _call: ToolCall) -> Verdict {
-        .Escalate { level: .RedZone, category: Category { name: "Unclassified", label: "unclassified" }, reason: "this build has no policy engine yet", rule: .None, checkpoint: true }
-    }
-    fn kind(_tool: str) -> ToolKind { .Other }
-    fn shell_command(_input: std.json.Value) -> Option<str> { .None }
-    fn read_only(_command: str) -> bool { false }
-    fn destructive(_command: str) -> bool { true }
-    fn only_wildcards(_rule: str) -> bool { true }
-    fn repo_rule_problem(_rule: str) -> Option<str> { .None }
-    fn add_repo_allow(toml: str, _rule: str) -> str { toml.clone() }
 }
 
 /// What a checkpoint taken before a call says about it: the tool, then the file paths an edit

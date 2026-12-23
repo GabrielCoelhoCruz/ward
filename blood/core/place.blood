@@ -47,6 +47,8 @@ priv fn resolve_plain(w: str, cwd: Option<str>, home: Option<str>) -> Option<str
         let rest = if user.len() < named.len() { named[user.len() + 1..].clone() } else { "" }
         if user == "+" { return if cwd is .Some(c) { .Some(normalize("${c}/${rest}")) } else { .None } }
         if user == "-" || user.is_empty() { return .None }
+        // No user has such a name: the shell left a quoted `~$x` as it is.
+        if has_any(user, "$$`") { return if cwd is .Some(c) { .Some(normalize("${c}/${w}")) } else { .None } }
         return if home is .Some(h) { .Some(normalize("${parent_dir(h)}/${user}/${rest}")) } else { .None }
     }
     if w.starts_with("/") { return .Some(normalize(w)) }

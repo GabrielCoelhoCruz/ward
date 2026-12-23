@@ -208,3 +208,20 @@ test "ward asks no question about a folder the system mounts on demand" {
         assert_red("echo x > /home/me/.zshrc", .ScopeEscape)
     }
 }
+
+test "text that looks like a path or like ward is not a risk" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "sed -i '' '/TODO fix/d' README.md", "sed -i '' '/DEBUG/d' README.md", "sed -E -i '' '/a b/d' README.md", "sed -Ei '' '/a b/d' README.md"
+            "printf 'a/b c\\n' | tr '/ ' '__'", "printf 'a/b\\n' | tr -d '/'", "touch '~$$Budget.xlsx'"
+        ] { assert findings(c).is_empty() }
+        assert_not_red("cargo run --example forward_args -- policy allow")
+        assert_not_red("cargo run -p steward -- init --force")
+        for c in ["sed -i '' '/a b/d' /etc/hosts", "sed -i '' -e '/a b/d' '/Users/x/a b/f'", "sed -i '/a b/d' /etc/hosts", "tr a b < in > /etc/hosts"] { assert_red(c, .ScopeEscape) }
+        for c in [
+            "cargo run -pward-cli -- policy allow x", "cargo run --package=ward-cli -- policy allow x", "cargo run --bin ward -- policy allow x"
+            "cargo run --manifest-path ~/code/ward/Cargo.toml -- policy allow x", "cargo run -p ward-cli@0.3.0 -- policy allow x"
+            "open -naWard --args policy allow x", "open /Applications/Ward.app --args policy allow x"
+        ] { assert_kind(c, "ward policy allow") }
+    }
+}

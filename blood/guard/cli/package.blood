@@ -1,4 +1,4 @@
-/// The `ward-cli` program. `ward.core` replaces `Rules.Missing` here once it has the policy engine.
+/// The `ward-cli` program.
 Package {
     name: "ward.cli"
     entry: "ward.cli.main"

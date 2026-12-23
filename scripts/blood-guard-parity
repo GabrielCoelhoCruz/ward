@@ -7,15 +7,15 @@ tree, `git status`, `git log`, `git stash`, HEAD and the index, and each checkpo
 (its tree, parent and message). Scenarios: linked worktrees, staged and deleted files, symlinks, odd names, nested
 repositories, attributes, the hooks, `ward run`, and random file operations from a seed.
 
-HOME, TMPDIR and every config folder point into a temp folder that is removed at the end. The
-policy verdicts of the Blood side come from the Rust oracle, so a difference is in the guard.
+HOME, TMPDIR and every config folder point into a temp folder that is removed at the end. Each side
+uses its own policy engine; scripts/blood-parity compares those alone.
 
 usage: scripts/blood-guard-parity [--random N] [--seed S] [--jobs N] [--only TEXT] [--times]
 """
 import argparse, concurrent.futures, json, os, pathlib, random, re, shutil, stat, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-RUST, BLOOD, ORACLE = ROOT / "target/debug/ward-cli", ROOT / "target/blood-guard-parity", ROOT / "target/debug/examples/oracle"
+RUST, BLOOD = ROOT / "target/debug/ward-cli", ROOT / "target/blood-ward-cli"
 DATE = "1700000000 +0000"
 NAMES = ["a", "a/inner", "b.txt", "d/x", "d/e/z", "sp ace.txt", "ünï.txt", "日本/ファイル.md", "-dash", "new\nline", "tab\there", 'qu"ote', "d", "*.star", ":(top)x"]
 IGNORED = ["x.log", "d/q.log", "a/k.log", "ign/f"]
@@ -31,7 +31,7 @@ class Side:
         for d in [self.home, self.repo, self.root / "tmp", self.root / "bin", self.root / "outside"]:
             d.mkdir(parents=True)
         (self.root / "outside/keep.txt").write_text("outside\n")
-        self.env = {"HOME": str(self.home), "TMPDIR": str(self.root / "tmp"), "XDG_CONFIG_HOME": str(self.home / ".config"), "WARD_ORACLE": str(ORACLE),
+        self.env = {"HOME": str(self.home), "TMPDIR": str(self.root / "tmp"), "XDG_CONFIG_HOME": str(self.home / ".config"),
                     "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_DATE": DATE, "GIT_COMMITTER_DATE": DATE, "LC_ALL": "en_US.UTF-8"}
         self.ids = {}
 
@@ -504,8 +504,7 @@ def main():
     ap.add_argument("--only", default="")
     a = ap.parse_args()
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-cli"], cwd=ROOT, check=True)
-    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-core", "--example", "oracle"], cwd=ROOT, check=True)
-    subprocess.run(["blood", "build", "ward.parity.main", "-o", str(BLOOD)], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["blood", "build", "ward.cli.main", "-o", str(BLOOD)], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
     todo = [hooks, many, secrets, runs, basics, same_second_edit, worktrees, unborn, nested, refusals, attributes, usage, parallel] + [random_ops(a.seed + i) for i in range(a.random)]
     todo = [t for t in todo if a.only in t.__name__]
     base = pathlib.Path(tempfile.mkdtemp(prefix="ward-parity-"))

@@ -9,6 +9,21 @@ pub fn options_end(args: Vec<str>, valued: str) -> u64 {
     std.num.min(i, args.len())
 }
 
+/// An argument of `open` or `cargo run` that names ward's app or a package or path of it: `ward`,
+/// `ward-cli` or `ward-app` as a whole name (`dev.ward`, `--package=ward-cli`), or anywhere in a
+/// short option, whose value may be joined to it (`-pward-cli`).
+priv fn names_ward(word: str) -> bool {
+    let arg = std.text.ascii_lower_str(word)
+    if arg.starts_with("-") && !arg.starts_with("--") && arg.contains("ward") { return true }
+    let from: u64 = 0
+    for i in 0..=arg.len() {
+        if i < arg.len() && (is_alpha(arg.byte(i)) || is_digit(arg.byte(i)) || one_of(arg.byte(i), "-_")) { continue }
+        if from <= i && arg.is_char_boundary(i) && arg.is_char_boundary(from) && among(arg[from..i], "ward ward-cli ward-app") { return true }
+        from = i + 1
+    }
+    false
+}
+
 /// The commands that turn ward off or loosen it. An agent that runs one unseen is no longer
 /// guarded, so no rule waives them (the category sees to it). Ward's app reads the words after
 /// `open --args`; `cargo run` in ward's own repo builds and runs it.
@@ -16,7 +31,7 @@ pub fn ward_command(name: str, args: Vec<str>, pos: Vec<str>, mut out: Vec<Findi
     let own = args.clone()
     if name == "open" || (name == "cargo" && nth(pos, 0) == "run") {
         let .Some(at) = index_of(args, if name == "open" { "--args" } else { "--" }) else { return }
-        if !head(args, at).any({ a => std.text.ascii_lower_str(a).contains("ward") }) { return }
+        if !head(args, at).any({ a => names_ward(a) }) { return }
         own = tail(args, at + 1)
     } else if !among(std.text.ascii_lower_str(name), "ward ward-cli") {
         return
