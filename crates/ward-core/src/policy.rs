@@ -697,7 +697,7 @@ impl Place {
     fn of(call: &ToolCall<'_>) -> Self {
         let cwd = risk::normalize(call.cwd);
         let root = call.repo_root.map_or_else(|| cwd.clone(), risk::normalize);
-        let root = Some(risk::real(&root).unwrap_or(root));
+        let root = Some(risk::real(&root, Some(&root)).unwrap_or(root));
         let home = root.as_deref().and_then(risk::home_of).or_else(|| risk::home_of(&cwd));
         Self { cwd, root, home }
     }
@@ -743,7 +743,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     // A read is checked for secrets and deny rules where its links point too.
     let path = |raw: &str, folder: bool| {
         let resolved = place.resolve(raw);
-        let real = resolved.as_deref().and_then(risk::real);
+        let real = resolved.as_deref().and_then(|p| risk::real(p, place.root.as_deref()));
         let scope = if write { real.clone() } else { resolved.clone() };
         let named = resolved.unwrap_or_else(|| raw.to_owned());
         Target { shown: raw.to_owned(), probe: real.unwrap_or_else(|| named.clone()), scope, named, folder }

@@ -685,3 +685,20 @@ fn wards_other_commands_keep_their_verdict() {
     }
     assert!(findings("echo ward policy allow x").is_empty());
 }
+
+// ---- Folders the system mounts on demand -----------------------------------------------------
+
+#[test]
+fn many_paths_in_a_folder_mounted_on_demand_are_judged_at_once() {
+    // Each new name under `/home` takes macOS's automounter a third of a second or more to refuse,
+    // and a hook that runs past its limit lets the call run.
+    for prefix in ["/home", "/HOME", "/System/Volumes/Data/home", "/net"] {
+        let names: Vec<String> = (0..12).map(|i| format!("{prefix}/ward{}x{i}/x", std::process::id())).collect();
+        let start = Instant::now();
+        let command = format!("cat {}; git -C {} push; echo x > {}; rm -rf src", names.join(" "), names[0], names[1]);
+        let found = findings(&command);
+        assert!(found.iter().any(|f| f.kind == "rm -r") && found.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ScopeEscape), "{found:?}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{prefix}: {:?}", start.elapsed());
+    }
+    red_cat("echo x > /home/me/.zshrc", RiskCategory::ScopeEscape);
+}

@@ -991,6 +991,8 @@ const FS_BUDGET: usize = 4096;
 /// The filesystem work one analysis may do, and what it has resolved so far.
 #[derive(Default)]
 struct Budget {
+    /// Whose folder may sit where the system mounts on demand ([`on_demand`]).
+    root: Option<String>,
     used: std::cell::Cell<usize>,
     exhausted: std::cell::Cell<bool>,
     real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
@@ -1014,7 +1016,7 @@ impl Budget {
         if let Some(hit) = self.real.borrow().get(path) {
             return hit.clone();
         }
-        let out = real_with(path, &mut || self.take());
+        let out = real_with(path, self.root.as_deref(), &mut || self.take());
         if !self.exhausted.get() {
             self.real.borrow_mut().insert(path.to_owned(), out.clone());
         }
@@ -1027,7 +1029,7 @@ impl Budget {
         if let Some(hit) = self.files.borrow().get(path) {
             return hit.clone();
         }
-        if !path.starts_with('/') || !self.take() {
+        if !path.starts_with('/') || on_demand(path, self.root.as_deref()) || !self.take() {
             return None;
         }
         let text = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20).and_then(|_| std::fs::read_to_string(path).ok());
@@ -1056,7 +1058,7 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     if command.len() > MAX_INPUT {
         return too_big(vec![too_large()]);
     }
-    let budget = Budget::default();
+    let budget = Budget { root: root.clone(), ..Budget::default() };
     let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
     let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, budget: &budget };
     let mut out = Vec::new();
@@ -3306,14 +3308,25 @@ fn flat(word: &str) -> String {
 /// `path` (absolute) with the symlinks in the part of it that exists resolved, so a link in the
 /// repo (`h -> ~`) cannot make a write outside it (`h/.zshrc`) look inside. `None` when the path
 /// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
-/// stay as they are on Windows and for relative paths.
-pub(crate) fn real(path: &str) -> Option<String> {
-    real_with(path, &mut || true)
+/// stay as they are on Windows, for relative paths, and [`on_demand`].
+pub(crate) fn real(path: &str, root: Option<&str>) -> Option<String> {
+    real_with(path, root, &mut || true)
+}
+
+/// `path` is in a folder where macOS asks its automounter about each new name, which takes a third
+/// of a second or more, so a command that names many would hold the hook past its limit. Ward does
+/// not look there, unless `root` (the repo) is there too.
+fn on_demand(path: &str, root: Option<&str>) -> bool {
+    cfg!(target_os = "macos")
+        && ["/home", "/net", "/Network/Servers", "/System/Volumes/Data/home"].iter().any(|m| {
+            let under = |p: &str| p.get(..m.len()).is_some_and(|h| h.eq_ignore_ascii_case(m)) && matches!(p.as_bytes().get(m.len()), None | Some(b'/'));
+            under(path) && !root.is_some_and(under)
+        })
 }
 
 /// [`real`], asking `take` before each filesystem call; once it says no, the path stays as it is.
-fn real_with(path: &str, take: &mut dyn FnMut() -> bool) -> Option<String> {
-    if cfg!(windows) || !path.starts_with('/') {
+fn real_with(path: &str, root: Option<&str>, take: &mut dyn FnMut() -> bool) -> Option<String> {
+    if cfg!(windows) || !path.starts_with('/') || on_demand(path, root) {
         return Some(path.to_owned());
     }
     let mut head = std::path::PathBuf::from(path);
