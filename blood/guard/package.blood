@@ -3,7 +3,6 @@
 /// `ward.guard.Rules` service.
 Package {
     name: "ward.guard"
-    entry: "ward.guard.main"
     deps: [Dep { name: "ward.core" }]
     caps: [.Fs, .Process, .Env, .Stdio, .Clock]
 }

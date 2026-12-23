@@ -407,6 +407,21 @@ def hooks(s):
     yield "read needs none", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": "git status"}, "default"))
 
 
+def parallel(s):
+    """Hooks of six sessions at once, each of which must keep its own checkpoint."""
+    s.init()
+    s.write("b.txt", b"at once\n")
+    def hook(i):
+        call = {"session_id": f"s{i}", "cwd": str(s.repo), "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": "touch x"}}
+        return s.ward("hook", "claude", "--pre-tool", stdin=json.dumps(call).encode())
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        said = list(pool.map(hook, range(6)))
+    kept = sorted(re.search(r'"session":"(\w+)"', m).group(1) for _, _, m in s.refs())
+    # Which hook came first is chance, so the refs themselves are not compared.
+    s.git("update-ref", "--stdin", data="".join(f"delete refs/ward/checkpoints/{i}\n" for i, _, _ in s.refs()).encode())
+    yield "at once", {"said": said, "kept": kept, "all kept": kept == [f"s{i}" for i in range(6)] or sys.exit(f"parallel hooks lost a checkpoint: {kept}")}
+
+
 def random_ops(seed):
     """Random file operations before and after each checkpoint, then an undo and its undo."""
     def scenario(s):
@@ -481,7 +496,7 @@ def main():
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-cli"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-core", "--example", "oracle"], cwd=ROOT, check=True)
     subprocess.run(["blood", "build", "ward.parity.main", "-o", str(BLOOD)], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
-    todo = [hooks, many, secrets, runs, basics, same_second_edit, worktrees, unborn, nested, refusals, attributes, usage] + [random_ops(a.seed + i) for i in range(a.random)]
+    todo = [hooks, many, secrets, runs, basics, same_second_edit, worktrees, unborn, nested, refusals, attributes, usage, parallel] + [random_ops(a.seed + i) for i in range(a.random)]
     todo = [t for t in todo if a.only in t.__name__]
     base = pathlib.Path(tempfile.mkdtemp(prefix="ward-parity-"))
     try:

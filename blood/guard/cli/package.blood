@@ -1,0 +1,6 @@
+/// The `ward-cli` program. `ward.core` replaces `Rules.Missing` here once it has the policy engine.
+Package {
+    name: "ward.cli"
+    entry: "ward.cli.main"
+    deps: [Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }]
+}

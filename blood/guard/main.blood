@@ -28,10 +28,6 @@ pub bundle Cli = { Firewall, std.sys.Signals }
 /// Why a command stopped, and its exit code.
 pub struct Stop { pub why: str, pub code: u8 }
 
-pub fn main() -> u8 needs { Machine, std.sys.Stdio, std.sys.Signals } {
-    provide { Rules.Missing, Rail.Absent } { cli(std.os.args()) }
-}
-
 /// Runs one command line and returns its exit code.
 pub fn cli(args: Vec<str>) -> u8 needs { Cli } {
     try { dispatch(args)? } catch {

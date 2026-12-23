@@ -22,7 +22,8 @@ priv fn oracle(case: str) -> std.json.Value needs { std.sys.Process, std.sys.Env
         let _ = try child.write_all("$case\n")
         std.sys.IoChild.close(move child)?.stdout
     } catch {
-        std.sys.IoError { .. } => ""
+        // No answer reads as Red Zone in `judge`, so the script reports it as a difference.
+        std.sys.IoError { kind, .. } => "{\"failed\":${js(std.text.show(kind))}}"
     }
     std.json.Value.parse(answer) ?? .Null
 }

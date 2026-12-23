@@ -67,8 +67,6 @@ priv fn leaf(path: str) -> str {
 /// `c` is a control character (Unicode's `Cc`).
 priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
 
-priv fn starts_any(s: str, set: str) -> bool { !s.is_empty() && ward.core.one_of(s.byte(0), set) }
-
 /// `s` without the leading characters that are in `set` (ASCII).
 priv fn skip_any(s: str, set: str) -> str {
     let i: u64 = 0

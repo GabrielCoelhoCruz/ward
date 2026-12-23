@@ -1,1 +1,1 @@
-Workspace { members: ["core", "oracle", "guard", "guard/parity"] }
+Workspace { members: ["core", "oracle", "guard", "guard/cli", "guard/parity"] }
