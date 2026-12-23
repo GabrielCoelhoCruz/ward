@@ -1,0 +1,126 @@
+/// Codex CLI control through its `PermissionRequest` hook (`ward hook codex`), over the same socket
+/// and with the same decision as Claude Code's. Codex shows its own prompt only after the hook
+/// returns, so an ask the rail cannot show whole passes at once instead of waiting on the rail.
+namespace ward.feeds
+
+/// `first_line`, the first line of a Codex rollout file, says the session runs in Codex's terminal
+/// UI. Only those are answered from the rail: T3 Code's Codex threads come through its own feed,
+/// and `codex exec` has no prompt to fall back to.
+pub fn codex_terminal_session(first_line: str) -> bool {
+    let .Some(v) = json_of(first_line) else { return false }
+    is_type(v, "session_meta") && str_path(v, "/payload/originator") == .Some("codex-tui")
+}
+
+/// Puts the Codex ask `id` on its session's row, making the row. It passes when the rail cannot
+/// answer it: a tool other than a shell command or a patch, a patch that does more than update or
+/// add one file, a diff that `shows` says the row cannot show whole, or a session the user removed.
+pub fn codex_arrive(mut board: Board, req: HookRequest, id: str, now: u64, shows: Change -> bool) -> Arrival {
+    let .Some(ask) = codex_shape(req) else { return .Pass }
+    if req.session_id.is_empty() { return .Pass }
+    if ask.change is .Some(c) && !shows(c) { return .Pass }
+    let key = Key.new(.Codex, req.session_id)
+    let fresh = Session { key: key.clone(), title: place_name(req.cwd), dir: req.cwd.clone(), base: .Running, since: now, jump: .Codex(req.pid), pid: req.pid }
+    let .Some(i) = board.entry(move fresh) else { return .Pass }
+    board.sessions[i].transcript = req.transcript_path.clone()
+    if req.title is .Some(t) { board.sessions[i].title = t.clone() }
+    let reply = Reply { route: .Codex { session: req.session_id.clone(), ask: id.clone() }, shape: .Permission([]) }
+    board.sessions[i].asks.push(Ask { id: id.clone(), kind: .Approval, summary: ask.summary.clone(), since: now, live: true, reply: .Some(reply) })
+    hook_hold(mut board, id, key, ask.change, req.red_zone)
+    .Shown
+}
+
+/// The newest name of Codex thread `session` in `index`, the text of
+/// `$CODEX_HOME/session_index.jsonl`: one line each time a thread is named.
+pub fn codex_thread_name(index: str, session: str) -> Option<str> {
+    let all = lines(index)
+    all.reverse()
+    for line in all {
+        let .Some(v) = json_of(line) else { continue }
+        if str_at(v, "id") != .Some(session.clone()) { continue }
+        if trimmed_at(v, "thread_name") is .Some(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv struct CodexAsk { summary: str, change: Option<Change> }
+
+/// The ask's summary and, for a patch, its change. `.None` for what the rail cannot show, and for a
+/// command it cannot show as it will run.
+priv fn codex_shape(req: HookRequest) -> Option<CodexAsk> {
+    let command = str_at(req.tool_input, "command")?
+    if is_blank(command) { return .None }
+    if req.tool_name == "Bash" {
+        return if shows_as_is(command) { .Some(CodexAsk { summary: "shell: $command", change: .None }) } else { .None }
+    }
+    if req.tool_name != "apply_patch" { return .None }
+    let change = codex_patch_change(command, req.cwd)?
+    .Some(CodexAsk { summary: "apply_patch: ${change.path}", change: .Some(change.clone()) })
+}
+
+/// The change a Codex patch (`*** Begin Patch` … `*** End Patch`) makes, when it updates or adds
+/// exactly one file in place. Its path is from `cwd`, the request's own folder, unless it is
+/// absolute; each hunk keeps its `@@` header. `.None` for anything else: several files, a move, a
+/// delete, or a line the format does not allow.
+pub fn codex_patch_change(patch: str, cwd: str) -> Option<Change> {
+    let path: Option<str> = .None
+    let new_file = false
+    let began = false
+    let ended = false
+    let c = Change { path: "", lines: [], added: 0, removed: 0 }
+    for raw in lines(patch) {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if !began || ended {
+            if is_blank(line) { continue }
+            if ended || line != "*** Begin Patch" { return .None }
+            began = true
+            continue
+        }
+        if line == "*** End Patch" {
+            ended = true
+            continue
+        }
+        if line == "*** End of File" { continue }
+        let update = filled(trim(past(line, "*** Update File: ") ?? ""))
+        let add = filled(trim(past(line, "*** Add File: ") ?? ""))
+        if update.is_some() || add.is_some() {
+            if path.is_some() { return .None }
+            new_file = add.is_some()
+            path = either(update, add)
+            continue
+        }
+        if line.starts_with("***") || path.is_none() { return .None }
+        let text = if line.is_empty() { "" } else { line[line.floor_char_boundary(1)..].clone() }
+        if line.starts_with("@@") {
+            if new_file { return .None }
+            // `@@ fn alpha` says where the hunk goes, so it shows; a bare `@@` is only a gap.
+            let header = trim(line[2..])
+            if !header.is_empty() {
+                c.lines.push(.Hunk(header))
+            } else if !c.lines.is_empty() && !(c.lines[c.lines.len() - 1] is .Gap) {
+                c.lines.push(.Gap)
+            }
+        } else if line.starts_with("+") {
+            c.added += 1
+            c.lines.push(.Add(text))
+        } else if new_file {
+            return .None
+        } else if line.starts_with("-") {
+            c.removed += 1
+            c.lines.push(.Del(text))
+        } else if line.starts_with(" ") || line.is_empty() {
+            c.lines.push(.Same(text))
+        } else {
+            return .None
+        }
+    }
+    if !ended || c.added + c.removed == 0 { return .None }
+    if c.lines[c.lines.len() - 1] is .Gap { c.lines.truncate(c.lines.len() - 1) }
+    c.lines.truncate(DIFF_LINES)
+    c.path = path?
+    if !c.path.starts_with("/") && !cwd.is_empty() {
+        let rel = c.path.clone()
+        while rel.starts_with("./") { rel = rel[2..].clone() }
+        c.path = "${trim_end_set(cwd, "/")}/$rel"
+    }
+    .Some(c)
+}

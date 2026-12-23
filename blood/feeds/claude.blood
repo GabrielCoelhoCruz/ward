@@ -1,0 +1,219 @@
+/// Claude Code feed: the snapshot from `claude agents --json --all`, the documented way to read
+/// session state from outside Claude Code (https://code.claude.com/docs/en/agent-view).
+namespace ward.feeds
+
+/// One `claude agents --json --all` of a config dir (`.None` is `~/.claude`, else the
+/// `CLAUDE_CONFIG_DIR`): its output, or why the read failed.
+pub struct ClaudeRead { pub config: Option<str>, pub out: Result<str, str> }
+
+/// No config dir answered. The board is unchanged.
+@derive(Eq, Show)
+pub struct SnapshotError { pub why: str }
+
+/// One entry of the home folder. `sessions`: it is a directory with a `sessions/` folder, where
+/// Claude Code registers its running sessions.
+pub struct HomeEntry { pub name: str, pub sessions: bool }
+
+/// The config dirs to read, default first. `env` is `CLAUDE_CONFIG_DIR` in the rail's own
+/// environment. Of the home folder only a `.claude-*` entry with sessions counts, so backups and
+/// files named alike are left alone.
+pub fn claude_config_dirs(home: str, env: Option<str>, found: Vec<HomeEntry>) -> Vec<Option<str>> {
+    let root = trim_end_set(home, "/")
+    let paths: Vec<str> = []
+    if env is .Some(e) {
+        let dir = trim_end_set(e, "/")
+        if !dir.is_empty() { paths.push(dir) }
+    }
+    let names: Vec<str> = []
+    for f in found { if f.sessions && f.name.starts_with(".claude-") { names.push(f.name.clone()) } }
+    names.sort()
+    for n in names { paths.push("$root/$n") }
+    let dirs: Vec<Option<str>> = [.None]
+    for p in paths {
+        let dir: Option<str> = if p == "$root/.claude" { .None } else { .Some(p.clone()) }
+        if !dirs.contains(dir) { dirs.push(dir) }
+    }
+    dirs
+}
+
+/// Replaces the board's Claude sessions with `json`, from the default config dir.
+pub fn claude_apply_one(mut board: Board, json: str, now: u64) fails { SnapshotError } {
+    claude_apply(mut board, [ClaudeRead { config: .None, out: .Ok(json.clone()) }], [], now)?
+}
+
+priv fn claude_entries(out: Result<str, str>) -> std.json.Value fails { SnapshotError } {
+    let text = match out {
+        .Ok(t) => trim(t)
+        .Err(e) => fail SnapshotError { why: e.clone() }
+    }
+    let v = try { parse_json(text)? } catch { JsonError { why } => fail SnapshotError { why: "not JSON: $why" } }
+    if !v.is_array() { fail SnapshotError { why: "expected a JSON array" } }
+    v
+}
+
+/// Applies one read per config dir, leaving out the sessions in `hidden`: those T3 Code runs, which
+/// it shows as its own threads. A session listed by two dirs keeps the first. A dir whose read
+/// failed keeps its rows, marked stale, and the feed says which dir it could not read
+/// (`Board.partial`).
+pub fn claude_apply(mut board: Board, reads: Vec<ClaudeRead>, hidden: Vec<str>, now: u64) fails { SnapshotError } {
+    let parsed: Vec<(Option<str>, std.json.Value)> = []
+    let failed: Vec<Option<str>> = []
+    let first_error = ""
+    for r in reads {
+        let entries = try claude_entries(r.out)
+        match entries {
+            .Ok(v) => parsed.push((r.config.clone(), v.clone()))
+            .Err(e) => {
+                if failed.is_empty() { first_error = e.why.clone() }
+                failed.push(r.config.clone())
+            }
+        }
+    }
+    if parsed.is_empty() && !failed.is_empty() { fail SnapshotError { why: first_error } }
+
+    // Some dir answered, so the feed is live; the rows of the dirs that did not go stale below.
+    if !board.is_live(.Claude) { board.set_health(.Claude, .Live(now)) }
+    let seen: Set<Key> = Set.new()
+    for p in parsed {
+        for i in 0..size_of_list(p.1) {
+            let .Some(entry) = p.1.at_view(i) else { break }
+            // Its `sessionId`, which its hook also sends, else its short `id`.
+            let .Some(id) = either(str_at(entry, "sessionId"), str_at(entry, "id")) else { continue }
+            if hidden.contains(id) { continue }
+            let key = Key.new(.Claude, id)
+            if !seen.insert(key.clone()) { continue }
+            claude_entry(mut board, key, entry, p.0, now)
+        }
+    }
+    for key in board.keys(.Claude) {
+        let .Some(at) = board.find(key) else { continue }
+        let config = claude_config_of(board.sessions[at].jump)
+        let kept = failed.contains(config)
+        // A session from a config dir no poll reads is never listed: only its hook ending takes its
+        // ask away.
+        let unread = reads.find_index({ r => r.config == config }).is_none()
+        if unread && hook_holds(board, key) { continue }
+        // A session with an ask from its hook may not be listed yet.
+        if !seen.contains(key) && !kept && !hook_settle(mut board, key, false, now) {
+            board.remove(key)
+        } else {
+            board.sessions[at].stale = kept && !seen.contains(key)
+        }
+    }
+    if failed.is_empty() {
+        board.set_partial(.Claude, .None)
+        return
+    }
+    let dirs = std.text.join([config_label(d) for d in failed], ", ")
+    board.set_partial(.Claude, .Some(Problem.plain("could not read $dirs: $first_error. Its sessions may be out of date.")))
+}
+
+priv fn config_label(config: Option<str>) -> str { if config is .Some(dir) { dir.clone() } else { "~/.claude" } }
+
+priv fn claude_config_of(jump: Jump) -> Option<str> {
+    match jump {
+        .ClaudeAttach { config, .. } | .ClaudeSession { config, .. } => config.clone()
+        _ => .None
+    }
+}
+
+/// How old a background session must be before a block that the rail did not see begin is treated
+/// as abandoned.
+priv const ABANDONED_AFTER: u64 = 86_400_000
+
+priv fn claude_entry(mut board: Board, key: Key, entry: std.json.Value, config: Option<str>, now: u64) {
+    let cwd = str_at(entry, "cwd") ?? ""
+    let title = str_at(entry, "name") ?? place_name(cwd)
+    let pid = pid_path(entry, "/pid")
+    let background = str_at(entry, "kind") == .Some("background")
+    // `claude attach` takes the short id.
+    let jump: Jump = if background { .ClaudeAttach { id: str_at(entry, "id") ?? key.id.clone(), config: config.clone() } } else { .ClaudeSession { session: key.id.clone(), cwd: cwd.clone(), pid, config: config.clone() } }
+    let prompt: Option<PromptTo> = if background || pid.is_none() { .None } else { .Some(.Claude { session: key.id.clone(), pid, config: config.clone() }) }
+
+    let status = claude_status(entry)
+    let base = status.base
+    let ask = status.ask
+    let started = u64_at(entry, "startedAt")
+    let first_sight = board.find(key).is_none()
+    // Asks from the session's hook stand in for the poll's own; the poll only says when the session
+    // stopped waiting. Just after the rail answered, a poll that still shows the wait is behind.
+    let held = hook_settle(mut board, key, ask.is_some(), now)
+    let quiet = hook_quiet(board, key, now)
+    let .Some(i) = board.entry(Session { key: key.clone(), title: title.clone(), dir: cwd.clone(), base: .Idle, since: now }) else { return }
+    // The snapshot does not say when a block or an end happened. A background session that started
+    // long ago and that the rail never saw working is old news, not a request for you.
+    let watched = !(board.sessions[i].base is .Idle) || !board.sessions[i].asks.is_empty()
+    let old = started is .Some(t) && since(now, t) > ABANDONED_AFTER
+    if background && old && !watched && (ask.is_some() || base is .Error | .Done) {
+        base = .Idle
+        ask = .None
+    }
+    // An idle session counts as done only when the rail saw it work first.
+    if base is .Idle && board.sessions[i].base is .Running | .Done { base = .Done }
+    board.sessions[i].title = title
+    board.sessions[i].dir = cwd
+    board.sessions[i].jump = jump
+    board.sessions[i].pid = pid
+    board.sessions[i].prompt = prompt
+    board.sessions[i].set_base(base, now)
+    // A session the rail meets mid-run has run since it started, not since this poll.
+    if first_sight && started is .Some(t) && t <= now { board.sessions[i].since = t }
+
+    if held || quiet {
+        board.sessions[i].keep_hook_asks()
+        return
+    }
+    let .Some(reason) = ask else {
+        board.sessions[i].asks.clear()
+        return
+    }
+    let id = "${key.id}:$reason"
+    if !board.sessions[i].asks.is_empty() && board.sessions[i].asks[0].id == id { return }
+    let kind: AskKind = match reason {
+        "permission prompt" | "sandbox request" | "worker request" => .Approval
+        _ => .Input
+    }
+    board.sessions[i].asks = [Ask { id, kind, summary: reason.clone(), since: now }]
+}
+
+/// What the documented `state`, `status` and `waitingFor` say: the base state, and what the session
+/// waits for.
+priv struct ClaudeStatus { base: Base, ask: Option<str> = .None }
+
+priv fn claude_status(entry: std.json.Value) -> ClaudeStatus {
+    let reason = str_at(entry, "waitingFor") ?? "needs you"
+    match str_at(entry, "state") ?? "" {
+        "working" => ClaudeStatus { base: .Running }
+        "blocked" => ClaudeStatus { base: .Running, ask: .Some(reason) }
+        "done" => ClaudeStatus { base: .Done }
+        "failed" => ClaudeStatus { base: .Error }
+        "stopped" => ClaudeStatus { base: .Idle }
+        _ => match str_at(entry, "status") ?? "" {
+            "busy" => ClaudeStatus { base: .Running }
+            "waiting" => ClaudeStatus { base: .Running, ask: .Some(reason) }
+            _ => ClaudeStatus { base: .Idle }
+        }
+    }
+}
+
+/// What Claude Code writes to `<config>/sessions/<pid>.json` for a running session.
+@derive(Eq, Show)
+pub struct SessionFile {
+    pub session_id: str
+    /// `t3-code` for a session T3 Code runs.
+    pub entrypoint: Option<str>
+    /// `idle`, `busy` or `waiting`.
+    pub status: Option<str>
+}
+
+/// Parses a session file; `.None` when it is not one.
+pub fn claude_session_file(json: str) -> Option<SessionFile> { (try read_session_file(json)).ok() }
+
+priv fn read_session_file(json: str) -> SessionFile fails { JsonError } {
+    let r = JsonReader.new(json)
+    let list = r.peek() == '['
+    let v = r.record(["sessionId", "entrypoint", "status"])?
+    r.end()?
+    if list && v.len() != 3 { fail wrong("status") }
+    SessionFile { session_id: need_str(v, "sessionId")?, entrypoint: opt_str(v, "entrypoint")?, status: opt_str(v, "status")? }
+}

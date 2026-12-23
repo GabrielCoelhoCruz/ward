@@ -1,0 +1,667 @@
+/// The rail's state, free of any UI. The parsers turn what each tool sends into a `Session` on a
+/// `Board`; the app reads `Board.rows` and calls `Board.dismiss`.
+namespace ward.feeds
+
+// Every time here is in milliseconds since the Unix epoch. This package has no clock: the caller
+// passes `now`.
+
+/// A finished row stays on the rail this long, then goes quiet.
+pub const DONE_TTL_MS: u64 = 7_200_000
+
+/// `a - b`, or 0 when `b` is later.
+pub fn since(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Tool {
+    OpenCode
+    Claude
+    /// Any program that reports through Rex's Program Status Protocol (OSC 7501).
+    Rex
+    T3
+    /// Codex's terminal UI. It has no feed: its rows exist only while its hook holds an ask.
+    Codex
+    /// The demo ask (`ward try`): no feed, and its answer goes to no tool.
+    Demo
+    /// Capy's cloud threads. Off until `ward capy login`.
+    Capy
+}
+
+/// The tools with a feed, in the order the header lists them.
+pub fn feed_tools() -> Vec<Tool> { [.OpenCode, .Claude, .Rex, .T3, .Capy] }
+
+pub fn Tool.label(t: Tool) -> str {
+    match t {
+        .OpenCode => "OpenCode"
+        .Claude => "Claude Code"
+        .Rex => "Rex"
+        .T3 => "T3 Code"
+        .Codex => "Codex"
+        .Demo => "ward demo"
+        .Capy => "Capy"
+    }
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Key { pub tool: Tool, pub id: str }
+
+pub fn Key.new(tool: Tool, id: str) -> Key { Key { tool, id: id.clone() } }
+
+/// What the session does, before pending asks count.
+@derive(Copy, Eq, Show)
+pub enum Base { Idle, Running, Done, Error }
+
+/// What the rail shows. Pending asks win over the base state.
+@derive(Copy, Eq, Show)
+pub enum State { NeedsApproval, NeedsInput, Error, Running, Done, Idle }
+
+pub fn State.needs_you(s: State) -> bool { s is .NeedsApproval | .NeedsInput }
+
+/// Sort group on the rail: waiting first, then errors, running, done.
+priv fn State.group(s: State) -> u64 {
+    match s {
+        .NeedsApproval | .NeedsInput => 0
+        .Error => 1
+        .Running => 2
+        .Done => 3
+        .Idle => 4
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AskKind { Approval, Input }
+
+/// A pending permission request or question.
+@derive(Eq, Show)
+pub struct Ask {
+    pub id: str
+    pub kind: AskKind
+    /// One line for the preview, for example `bash: rm -rf build`.
+    pub summary: str
+    pub since: u64
+    /// The rail saw this ask arrive, so `since` is when it started.
+    pub live: bool = false
+    /// Where the rail can send an answer.
+    pub reply: Option<Reply> = .None
+}
+
+/// The command in an ask's summary: the text after the tool's name.
+pub fn Ask.command(a: Ask) -> str { if split_once(a.summary, ": ") is .Some(p) { p.1.clone() } else { a.summary.clone() } }
+
+/// The kinds of destructive command in a permission's command (`rm -r`). `kinds` is
+/// `ward.core.kinds`. Empty for a routine command or anything but a permission.
+pub fn Ask.destructive_kinds(a: Ask, kinds: str -> Vec<str>) -> Vec<str> {
+    if a.kind is .Approval { kinds(a.command()) } else { [] }
+}
+
+/// What makes this permission destructive where it runs: `destructive_kinds`, else the policy's
+/// Red Zone category for the call in its folder, which a held hook ask carries.
+pub fn Ask.danger(a: Ask, board: Board, kinds: str -> Vec<str>) -> Vec<str> {
+    let found = a.destructive_kinds(kinds)
+    if found.is_empty() && a.kind is .Approval {
+        if hook_red_zone(board, a.id) is .Some(c) { found.push(c.clone()) }
+    }
+    found
+}
+
+/// A permission to run a shell command that one press may allow. `routine` is `ward.core.routine`.
+pub fn Ask.routine(a: Ask, routine: str -> bool) -> bool {
+    let .Some(p) = split_once(a.summary, ": ") else { return false }
+    (p.0 == "shell" || p.0 == "bash" || p.0 == "Bash" || p.0 == "command") && a.kind is .Approval && routine(p.1)
+}
+
+/// A permission to change a file. The rail allows one only once it showed the change itself.
+pub fn Ask.edits_file(a: Ask) -> bool {
+    let tool = if split_once(a.summary, ": ") is .Some(p) { p.0.clone() } else { a.summary.clone() }
+    if !(a.kind is .Approval) { return false }
+    match tool {
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "patch" | "apply_patch" | "multiedit" | "file change" => true
+        _ => false
+    }
+}
+
+/// One option of a question: what the tool stores, and what the button says.
+@derive(Eq, Show)
+pub struct Choice { pub value: str, pub label: str }
+
+/// Where an answer goes, and what it answers. Each tool's sender reads the route; the rows read
+/// the shape, so a permission or a question looks the same from any tool.
+@derive(Eq, Show)
+pub struct Reply { pub route: Route, pub shape: Shape }
+
+/// The ask's id, which pins a pending confirm or draft to one ask.
+pub fn Reply.request(r: Reply) -> str { r.route.request() }
+
+/// The ask on a tool's side: which session holds it, and its id there.
+@derive(Eq, Show)
+pub enum Route {
+    /// A permission request (`per_…`) or a form (`frm_…`).
+    OpenCode { session: str, request: str }
+    /// By the id the rail's hook server gave it.
+    Claude { session: str, ask: str }
+    T3 { thread: str, request: str }
+    /// By the id the rail's hook server gave it.
+    Codex { session: str, ask: str }
+    /// The rail answers it on the board; nothing leaves the rail.
+    Demo { ask: str }
+    /// An idle thread's last reply, by the message id it answers.
+    Capy { thread: str, ask: str }
+}
+
+pub fn Route.tool(r: Route) -> Tool {
+    match r {
+        .OpenCode { .. } => .OpenCode
+        .Claude { .. } => .Claude
+        .T3 { .. } => .T3
+        .Codex { .. } => .Codex
+        .Demo { .. } => .Demo
+        .Capy { .. } => .Capy
+    }
+}
+
+pub fn Route.request(r: Route) -> str {
+    match r {
+        .OpenCode { request, .. } | .T3 { request, .. } => request.clone()
+        .Claude { ask, .. } | .Codex { ask, .. } | .Demo { ask } | .Capy { ask, .. } => ask.clone()
+    }
+}
+
+/// The row that holds the ask.
+pub fn Route.key(r: Route) -> Key {
+    match r {
+        .OpenCode { session, .. } | .Claude { session, .. } | .Codex { session, .. } => Key.new(r.tool(), session)
+        .T3 { thread, .. } | .Capy { thread, .. } => Key.new(r.tool(), thread)
+        .Demo { .. } => demo_key()
+    }
+}
+
+/// What an ask takes as its answer.
+@derive(Eq, Show)
+pub enum Shape {
+    /// Allow or deny. `always`: the patterns an "always" answer saves; empty when the tool offers
+    /// no standing rule.
+    Permission { always: Vec<str> }
+    /// One question with one answer. `field` keys the answer; `custom`: typed text is allowed
+    /// beside the choices.
+    Question { question: str, field: str, choices: Vec<Choice>, custom: bool }
+}
+
+/// An answer the rail may send.
+@derive(Eq, Show)
+pub enum Answer {
+    Allow
+    /// Allow, and save the `always` patterns so matching asks run without asking.
+    AllowAlways
+    /// Reject; the reason reaches the agent.
+    Deny { reason: Option<str> }
+    /// Pick a question's option, by its value.
+    Choose { value: str }
+    Text { text: str }
+}
+
+/// Where a message from the rail goes.
+@derive(Eq, Show)
+pub enum PromptTo {
+    OpenCode { session: str }
+    /// `config`: the session's `CLAUDE_CONFIG_DIR`, `.None` for `~/.claude`.
+    Claude { session: str, pid: Option<u32>, config: Option<str> }
+    T3 { thread: str }
+}
+
+pub fn PromptTo.tool(p: PromptTo) -> Tool {
+    match p {
+        .OpenCode { .. } => .OpenCode
+        .Claude { .. } => .Claude
+        .T3 { .. } => .T3
+    }
+}
+
+pub fn PromptTo.key(p: PromptTo) -> Key {
+    match p {
+        .OpenCode { session } | .Claude { session, .. } => Key.new(p.tool(), session)
+        .T3 { thread } => Key.new(.T3, thread)
+    }
+}
+
+/// Everything the rail sends to a tool.
+@derive(Eq, Show)
+pub enum Outgoing {
+    Answer { to: Reply, answer: Answer }
+    /// A user message. `delivery` says how a busy session takes it.
+    Prompt { to: PromptTo, text: str, delivery: Delivery }
+}
+
+@derive(Eq, Show)
+pub enum Delivery {
+    /// After the active run.
+    Queue
+    /// Into the active run `run` now. It is pinned to that run: when the run ended, nothing is
+    /// sent, and it never becomes a queue.
+    Steer { run: str }
+}
+
+pub fn Outgoing.tool(o: Outgoing) -> Tool {
+    match o {
+        .Answer { to, .. } => to.route.tool()
+        .Prompt { to, .. } => to.tool()
+    }
+}
+
+/// How a click reaches the session.
+@derive(Eq, Show)
+pub enum Jump {
+    None
+    OpenCode { session: str, dir: str }
+    ClaudeAttach { id: str, config: Option<str> }
+    ClaudeSession { session: str, cwd: str, pid: Option<u32>, config: Option<str> }
+    Rex { session: str, block: str }
+    T3 { thread: str }
+    Codex { pid: Option<u32> }
+    Capy { thread: str }
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    pub key: Key
+    pub title: str
+    pub dir: str
+    pub base: Base
+    /// When `base` last changed.
+    pub since: u64
+    pub asks: Vec<Ask> = []
+    /// An error message or a retry note.
+    pub detail: Option<str> = .None
+    pub jump: Jump = .None
+    /// The feed that owns this session is down, so this row may be out of date.
+    pub stale: bool = false
+    /// The program that reported this row, when the tool hosts many (Rex), for example `cargo`.
+    pub app: Option<str> = .None
+    pub pid: Option<u32> = .None
+    /// The user cleared this done or failed row. It stays hidden until `base` changes or an ask
+    /// arrives.
+    pub dismissed: bool = false
+    /// One line on what a finished session did.
+    pub summary: Option<str> = .None
+    /// The id of the run that works now (T3 Code only).
+    pub run: Option<str> = .None
+    /// The command last denied here, until the base changes or a new ask arrives.
+    pub denied: Option<Denied> = .None
+    /// Where a message typed under this row goes, when its tool takes one.
+    pub prompt: Option<PromptTo> = .None
+    /// The file that records the session's turns, when the tool names it.
+    pub transcript: Option<str> = .None
+}
+
+/// A permission the user denied: its command, and the reason sent with it.
+@derive(Eq, Show)
+pub struct Denied { pub command: str, pub reason: Option<str> }
+
+pub fn Denied.of(ask: Ask) -> Denied { Denied { command: ask.command(), reason: .None } }
+
+/// `Denied: rm -rf target`, then `· “reason”` when one was sent.
+pub fn Denied.line(d: Denied) -> str {
+    match d.reason {
+        .Some(reason) => "Denied: ${d.command} · “${reason}”"
+        .None => "Denied: ${d.command}"
+    }
+}
+
+pub fn Session.state(s: Session) -> State {
+    for a in s.asks { if a.kind is .Approval { return .NeedsApproval } }
+    if !s.asks.is_empty() { return .NeedsInput }
+    match s.base {
+        .Idle => .Idle
+        .Running => .Running
+        .Done => .Done
+        .Error => .Error
+    }
+}
+
+/// When the oldest pending ask started.
+pub fn Session.waiting_since(s: Session) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for a in s.asks {
+        if oldest is .Some(t) && t <= a.since { continue }
+        oldest = .Some(a.since)
+    }
+    oldest
+}
+
+/// The most relevant ask for a preview: approvals first, then the oldest.
+pub fn Session.top_ask(s: Session) -> Option<Ask> {
+    let best: Option<u64> = .None
+    for i in 0..s.asks.len() {
+        if best is .Some(b) {
+            let held = s.asks[b].kind is .Approval
+            let asks = s.asks[i].kind is .Approval
+            if held && !asks || (held == asks && s.asks[b].since <= s.asks[i].since) { continue }
+        }
+        best = .Some(i)
+    }
+    if best is .Some(b) { .Some(s.asks[b].clone()) } else { .None }
+}
+
+pub fn Session.has_ask(s: Session, id: str) -> bool { s.asks.find_index({ a => a.id == id }).is_some() }
+
+/// Drops the asks no hook holds.
+pub fn Session.keep_hook_asks(mut s: Session) { s.asks.retain({ a => is_hook_ask(a) }) }
+pub fn Session.drop_ask(mut s: Session, id: str) { s.asks.retain({ a => a.id != id }) }
+
+/// Moves to `base`, keeping `since` when nothing changed. A change ends a dismissal and drops the
+/// last run's summary.
+pub fn Session.set_base(mut s: Session, base: Base, now: u64) {
+    if s.base == base { return }
+    s.base = base
+    s.since = now
+    s.dismissed = false
+    s.summary = .None
+    s.denied = .None
+}
+
+/// The time the rail sorts this row by within its group.
+priv fn Session.sort_time(s: Session) -> u64 { s.waiting_since() ?? s.since }
+
+@derive(Eq, Show)
+pub enum Health {
+    Unknown
+    Live { since: u64 }
+    Down { since: u64, reason: Problem }
+    /// The tool is not installed or not running, so nothing of it is stale.
+    Off { reason: Problem }
+}
+
+pub struct Board {
+    /// Sorted by key. Look one up with `Board.find` before writing to it.
+    pub sessions: Vec<Session>
+    health: Map<Tool, Health>
+    /// Sessions the user archived or deleted; later events must not bring them back.
+    gone: Set<Key>
+    /// Rex: the last known folder of each block.
+    pub rex_cwd: Map<str, str>
+    /// How long each live ask waited, for asks answered since the last `take_answered`.
+    answered: Vec<u64>
+    /// A live feed that could read only part of its sources, and why.
+    partial: Map<Tool, Problem>
+    /// The Claude Code and Codex asks that the rail's hook server holds open.
+    pub hooks: Hooks
+    /// T3 Code's project folders, by project id.
+    pub t3_projects: Map<str, str>
+    /// T3 Code cards already read, for asks that show after their card or come back.
+    pub t3_cards: Vec<Card>
+}
+
+pub fn Board.new() -> Board {
+    Board { sessions: [], health: Map.new(), gone: Set.new(), rex_cwd: Map.new(), answered: [], partial: Map.new(), hooks: Hooks {}, t3_projects: Map.new(), t3_cards: [] }
+}
+
+/// Where `key` stands in `sessions`, or where it would go.
+priv fn Board.place(b: Board, key: Key) -> u64 {
+    let lo: u64 = 0
+    let hi = b.sessions.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if b.sessions[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The index of `key`'s session in `sessions`.
+pub fn Board.find(b: Board, key: Key) -> Option<u64> {
+    let i = b.place(key)
+    if i < b.sessions.len() && b.sessions[i].key == key { .Some(i) } else { .None }
+}
+
+pub fn Board.get(b: Board, key: Key) -> Option<view Session> {
+    let .Some(i) = b.find(key) else { return .None }
+    b.sessions.get_view(i)
+}
+
+/// Puts `session` on the board, in place of the one with its key.
+pub fn Board.upsert(mut b: Board, move session: Session) {
+    session.stale = b.is_down(session.key.tool)
+    let i = b.place(session.key)
+    if i < b.sessions.len() && b.sessions[i].key == session.key {
+        b.sessions[i] = move session
+    } else {
+        (b.sessions.insert(i, move session)) ?? ()
+    }
+}
+
+/// The index of the session with `fresh`'s key, adding `fresh` when it is new. `.None` when the
+/// user removed it.
+pub fn Board.entry(mut b: Board, move fresh: Session) -> Option<u64> {
+    if b.gone.contains(fresh.key) { return .None }
+    let key = fresh.key.clone()
+    if b.find(key) is .Some(i) { return .Some(i) }
+    b.upsert(move fresh)
+    b.find(key)
+}
+
+pub fn Board.remove(mut b: Board, key: Key) {
+    if b.find(key) is .Some(i) { let _ = b.sessions.try_remove(i) }
+}
+
+/// Removes the session and ignores its later events until `restore`.
+pub fn Board.forget(mut b: Board, key: Key) {
+    b.remove(key)
+    let _ = b.gone.insert(key.clone())
+}
+
+pub fn Board.restore(mut b: Board, key: Key) { let _ = b.gone.remove(key) }
+
+pub fn Board.keys(b: Board, tool: Tool) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for s in b.sessions { if s.key.tool == tool { out.push(s.key.clone()) } }
+    out
+}
+
+/// The visible rows in rail order, as indexes into `sessions`. Idle rows and done rows older than
+/// `DONE_TTL_MS` are hidden.
+pub fn Board.row_order(b: Board, now: u64) -> Vec<u64> {
+    let rows: Vec<(u64, u64, u64)> = []
+    for i in b.visible() {
+        let s = b.sessions[i].clone()
+        let state = s.state()
+        if state is .Idle || (state is .Done && since(now, s.since) >= DONE_TTL_MS) { continue }
+        // The newest done row comes first; the oldest of any other group does.
+        rows.push((state.group(), if state is .Done { std.u64.MAX - s.sort_time() } else { s.sort_time() }, i))
+    }
+    rows.sort()
+    [r.2 for r in rows]
+}
+
+pub fn Board.rows(b: Board, now: u64) -> Vec<Session> { [b.sessions[i].clone() for i in b.row_order(now)] }
+
+/// Rows that need the user, from live feeds only: waiting sessions and errors.
+pub fn Board.attention(b: Board) -> u64 {
+    let n: u64 = 0
+    for i in b.visible() {
+        if !b.sessions[i].stale && b.sessions[i].state() is .NeedsApproval | .NeedsInput | .Error { n += 1 }
+    }
+    n
+}
+
+/// Waiting sessions whose feed is down: they may have moved on since.
+pub fn Board.stale_waits(b: Board) -> u64 {
+    let n: u64 = 0
+    for i in b.visible() { if b.sessions[i].stale && b.sessions[i].state().needs_you() { n += 1 } }
+    n
+}
+
+/// The live session that has waited longest for the user, else the oldest stale wait.
+pub fn Board.next_decision(b: Board) -> Option<Session> {
+    let best: Option<u64> = .None
+    for i in b.visible() {
+        if !b.sessions[i].state().needs_you() { continue }
+        if best is .Some(k) {
+            let held = b.sessions[k].stale
+            let mine = b.sessions[i].stale
+            if !held && mine || (held == mine && b.sessions[k].sort_time() <= b.sessions[i].sort_time()) { continue }
+        }
+        best = .Some(i)
+    }
+    if best is .Some(k) { .Some(b.sessions[k].clone()) } else { .None }
+}
+
+/// Hides a done or failed row until its state changes. A waiting row stays until its ask clears.
+pub fn Board.dismiss(mut b: Board, key: Key) {
+    let .Some(i) = b.find(key) else { return }
+    if b.sessions[i].state() is .Done | .Error { b.sessions[i].dismissed = true }
+}
+
+pub fn Board.health(b: Board, tool: Tool) -> Health { b.health.lookup(tool) ?? .Unknown }
+
+pub fn Board.is_live(b: Board, tool: Tool) -> bool { b.health.get_view(tool) is .Some(.Live(_)) }
+priv fn Board.is_down(b: Board, tool: Tool) -> bool { b.health.get_view(tool) is .Some(.Down { .. }) }
+
+/// Feeds that are down or off for a reason the user can fix, with that reason, in feed order.
+pub fn Board.problems(b: Board) -> Vec<(Tool, Problem)> {
+    let out: Vec<(Tool, Problem)> = []
+    for tool in feed_tools() {
+        match b.health(tool) {
+            .Down { reason, .. } | .Off { reason } => if reason.fix.is_some() { out.push((tool, reason.clone())) }
+            .Unknown | .Live { .. } => {}
+        }
+    }
+    out
+}
+
+/// What a live `tool` could not read, when it read only part of its sources.
+pub fn Board.partial(b: Board, tool: Tool) -> Option<Problem> { b.partial.lookup(tool) }
+
+pub fn Board.set_partial(mut b: Board, tool: Tool, reason: Option<Problem>) {
+    if reason is .Some(r) { b.partial.insert(tool, r.clone()) } else { let _ = b.partial.remove(tool) }
+}
+
+pub fn Board.set_health(mut b: Board, tool: Tool, health: Health) {
+    if !(health is .Live(_)) { let _ = b.partial.remove(tool) }
+    if health is .Off(_) {
+        b.sessions.retain({ s => s.key.tool != tool })
+        if tool is .Rex { b.rex_cwd = Map.new() }
+    }
+    b.health.insert(tool, health.clone())
+    let down = health is .Down { .. }
+    for s in mut b.sessions { if s.key.tool == tool { s.stale = down } }
+}
+
+/// The sessions the rail shows: not dismissed (an ask always shows), and not a Rex record that is
+/// a native session seen twice: from the same process, or from OpenCode's TUI while the OpenCode
+/// feed is live.
+priv fn Board.visible(b: Board) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.sessions.len() { if b.shows(b.sessions[i]) { out.push(i) } }
+    out
+}
+
+priv fn Board.shows(b: Board, s: Session) -> bool {
+    if s.dismissed && !s.state().needs_you() { return false }
+    if !(s.key.tool is .Rex) { return true }
+    // OpenCode's own row has the same session, and a click on it already focuses the Rex block.
+    if s.app is .Some(app) && app == "opencode" && b.is_live(.OpenCode) { return false }
+    let .Some(pid) = s.pid else { return true }
+    // The record hides only behind a row that shows: neither idle nor dismissed.
+    for o in b.sessions {
+        if !(o.key.tool is .Rex) && o.pid == .Some(pid) && !(o.state() is .Idle) && (!o.dismissed || o.state().needs_you()) { return false }
+    }
+    true
+}
+
+/// Where a click on `s` goes. A native session whose process also reports through Rex jumps to
+/// that Rex block, the exact terminal that runs it.
+pub fn Board.jump(b: Board, s: Session) -> Jump {
+    if s.pid is .Some(pid) && !(s.key.tool is .Rex) {
+        for o in b.sessions { if o.key.tool is .Rex && o.pid == .Some(pid) { return o.jump.clone() } }
+    }
+    s.jump.clone()
+}
+
+/// Takes the waits of the asks answered since the last call: only asks the rail saw arrive, so
+/// each wait is real.
+pub fn Board.take_answered(mut b: Board) -> Vec<u64> { std.mem.take(mut b.answered) }
+
+/// Removes the ask `id` from `key`'s session because it was answered; a deny is noted on it.
+pub fn Board.answer_ask(mut b: Board, key: Key, id: str, rejected: bool, now: u64) {
+    let .Some(i) = b.find(key) else { return }
+    let .Some(k) = b.sessions[i].asks.find_index({ a => a.id == id }) else { return }
+    let .Some(ask) = b.sessions[i].asks.try_remove(k) else { return }
+    if rejected { b.sessions[i].denied = .Some(Denied.of(ask)) }
+    if ask.live { b.answered.push(since(now, ask.since)) }
+}
+
+// ---------------------------------------------------------------- where a session works
+
+/// The last folder of `path`, for a title when a session has none.
+pub fn folder_name(path: str) -> str {
+    let folder = trim_end_set(path, "/")
+    let name = if rsplit_once(folder, "/") is .Some(p) { p.1.clone() } else { folder }
+    if name.is_empty() { path.clone() } else { name }
+}
+
+/// The longest `place_name`, in characters, with its `…`.
+pub const PLACE_CHARS: u64 = 24
+
+priv fn folders(path: str) -> Vec<str> { path.split("/").filter({ p => !p.is_empty() }) }
+
+/// Where a session works, as a row's subtitle shows it: the project of a worktree
+/// (`…/worktrees/<project>/<worktree>`), else the folder's name without a trailing hash
+/// (`review-landing-f0a82ae4f9e250dd` reads `review-landing`), cut at a word with `…` past
+/// `PLACE_CHARS`.
+pub fn place_name(path: str) -> str {
+    let parts = folders(path)
+    if parts.is_empty() { return "" }
+    let at = parts.len() - 1
+    for i in 0..parts.len() - 1 { if parts[i] == "worktrees" { at = i + 1 } }
+    if parts[parts.len() - 1] == "worktrees" { at = parts.len() - 1 }
+    let name = unhashed(parts[at])
+    if char_count(name) <= PLACE_CHARS { return name }
+    // Cut after the last word that fits with the ellipsis, else mid-word.
+    let fits = take_chars(name, PLACE_CHARS - 1)
+    let cut = fits.len()
+    for i in 1..fits.len() { if char_in(fits.byte(i).to_u32(), "-_ .") { cut = i } }
+    "${fits[..cut]}…"
+}
+
+/// The last `k` folders of `p`, each as written.
+priv fn tail_raw(p: Vec<str>, k: u64) -> str { std.text.join(p.slice(since(p.len(), k), p.len()), "/") }
+
+/// The last `k` folders of `p`, each with its hash dropped.
+priv fn tail_short(p: Vec<str>, k: u64) -> str {
+    std.text.join([unhashed(f) for f in p.slice(since(p.len(), k), p.len())], "/")
+}
+
+/// `place_name` of `path`, unless another of `paths` has the same name: then the fewest last
+/// folders of `path`, two or more, that end no other one, else the whole path. Those folders drop
+/// a trailing hash unless the hash is what tells two apart.
+pub fn place_name_among(path: str, paths: Vec<str>) -> str {
+    let name = place_name(path)
+    let own = folders(path)
+    let same: Vec<Vec<str>> = []
+    for p in paths { if folders(p) != own && place_name(p) == name { same.push(folders(p)) } }
+    if same.is_empty() { return name }
+    for k in 2..own.len() + 1 {
+        let raw = tail_raw(own, k)
+        let short = tail_short(own, k)
+        // A label that no other path's last `k` folders read as, either way: then the labels of two
+        // paths differ whichever form each takes.
+        let raw_free = true
+        let short_free = true
+        for p in same {
+            if p.len() < k { continue }
+            let r = tail_raw(p, k)
+            let s = tail_short(p, k)
+            if r == short || s == short { short_free = false }
+            if r == raw || s == raw { raw_free = false }
+        }
+        if short_free { return short }
+        if raw_free { return raw }
+    }
+    path.clone()
+}
+
+/// `folder` without a trailing `-` and 8 or more hex digits.
+priv fn unhashed(folder: str) -> str {
+    if rsplit_once(folder, "-") is .Some(p) {
+        let hex = skip_chars(p.1, 0, { c => is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') })
+        if !p.0.is_empty() && p.1.len() >= 8 && hex == p.1.len() { return p.0.clone() }
+    }
+    folder.clone()
+}

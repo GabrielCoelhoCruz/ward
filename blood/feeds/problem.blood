@@ -1,0 +1,91 @@
+/// Why a feed is empty or broken, in words for the panel, with the fix when the user has one.
+namespace ward.feeds
+
+/// What is wrong with a feed. A reason with no fix (a reconnect, a feed turned off on purpose) only
+/// shows as the feed's help text.
+@derive(Eq, Show)
+pub struct Problem {
+    pub what: str
+    pub fix: Option<str> = .None
+    /// The feed's state in a word or two, for a feed that waiting will not bring back
+    /// (`password rejected`). `.None`: it is offline and may come back.
+    pub state: Option<str> = .None
+}
+
+/// A problem the user has nothing to do about.
+pub fn Problem.plain(what: str) -> Problem { Problem { what: what.clone() } }
+
+priv fn Problem.fixable(what: str, fix: str) -> Problem { Problem { what: what.clone(), fix: .Some(fix.clone()) } }
+
+/// How a call to OpenCode's service failed before it got an answer the rail can use.
+@derive(Copy, Eq, Show)
+pub enum Unreachable {
+    Refused
+    TimedOut
+    /// 401 or 403: the password in the service file is not the service's.
+    Unauthorized
+    Status { code: u16 }
+}
+
+priv const RESTART: str = "Run opencode service restart"
+
+/// `~/.local/state/opencode/service.json` is missing: the service never started.
+pub fn opencode_no_service() -> Problem {
+    Problem.fixable("OpenCode's background service is not running", "Run opencode service start, or open the OpenCode TUI (v2.4+)")
+}
+
+/// The service file is there but is not JSON or has no url.
+pub fn opencode_bad_service_file() -> Problem { Problem.fixable("OpenCode's service file cannot be read", RESTART) }
+
+/// The host and port of `url`: never a user, password or path.
+priv fn host_of(url: str) -> str {
+    let rest = if split_once(url, "://") is .Some(p) { p.1.clone() } else { url.clone() }
+    let host = if split_once(rest, "/") is .Some(p) { p.0.clone() } else { rest }
+    if rsplit_once(host, "@") is .Some(p) { p.1.clone() } else { host }
+}
+
+/// OpenCode's service file names a server off this Mac. The rail sends its password only over
+/// loopback, so it does not connect.
+pub fn opencode_not_local(url: str) -> Problem {
+    Problem.fixable("OpenCode's service at ${host_of(url)} is not on this Mac", "Run OpenCode on this Mac, or start the rail with --feeds claude,t3,rex")
+}
+
+/// The service at `url` did not answer as it should.
+pub fn opencode_unreachable(url: str, why: Unreachable) -> Problem {
+    let how = match why {
+        .Refused => "refused the connection"
+        .TimedOut => "did not answer"
+        .Unauthorized => "rejected the rail's password"
+        .Status { code } => "answered HTTP $code"
+    }
+    let p = Problem.fixable("OpenCode's service at ${host_of(url)} $how", RESTART)
+    if why is .Unauthorized { p.state = .Some("password rejected") }
+    p
+}
+
+/// The Claude Code feed is on and there is no `claude` to run.
+pub fn claude_missing() -> Problem {
+    Problem.fixable("claude is not on PATH", "Install Claude Code, or start the rail with --feeds opencode,rex")
+}
+
+pub fn rex_missing() -> Problem {
+    Problem.fixable("Rex is not installed", "Install Rex (superlogical.com/rex), or start the rail with --feeds opencode,claude")
+}
+
+pub fn t3_missing() -> Problem {
+    Problem.fixable("T3 Code is not installed", "Install T3 Code, or start the rail with --feeds opencode,claude,rex")
+}
+
+/// T3 Code is installed and its server does not answer: the app is closed.
+pub fn t3_not_running() -> Problem { Problem.fixable("T3 Code is not running", "Open T3 Code") }
+
+/// T3 Code's server file names a host that is not this Mac. The rail sends its token only over
+/// loopback.
+pub fn t3_not_local(host: str) -> Problem {
+    Problem.fixable("T3 Code's server at $host is not on this Mac", "Run T3 Code on this Mac, or start the rail with --feeds opencode,claude,rex")
+}
+
+/// `t3 auth session issue` failed, so the rail has no token to read T3 Code with.
+pub fn t3_no_token(why: str) -> Problem {
+    Problem.fixable("T3 Code gave the rail no token: $why", "Update T3 Code (t3 update), then reopen it")
+}

@@ -1,0 +1,5 @@
+namespace ward.feeds_oracle
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(ward.feeds.place_name("/a/b"))?
+}

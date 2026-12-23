@@ -1,0 +1,408 @@
+/// OpenCode feed: lines from the background service's `GET /api/event` stream (OpenCode v2.4.4),
+/// plus a resync after each (re)connect, because the stream drops events while disconnected.
+namespace ward.feeds
+
+/// The event types the rail reads. Pass them as `?types=` to keep the stream small.
+pub fn opencode_event_types() -> Vec<str> {
+    [
+        "session.created", "session.renamed", "session.archived", "session.unarchived", "session.deleted", "session.status",
+        "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
+        "permission.asked", "permission.replied", "form.created", "form.replied", "form.cancelled",
+    ]
+}
+
+/// Applies one line of the SSE stream. Comments, blank lines and broken JSON are skipped.
+pub fn opencode_line(mut board: Board, line: str, now: u64) {
+    let .Some(payload) = past(line, "data:") else { return }
+    if json_of(trim(payload)) is .Some(event) { opencode_event(mut board, event, now) }
+}
+
+pub fn opencode_event(mut board: Board, event: std.json.Value, now: u64) {
+    let .Some(kind) = str_at(event, "type") else { return }
+    let .Some(data) = event.get_view("data") else { return }
+    // Each event names the folder it happened in. A session the rail first sees through an ask (it
+    // existed before the rail started) gets its folder from there.
+    let at = str_path(event, "/location/directory")
+    if kind == "form.created" {
+        let .Some(form) = data.get_view("form") else { return }
+        let .Some(sid) = str_at(form, "sessionID") else { return }
+        let .Some(id) = str_at(form, "id") else { return }
+        let ask = form_ask(form, sid, id, now, true)
+        if session_at(mut board, sid, at, now) is .Some(i) { board.sessions[i].add_ask(ask) }
+        return
+    }
+    let .Some(sid) = str_at(data, "sessionID") else { return }
+    let key = Key.new(.OpenCode, sid)
+    match kind {
+        "session.archived" | "session.deleted" => board.forget(key)
+        "session.unarchived" => board.restore(key)
+        "session.created" => {
+            let .Some(i) = opencode_session(mut board, sid, either(str_path(data, "/location/directory"), at), now) else { return }
+            let title = board.sessions[i].title.clone()
+            if str_at(data, "slug") is .Some(slug) && (title.is_empty() || title == folder_name(board.sessions[i].dir)) { board.sessions[i].title = slug.clone() }
+        }
+        "session.renamed" => {
+            let .Some(i) = session_at(mut board, sid, at, now) else { return }
+            if str_at(data, "title") is .Some(t) { board.sessions[i].title = t.clone() }
+        }
+        "session.status" => {
+            let .Some(i) = session_at(mut board, sid, at, now) else { return }
+            let .Some(status) = data.get_view("status") else { return }
+            if is_type(status, "retry") {
+                board.sessions[i].set_base(.Running, now)
+                board.sessions[i].detail = .Some("retry ${u64_at(status, "attempt") ?? 0}: ${str_at(status, "message") ?? ""}")
+            } else if is_type(status, "busy") {
+                board.sessions[i].set_base(.Running, now)
+            }
+        }
+        "session.execution.started" => execution(mut board, sid, at, .Running, .None, now)
+        "session.execution.succeeded" => execution(mut board, sid, at, .Done, .None, now)
+        "session.execution.failed" => execution(mut board, sid, at, .Error, .Some(str_path(data, "/error/message") ?? "failed"), now)
+        "session.execution.interrupted" => execution(mut board, sid, at, .Idle, .None, now)
+        "permission.asked" => {
+            let .Some(id) = str_at(data, "id") else { return }
+            if session_at(mut board, sid, at, now) is .Some(i) { board.sessions[i].add_ask(permission_ask(data, sid, id, now, true)) }
+        }
+        "permission.replied" => {
+            let .Some(id) = str_at(data, "requestID") else { return }
+            let rejected = str_at(data, "reply") == .Some("reject") || str_at(data, "decision") == .Some("reject")
+            board.answer_ask(key, id, rejected, now)
+        }
+        "form.replied" => if str_at(data, "id") is .Some(id) { board.answer_ask(key, id, false, now) }
+        "form.cancelled" => {
+            let .Some(id) = str_at(data, "id") else { return }
+            if board.find(key) is .Some(i) { board.sessions[i].drop_ask(id) }
+        }
+        _ => {}
+    }
+}
+
+priv fn execution(mut board: Board, sid: str, at: Option<str>, base: Base, detail: Option<str>, now: u64) {
+    let .Some(i) = session_at(mut board, sid, at, now) else { return }
+    board.sessions[i].set_base(base, now)
+    board.sessions[i].detail = detail.clone()
+}
+
+/// Applies `GET /api/session/{id}`: the session's title and folder. `session.created` carries only
+/// a slug, so the live feed fetches this for each new session. The session's index.
+pub fn opencode_info(mut board: Board, info: std.json.Value, now: u64) -> Option<u64> {
+    if info.get_view("data") is .Some(inner) { session_info(mut board, inner, now) } else { session_info(mut board, info, now) }
+}
+
+priv fn session_info(mut board: Board, info: std.json.Value, now: u64) -> Option<u64> {
+    let i = opencode_session(mut board, str_at(info, "id")?, str_path(info, "/location/directory"), now)?
+    if filled_at(info, "title") is .Some(t) { board.sessions[i].title = t.clone() }
+    .Some(i)
+}
+
+/// One session's state, fetched after a reconnect: `GET /api/session/{id}`, then its `/permission`
+/// and `/form`.
+pub struct OpenCodeDetail { pub info: std.json.Value, pub permissions: std.json.Value, pub forms: std.json.Value }
+
+/// Rebuilds OpenCode state after a (re)connect. `active` is `GET /api/session/active`; `details`
+/// covers each active session. Sessions the rail thought were running but are no longer active
+/// finished while the stream was down.
+pub fn opencode_reconcile(mut board: Board, active: std.json.Value, details: Vec<OpenCodeDetail>, now: u64) {
+    let running: Set<str> = Set.new()
+    if active.get_view("data") is .Some(.Object { keys, .. }) { for k in 0..keys.len() { let _ = running.insert(keys.get(k).clone()) } }
+    for s in mut board.sessions {
+        if !(s.key.tool is .OpenCode) || running.contains(s.key.id) { continue }
+        s.asks.clear()
+        if s.base is .Running { s.set_base(.Done, now) }
+    }
+    for d in details {
+        let .Some(i) = opencode_info(mut board, d.info, now) else { continue }
+        let sid = board.sessions[i].key.id.clone()
+        if running.contains(sid) { board.sessions[i].set_base(.Running, now) }
+        let asks: Vec<Ask> = []
+        for k in 0..count_at(d.permissions, "data") {
+            let .Some(p) = item_at(d.permissions, "data", k) else { break }
+            if str_at(p, "id") is .Some(id) { asks.push(permission_ask(p, sid, id, now, false)) }
+        }
+        for k in 0..count_at(d.forms, "data") {
+            let .Some(f) = item_at(d.forms, "data", k) else { break }
+            if str_at(f, "id") is .Some(id) { asks.push(form_ask(f, sid, id, now, false)) }
+        }
+        // Keep the original wait start for asks the rail already knew.
+        for a in mut asks {
+            for old in board.sessions[i].asks {
+                if old.id != a.id { continue }
+                a.since = old.since
+                a.live = old.live
+                break
+            }
+        }
+        board.sessions[i].asks = asks
+    }
+}
+
+/// A row's title before the session's own title or folder is known.
+priv const UNNAMED: str = "OpenCode session"
+
+/// The index of the session `sid`, made on first sight. `dir` fills in the folder when known.
+priv fn opencode_session(mut board: Board, sid: str, dir: Option<str>, now: u64) -> Option<u64> {
+    let i = board.entry(Session { key: Key.new(.OpenCode, sid), title: "", dir: "", base: .Idle, since: now })?
+    let title = board.sessions[i].title.clone()
+    if dir is .Some(d) && !d.is_empty() {
+        board.sessions[i].dir = d.clone()
+        if title.is_empty() || title == UNNAMED { title = folder_name(d) }
+    }
+    if title.is_empty() { title = UNNAMED }
+    board.sessions[i].title = title
+    board.sessions[i].jump = .OpenCode { session: sid.clone(), dir: board.sessions[i].dir.clone() }
+    board.sessions[i].prompt = .Some(.OpenCode(sid.clone()))
+    .Some(i)
+}
+
+/// `opencode_session` for an event whose only folder is its `location`: it fills a folder the row
+/// does not have yet, and never replaces one.
+priv fn session_at(mut board: Board, sid: str, at: Option<str>, now: u64) -> Option<u64> {
+    let known = board.get(Key.new(.OpenCode, sid)) is .Some(s) && !s.dir.is_empty()
+    opencode_session(mut board, sid, if known { .None } else { at.clone() }, now)
+}
+
+priv fn Session.add_ask(mut s: Session, ask: Ask) {
+    if s.has_ask(ask.id) { return }
+    s.asks.push(ask.clone())
+    s.denied = .None
+}
+
+/// The text at field `key` when it is more than blanks, as sent.
+priv fn shown_at(v: std.json.Value, key: str) -> Option<str> {
+    let s = str_at(v, key)?
+    if is_blank(s) { .None } else { .Some(s) }
+}
+
+/// What a form asks: its first field's description (the question tool puts the question there),
+/// else that field's title, else the form's title. The question tool titles every form "Questions".
+priv fn form_summary(form: std.json.Value) -> str {
+    if item_at(form, "fields", 0) is .Some(f) {
+        if either(shown_at(f, "description"), shown_at(f, "title")) is .Some(q) { return q.clone() }
+    }
+    shown_at(form, "title") ?? "question"
+}
+
+/// Permission request `p` as an ask. Its `save` patterns are what an "always" answer would allow
+/// from then on.
+priv fn permission_ask(p: std.json.Value, session: str, id: str, now: u64, live: bool) -> Ask {
+    let reply = opencode_permission(session, id, strs_at(p, "save").filter({ s => !is_blank(s) }))
+    Ask { id: id.clone(), kind: .Approval, summary: permission_summary(p), since: now, live, reply: .Some(reply) }
+}
+
+/// Where an answer to an OpenCode permission request goes, with the patterns "always" would save.
+pub fn opencode_permission(session: str, request: str, always: Vec<str>) -> Reply {
+    Reply { route: .OpenCode { session: session.clone(), request: request.clone() }, shape: .Permission(always.clone()) }
+}
+
+priv fn form_ask(form: std.json.Value, session: str, id: str, now: u64, live: bool) -> Ask {
+    let reply: Option<Reply> = if form_shape(form) is .Some(shape) { .Some(Reply { route: .OpenCode { session: session.clone(), request: id.clone() }, shape: shape.clone() }) } else { .None }
+    Ask { id: id.clone(), kind: .Input, summary: form_summary(form), since: now, live, reply }
+}
+
+/// What answers `form`: only a form with exactly one visible field, of type string, so one click or
+/// one line answers it. Any other form opens the session.
+priv fn form_shape(form: std.json.Value) -> Option<Shape> {
+    let visible: Option<u64> = .None
+    for i in 0..count_at(form, "fields") {
+        if item_at(form, "fields", i) is .Some(f) && is_true(f, "hidden") { continue }
+        if visible.is_some() { return .None }
+        visible = .Some(i)
+    }
+    let .Some(field) = item_at(form, "fields", visible?) else { return .None }
+    if !is_type(field, "string") { return .None }
+    let key = str_at(field, "key")?
+    let choices: Vec<Choice> = []
+    for i in 0..count_at(field, "options") {
+        let .Some(o) = item_at(field, "options", i) else { break }
+        if str_at(o, "value") is .Some(v) { choices.push(Choice { value: v.clone(), label: shown_at(o, "label") ?? v.clone() }) }
+    }
+    .Some(.Question { question: form_summary(form), field: key, choices, custom: is_true(field, "custom") })
+}
+
+/// `shell: rm -rf target && git reset --hard`, from a permission request's `action` and every
+/// resource. OpenCode splits a shell line into one resource per command and keeps no separators, so
+/// they are chained with `&&` as the line most often reads; the rail shows, and its risk check
+/// reads, each command. Other resources (an edit's files) are listed.
+priv fn permission_summary(p: std.json.Value) -> str {
+    let action = str_at(p, "action") ?? "permission"
+    let parts = strs_at(p, "resources").filter({ r => !is_blank(r) })
+    if !parts.is_empty() { return "$action: ${std.text.join(parts, if action == "shell" || action == "bash" { " && " } else { ", " })}" }
+    if str_at(p, "message") is .Some(m) { "$action: $m" } else { action }
+}
+
+// ---------------------------------------------------------------- the summary of a finished session
+
+/// The longest summary, in characters, with its `…`.
+pub const BRIEF_CHARS: u64 = 110
+
+/// One line for a finished session's row: the first sentence of `text`, an agent's answer in
+/// markdown. Markdown marks go and their text stays; a heading counts only when no text follows it,
+/// since "## Result" is a label. The sentence ends at ". ", "! ", "? " or the line's end.
+pub fn brief(text: str) -> Option<str> {
+    let heading: Option<str> = .None
+    let body: Option<str> = .None
+    for raw in lines(text) {
+        if trim_start(raw).starts_with("```") { continue }
+        let p = plain_line(raw)
+        let line = std.text.join(words(p.1), " ")
+        if line.is_empty() { continue }
+        if !p.0 {
+            body = .Some(line)
+            break
+        }
+        if heading.is_none() { heading = .Some(line) }
+    }
+    let line = either(body, heading)?
+    let end = line.len()
+    for stop in [". ", "! ", "? "] { end = std.num.min(end, (line.find(stop) ?? line.len()) + 1) }
+    let sentence = line[..std.num.min(end, line.len())].clone()
+    if char_count(sentence) <= BRIEF_CHARS { return .Some(sentence) }
+    .Some("${trim_end(take_chars(sentence, BRIEF_CHARS - 1))}…")
+}
+
+/// Whether a markdown line is a heading, and the line as plain text.
+priv fn plain_line(raw: str) -> (bool, str) {
+    let line = trim(raw)
+    let hashes = skip_chars(line, 0, { c => c == '#' })
+    let heading = hashes > 0 && (hashes == line.len() || is_space(std.text.decode_char(line, hashes).c))
+    if heading { line = line[hashes..].clone() }
+    line = trim_start(trim_start_set(trim_start(line), ">"))
+    for marker in ["- ", "* ", "+ "] { if past(line, marker) is .Some(rest) { line = rest.clone() } }
+    let digits = skip_chars(line, 0, { c => is_ascii_digit(c) })
+    if digits > 0 {
+        let after = line[digits..].clone()
+        if either(past(after, ". "), past(after, ") ")) is .Some(rest) { line = rest.clone() }
+    }
+    (heading, unlink(line).replace("**", "").replace("__", "").replace("`", ""))
+}
+
+/// `[text](url)` as `text`.
+priv fn unlink(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = line.find_from("[", at) ?? line.len()
+        let mid = line.find_from("](", open) ?? line.len()
+        let close = line.find_from(")", mid) ?? line.len()
+        if close == line.len() { break }
+        out.push(line[at..open])
+        out.push(line[open + 1..mid])
+        at = close + 1
+    }
+    out.push(line[at..])
+    out
+}
+
+/// The brief of the newest finished answer in `GET /api/session/{id}/message` (newest first).
+/// Tool-call turns and reasoning do not count.
+pub fn last_brief(messages: std.json.Value) -> Option<str> {
+    for i in 0..count_at(messages, "data") {
+        let .Some(m) = item_at(messages, "data", i) else { break }
+        if !is_type(m, "assistant") || str_at(m, "finish") != .Some("stop") { continue }
+        for k in 0..count_at(m, "content") {
+            let .Some(part) = item_at(m, "content", k) else { break }
+            if !is_type(part, "text") { continue }
+            if brief(str_at(part, "text") ?? "") is .Some(b) { return .Some(b.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Puts the summary from `messages` on session `sid`, if it is still done.
+pub fn opencode_summary(mut board: Board, sid: str, messages: std.json.Value) {
+    let .Some(i) = board.find(Key.new(.OpenCode, sid)) else { return }
+    if board.sessions[i].base is .Done { board.sessions[i].summary = last_brief(messages) }
+}
+
+/// Done OpenCode sessions with no summary yet: the feed fetches one for each.
+pub fn opencode_done_without_summary(board: Board) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in board.sessions { if s.key.tool is .OpenCode && s.base is .Done && s.summary.is_none() { out.push(s.key.id.clone()) } }
+    out
+}
+
+// ---------------------------------------------------------------- what the rail sends
+
+/// One HTTP call: `POST {path}` with `body` as JSON.
+@derive(Eq)
+pub struct Request { pub path: str, pub body: std.json.Value }
+
+/// Why the rail will not send an `Outgoing`.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// An id would change the path: it is empty or has a character other than a letter, a digit,
+    /// `_` or `-`.
+    BadId
+    /// The answer is for another kind of ask: Allow on a question, a choice on a permission.
+    DoesNotFit
+    /// The value is not one of the question's options, and the question takes no typed answer.
+    NotAChoice
+    /// Nothing to send.
+    Empty
+    /// The answer or message is for another tool's session.
+    OtherTool
+}
+
+pub fn Refused.text(r: Refused) -> str {
+    match r {
+        .BadId => "bad request id"
+        .DoesNotFit => "that answer does not fit this request"
+        .NotAChoice => "not one of the options"
+        .Empty => "nothing to send"
+        .OtherTool => "for another tool's session"
+    }
+}
+
+/// `text` trimmed, refused when nothing is left.
+pub fn text_to_send(text: str) -> str fails { Refused } {
+    let t = trim(text)
+    if t.is_empty() { fail .Empty }
+    t
+}
+
+/// The text that answers a question: one of `choices`, or any text when the question is `custom` or
+/// offers none.
+pub fn question_value(answer: Answer, choices: Vec<Choice>, custom: bool) -> str fails { Refused } {
+    let value = match answer {
+        .Choose(v) => text_to_send(v)?
+        .Text(v) => text_to_send(v)?
+        .Allow | .AllowAlways | .Deny { .. } => fail .DoesNotFit
+    }
+    if !custom && !choices.is_empty() && choices.find_index({ c => c.value == value }).is_none() { fail .NotAChoice }
+    value
+}
+
+/// The call that sends `out` to OpenCode, or why it must not go out.
+pub fn opencode_request(out: Outgoing) -> Request fails { Refused } {
+    match out {
+        .Prompt { to, text, .. } => {
+            let .OpenCode(session) = to else { fail .OtherTool }
+            if !is_plain_id(session) { fail .BadId }
+            Request { path: "/api/session/$session/prompt", body: json_obj([("text", json_str(text_to_send(text)?))]) }
+        }
+        .Answer { to, answer } => {
+            let .OpenCode { session, request } = to.route else { fail .OtherTool }
+            if !is_plain_id(session) || !is_plain_id(request) { fail .BadId }
+            match to.shape {
+                .Permission { always } => Request { path: "/api/session/$session/permission/$request/reply", body: permission_body(answer, always)? }
+                .Question { field, choices, custom, .. } => {
+                    let value = question_value(answer, choices, custom)?
+                    Request { path: "/api/session/$session/form/$request/reply", body: json_obj([("answer", json_obj([(field.clone(), json_str(value))]))]) }
+                }
+            }
+        }
+    }
+}
+
+priv fn permission_body(answer: Answer, always: Vec<str>) -> std.json.Value fails { Refused } {
+    match answer {
+        .Allow => json_obj([("decision", json_str("once"))])
+        .AllowAlways if !always.is_empty() => json_obj([("decision", json_str("always"))])
+        .Deny { reason } => {
+            let why = trim(reason ?? "")
+            if why.is_empty() { json_obj([("decision", json_str("reject"))]) } else { json_obj([("decision", json_str("reject")), ("message", json_str(why))]) }
+        }
+        .AllowAlways | .Choose(_) | .Text(_) => fail .DoesNotFit
+    }
+}

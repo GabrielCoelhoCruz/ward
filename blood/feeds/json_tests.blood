@@ -1,0 +1,34 @@
+namespace ward.feeds
+
+priv fn why(text: str) -> str { try { parse_json(text)?.encode() } catch { JsonError { why } => why } }
+
+test "json reads and refuses what serde_json does, with its words" {
+    assert why("{\"b\":1,\"a\":[true,null],\"b\":\"\\ud83d\\ude00\"}") == "{\"b\":\"😀\",\"a\":[true,null]}"
+    assert why("") == "EOF while parsing a value at line 1 column 0"
+    assert why("[1,\n]") == "trailing comma at line 2 column 1"
+    assert why("\"\\ud83d\"") == "unexpected end of hex escape at line 1 column 8"
+    assert why("1e999") == "number out of range at line 1 column 5"
+    assert why("{a}") == "key must be a string at line 1 column 2"
+    assert why("nul") == "EOF while parsing a value at line 1 column 3"
+    assert why("[] x") == "trailing characters at line 1 column 4"
+}
+
+test "json nests 127 levels and no more, but steps over any depth" {
+    let open = std.text.repeat("[", 127)
+    let shut = std.text.repeat("]", 127)
+    assert json_of("$open$shut").is_some()
+    assert json_of("[$open$shut]").is_none()
+    let r = JsonReader.new("[[$open$shut]]")
+    r.skip()?
+    r.end()?
+}
+
+test "text helpers know Unicode blanks" {
+    assert trim("\u{a0} a b\u{3000}\n") == "a b"
+    assert words(" a\u{2003}b ") == ["a", "b"]
+    assert lines("a\r\nb\n\nc\r") == ["a", "b", "", "c\r"]
+    assert lines("\n") == [""]
+    assert take_chars("héllo", 2) == "hé"
+    assert parse_int("+12") == .Some(12)
+    assert parse_int("-") == .None
+}

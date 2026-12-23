@@ -1,1 +1,1 @@
-Workspace { members: ["core", "oracle"] }
+Workspace { members: ["core", "feeds", "feeds/oracle", "oracle"] }
