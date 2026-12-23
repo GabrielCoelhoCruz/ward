@@ -210,7 +210,8 @@ priv fn evaluate(req: Request, env: HookEnv) -> Reply needs { Firewall } {
     // A call that may change files runs only once undo can put them back. Outside git there is
     // nothing to snapshot.
     try {
-        let _ = create(req.cwd, req.session_id, req.tool_name, label(req.tool_name, req.tool_input), now_ms())?
+        // The root is where the policy looked; asking git for it again would say the same.
+        let _ = create_at(e.root ?? repo_root(req.cwd)?, req.session_id, req.tool_name, label(req.tool_name, req.tool_input), now_ms())?
     } catch {
         why => if e.root.is_some() {
             return .Deny("ward blocked: Undo unavailable: ${why.message()}. Fix the repository so ward can snapshot it, or turn checkpoints off in ${env.global_policy}.")

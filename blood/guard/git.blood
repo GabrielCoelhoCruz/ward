@@ -69,8 +69,13 @@ priv fn environment(vars: Vec<(str, str)>, drop: [str]) -> Vec<str> needs { std.
     out
 }
 
-/// Runs `c` to its end, whatever its exit code.
-pub fn Call.answer(c: Call) -> Answer needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
+/// Its output but for the line's end, so a path that ends in a blank stays whole.
+pub fn Answer.line(a: Answer) -> str {
+    let s = a.lossy()
+    if s.ends_with("\n") { s[..s.len() - 1].clone() } else { s }
+}
+
+fn Call.command(c: Call) -> std.sys.Command needs { std.sys.Env } fails { CheckpointError } {
     // An empty folder would run git in this process's own.
     if c.dir.is_empty() { fail .Io(io_text(std.sys.io(.NotFound, ""))) }
     let cmd = std.sys.command("git")
@@ -79,6 +84,29 @@ pub fn Call.answer(c: Call) -> Answer needs { std.sys.Process, std.sys.Env } fai
     let vars = c.vars.clone()
     vars.push(("GIT_OPTIONAL_LOCKS", "0"))
     cmd.env = .Some(environment(vars, GIT_VARS))
+    cmd
+}
+
+/// Runs calls that take no input and don't touch what another of them reads, all at the same time.
+/// Their answers, in the calls' order.
+fn at_once(calls: Vec<Call>) -> Vec<Answer> needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
+    let cmds: Vec<std.sys.Command> = []
+    for c in calls { cmds.push(c.command()?) }
+    let done = try { std.sys.run_capture_batch(cmds, cmds.len())? } catch {
+        std.sys.IoError { kind, path } => fail .Io(io_text(std.sys.io(kind, path)))
+    }
+    let out: Vec<Answer> = []
+    for i in 0..calls.len() {
+        let r = done[i].clone()
+        // Output too long for a batch, or git that didn't start: alone, it has no limit and says why.
+        if r.truncated || r.spawn.is_some() { out.push(calls[i].answer()?) } else { out.push(Answer { code: code_of(r.status), out: r.stdout.clone(), err: std.text.from_utf8_lossy(r.stderr) }) }
+    }
+    out
+}
+
+/// Runs `c` to its end, whatever its exit code.
+pub fn Call.answer(c: Call) -> Answer needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
+    let cmd = c.command()?
     try {
         if c.input is .Some(input) { feed(cmd, input)? } else { capture(cmd)? }
     } catch {
@@ -108,8 +136,13 @@ priv fn feed(cmd: std.sys.Command, input: Vec<u8>) -> Answer needs { std.sys.Pro
 /// Runs `c`, which must succeed.
 pub fn Call.run(c: Call) -> Answer needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
     let a = c.answer()?
-    if !a.ok() { fail .GitFailed("git ${std.text.join(c.args, " ")}: ${trimmed(a.err)}") }
+    c.must(a)?
     a
+}
+
+/// Fails when `a`, the answer to `c`, is not a success.
+fn Call.must(c: Call, a: Answer) fails { CheckpointError } {
+    if !a.ok() { fail .GitFailed("git ${std.text.join(c.args, " ")}: ${trimmed(a.err)}") }
 }
 
 priv fn git(dir: str, args: Vec<str>) -> Call { Call { dir: dir.clone(), args: args.clone() } }

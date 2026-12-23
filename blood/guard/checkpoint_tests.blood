@@ -368,3 +368,19 @@ test "undo keeps a file the restored .gitignore ignores, and that undo can be un
         }?
     }
 }
+
+test "a repository whose folder name ends in a space gets its checkpoint, and undo" {
+    provide { std.sys.Host } {
+        in_repo(true) { repo =>
+            let odd = "$repo/odd "
+            std.sys.Fs.make_dir_all(odd)?
+            start(odd)?
+            put(odd, "a.txt", "one\n")?
+            let made = create(odd, "s1", "Bash", "x", 1_000)?
+            assert made is .Some(c) && c.worktree == .Some(odd.clone())
+            put(odd, "a.txt", "two\n")?
+            let _ = restore(odd, .None, 2_000)?
+            assert text_of(odd, "a.txt") == "one\n"
+        }?
+    }
+}

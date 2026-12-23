@@ -92,7 +92,7 @@ pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
 /// The top folder of the working tree that holds `cwd`.
 pub fn repo_root(cwd: str) -> str needs { Machine } fails { CheckpointError } {
     let out = git(cwd, ["rev-parse", "--show-toplevel"]).answer()?
-    let top = out.text()
+    let top = out.line()
     if !out.ok() || top.is_empty() { fail .NotAGitRepo }
     try {
         let real = std.sys.Fs.resolve(top)?
@@ -105,7 +105,11 @@ pub fn repo_root(cwd: str) -> str needs { Machine } fails { CheckpointError } {
 
 /// Snapshots the working tree. `None` when it is the same as the newest checkpoint.
 pub fn create(cwd: str, session: str, tool: str, summary: str, now: u64) -> Option<Checkpoint> needs { Machine } fails { CheckpointError } {
-    let root = repo_root(cwd)?
+    create_at(repo_root(cwd)?, session, tool, summary, now)?
+}
+
+/// `create` in the repository whose `repo_root` is `root`.
+fn create_at(root: str, session: str, tool: str, summary: str, now: u64) -> Option<Checkpoint> needs { Machine } fails { CheckpointError } {
     let snap = snapshot(root)?
     record(root, snap, session, tool, summary, now)?
 }
@@ -426,7 +430,10 @@ priv fn delete(root: str, gone: Vec<Checkpoint>) -> u64 needs { Machine } fails 
 // ---- Snapshot ---------------------------------------------------------------------------------
 
 /// The working tree as a tree object, and what it leaves out.
-priv struct Snapshot { tree: str, uncovered: Vec<Uncovered> }
+priv struct Snapshot { tree: str, uncovered: Vec<Uncovered>, seen: Seen }
+
+/// What `record` needs of the repository, read while the snapshot is taken.
+priv struct Seen { checkpoints: Vec<Checkpoint>, head: Option<str> }
 
 /// A path for a temp index file, not yet created.
 priv fn temp_index() -> str needs { Machine } { std.path.join(std.sys.temp_dir(), unique("ward-index")) }
@@ -458,10 +465,17 @@ priv fn copy_index(from: str, to: str) needs { Machine } fails { CheckpointError
 priv fn snapshot(root: str) -> Snapshot needs { Machine } fails { CheckpointError } {
     let index = temp_index()
     defer drop_index(index)
-    copy_index(git_path(root, "index")?, index)?
-    let uncovered = nested_repos(root)?
+    let layout = layout_of(root)?
+    copy_index(std.path.join(root, layout.index), index)?
+    // Each call here only reads, and none reads what `git add` below writes.
+    let reads: Vec<Call> = [untracked(root), attribute_files(root), conversion_config(root), stored_checkpoints(root), head_commit(root)]
+    let got = at_once(reads)?
+    for i in [0u64, 1, 3] { reads[i].must(got[i])? }
+    let uncovered = nested_repos(got[0])
+    let may_convert = may_convert(root, layout, got[1], got[2])
     let converted: Vec<str> = []
-    if info_attributes(root)? is .Some(info) {
+    if has_attributes(std.path.join(root, layout.info)) {
+        let info = layout.info.clone()
         let listed = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).through(index).run()?.entries()
         let paths: Vec<str> = [p.clone() for p in listed if !p.ends_with("/")]
         for t in transformed(root, paths)? {
@@ -470,48 +484,75 @@ priv fn snapshot(root: str) -> Snapshot needs { Machine } fails { CheckpointErro
         }
     }
     let excludes: Vec<str> = [":(exclude,literal)${u.path}" for u in uncovered]
-    add(root, index, ["add", "-A"], excludes)?
+    add(root, index, layout.empty, ["add", "-A"], excludes)?
     // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
-    if may_convert(root)? { add(root, index, ["add", "-u", "--renormalize"], excludes)? }
+    if may_convert { add(root, index, layout.empty, ["add", "-u", "--renormalize"], excludes)? }
     if !converted.is_empty() {
         // The copy of the real index still has their staged blobs; the checkpoint holds none.
         let _ = git_in(root, ["update-index", "-z", "--force-remove", "--stdin"], nul_list(converted)).through(index).run()?
     }
-    for e in git(root, ["ls-files", "-s", "-z"]).through(index).run()?.entries() {
+    let last: Vec<Call> = [git(root, ["ls-files", "-s", "-z"]).through(index), git(root, ["write-tree"]).through(index)]
+    let ends = at_once(last)?
+    for i in 0..2 { last[i].must(ends[i])? }
+    for e in ends[0].entries() {
         if !e.starts_with("160000 ") { continue }
         if (try std.text.split_once(e, "\t")).ok() is .Some(cut) { uncovered.push(Uncovered { path: cut.after.clone(), why: SUBMODULE }) }
     }
     by_path(mut uncovered)
-    Snapshot { tree: git(root, ["write-tree"]).through(index).run()?.text(), uncovered }
+    Snapshot { tree: ends[1].text(), uncovered, seen: Seen { checkpoints: checkpoints_in(got[3]), head: if got[4].ok() { .Some(got[4].text()) } else { .None } } }
 }
 
 /// `git add` through the temp index, without the paths in `excludes`.
-priv fn add(root: str, index: str, args: Vec<str>, excludes: Vec<str>) needs { Machine } fails { CheckpointError } {
+priv fn add(root: str, index: str, empty: str, args: Vec<str>, excludes: Vec<str>) needs { Machine } fails { CheckpointError } {
     let all = args.clone()
     if !excludes.is_empty() {
         all.push("--pathspec-from-file=-")
         all.push("--pathspec-file-nul")
     }
-    let call = raw(root, all)?.through(index)
+    let call = raw_with(root, empty, all).through(index)
     if !excludes.is_empty() { call.input = .Some(nul_list(excludes)) }
     let _ = call.run()?
 }
 
-/// Where git keeps `name` for this worktree.
-priv fn git_path(root: str, name: str) -> str needs { Machine } fails { CheckpointError } {
-    std.path.join(root, git(root, ["rev-parse", "--git-path", name.clone()]).run()?.text())
+/// Where git keeps this worktree's `index` and `info/attributes`, from `root` or absolute, and the
+/// id of the tree with nothing in it.
+priv struct Layout { index: str, info: str, empty: str }
+
+priv fn layout_of(root: str) -> Layout needs { Machine } fails { CheckpointError } {
+    let all = git(root, ["rev-parse", "--git-path", "index", "--git-path", "info/attributes", "--show-object-format"]).answer()?
+    let l = all.line().split("\n")
+    if all.ok() && l.len() == 3 && empty_tree_in(l[2]) is .Some(empty) { return Layout { index: l[0].clone(), info: l[1].clone(), empty } }
+    // A git too old for the last question, or a folder with a line break in its name.
+    Layout { index: git_path(root, "index")?, info: git_path(root, "info/attributes")?, empty: empty_tree(root)? }
 }
 
-/// `$GIT_DIR/info/attributes` as git names it, when it has a line that could set an attribute. No
-/// flag turns that file off, so `raw` still reads it.
+/// Where git keeps `name` for this worktree, from `root` or absolute.
+priv fn git_path(root: str, name: str) -> str needs { Machine } fails { CheckpointError } { git(root, ["rev-parse", "--git-path", name.clone()]).run()?.line() }
+
+/// The empty tree's id is the hash of nothing, the same in every repository of one format.
+priv fn empty_tree_in(format: str) -> Option<str> {
+    match format {
+        "sha1" => .Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+        "sha256" => .Some("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321")
+        _ => .None
+    }
+}
+
+/// `$GIT_DIR/info/attributes` as git names it, when it `has_attributes`.
 priv fn info_attributes(root: str) -> Option<str> needs { Machine } fails { CheckpointError } {
-    let rel = git(root, ["rev-parse", "--git-path", "info/attributes"]).run()?.text()
-    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(root, rel))?) } catch { std.sys.IoError { .. } => return .None }
+    let rel = git_path(root, "info/attributes")?
+    if has_attributes(std.path.join(root, rel)) { .Some(rel) } else { .None }
+}
+
+/// The attributes file at `path` has a line that could set one. No flag turns `info/attributes` off,
+/// so `raw` still reads it.
+priv fn has_attributes(path: str) -> bool needs { Machine } {
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => return false }
     for l in text.split("\n") {
         let line = trimmed(l)
-        if !line.is_empty() && !line.starts_with("#") { return .Some(rel) }
+        if !line.is_empty() && !line.starts_with("#") { return true }
     }
-    .None
+    false
 }
 
 /// Which of `paths` an attribute would convert on the way into or out of git (with `.gitattributes`
@@ -538,11 +579,10 @@ priv fn transformed(root: str, paths: Vec<str>) -> Vec<Uncovered> needs { Machin
 }
 
 /// Untracked git repositories inside the working tree that `.gitignore` does not exclude; git lists
-/// each as one entry ending in `/`.
-priv fn nested_repos(root: str) -> Vec<Uncovered> needs { Machine } fails { CheckpointError } {
-    let all = git(root, ["ls-files", "-z", "--others", "--exclude-standard"]).run()?.entries()
-    [Uncovered { path: p[..p.len() - 1].clone(), why: NESTED_REPO } for p in all if p.ends_with("/")]
-}
+/// each as one entry ending in `/` in `untracked`'s answer.
+priv fn nested_repos(a: Answer) -> Vec<Uncovered> { [Uncovered { path: p[..p.len() - 1].clone(), why: NESTED_REPO } for p in a.entries() if p.ends_with("/")] }
+
+priv fn untracked(root: str) -> Call { git(root, ["ls-files", "-z", "--others", "--exclude-standard"]) }
 
 /// `summary`, then the paths the checkpoint does not hold.
 priv fn noted(summary: str, uncovered: Vec<Uncovered>) -> str {
@@ -567,23 +607,35 @@ priv fn empty_tree(root: str) -> str needs { Machine } fails { CheckpointError }
 /// `$GIT_DIR/info/attributes` still applies: `snapshot` leaves out the files it would convert, and
 /// `restore` refuses to write them.
 priv fn raw(root: str, args: Vec<str>) -> Call needs { Machine } fails { CheckpointError } {
-    let all: Vec<str> = ["-c", "attr.tree=${empty_tree(root)?}", "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
+    raw_with(root, empty_tree(root)?, args)
+}
+
+/// `raw`, where `empty` is the empty tree's id.
+priv fn raw_with(root: str, empty: str, args: Vec<str>) -> Call {
+    let all: Vec<str> = ["-c", "attr.tree=$empty", "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
     for a in args { all.push(a.clone()) }
     git(root, all)
 }
 
 /// Whether git may have converted files on their way into the real index: a `.gitattributes` in the
 /// work tree (tracked or not: git reads both when it stages), an attributes file in the config or
-/// `$GIT_DIR/info`, or `core.autocrlf`.
-priv fn may_convert(root: str) -> bool needs { Machine } fails { CheckpointError } {
-    let tracked = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]).run()?
-    if !tracked.out.is_empty() || look_through(std.path.join(root, ".gitattributes")).is_some() { return true }
-    let autocrlf = git(root, ["config", "--type=bool-or-str", "core.autocrlf"]).answer()?.text()
-    if autocrlf == "true" || autocrlf == "input" || is_file(git_path(root, "info/attributes")?) { return true }
-    if !git(root, ["config", "core.attributesFile"]).answer()?.text().is_empty() { return true }
+/// `$GIT_DIR/info`, or `core.autocrlf`. `files` and `config` answer the two calls below.
+priv fn may_convert(root: str, layout: Layout, files: Answer, config: Answer) -> bool needs { Machine } {
+    if !files.out.is_empty() || look_through(std.path.join(root, ".gitattributes")).is_some() || is_file(std.path.join(root, layout.info)) { return true }
+    let autocrlf = ""
+    for e in config.entries() {
+        // `<key>`, a line's end, `<value>`; the last one wins. Any attributes file counts.
+        let cut = (try std.text.split_once(e, "\n")).ok() ?? continue
+        if cut.before == "core.autocrlf" { autocrlf = cut.after.clone() } else { return true }
+    }
+    if autocrlf == "true" || autocrlf == "input" { return true }
     let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".config")
     is_file(std.path.join(config, "git/attributes"))
 }
+
+priv fn attribute_files(root: str) -> Call { git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]) }
+
+priv fn conversion_config(root: str) -> Call { git(root, ["config", "-z", "--type=bool-or-str", "--get-regexp", "^core\\.(autocrlf|attributesfile)$$"]) }
 
 // ---- The record -------------------------------------------------------------------------------
 
@@ -591,7 +643,7 @@ priv fn may_convert(root: str) -> bool needs { Machine } fails { CheckpointError
 /// checkpoint has that tree and was taken for the same session (an undo's safety snapshot: for any
 /// session), so each session's run keeps its own starting point.
 priv fn record(root: str, snap: Snapshot, session: str, tool: str, summary: str, now: u64) -> Option<Checkpoint> needs { Machine } fails { CheckpointError } {
-    let existing = all_checkpoints(root)?
+    let existing = snap.seen.checkpoints.clone()
     let own: Vec<Checkpoint> = [c.clone() for c in existing if c.worktree == .Some(root.clone())]
     if !own.is_empty() && own[0].tree_oid == snap.tree && (tool == UNDO_TOOL || own[0].session == session) { return .None }
     let cp = Checkpoint {
@@ -601,7 +653,7 @@ priv fn record(root: str, snap: Snapshot, session: str, tool: str, summary: str,
     let heading = lines(cp.summary)
     let subject = if heading.is_empty() { "" } else { heading[0].clone() }
     let args: Vec<str> = ["commit-tree", "--no-gpg-sign", snap.tree.clone()]
-    if head(root)? is .Some(parent) {
+    if snap.seen.head is .Some(parent) {
         args.push("-p")
         args.push(parent.clone())
     }
@@ -651,8 +703,14 @@ priv fn mine(root: str) -> Vec<Checkpoint> needs { Machine } fails { CheckpointE
 /// Every worktree's checkpoints, newest first. Refs whose message is not checkpoint metadata are
 /// skipped.
 priv fn all_checkpoints(root: str) -> Vec<Checkpoint> needs { Machine } fails { CheckpointError } {
-    let format = "--format=%(objectname)%00%(tree)%00%(refname)%00%(contents:body)%00"
-    let f = git(root, ["for-each-ref", format, REF_PREFIX]).run()?.lossy().split("\u{0}")
+    checkpoints_in(stored_checkpoints(root).run()?)
+}
+
+priv fn stored_checkpoints(root: str) -> Call { git(root, ["for-each-ref", "--format=%(objectname)%00%(tree)%00%(refname)%00%(contents:body)%00", REF_PREFIX]) }
+
+/// The checkpoints in `stored_checkpoints`' answer.
+priv fn checkpoints_in(a: Answer) -> Vec<Checkpoint> {
+    let f = a.lossy().split("\u{0}")
     let all: Vec<Checkpoint> = []
     let i: u64 = 0
     while i + 3 < f.len() {
@@ -714,9 +772,11 @@ priv fn changed_paths(root: str, from: str, to: str) -> Vec<Change> needs { Mach
 
 /// `HEAD`'s commit, `None` before the first commit.
 priv fn head(root: str) -> Option<str> needs { Machine } fails { CheckpointError } {
-    let out = git(root, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]).answer()?
+    let out = head_commit(root).answer()?
     if out.ok() { .Some(out.text()) } else { .None }
 }
+
+priv fn head_commit(root: str) -> Call { git(root, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]) }
 
 /// `HEAD`'s branch, `None` on a detached `HEAD`.
 priv fn branch(root: str) -> Option<str> needs { Machine } fails { CheckpointError } {
