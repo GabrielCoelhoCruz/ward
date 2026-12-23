@@ -1,0 +1,129 @@
+/// Where a path an agent names lies: inside its repo, outside it, or in scratch space. By name only;
+/// nothing here touches the disk.
+namespace ward.feeds
+
+@derive(Copy, Eq, Show)
+pub enum Location {
+    Inside
+    Outside
+    /// A temp folder or a null sink: outside the repo, and nothing anyone keeps.
+    Scratch
+    /// A variable or another path the audit cannot resolve.
+    Unknown
+}
+
+priv fn is_drive(p: str) -> bool { p.len() >= 2 && p.byte(1) == ':' && is_ascii_alpha(p.byte(0).to_u32()) }
+
+/// `\` as `/` and a lower-case drive letter.
+pub fn norm_path(path: str) -> str {
+    let p = trim(path).replace("\\", "/")
+    if is_drive(p) { "${std.text.ascii_lower_str(p[..1].clone())}${p[1..]}" } else { p }
+}
+
+pub fn has_drive(p: str) -> bool { is_drive(p) && (p.len() == 2 || p.byte(2) == '/') }
+
+/// `p` (already `norm_path`ed) with `.` and `..` resolved by name.
+priv fn lexical(p: str) -> str {
+    let root = if has_drive(p) { "${p[..2]}/" } else if p.starts_with("/") { "/" } else { "" }
+    let rest = if has_drive(p) { p[2..].clone() } else { p.clone() }
+    let parts: Vec<str> = []
+    for part in rest.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                parts.truncate(parts.len() - 1)
+                continue
+            }
+            if !root.is_empty() { continue }
+        }
+        parts.push(part.clone())
+    }
+    "$root${std.text.join(parts, "/")}"
+}
+
+/// Git Bash's `/c/Users/…` as `c:/Users/…`, when the repo is on a drive.
+priv fn from_msys(p: str, root: str) -> str {
+    if !has_drive(root) || p.len() < 2 || p.byte(0) != '/' || !is_ascii_alpha(p.byte(1).to_u32()) || (p.len() > 2 && p.byte(2) != '/') { return p.clone() }
+    "${std.text.ascii_lower_str(p[1..2].clone())}:${if p.len() > 2 { p[2..].clone() } else { "/" }}"
+}
+
+priv fn within(path: str, folder: str) -> bool {
+    let fold = has_drive(path) || has_drive(folder)
+    let p = if fold { std.text.ascii_lower_str(path) } else { path.clone() }
+    let root = trim_end_set(if fold { std.text.ascii_lower_str(folder) } else { folder.clone() }, "/")
+    root.is_empty() || p == root || p.starts_with("$root/")
+}
+
+priv fn is_scratch(p: str) -> bool {
+    let l = std.text.ascii_lower_str(p)
+    for t in ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "$$tmpdir", "$${tmpdir}", "%temp%", "$$env:temp"] {
+        if l == t || l.starts_with("$t/") { return true }
+    }
+    if l.contains("/appdata/local/temp/") { return true }
+    match l {
+        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "nul" | "$$null" => true
+        _ => false
+    }
+}
+
+/// Where `path` lies relative to the repo at `cwd`. A relative path starts in `base`, the folder a
+/// command line `cd`'d into; `.None` when it moved somewhere the audit cannot resolve. `~` and
+/// `$HOME` paths count as outside: the audit does not know the home folder, and an agent rarely
+/// names a repo file that way.
+pub fn location_in(path: str, base: Option<str>, cwd: str) -> Location {
+    let named = norm_path(path)
+    if named.is_empty() { return .Unknown }
+    // `/tmp/../etc` is `/etc`: an absolute path is judged where its `..`s land.
+    if is_scratch(if named.starts_with("/") || has_drive(named) { lexical(named) } else { named.clone() }) { return .Scratch }
+    if named == "~" { return .Outside }
+    for home in ["~/", "$$HOME", "$${HOME}", "$$env:USERPROFILE"] { if named.starts_with(home) { return .Outside } }
+    if named.starts_with("$$") || named.starts_with("%") { return .Unknown }
+    let root = lexical(norm_path(cwd))
+    let p = from_msys(named, root)
+    if p.starts_with("/") || has_drive(p) {
+        if root.is_empty() { return if p.starts_with("/etc/") { .Outside } else { .Unknown } }
+        return if within(lexical(p), root) { .Inside } else { .Outside }
+    }
+    let .Some(from) = base else { return .Unknown }
+    let folder = from_msys(lexical(norm_path(from)), root)
+    if folder.is_empty() { return if lexical(p).starts_with("..") { .Outside } else { .Inside } }
+    let resolved = lexical("$folder/$p")
+    if is_scratch(resolved) { .Scratch } else if within(resolved, root) { .Inside } else { .Outside }
+}
+
+/// The folder a command line is in after `cd dir` from `base`; `.None` when the audit cannot tell
+/// (`cd ~`, `cd $DIR`, `cd -`).
+pub fn moved_to(base: Option<str>, dir: str, cwd: str) -> Option<str> {
+    let named = norm_path(dir)
+    if named.is_empty() || char_in(named.byte(0).to_u32(), "~$%-") { return .None }
+    let d = from_msys(named, lexical(norm_path(cwd)))
+    if d.starts_with("/") || has_drive(d) { return .Some(lexical(d)) }
+    let from = base?
+    .Some(lexical(if from.is_empty() { d } else { "${norm_path(from)}/$d" }))
+}
+
+/// A path to a credential: `.env` files (not `.env.example` and its kin), anything under `.ssh`,
+/// `.aws`, `.gnupg` or `.kube`, key files and credential stores. Judged by component, so it holds
+/// wherever the repo is.
+pub fn is_secret_path(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(norm_path(trim_set(word, "\"'")))
+    if lower.contains(".config/gh/hosts.yml") { return true }
+    let last = ""
+    for p in lower.split("/") {
+        if p.is_empty() { continue }
+        if p == ".ssh" || p == ".aws" || p == ".gnupg" || p == ".kube" { return true }
+        last = p.clone()
+    }
+    if last.starts_with(".env") {
+        let template = last.ends_with(".example") || last.ends_with(".sample") || last.ends_with(".template") || last.ends_with(".dist") || last.ends_with(".defaults")
+        if !template { return true }
+    }
+    if last.ends_with(".pem") { return true }
+    match last {
+        ".netrc" | ".pgpass" | ".git-credentials" | "credentials" | "credentials.json" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" => true
+        _ => false
+    }
+}
+
+/// A path as patch bookkeeping compares it: `/` separators, resolved, lower case.
+pub fn same_path(p: str) -> str { std.text.ascii_lower_str(lexical(norm_path(p))) }

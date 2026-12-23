@@ -1,0 +1,410 @@
+/// OpenCode's failure modes, on the event shapes of OpenCode v2.4.4 (`/api/event` and the
+/// `permission.*` and `form.*` schemas), and what the rail sends back: an answer that goes to the
+/// wrong path, a body OpenCode refuses, an answer that does not fit its request.
+namespace ward.feeds
+
+priv const OC_SES: str = "ses_test1"
+
+/// One event line. `data` is JSON written with `'` for `"`; `SES` in it is the test session's id.
+priv fn oc(kind: str, data: str) -> str { "data: ${json_obj([("id", json_str("evt_x")), ("type", json_str(kind)), ("created", json_num(1)), ("data", q(data.replace("SES", OC_SES)))]).encode()}" }
+
+priv fn oc_feed(mut b: Board, lines: Vec<str>, now: u64) { for l in lines { opencode_line(mut b, l, now) } }
+
+priv fn oc_created() -> str { oc("session.created", "{'sessionID':'SES','slug':'kind-falcon','location':{'directory':'/work/app'}}") }
+priv fn oc_started() -> str { oc("session.execution.started", "{'sessionID':'SES'}") }
+priv fn oc_succeeded() -> str { oc("session.execution.succeeded", "{'sessionID':'SES'}") }
+priv fn oc_asked(id: str, action: str, resources: str) -> str { oc("permission.asked", "{'id':'$id','sessionID':'SES','action':'$action','resources':$resources}") }
+priv fn oc_replied(id: str, reply: str) -> str { oc("permission.replied", "{'sessionID':'SES','requestID':'$id','reply':'$reply'}") }
+
+priv fn oc_state(b: Board) -> Option<State> { state_of(b, .OpenCode, OC_SES) }
+priv fn oc_row(b: Board) -> Session { row(b, .OpenCode, OC_SES) }
+
+/// A resync's answers for one session, its data in `{'data': …}` as the service wraps it.
+priv fn oc_detail(info: str, permissions: str, forms: str) -> OpenCodeDetail {
+    OpenCodeDetail { info: q("{'data':$info}"), permissions: q("{'data':$permissions}"), forms: q("{'data':$forms}") }
+}
+
+test "a real run ends done with its title, folder and jump" {
+    provide { std.sys.Host } {
+        let b = Board.new()
+        for l in lines(fixture("opencode-run-succeeded.sse")?) { opencode_line(mut b, l, 100) }
+        let rows = b.rows(100)
+        assert rows.len() == 1
+        assert rows[0].state() == .Done
+        assert rows[0].title == "dockprobe"
+        assert rows[0].dir == "/private/tmp/ocprobe/work"
+        assert rows[0].jump == .OpenCode { session: rows[0].key.id.clone(), dir: rows[0].dir.clone() }
+    }
+}
+
+test "comments, blank lines, broken JSON and unknown events change nothing" {
+    let b = Board.new()
+    oc_feed(mut b, [": heartbeat", "", "data: {not json", "event: message", "data: 42"], 1)
+    assert b.rows(1).is_empty()
+    oc_feed(mut b, [oc_created(), oc("session.text.delta", "{'sessionID':'SES','delta':'hi'}")], 1)
+    assert oc_state(b) == .Some(.Idle)
+}
+
+test "events for an unseen session create it" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_started()], 1)
+    assert oc_state(b) == .Some(.Running)
+}
+
+test "a permission waits until it is replied, and two need two replies" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc_started(), oc_asked("per_1", "bash", "['rm -rf build']")], 5)
+    assert oc_state(b) == .Some(.NeedsApproval)
+    assert oc_row(b).asks[0].summary == "bash: rm -rf build"
+    oc_feed(mut b, [oc_asked("per_1", "bash", "['rm -rf build']")], 5)
+    assert oc_row(b).asks.len() == 1
+    oc_feed(mut b, [oc_asked("per_2", "edit", "[]"), oc_replied("per_1", "once")], 6)
+    assert oc_state(b) == .Some(.NeedsApproval)
+    oc_feed(mut b, [oc_replied("per_2", "once")], 7)
+    assert oc_state(b) == .Some(.Running)
+}
+
+test "a form needs input until replied or cancelled" {
+    let form = "{'form':{'id':'frm_1','sessionID':'SES','title':'Pick a db','fields':[]}}"
+    for end in ["form.cancelled", "form.replied"] {
+        let b = Board.new()
+        oc_feed(mut b, [oc_created(), oc("form.created", form)], 1)
+        assert oc_state(b) == .Some(.NeedsInput)
+        assert oc_row(b).asks[0].summary == "Pick a db"
+        oc_feed(mut b, [oc(end, "{'id':'frm_1','sessionID':'SES','answer':{}}")], 2)
+        assert oc_state(b) == .Some(.Idle)
+    }
+}
+
+test "a run that fails, stops or retries says so" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc("session.execution.failed", "{'sessionID':'SES','error':{'type':'provider','message':'rate limited'}}")], 1)
+    assert oc_state(b) == .Some(.Error)
+    assert oc_row(b).detail == .Some("rate limited")
+    let c = Board.new()
+    oc_feed(mut c, [oc_created(), oc("session.execution.interrupted", "{'sessionID':'SES','reason':'user'}")], 1)
+    assert oc_state(c) == .Some(.Idle)
+    let d = Board.new()
+    oc_feed(mut d, [oc_created(), oc_started(), oc("session.status", "{'sessionID':'SES','status':{'type':'retry','attempt':2,'message':'overloaded','next':5}}")], 1)
+    assert oc_state(d) == .Some(.Running)
+    assert oc_row(d).detail == .Some("retry 2: overloaded")
+}
+
+test "archived and deleted sessions stay gone until unarchived" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc("session.archived", "{'sessionID':'SES'}"), oc_started()], 1)
+    assert oc_state(b).is_none()
+    oc_feed(mut b, [oc("session.unarchived", "{'sessionID':'SES'}"), oc_started()], 2)
+    assert oc_state(b) == .Some(.Running)
+    oc_feed(mut b, [oc("session.deleted", "{'sessionID':'SES'}"), oc_succeeded()], 3)
+    assert oc_state(b).is_none()
+}
+
+test "a resync after a reconnect rebuilds running and pending state" {
+    let b = Board.new()
+    oc_feed(mut b, [oc("session.execution.started", "{'sessionID':'ses_gone'}"), oc("session.execution.started", "{'sessionID':'ses_kept'}"), oc("permission.asked", "{'id':'per_old','sessionID':'ses_kept','action':'bash','resources':[]}")], 1)
+    let details: Vec<OpenCodeDetail> = [
+        oc_detail("{'id':'ses_kept','title':'kept','location':{'directory':'/k'}}", "[]", "[]"),
+        oc_detail("{'id':'ses_new','title':'fresh','location':{'directory':'/n'}}", "[{'id':'per_new','sessionID':'ses_new','action':'edit','resources':['src/a.rs']}]", "[{'id':'frm_new','title':'Which?'}]"),
+    ]
+    opencode_reconcile(mut b, q("{'data':{'ses_kept':{'type':'running'},'ses_new':{'type':'running'}}}"), details, 9)
+    assert state_of(b, .OpenCode, "ses_gone") == .Some(.Done)
+    assert opencode_done_without_summary(b) == ["ses_gone"]
+    assert state_of(b, .OpenCode, "ses_kept") == .Some(.Running)
+    assert row(b, .OpenCode, "ses_kept").title == "kept"
+    let fresh = row(b, .OpenCode, "ses_new")
+    assert fresh.state() == .NeedsApproval
+    assert fresh.dir == "/n"
+    assert fresh.asks[0].summary == "edit: src/a.rs"
+    assert fresh.asks[0].reply == .Some(opencode_permission("ses_new", "per_new", []))
+    assert fresh.asks[1].reply.is_none()
+}
+
+test "a dismissed row stays hidden through repeats and a resync until the next run" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc_started(), oc_succeeded()], 1000)
+    b.dismiss(Key.new(.OpenCode, OC_SES))
+    oc_feed(mut b, [oc_succeeded()], 2000)
+    opencode_reconcile(mut b, q("{'data':{}}"), [], 3000)
+    assert b.rows(3000).is_empty()
+    oc_feed(mut b, [oc_started()], 4000)
+    assert b.rows(4000).len() == 1
+    oc_feed(mut b, [oc_succeeded()], 5000)
+    assert b.rows(5000)[0].state() == .Done
+    assert b.rows(5000)[0].since == 5000
+}
+
+test "a permission carries where its reply goes and the patterns always would save" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc("permission.asked", "{'id':'per_1','sessionID':'SES','action':'shell','resources':['echo a'],'save':['echo *','',3]}"), oc("form.created", "{'form':{'id':'frm_1','sessionID':'SES','title':'Pick','fields':[]}}")], 1)
+    assert oc_row(b).asks[0].reply == .Some(opencode_permission(OC_SES, "per_1", ["echo *"]))
+    assert oc_row(b).asks[1].reply.is_none()
+    assert oc_row(b).prompt == .Some(.OpenCode(OC_SES))
+}
+
+priv const OC_FIELD: str = "'key':'q0','title':'Start edge','description':'Left or right edge?','type':'string','options':[{'value':'l','label':'Left'},{'value':'r','label':'Right'}]"
+
+/// The ask a form with these fields makes.
+priv fn oc_form_ask(title: str, fields: str) -> Ask {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc("form.created", "{'form':{'id':'frm_1','sessionID':'SES','title':'$title','metadata':{'kind':'question'},'fields':$fields}}")], 1)
+    oc_row(b).asks[0].clone()
+}
+
+priv fn oc_form_shape(title: str, fields: str) -> Option<Shape> { if oc_form_ask(title, fields).reply is .Some(r) { .Some(r.shape.clone()) } else { .None } }
+
+priv fn oc_edge_shape(custom: bool) -> Shape { .Question { question: "Left or right edge?", field: "q0", choices: [Choice { value: "l", label: "Left" }, Choice { value: "r", label: "Right" }], custom } }
+
+test "a one-question form shows its question, its field and its choices" {
+    let ask = oc_form_ask("Questions", "[{$OC_FIELD}]")
+    assert ask.summary == "Left or right edge?"
+    assert ask.reply == .Some(Reply { route: .OpenCode { session: OC_SES, request: "frm_1" }, shape: oc_edge_shape(false) })
+    let b = Board.new()
+    opencode_reconcile(mut b, q("{'data':{'$OC_SES':{'type':'running'}}}"), [oc_detail("{'id':'$OC_SES','title':'edge'}", "[]", "[{'id':'frm_1','sessionID':'$OC_SES','title':'Questions','fields':[{$OC_FIELD}]}]")], 9)
+    assert oc_row(b).asks[0].summary == ask.summary
+    assert oc_row(b).asks[0].reply == ask.reply
+    assert oc_form_ask("Questions", "[{'key':'q0','title':'Start edge'}]").summary == "Start edge"
+}
+
+test "a custom field or one with no options takes typed text, and a hidden field does not count" {
+    assert oc_form_shape("Questions", "[{$OC_FIELD,'custom':true}]") == .Some(oc_edge_shape(true))
+    assert oc_form_shape("Questions", "[{'key':'token','type':'string','hidden':true},{$OC_FIELD}]") is .Some(.Question { field, .. }) && field == "q0"
+    assert oc_form_shape("Name", "[{'key':'name','type':'string'}]") == .Some(.Question { question: "Name", field: "name", choices: [], custom: false })
+}
+
+test "a form the rail cannot answer in one click has no reply target" {
+    for fields in ["[{$OC_FIELD},{'key':'q1','type':'string','description':'And the theme?'}]", "[{'key':'ok','type':'boolean'}]", "[{'key':'tags','type':'multiselect','options':[{'value':'a','label':'A'}]}]", "[]"] { assert oc_form_shape("Pick", fields).is_none() }
+}
+
+test "a session info names a session the event only gave a slug" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created()], 1)
+    let _ = opencode_info(mut b, q("{'data':{'id':'$OC_SES','title':'Verify the reconnect path','location':{'directory':'/w/ward'}}}"), 2)
+    assert oc_row(b).title == "Verify the reconnect path"
+    assert oc_row(b).dir == "/w/ward"
+    let _ = opencode_info(mut b, q("{'data':{'id':'$OC_SES','title':''}}"), 3)
+    assert oc_row(b).title == "Verify the reconnect path"
+}
+
+// Real events of sessions that existed before the rail started: their data has no folder, but the
+// event's `location` names it.
+test "an ask from a session the rail never saw takes its folder from the event" {
+    let permission = r#"data: {"id":"evt_24890e90d002dwBMA1hWh5iubt","created":1796513786125,"type":"permission.asked","location":{"directory":"/private/var/folders/l9/T/ward-neon-preexisting-fmnjbzr9"},"data":{"id":"per_24890e90d0015adiq23pjWAVRX","sessionID":"ses_a","action":"shell","resources":["rm -rf dist"]}}"#
+    let form = r#"data: {"id":"evt_2488e532e001Ro6TIiBMA8fcXn","created":1796513616686,"type":"form.created","location":{"directory":"/private/var/folders/l9/T/ward-neon-projA-dwczlfpj"},"data":{"form":{"id":"frm_2488e532d001t9CT5yXscB3sCK","sessionID":"ses_b","title":"Questions","fields":[{"key":"edge","description":"Left or right edge?","type":"string","options":[{"value":"left","label":"Left"}]}]}}}"#
+    let b = Board.new()
+    oc_feed(mut b, [permission, form], 1)
+    for want in [("ses_a", "ward-neon-preexisting-fmnjbzr9"), ("ses_b", "ward-neon-projA-dwczlfpj")] {
+        let s = row(b, .OpenCode, want.0)
+        let dir = "/private/var/folders/l9/T/${want.1}"
+        assert s.dir == dir
+        assert s.title == want.1
+        assert s.jump == .OpenCode { session: want.0.clone(), dir: dir.clone() }
+        assert s.state().needs_you()
+    }
+}
+
+// OpenCode splits `rm -rf target && git reset --hard` into one resource per command. Showing only
+// the first hid the second.
+test "a chained shell command shows every part and each part reaches the risk check" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc_asked("per_1", "shell", "['cargo test','git reset --hard']")], 5)
+    let ask = oc_row(b).asks[0].clone()
+    assert ask.summary == "shell: cargo test && git reset --hard"
+    assert ask.command() == "cargo test && git reset --hard"
+    assert !ask.destructive_kinds({ c => risky(c) }).is_empty()
+    let c = Board.new()
+    oc_feed(mut c, [oc_created(), oc_asked("per_3", "edit", "['src/a.rs','src/b.rs']")], 5)
+    assert oc_row(c).asks[0].summary == "edit: src/a.rs, src/b.rs"
+}
+
+/// Every Allow the rail offers for an OpenCode permission shows each resource it allows.
+test "an OpenCode permission offers allow only on what it shows" (seed: u64, mut t: std.Tape) {
+    let actions = ["shell", "bash", "edit", "webfetch", "external_directory"]
+    let offered: u64 = 0
+    for _ in 0..60 {
+        let resources: Vec<str> = [odd_text(mut t), "x"]
+        if t.bool() { resources.push(odd_text(mut t)) }
+        let p = JsonObject.new()
+        p.set("id", json_str("per_1"))
+        p.set("sessionID", json_str(OC_SES))
+        p.set("action", json_str(actions[t.pick(5)]))
+        p.set("resources", json_strs(resources))
+        if t.bool() { p.set("message", json_str(odd_text(mut t))) }
+        let permission = p.done()
+        let b = Board.new()
+        if t.bool() {
+            opencode_reconcile(mut b, q("{'data':{'$OC_SES':{'type':'running'}}}"), [OpenCodeDetail { info: q("{'id':'$OC_SES'}"), permissions: json_obj([("data", json_list([permission.clone()]))]), forms: q("{'data':[]}") }], 1000)
+        } else {
+            opencode_event(mut b, json_obj([("type", json_str("permission.asked")), ("data", permission.clone())]), 1000)
+        }
+        let ask = oc_row(b).asks[0].clone()
+        if ask.reply is .Some(r) {
+            assert r.route == .OpenCode { session: OC_SES, request: "per_1" }
+            for x in resources { assert is_blank(x) || ask.summary.contains(x) }
+            offered += 1
+        }
+    }
+    assert offered > 0
+}
+
+// ---------------------------------------------------------------- after a deny
+
+priv fn oc_denied(b: Board) -> str { if oc_row(b).denied is .Some(d) { d.line() } else { "" } }
+
+test "a denied command is named while its session works on, until the next change or ask" {
+    let b = Board.new()
+    let rm = oc_asked("per_1", "shell", "['rm -rf target']")
+    oc_feed(mut b, [oc_created(), oc_started(), rm.clone(), oc_replied("per_1", "reject")], 1)
+    assert oc_denied(b) == "Denied: rm -rf target"
+    oc_feed(mut b, [oc("session.status", "{'sessionID':'SES','status':{'type':'busy'}}")], 2)
+    assert oc_state(b) == .Some(.Running)
+    assert oc_denied(b) == "Denied: rm -rf target"
+    oc_feed(mut b, [oc_succeeded()], 2)
+    assert oc_denied(b) == ""
+    oc_feed(mut b, [oc_started(), rm, oc_replied("per_1", "reject"), oc_asked("per_2", "shell", "['ls']")], 3)
+    assert oc_denied(b) == ""
+    assert Denied { command: "rm -rf target", reason: .Some("Use cargo clean instead") }.line() == "Denied: rm -rf target · “Use cargo clean instead”"
+}
+
+test "an allowed command leaves no note" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_created(), oc_asked("per_1", "shell", "['rm -rf target']"), oc_replied("per_1", "once")], 1)
+    assert oc_denied(b) == ""
+}
+
+// ---------------------------------------------------------------- the one-line summary
+
+test "a brief is the first sentence, without markdown or labels" {
+    let cases: Vec<(str, str)> = [
+        ("The report is complete at 1,423 words, with every claim backed by a file path.\n\n## Result\n\n**File:** `/tmp/reports/security.md`", "The report is complete at 1,423 words, with every claim backed by a file path."),
+        ("Bumped wgpu to 27; all rune-render tests pass. Then I cleaned up.", "Bumped wgpu to 27; all rune-render tests pass."),
+        ("Is it done? Yes.", "Is it done?"),
+        ("Done! Next I would add a test.", "Done!"),
+        ("Moved to v2.4.4 in opencode.rs", "Moved to v2.4.4 in opencode.rs"),
+        ("## Summary\n\nFixed the **flaky** reconnect test in `feeds.rs`. It now waits for the stream.", "Fixed the flaky reconnect test in feeds.rs."),
+        ("# Release notes drafted", "Release notes drafted"),
+        ("- Added `WaitLog` with a median\n- Wrote tests", "Added WaitLog with a median"),
+        ("1. Ran __cargo test__\n2. Fixed clippy", "Ran cargo test"),
+        ("* Linked [the PR](https://example.com/pr/1) in the README", "Linked the PR in the README"),
+        ("Bumped wgpu to 27\nall tests pass", "Bumped wgpu to 27"),
+        ("   spaced    out\ttext   ", "spaced out text"),
+    ]
+    for c in cases { assert brief(c.0) == .Some(c.1.clone()) }
+    for empty in ["", "  \n\n  ", "## \n``"] { assert brief(empty).is_none() }
+    let cut = text_or(brief(std.text.repeat("word ", 60)), "")
+    assert char_count(cut) <= BRIEF_CHARS
+    assert cut.starts_with("word word") && cut.ends_with("…") && !cut.ends_with(" …")
+}
+
+test "the brief comes from the newest finished answer, not a tool call turn" {
+    let messages = q("{'data':[{'type':'assistant','finish':'tool-calls','content':[{'type':'reasoning','text':'Let me check.'},{'type':'tool'}]},{'type':'assistant','finish':'stop','content':[{'type':'reasoning','text':'Thinking.'},{'type':'text','text':'All 12 tests pass. Details below.'}]},{'type':'assistant','finish':'stop','content':[{'type':'text','text':'An older answer.'}]}],'cursor':{}}")
+    assert last_brief(messages) == .Some("All 12 tests pass.")
+    assert last_brief(q("{'data':[{'type':'assistant','finish':'tool-calls','content':[]}]}")).is_none()
+    assert last_brief(q("{'error':'x'}")).is_none()
+}
+
+test "a done session takes its summary and loses it when it works again" {
+    let b = Board.new()
+    let messages = q("{'data':[{'type':'assistant','finish':'stop','content':[{'type':'text','text':'Fixed it. More text.'}]}]}")
+    oc_feed(mut b, [oc_started()], 1)
+    opencode_summary(mut b, OC_SES, messages)
+    assert oc_row(b).summary.is_none()
+    oc_feed(mut b, [oc_succeeded()], 2)
+    opencode_summary(mut b, OC_SES, messages)
+    assert oc_row(b).summary == .Some("Fixed it.")
+    oc_feed(mut b, [oc_started()], 3)
+    assert oc_row(b).summary.is_none()
+}
+
+// ---------------------------------------------------------------- answered waits
+
+test "an ask seen arriving and then answered reports its wait once" {
+    let b = Board.new()
+    oc_feed(mut b, [oc_asked("per_1", "bash", "['ls']")], 1000)
+    oc_feed(mut b, [oc("form.created", "{'form':{'id':'frm_1','sessionID':'SES','title':'Questions','fields':[]}}")], 2000)
+    oc_feed(mut b, [oc_replied("per_1", "once")], 39_000)
+    oc_feed(mut b, [oc("form.replied", "{'sessionID':'SES','id':'frm_1'}")], 7000)
+    assert b.take_answered() == [38_000, 5000]
+    assert b.take_answered().is_empty()
+}
+
+test "an ask found at a resync or cancelled reports no wait, and a live one keeps its start" {
+    let b = Board.new()
+    let active = q("{'data':{'$OC_SES':{'type':'running'}}}")
+    let details: Vec<OpenCodeDetail> = [oc_detail("{'id':'$OC_SES','title':'t'}", "[{'id':'per_1','sessionID':'$OC_SES','action':'bash','resources':[]}]", "[]")]
+    opencode_reconcile(mut b, active, details, 1000)
+    oc_feed(mut b, [oc_replied("per_1", "once"), oc("form.created", "{'form':{'id':'frm_1','sessionID':'SES','title':'Questions','fields':[]}}"), oc("form.cancelled", "{'sessionID':'SES','id':'frm_1'}")], 9500)
+    assert b.take_answered().is_empty()
+    let c = Board.new()
+    oc_feed(mut c, [oc_asked("per_1", "bash", "['ls']")], 1000)
+    opencode_reconcile(mut c, active, details, 5000)
+    oc_feed(mut c, [oc_replied("per_1", "once")], 11_000)
+    assert c.take_answered() == [10_000]
+}
+
+// ---------------------------------------------------------------- what the rail sends
+
+priv fn oc_permission() -> Reply { opencode_permission("ses_1", "per_2", ["echo *"]) }
+
+/// A form with one string field.
+priv fn oc_form(session: str, id: str, field: str, choices: Vec<Choice>, custom: bool) -> Reply {
+    Reply { route: .OpenCode { session: session.clone(), request: id.clone() }, shape: .Question { question: "Which edge?", field: field.clone(), choices: choices.clone(), custom } }
+}
+
+priv fn oc_edge_form(custom: bool) -> Reply { oc_form("ses_1", "frm_3", "edge", [Choice { value: "left", label: "Left" }, Choice { value: "right", label: "Right" }], custom) }
+
+/// `path body`, or why nothing leaves.
+priv fn oc_call(out: Outgoing) -> str {
+    let said = try opencode_request(out)
+    match said {
+        .Ok(r) => "${r.path} ${r.body.encode()}"
+        .Err(e) => e.text()
+    }
+}
+
+priv fn oc_answer(to: Reply, a: Answer) -> str { oc_call(.Answer { to: to.clone(), answer: a.clone() }) }
+
+priv fn oc_prompt(session: str, text: str) -> str { oc_call(.Prompt { to: .OpenCode(session.clone()), text: text.clone(), delivery: .Queue }) }
+
+test "an answer to a permission goes to its reply path with its decision" {
+    let path = "/api/session/ses_1/permission/per_2/reply"
+    assert oc_answer(oc_permission(), .Allow) == "$path {\"decision\":\"once\"}"
+    assert oc_answer(oc_permission(), .AllowAlways) == "$path {\"decision\":\"always\"}"
+    assert oc_answer(oc_permission(), .Deny(.None)) == "$path {\"decision\":\"reject\"}"
+    assert oc_answer(oc_permission(), .Deny(.Some("  "))) == "$path {\"decision\":\"reject\"}"
+    assert oc_answer(oc_permission(), .Deny(.Some("use cargo clean instead"))) == "$path {\"decision\":\"reject\",\"message\":\"use cargo clean instead\"}"
+}
+
+test "an answer to a form is keyed by its field, whatever the field's name" {
+    let path = "/api/session/ses_1/form/frm_3/reply"
+    assert oc_answer(oc_edge_form(false), .Choose("right")) == "$path {\"answer\":{\"edge\":\"right\"}}"
+    assert oc_answer(oc_edge_form(true), .Text("top")) == "$path {\"answer\":{\"edge\":\"top\"}}"
+    assert oc_answer(oc_edge_form(true), .Choose("bottom")) == "$path {\"answer\":{\"edge\":\"bottom\"}}"
+    assert oc_answer(oc_form("s", "f", "a b/\"c", [], false), .Text("x")) == "/api/session/s/form/f/reply {\"answer\":{\"a b/\\\"c\":\"x\"}}"
+}
+
+test "a prompt goes to its session" { assert oc_prompt("ses_1", "run the tests again") == "/api/session/ses_1/prompt {\"text\":\"run the tests again\"}" }
+
+test "an answer that does not fit its request, or belongs to another tool, never leaves" {
+    let misfit = Refused.DoesNotFit.text()
+    assert oc_answer(opencode_permission("ses_1", "per_2", []), .AllowAlways) == misfit
+    assert oc_answer(oc_edge_form(true), .AllowAlways) == misfit
+    assert oc_answer(oc_permission(), .Choose("left")) == misfit
+    assert oc_answer(oc_permission(), .Text("x")) == misfit
+    assert oc_answer(oc_edge_form(true), .Allow) == misfit
+    assert oc_answer(oc_edge_form(true), .Deny(.None)) == misfit
+    // A label is not a value.
+    for a in ["top", "Left"] { assert oc_answer(oc_edge_form(false), .Choose(a.clone())) == Refused.NotAChoice.text() }
+    assert oc_answer(oc_edge_form(false), .Text("top")) == Refused.NotAChoice.text()
+    assert oc_answer(oc_edge_form(true), .Text(" \n")) == Refused.Empty.text()
+    assert oc_prompt("ses_1", "") == Refused.Empty.text()
+    assert oc_answer(Reply { route: .Claude { session: "c1", ask: "a1" }, shape: .Permission([]) }, .Allow) == Refused.OtherTool.text()
+    assert oc_call(.Prompt { to: .T3("t1"), text: "hi", delivery: .Queue }) == Refused.OtherTool.text()
+}
+
+test "an id that would change the path is refused" {
+    let bad = "bad request id"
+    for ids in [("ses_1/../x", "per_2"), ("ses_1", "per 2"), ("", "per_2"), ("ses_1", "per_2?x=1")] { assert oc_answer(opencode_permission(ids.0, ids.1, []), .Allow) == bad }
+    assert oc_answer(oc_form("s", "f/../g", "k", [], true), .Text("x")) == bad
+    assert oc_prompt("ses_1#x", "hi") == bad
+}

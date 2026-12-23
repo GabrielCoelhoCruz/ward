@@ -1,0 +1,362 @@
+/// The board's failure modes: wrong order, idle clutter, done rows that never leave, stale data that
+/// looks live, and a "next decision" that lands on the wrong session.
+namespace ward.feeds
+
+priv fn plain_row(tool: Tool, id: str, base: Base, since: u64) -> Session { Session { key: Key.new(tool, id), title: id.clone(), dir: "/repo", base, since } }
+
+priv fn asking(tool: Tool, id: str, base: Base, since: u64, kind: AskKind, asked: u64) -> Session {
+    let s = plain_row(tool, id, base, since)
+    s.asks.push(Ask { id: "$id-ask", kind, summary: "bash: ls", since: asked })
+    s
+}
+
+test "rows put waiting oldest first, then errors, running and newest done" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "done-old", .Done, 10))
+    b.upsert(plain_row(.OpenCode, "done-new", .Done, 50))
+    b.upsert(plain_row(.Claude, "run", .Running, 20))
+    b.upsert(plain_row(.Claude, "err", .Error, 30))
+    b.upsert(asking(.OpenCode, "ask-new", .Running, 5, .Approval, 40))
+    b.upsert(asking(.Claude, "ask-old", .Running, 5, .Input, 15))
+    assert row_ids(b, 60) == ["ask-old", "ask-new", "err", "run", "done-new", "done-old"]
+}
+
+test "idle sessions are hidden and not counted" {
+    let b = Board.new()
+    b.upsert(plain_row(.Claude, "idle", .Idle, 1))
+    assert b.rows(2).is_empty()
+    assert b.attention() == 0
+}
+
+test "done rows leave after the TTL" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "d", .Done, 1000))
+    assert row_ids(b, 1000 + DONE_TTL_MS - 1) == ["d"]
+    assert row_ids(b, 1000 + DONE_TTL_MS).is_empty()
+}
+
+test "dismiss clears done and error but never a waiting session" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "d", .Done, 1))
+    b.upsert(plain_row(.OpenCode, "e", .Error, 1))
+    b.upsert(asking(.OpenCode, "w", .Running, 1, .Approval, 1))
+    for id in ["d", "e", "w"] { b.dismiss(Key.new(.OpenCode, id)) }
+    assert row_ids(b, 2) == ["w"]
+}
+
+test "a down feed marks only its own sessions stale" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "oc", .Running, 1))
+    b.upsert(plain_row(.Claude, "cc", .Running, 1))
+    b.set_health(.OpenCode, .Down { since: 5, reason: Problem.plain("connection refused") })
+    assert row(b, .OpenCode, "oc").stale
+    assert !row(b, .Claude, "cc").stale
+}
+
+test "a session added while its feed is down is stale and recovery clears it" {
+    let b = Board.new()
+    b.set_health(.Claude, .Down { since: 1, reason: Problem.plain("x") })
+    b.upsert(plain_row(.Claude, "cc", .Running, 2))
+    assert b.rows(3)[0].stale
+    b.set_health(.Claude, .Live(4))
+    assert !b.rows(5)[0].stale
+}
+
+priv fn next_id(b: Board) -> str { if b.next_decision() is .Some(s) { s.key.id.clone() } else { "none" } }
+
+test "the next decision is the oldest waiting session, and none when nothing waits" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "err", .Error, 1))
+    assert next_id(b) == "none"
+    b.upsert(asking(.OpenCode, "new", .Running, 1, .Approval, 30))
+    b.upsert(asking(.Claude, "old", .Running, 1, .Input, 10))
+    assert next_id(b) == "old"
+}
+
+test "attention counts waiting and errors only" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "run", .Running, 1))
+    b.upsert(plain_row(.OpenCode, "done", .Done, 1))
+    b.upsert(plain_row(.OpenCode, "err", .Error, 1))
+    b.upsert(asking(.Claude, "w", .Running, 1, .Input, 1))
+    assert b.attention() == 2
+}
+
+test "approval outranks input in the derived state" {
+    let s = asking(.OpenCode, "s", .Running, 1, .Input, 1)
+    s.asks.push(Ask { id: "later", kind: .Approval, summary: "bash: ls", since: 2 })
+    assert s.state() == .NeedsApproval
+    assert s.waiting_since() == .Some(1)
+}
+
+/// `oc-old` waits longest but its feed is down; `cc-new` waits on a live feed.
+priv fn board_with_a_down_feed() -> Board {
+    let b = Board.new()
+    b.upsert(asking(.OpenCode, "oc-old", .Running, 1, .Approval, 5))
+    b.upsert(plain_row(.OpenCode, "oc-err", .Error, 1))
+    b.upsert(asking(.Claude, "cc-new", .Running, 1, .Input, 40))
+    b.upsert(plain_row(.Claude, "cc-err", .Error, 1))
+    b.set_health(.OpenCode, .Down { since: 50, reason: Problem.plain("x") })
+    b
+}
+
+test "attention skips rows from a down feed and stale waits count only its waiting ones" {
+    let b = board_with_a_down_feed()
+    assert b.attention() == 2
+    assert b.stale_waits() == 1
+    b.set_health(.OpenCode, .Live(60))
+    assert b.stale_waits() == 0
+    assert b.attention() == 4
+}
+
+test "the next decision prefers a live wait and falls back to the oldest stale one" {
+    let b = board_with_a_down_feed()
+    assert next_id(b) == "cc-new"
+    b.set_health(.Claude, .Down { since: 50, reason: Problem.plain("x") })
+    assert next_id(b) == "oc-old"
+    assert b.next_decision() is .Some(s) && s.stale
+}
+
+test "a dismissed failure is not counted and a new ask on it shows" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "e", .Error, 1))
+    let key = Key.new(.OpenCode, "e")
+    b.dismiss(key)
+    assert b.attention() == 0
+    let i = b.find(key) ?? std.u64.MAX
+    b.sessions[i].asks = [Ask { id: "q", kind: .Input, summary: "which?", since: 2 }]
+    assert row_ids(b, 3) == ["e"]
+    assert b.attention() == 1
+}
+
+// OpenCode's TUI inside Rex reports through Rex's status protocol too. With the OpenCode feed live,
+// that Rex record is the same session seen twice; without it, the Rex record is all the rail has.
+test "an OpenCode TUI reporting through Rex shows once while the OpenCode feed is live" {
+    let b = Board.new()
+    b.set_health(.OpenCode, .Live(0))
+    b.set_health(.Rex, .Live(0))
+    b.upsert(asking(.OpenCode, "ses_1", .Running, 0, .Approval, 1))
+    let echo = asking(.Rex, "block:a#", .Running, 0, .Input, 1)
+    echo.app = .Some("opencode")
+    b.upsert(move echo)
+    let other = plain_row(.Rex, "block:b#", .Running, 0)
+    other.app = .Some("cargo")
+    b.upsert(move other)
+    assert row_ids(b, 10) == ["ses_1", "block:b#"]
+    b.set_health(.OpenCode, .Off(Problem.plain("turned off")))
+    assert row_ids(b, 10).contains("block:a#")
+}
+
+/// One feed update, dismissal or health change.
+priv fn random_change(mut b: Board, mut t: std.Tape, now: u64) {
+    let tools: Vec<Tool> = [.Claude, .OpenCode, .Rex]
+    let bases: Vec<Base> = [.Idle, .Running, .Done, .Error]
+    let tool = tools[t.pick(3)]
+    let key = Key.new(tool, "s${t.pick(2)}")
+    let what = t.pick(3)
+    if what == 1 { b.dismiss(key) }
+    if what == 2 { b.set_health(tool, if t.bool() { .Live(now) } else { .Down { since: now, reason: Problem.plain("down") } }) }
+    if what != 0 { return }
+    let base = bases[t.pick(4)]
+    if b.entry(Session { key: key.clone(), title: "t", dir: "/w", base, since: now }) is .Some(i) {
+        b.sessions[i].set_base(base, now)
+        b.sessions[i].pid = if t.bool() { .Some(1 + t.pick(2).to_u32()) } else { .None }
+        let kind: AskKind = if t.bool() { .Approval } else { .Input }
+        b.sessions[i].asks = if t.bool() { [Ask { id: "a", kind, summary: "shell: ls", since: now, live: true }] } else { [] }
+    }
+}
+
+/// A row shows the session `s`: its own, or the native session of the process a Rex record reports.
+priv fn shown_by(r: Session, s: Session) -> bool { r.key == s.key || (s.key.tool is .Rex && r.key.tool != .Rex && r.pid.is_some() && r.pid == s.pid) }
+
+test "every wait shows and the counts agree with the rows" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let b = Board.new()
+        for step in 0..12 {
+            let now = 1000 + step
+            random_change(mut b, mut t, now)
+            let rows = b.rows(now)
+            for s in b.sessions { assert !s.state().needs_you() || rows.find_index({ r => shown_by(r, s) }).is_some() }
+            let counted = rows.filter({ r => !r.stale && (r.state().needs_you() || r.state() == .Error) }).len()
+            assert b.attention() == counted
+            if b.next_decision() is .Some(next) { assert rows.find_index({ r => r.key == next.key }).is_some() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the folder under each row
+
+test "a worktree or scratch folder reads as its project" {
+    assert place_name("/Users/me/.t3/worktrees/Ritua/t3-b7179871-c457bb226a949b27") == "Ritua"
+    assert place_name("/Users/me/.herdr/worktrees/ward/review-landing-council-f0a82ae4f9e250dd") == "ward"
+    assert place_name("/Users/me/code/opencode/") == "opencode"
+    assert place_name("/Users/me/work/review-landing-council-f0a82ae4f9e250dd") == "review-landing-council"
+    assert place_name("/Users/me/.t3/scratch/2026-12-04-can-we-make-something-like-b2526a4a") == "2026-12-04-can-we-make…"
+    assert place_name("") == ""
+}
+
+priv fn random_path(mut t: std.Tape) -> str {
+    let names = ["api", "web", "worktrees", "ward", "review-landing-f0a82ae4f9e250dd", "a-very-long-project-name-that-goes-on", "ação", "日本語のフォルダ", "x", "t3-2ac4ebb2-fdfe75e683e492cc", "t3-2ac4ebb2-0123456789abcdef", "t3-9f1c0d22-fdfe75e683e492cc", "t3-2ac4ebb2", "t3"]
+    let out = ""
+    for _ in 0..t.pick(6) { out.push("/${names[t.pick(names.len())]}") }
+    if out.is_empty() { "/" } else { out }
+}
+
+test "a place name fits its width and two folders never read the same" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..150 {
+        let a = random_path(mut t)
+        let b = random_path(mut t)
+        assert char_count(place_name(a)) <= PLACE_CHARS
+        assert char_count(place_name(t.utf8(60))) <= PLACE_CHARS
+        let both: Vec<str> = [a.clone(), b.clone()]
+        if a != b { assert place_name_among(a, both) != place_name_among(b, both) }
+    }
+}
+
+test "two worktrees of one repo read short and apart" {
+    let a = "/Users/me/.t3/worktrees/ward/t3-2ac4ebb2-fdfe75e683e492cc"
+    let b = "/Users/me/.t3/worktrees/ward/t3-9f1c0d22-0123456789abcdef"
+    let both: Vec<str> = [a.clone(), b.clone()]
+    assert place_name_among(a, both) == "ward/t3-2ac4ebb2"
+    assert place_name_among(b, both) == "ward/t3-9f1c0d22"
+    // The short names collide: the hash is all that tells them apart, so it stays.
+    assert place_name_among(a, [a.clone(), "/Users/me/.t3/worktrees/ward/t3-2ac4ebb2-0123456789abcdef"]) == "ward/t3-2ac4ebb2-fdfe75e683e492cc"
+}
+
+// ---------------------------------------------------------------- the demo ask
+
+test "the demo is one labelled destructive ask with allow and deny only" {
+    let b = Board.new()
+    demo_show(mut b, 1000)
+    let rows = b.rows(1000)
+    assert rows.len() == 1
+    assert rows[0].key.tool.label() == "ward demo"
+    assert rows[0].title == "Try ward: prep the release"
+    assert rows[0].state() == .NeedsApproval
+    let ask = top(b, .Demo, DEMO_ID)
+    assert ask.summary == "shell: rm -rf target && git reset --hard"
+    assert !ask.destructive_kinds({ c => risky(c) }).is_empty()
+    assert ask.reply == .Some(Reply { route: .Demo(ask.id.clone()), shape: .Permission([]) })
+    assert !feed_tools().contains(.Demo)
+}
+
+test "a second demo replaces the first with a fresh ask" {
+    let b = Board.new()
+    demo_show(mut b, 1000)
+    let first = top(b, .Demo, DEMO_ID).id.clone()
+    demo_show(mut b, 6000)
+    assert b.rows(6000).len() == 1
+    assert row(b, .Demo, DEMO_ID).asks.len() == 1
+    assert top(b, .Demo, DEMO_ID).id != first
+}
+
+test "a demo answer says what a real agent would do and counts no wait" {
+    let cases: Vec<(Answer, str)> = [
+        (.Deny(.Some("use cargo clean")), "Demo: denied with your reason. A real agent would read it."),
+        (.Deny(.None), "Demo: denied. A real agent would stop and try another way."),
+        (.Allow, "Demo: allowed once. A real agent would run the command now."),
+    ]
+    for c in cases {
+        let b = Board.new()
+        demo_show(mut b, 1000)
+        assert demo_answer(mut b, top(b, .Demo, DEMO_ID).id, c.0, 10_000)
+        let s = row(b, .Demo, DEMO_ID)
+        assert s.asks.is_empty()
+        assert s.base == .Done
+        assert s.summary == .Some(c.1.clone())
+        assert b.take_answered().is_empty()
+    }
+}
+
+test "an answer to an old demo ask changes nothing" {
+    let b = Board.new()
+    demo_show(mut b, 1000)
+    assert !demo_answer(mut b, "demo-old", .Allow, 1000)
+    assert state_of(b, .Demo, DEMO_ID) == .Some(.NeedsApproval)
+    assert text_or(demo_context().said, "").contains("reset")
+}
+
+// ---------------------------------------------------------------- why a feed is empty or broken
+
+test "each problem says what happened and names the fix" {
+    let none = opencode_no_service()
+    assert none.what == "OpenCode's background service is not running"
+    assert none.fix == .Some("Run opencode service start, or open the OpenCode TUI (v2.4+)")
+    let cases: Vec<(Unreachable, str)> = [(.Refused, "refused the connection"), (.TimedOut, "did not answer"), (.Unauthorized, "rejected the rail's password"), (.Status(500), "answered HTTP 500")]
+    for c in cases {
+        let p = opencode_unreachable("http://127.0.0.1:4096", c.0)
+        assert p.what == "OpenCode's service at 127.0.0.1:4096 ${c.1}"
+        assert p.fix == .Some("Run opencode service restart")
+    }
+    assert opencode_bad_service_file().what == "OpenCode's service file cannot be read"
+    assert opencode_bad_service_file().fix == .Some("Run opencode service restart")
+    assert claude_missing().what == "claude is not on PATH"
+    assert claude_missing().fix == .Some("Install Claude Code, or start the rail with --feeds opencode,rex")
+    assert rex_missing().what == "Rex is not installed"
+    assert rex_missing().fix == .Some("Install Rex (superlogical.com/rex), or start the rail with --feeds opencode,claude")
+    assert Problem.plain("event stream closed").fix.is_none()
+}
+
+test "the unreachable message never shows a user, a password or a path" (seed: u64, mut t: std.Tape) {
+    let fixed = opencode_unreachable("http://opencode:secret@127.0.0.1:4096/api", .Refused).what
+    assert !fixed.contains("secret") && !fixed.contains("opencode:") && fixed.contains("127.0.0.1:4096 ")
+    for _ in 0..60 {
+        let user = "u${t.draw<u64>()}"
+        let pass = "p${t.draw<u64>()}"
+        let host = "h${t.draw<u64>()}:${1 + t.pick(65535)}"
+        let what = opencode_unreachable("http://$user:$pass@$host/${odd_text(mut t)}", .TimedOut).what
+        assert what.contains(host)
+        assert !what.contains("$pass@") && !what.contains("$user:$pass")
+    }
+}
+
+test "the board lists only feed problems the user can fix" {
+    let b = Board.new()
+    b.set_health(.OpenCode, .Down { since: 1, reason: opencode_no_service() })
+    b.set_health(.Claude, .Off(Problem.plain("turned off with --feeds")))
+    b.set_health(.Rex, .Off(rex_missing()))
+    let tools: Vec<Tool> = [p.0 for p in b.problems()]
+    assert tools == [.OpenCode, .Rex]
+    b.set_health(.OpenCode, .Down { since: 1, reason: Problem.plain("event stream closed") })
+    b.set_health(.Rex, .Live(2))
+    assert b.problems().is_empty()
+}
+
+// ---------------------------------------------------------------- the day's waits
+
+priv fn log_of(day: u32, waits: Vec<u64>) -> WaitLog {
+    let l = WaitLog {}
+    for w in waits { l.record(day, w) }
+    l
+}
+
+test "the median is the middle wait, or the mean of the two middle ones" {
+    let day: u32 = 20261205
+    assert log_of(day, []).count(day) == 0
+    assert log_of(day, []).median(day).is_none()
+    assert log_of(day, [40_000, 5000, 12_000]).median(day) == .Some(12_000)
+    assert log_of(day, [9000, 1000, 30_000, 4000]).median(day) == .Some(6500)
+    // Two waits whose sum does not fit still have a middle.
+    assert log_of(day, [std.u64.MAX, std.u64.MAX]).median(day) == .Some(std.u64.MAX)
+}
+
+test "a new day starts a new log and yesterday reads empty today" {
+    let day: u32 = 20261205
+    let l = log_of(day, [3000, 5000])
+    assert l.count(day + 1) == 0
+    assert l.median(day + 1).is_none()
+    l.record(day + 1, 60_000)
+    assert l.count(day + 1) == 1
+    assert l.median(day + 1) == .Some(60_000)
+    assert l.count(day) == 0
+}
+
+test "the log survives a round trip and a broken file starts fresh" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let l = WaitLog { day: t.draw<u32>() }
+        for _ in 0..t.pick(9) { l.waits.push(t.draw<u64>()) }
+        assert WaitLog.from_json(l.to_json()) == l
+    }
+    for broken in ["", "{", "[]", r#"{"day":"x","waits":[1]}"#, r#"{"day":20261205,"waits":["a"]}"#] { assert WaitLog.from_json(broken) == WaitLog {} }
+}

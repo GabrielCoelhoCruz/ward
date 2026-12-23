@@ -1,0 +1,7 @@
+/// Answers the same cases as `crates/ward-core/examples/feeds_oracle.rs`, so `scripts/feeds-parity`
+/// can compare the two versions of the board and its parsers.
+Package {
+    name: "ward.feeds_oracle"
+    entry: "ward.feeds_oracle.main"
+    deps: [Dep { name: "ward.feeds", caps: [Fs] }]
+}

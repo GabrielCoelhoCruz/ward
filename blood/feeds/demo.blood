@@ -1,0 +1,49 @@
+/// The demo ask (`ward try`): one row with a destructive command, so a new user sees Review, the
+/// confirm and Deny before any agent asks. Its answer goes to no tool and runs nothing: the rail
+/// answers it here, and the row says what a real agent would have done.
+namespace ward.feeds
+
+pub const DEMO_ID: str = "demo"
+pub const DEMO_TITLE: str = "Try ward: prep the release"
+pub const DEMO_DIR: str = "~/code/my-app"
+pub const DEMO_COMMAND: str = "rm -rf target && git reset --hard"
+
+pub fn demo_key() -> Key { Key.new(.Demo, DEMO_ID) }
+
+/// Puts a fresh demo ask on the board, in place of any earlier demo row. The ask is not live, so
+/// it rings no alert and its wait is not one of today's.
+pub fn demo_show(mut board: Board, now: u64) {
+    board.restore(demo_key())
+    let id = "$DEMO_ID-$now"
+    let reply = Reply { route: .Demo(id.clone()), shape: .Permission([]) }
+    let ask = Ask { id, kind: .Approval, summary: "shell: $DEMO_COMMAND", since: now, reply: .Some(reply) }
+    board.upsert(Session { key: demo_key(), title: DEMO_TITLE, dir: DEMO_DIR, base: .Running, since: now, asks: [ask] })
+}
+
+/// Why the demo agent asks.
+pub fn demo_context() -> Context {
+    Context {
+        asked: .Some("Prep the 1.4 release")
+        said: .Some("The release build failed on a stale cache. I'll clear target and reset the tree to the last commit, then build again.")
+        change: .None
+    }
+}
+
+/// Answers the demo ask `ask`: it leaves the row, which turns done and says what a real agent
+/// would have done. False when `ask` is not the demo's ask now.
+pub fn demo_answer(mut board: Board, ask: str, answer: Answer, now: u64) -> bool {
+    let .Some(i) = board.find(demo_key()) else { return false }
+    if !board.sessions[i].has_ask(ask) { return false }
+    board.sessions[i].asks.clear()
+    board.sessions[i].set_base(.Done, now)
+    board.sessions[i].summary = .Some(demo_outcome(answer))
+    true
+}
+
+/// What a real agent would have done with `answer`.
+pub fn demo_outcome(answer: Answer) -> str {
+    match answer {
+        .Deny { reason } => if reason is .Some(r) && !is_blank(r) { "Demo: denied with your reason. A real agent would read it." } else { "Demo: denied. A real agent would stop and try another way." }
+        _ => "Demo: allowed once. A real agent would run the command now."
+    }
+}

@@ -1,0 +1,419 @@
+/// Claude Code control through a `PermissionRequest` hook (`ward hook claude`). The hook sends
+/// Claude's ask to the rail as one `HookRequest` line over a Unix socket and blocks for one
+/// `HookReply` line; the rail shows the ask on the session's row while the hook holds it. Claude's
+/// own dialog shows at the same time, and the first answer wins. Codex's hook sends the same line
+/// marked `.Codex`; `codex_arrive` puts its ask on the board, and the rest is shared.
+namespace ward.feeds
+
+/// The tool whose hook sent a request.
+@derive(Copy, Eq, Show)
+pub enum Agent {
+    /// Also every line that sends no `agent`.
+    Claude
+    Codex
+}
+
+/// The fields of the tool's hook input that the rail reads, and what the hook knows from its
+/// environment.
+@derive(Eq)
+pub struct HookRequest {
+    pub agent: Agent = .Claude
+    pub session_id: str = ""
+    pub cwd: str = ""
+    pub tool_name: str = ""
+    pub tool_input: std.json.Value = .Null
+    /// The session's `CLAUDE_CONFIG_DIR`; `.None` for `~/.claude`.
+    pub config: Option<str> = .None
+    /// The tool's process: Claude Code's `CLAUDE_PID`, or the Codex process that ran the hook.
+    pub pid: Option<u32> = .None
+    pub transcript_path: Option<str> = .None
+    /// The session's name, when the hook finds one (Codex's thread name).
+    pub title: Option<str> = .None
+    /// What the policy calls this call where it runs, when Red Zone (`scope escape`). It only ever
+    /// adds a confirm.
+    pub red_zone: Option<str> = .None
+}
+
+/// One line from a hook. Fields it does not know are left out.
+pub fn HookRequest.from_json(line: str) -> HookRequest fails { JsonError } {
+    let r = JsonReader.new(line)
+    let v = r.record(["agent", "session_id", "cwd", "tool_name", "tool_input", "config", "pid", "transcript_path", "title", "red_zone"])?
+    r.end()?
+    let pid = opt_u64(v, "pid")?
+    if pid is .Some(p) && p > 0xFFFF_FFFF { fail wrong("pid") }
+    let agent = if v.get_view("agent") is .Some(a) { unit_name(a) ?? "" } else { "claude" }
+    if agent != "claude" && agent != "codex" { fail wrong("agent") }
+    HookRequest {
+        agent: if agent == "codex" { .Codex } else { .Claude }
+        session_id: need_str(v, "session_id")?
+        cwd: text_or_empty(v, "cwd")?
+        tool_name: need_str(v, "tool_name")?
+        tool_input: if v.get_view("tool_input") is .Some(i) { i.to_owned() } else { .Null }
+        config: opt_str(v, "config")?
+        pid: if pid is .Some(p) { .Some(p.to_u32()) } else { .None }
+        transcript_path: opt_str(v, "transcript_path")?
+        title: opt_str(v, "title")?
+        red_zone: opt_str(v, "red_zone")?
+    }
+}
+
+/// The name of a plain variant: `"idle"`, or `{"idle": null}`.
+pub fn unit_name(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        .Object { keys, values } => if keys.len() == 1 && values.get(0).is_null() { .Some(keys.get(0).clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn json_opt(s: Option<str>) -> std.json.Value { if s is .Some(t) { json_str(t) } else { .Null } }
+
+pub fn HookRequest.to_json(q: HookRequest) -> str {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("agent", json_str(if q.agent is .Codex { "codex" } else { "claude" })),
+        ("session_id", json_str(q.session_id)),
+        ("cwd", json_str(q.cwd)),
+        ("tool_name", json_str(q.tool_name)),
+        ("tool_input", q.tool_input.clone()),
+        ("config", json_opt(q.config)),
+        ("pid", if q.pid is .Some(p) { json_num(p.to_u64()) } else { .Null }),
+        ("transcript_path", json_opt(q.transcript_path)),
+        ("title", json_opt(q.title)),
+    ]
+    if q.red_zone is .Some(z) { fields.push(("red_zone", json_str(z))) }
+    json_obj(move fields).encode()
+}
+
+/// What the rail answers.
+@derive(Eq, Show)
+pub enum HookReply {
+    Allow
+    Deny { message: str }
+    /// A question's answers, keyed by the question's text.
+    Answer { answers: Vec<(str, str)> }
+    /// The rail will not answer, so the hook prints nothing and the tool's own dialog decides.
+    Pass
+}
+
+pub fn HookReply.to_json(r: HookReply) -> str {
+    let v = match r {
+        .Allow => json_obj([("decision", json_str("allow"))])
+        .Deny { message } => json_obj([("decision", json_str("deny")), ("message", json_str(message))])
+        .Answer { answers } => json_obj([("decision", json_str("answer")), ("answers", answers_json(answers))])
+        .Pass => json_obj([("decision", json_str("pass"))])
+    }
+    v.encode()
+}
+
+priv fn answers_json(answers: Vec<(str, str)>) -> std.json.Value { json_obj([(a.0.clone(), json_str(a.1)) for a in answers]) }
+
+pub fn HookReply.from_json(line: str) -> HookReply fails { JsonError } {
+    let r = JsonReader.new(line)
+    let v = r.record(["decision", "message", "answers"])?
+    r.end()?
+    match need_str(v, "decision")? {
+        "allow" => .Allow
+        "pass" => .Pass
+        "deny" => .Deny(need_str(v, "message")?)
+        "answer" => {
+            let answers: Vec<(str, str)> = []
+            let .Some(.Object { keys, values }) = v.get_view("answers") else { fail wrong("answers") }
+            for i in 0..keys.len() {
+                let .Str(a) = values.get(i) else { fail wrong("answers") }
+                answers.push((keys.get(i).clone(), a.clone()))
+            }
+            .Answer(answers)
+        }
+        _ => fail wrong("decision")
+    }
+}
+
+/// A line that is no hook's ask, on the same socket: `ward try` sends `{"ward":"demo"}` and the
+/// rail answers `{"ward":"shown"}` once the demo ask is on its board.
+@derive(Copy, Eq, Show)
+pub enum Control { Demo, Shown }
+
+pub fn Control.to_json(c: Control) -> str { if c is .Demo { "{\"ward\":\"demo\"}" } else { "{\"ward\":\"shown\"}" } }
+
+pub fn Control.from_json(line: str) -> Option<Control> {
+    match str_at(json_of(line)?, "ward")? {
+        "demo" => .Some(.Demo)
+        "shown" => .Some(.Shown)
+        _ => .None
+    }
+}
+
+/// A poll that does not show the session waiting clears a hook's ask only once a poll has seen it
+/// wait, or once the ask is this old: a poll read just before the ask arrived must not clear it.
+pub const GRACE_MS: u64 = 8000
+
+/// After the rail answers, polls that still show the session waiting are this long behind.
+pub const QUIET_MS: u64 = 8000
+
+/// The text the agent gets for a deny sent with no reason.
+priv const DENIED: str = "The user denied this from ward."
+
+/// The asks that hooks hold open.
+pub struct Hooks {
+    /// Sorted by ask id.
+    held: Vec<Held> = []
+    /// Asks the rail cleared without answering; their hooks must be told to pass.
+    dropped: Vec<str> = []
+    /// Rows the rail just answered, until when a poll's "waiting" is old news.
+    quiet: Map<Key, u64> = Map.new()
+}
+
+pub struct Held {
+    id: str
+    key: Key
+    /// A poll has seen the session wait since the ask arrived.
+    seen_waiting: bool = false
+    /// The change a file edit makes, from this call's own input.
+    change: Option<Change>
+    red_zone: Option<str>
+}
+
+/// What the rail did with an ask.
+@derive(Copy, Eq, Show)
+pub enum Arrival {
+    /// On its row, answerable.
+    Shown
+    /// The rail will not answer it: tell the hook to pass.
+    Pass
+}
+
+/// Puts the ask `id` from a hook on its session's row, making the row when `claude agents` has not
+/// listed the session yet. A question the rail cannot answer in one click, and a session the user
+/// removed, pass.
+pub fn hook_arrive(mut board: Board, req: HookRequest, id: str, now: u64) -> Arrival needs { std.sys.Fs } {
+    let .Some(shown) = hook_shape(req) else { return .Pass }
+    let key = Key.new(.Claude, req.session_id)
+    let jump: Jump = if req.pid.is_some() { .ClaudeSession { session: req.session_id.clone(), cwd: req.cwd.clone(), pid: req.pid, config: req.config.clone() } } else { .None }
+    let fresh = Session { key: key.clone(), title: place_name(req.cwd), dir: req.cwd.clone(), base: .Running, since: now, jump }
+    let .Some(i) = board.entry(move fresh) else { return .Pass }
+    // The poll's own ask for this wait has no buttons; the hook's ask stands in for it.
+    board.sessions[i].keep_hook_asks()
+    board.sessions[i].set_base(.Running, now)
+    let reply = Reply { route: .Claude { session: req.session_id.clone(), ask: id.clone() }, shape: shown.shape.clone() }
+    board.sessions[i].asks.push(Ask { id: id.clone(), kind: shown.kind, summary: shown.summary.clone(), since: now, live: true, reply: .Some(reply) })
+    let _ = board.hooks.quiet.remove(key)
+    hook_hold(mut board, id, key, claude_change(req.tool_name, req.tool_input, req.cwd), req.red_zone)
+    .Shown
+}
+
+priv fn Hooks.find(h: Hooks, id: str) -> Option<u64> { h.held.find_index({ x => x.id == id }) }
+
+/// Records that a hook holds ask `id` on `key`'s row, with the change it makes and its Red Zone
+/// category.
+pub fn hook_hold(mut board: Board, id: str, key: Key, change: Option<Change>, red_zone: Option<str>) {
+    let held = Held { id: id.clone(), key: key.clone(), change: change.clone(), red_zone: red_zone.clone() }
+    if board.hooks.find(id) is .Some(i) {
+        board.hooks.held[i] = move held
+        return
+    }
+    let at: u64 = 0
+    while at < board.hooks.held.len() && board.hooks.held[at].id < id { at += 1 }
+    board.hooks.held.insert(at, move held) ?? ()
+}
+
+/// The policy's Red Zone category for the held ask `id`, when it judged the call Red Zone.
+pub fn hook_red_zone(board: Board, id: str) -> Option<str> { board.hooks.held[board.hooks.find(id)?].red_zone.clone() }
+
+/// The change the held file edit `id` makes, built from its own hook input, so a parallel call in
+/// the same turn never lends it another call's diff.
+pub fn hook_change(board: Board, id: str) -> Option<Change> { board.hooks.held[board.hooks.find(id)?].change.clone() }
+
+/// Lets go of ask `id`; the row that held it.
+priv fn Hooks.release(mut h: Hooks, id: str) -> Option<Key> {
+    let i = h.find(id)?
+    let held = h.held.try_remove(i)?
+    .Some(held.key.clone())
+}
+
+/// The rail's answer to `id` reached its hook.
+pub fn hook_answered(mut board: Board, id: str, rejected: bool, now: u64) {
+    let .Some(key) = board.hooks.release(id) else { return }
+    board.answer_ask(key, id, rejected, now)
+    drop_hook_only_row(mut board, key)
+    board.hooks.quiet.insert(key.clone(), now + QUIET_MS)
+}
+
+/// The hook holding `id` went away (killed, timed out, or done after a pass).
+pub fn hook_closed(mut board: Board, id: str) {
+    let .Some(key) = board.hooks.release(id) else { return }
+    drop_ask(mut board, key, id)
+    drop_hook_only_row(mut board, key)
+}
+
+priv fn drop_ask(mut board: Board, key: Key, id: str) {
+    if board.find(key) is .Some(i) { board.sessions[i].drop_ask(id) }
+}
+
+/// Removes a Codex row with no ask left: no feed would ever move it on from Working.
+priv fn drop_hook_only_row(mut board: Board, key: Key) {
+    if !(key.tool is .Codex) { return }
+    if board.find(key) is .Some(i) && board.sessions[i].asks.is_empty() { board.remove(key) }
+}
+
+/// Takes the asks the rail cleared without answering since the last call.
+pub fn hook_take_dropped(mut board: Board) -> Vec<str> { std.mem.take(mut board.hooks.dropped) }
+
+/// Settles `key`'s hook asks against a poll that saw the session `waiting` or not. An ask leaves
+/// when the poll no longer shows a wait it saw, or shows none past `GRACE_MS`: someone answered in
+/// the terminal. True while asks remain.
+pub fn hook_settle(mut board: Board, key: Key, waiting: bool, now: u64) -> bool {
+    let left = false
+    let i: u64 = 0
+    while i < board.hooks.held.len() {
+        if board.hooks.held[i].key != key {
+            i += 1
+            continue
+        }
+        let id = board.hooks.held[i].id.clone()
+        let started: u64 = 0
+        if board.find(key) is .Some(s) {
+            if board.sessions[s].asks.find_index({ a => a.id == id }) is .Some(a) { started = board.sessions[s].asks[a].since }
+        }
+        if waiting { board.hooks.held[i].seen_waiting = true }
+        if waiting || (!board.hooks.held[i].seen_waiting && since(now, started) < GRACE_MS) {
+            left = true
+            i += 1
+            continue
+        }
+        let _ = board.hooks.held.try_remove(i)
+        drop_ask(mut board, key, id)
+        board.hooks.dropped.push(id)
+    }
+    left
+}
+
+/// A hook holds an ask of `key`'s.
+pub fn hook_holds(board: Board, key: Key) -> bool { board.hooks.held.find_index({ h => h.key == key }).is_some() }
+
+/// The rail answered `key` so recently that a poll showing it waiting is behind.
+pub fn hook_quiet(board: Board, key: Key, now: u64) -> bool { board.hooks.quiet.lookup(key) is .Some(until) && now < until }
+
+/// An ask a hook holds, as opposed to a poll's.
+pub fn is_hook_ask(ask: Ask) -> bool { ask.reply is .Some(r) && r.route is .Claude { .. } }
+
+priv struct HookShape { kind: AskKind, summary: str, shape: Shape }
+
+/// The ask's kind, its summary and what answers it. `.None` for a question that needs the terminal
+/// (more than one question, several picks, or no options), for a command the rail cannot show as it
+/// will run, and for a tool whose input the row does not show whole.
+priv fn hook_shape(req: HookRequest) -> Option<HookShape> {
+    if req.tool_name == "Bash" && !shows_as_is(str_at(req.tool_input, "command") ?? "") { return .None }
+    if req.tool_name != "AskUserQuestion" {
+        if !shows_whole(req.tool_name, req.tool_input) { return .None }
+        return .Some(HookShape { kind: .Approval, summary: hook_summary(req.tool_name, req.tool_input), shape: .Permission([]) })
+    }
+    if count_at(req.tool_input, "questions") != 1 { return .None }
+    let .Some(q) = item_at(req.tool_input, "questions", 0) else { return .None }
+    if is_true(q, "multiSelect") { return .None }
+    let question = str_at(q, "question")?
+    let choices: Vec<Choice> = []
+    for i in 0..count_at(q, "options") {
+        let .Some(o) = item_at(q, "options", i) else { break }
+        if str_at(o, "label") is .Some(l) && !is_blank(l) { choices.push(Choice { value: l.clone(), label: l.clone() }) }
+    }
+    if choices.is_empty() { return .None }
+    .Some(HookShape { kind: .Input, summary: question.clone(), shape: .Question { question: question.clone(), field: question, choices, custom: false } })
+}
+
+/// The input that `tool`'s summary shows, then the inputs that only tune how it runs. An edit's
+/// text shows in its diff. Any other tool or input (an MCP call's arguments, a plan,
+/// `dangerouslyDisableSandbox`) is not on the row, so its ask passes to Claude Code's own dialog.
+priv fn shown_inputs(tool: str) -> Vec<str> {
+    match tool {
+        "Bash" => ["command", "description", "timeout", "run_in_background"]
+        "Edit" => ["file_path", "old_string", "new_string", "replace_all"]
+        "MultiEdit" => ["file_path", "edits"]
+        "Write" => ["file_path", "content"]
+        "Read" => ["file_path", "offset", "limit", "pages"]
+        "Glob" => ["pattern", "path"]
+        "Grep" => ["pattern", "path", "glob", "type", "output_mode", "-i", "-n", "-A", "-B", "-C", "multiline", "head_limit", "offset"]
+        "WebFetch" => ["url", "prompt"]
+        "WebSearch" => ["query", "allowed_domains", "blocked_domains"]
+        _ => []
+    }
+}
+
+/// `tool`'s ask shows whole on its row: `shown_inputs` lists the tool, its shown input is text, and
+/// it has no input that is not listed.
+priv fn shows_whole(tool: str, input: std.json.Value) -> bool {
+    let known = shown_inputs(tool)
+    if known.is_empty() { return false }
+    let .Object { keys, .. } = input else { return false }
+    for i in 0..keys.len() { if !known.contains(keys.get(i)) { return false } }
+    str_at(input, known[0]).is_some()
+}
+
+/// `shell: <command>` for Bash, with the command exactly as it will run (the risk check and the
+/// rail read this text), else `<tool>: <its shown input>`, else the tool.
+pub fn hook_summary(tool: str, input: std.json.Value) -> str {
+    if tool == "Bash" { return "shell: ${str_at(input, "command") ?? ""}" }
+    let known = shown_inputs(tool)
+    if !known.is_empty() {
+        if trimmed_at(input, known[0]) is .Some(main) { return "$tool: $main" }
+    }
+    tool.clone()
+}
+
+/// `command` reads on the rail exactly as it runs. A control character other than a newline, a line
+/// or paragraph separator, and a character that draws nothing can make the text on screen read as
+/// another command, so an ask holding one passes to the tool's own dialog.
+pub fn shows_as_is(command: str) -> bool {
+    skip_chars(command, 0, { c => !((is_control(c) && c != '\n') || c == 0x2028 || c == 0x2029 || draws_nothing(c)) }) == command.len()
+}
+
+/// Unicode 16's `Default_Ignorable_Code_Point`, as first and last characters of each range.
+priv const IGNORABLE: [(u32, u32); 17] = [
+    (0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F),
+    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+]
+
+priv fn draws_nothing(c: u32) -> bool {
+    if c < 0xAD { return false }
+    for i in 0..17 { if c >= IGNORABLE[i].0 && c <= IGNORABLE[i].1 { return true } }
+    false
+}
+
+/// Why an answer does not go to its ask.
+@derive(Eq, Show)
+pub struct Misfit { pub why: str }
+
+/// The hook reply for `answer` to `reply`.
+pub fn hook_reply(reply: Reply, answer: Answer) -> HookReply fails { Misfit } {
+    match reply.shape {
+        .Permission { .. } => match answer {
+            .Allow => return .Allow
+            .Deny { reason } => return .Deny(filled(trim(reason ?? "")) ?? DENIED)
+            .AllowAlways => fail Misfit { why: "${reply.route.tool().label()} takes no Always from the rail" }
+            .Choose(_) | .Text(_) => {}
+        }
+        .Question { question, choices, custom, .. } => match answer {
+            .Choose(v) => if choices.find_index({ c => c.value == v }).is_some() { return .Answer([(question.clone(), v.clone())]) }
+            .Text(t) => if custom && !is_blank(t) { return .Answer([(question.clone(), trim(t))]) }
+            .Allow | .AllowAlways | .Deny { .. } => {}
+        }
+    }
+    fail Misfit { why: "that answer does not fit this request" }
+}
+
+/// What the hook prints, from the tool input it was given. Claude Code and Codex read the same
+/// format. `.None` on a pass: no output leaves the decision to the tool's own dialog.
+pub fn hook_decision(tool_input: std.json.Value, reply: HookReply) -> Option<str> {
+    let decision = match reply {
+        .Pass => return .None
+        .Allow => json_obj([("behavior", json_str("allow"))])
+        .Deny { message } => json_obj([("behavior", json_str("deny")), ("message", json_str(message))])
+        .Answer { answers } => {
+            let input = JsonObject.new()
+            if tool_input is .Object { keys, values } { for i in 0..keys.len() { input.set(keys.get(i), values.get(i).clone()) } }
+            input.set("answers", answers_json(answers))
+            json_obj([("behavior", json_str("allow")), ("updatedInput", input.done())])
+        }
+    }
+    let out = json_obj([("hookEventName", json_str("PermissionRequest")), ("decision", decision)])
+    .Some(json_obj([("hookSpecificOutput", out)]).encode())
+}

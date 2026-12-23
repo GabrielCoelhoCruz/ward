@@ -1,0 +1,409 @@
+/// The T3 Code feed's rows and commands. How it fails: a frame is misread (a pending command never
+/// shows or never clears); a project refresh wipes every row; thousands of idle threads flood the
+/// rail; an unknown request kind gets buttons; an answer that raced T3 Code's own UI reads as a
+/// failure; a message to a busy thread interrupts it; a steer becomes a queue.
+namespace ward.feeds
+
+/// 2026-12-06T06:00:00Z, and 12 minutes later, just after the recording.
+priv const T3_BASE: u64 = 1_796_536_800_000
+priv const T3_NOW: u64 = 1_796_537_520_000
+
+/// `minute` minutes after 06:00; before it when `hour` is less than 6.
+priv fn t3_at(hour: u64, minute: u64) -> str { "2026-12-06T0$hour:${if minute < 10 { "0" } else { "" }}$minute:00.000Z" }
+
+priv fn t3_new(id: str, status: str) -> Thread { Thread { id: id.clone(), project_id: "p1", title: "Thread $id", status: status.clone(), updated_at: .Some(t3_at(6, 10)) } }
+
+priv fn t3_asks(id: str, status: str, request: str, kind: str) -> Thread {
+    let t = t3_new(id, status)
+    t.pending = .Some(Pending { id: request.clone(), kind: kind.clone(), created_at: .Some(t3_at(6, 11)) })
+    t
+}
+
+priv fn t3_ended(id: str, status: str, at: str) -> Thread {
+    let t = t3_new(id, status)
+    t.latest_run_completed_at = .Some(at.clone())
+    t
+}
+
+priv fn t3_snap(threads: Vec<Thread>) -> Item { .Snapshot { sequence: 1, projects: [Project { id: "p1", title: "Rail", workspace_root: "/Users/me/code/ward" }], threads: threads.clone(), authoritative: true } }
+priv fn t3_update(t: Thread) -> Item { .Thread { sequence: 2, thread: t.clone() } }
+
+priv fn t3_ids(b: Board) -> Vec<str> {
+    let ids = [s.key.id.clone() for s in b.rows(T3_NOW).filter({ s => s.key.tool is .T3 })]
+    ids.sort()
+    ids
+}
+
+/// The items of each recorded chunk that has some, in order.
+priv fn t3_recorded() -> Vec<Vec<Item>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JsonError } {
+    let out: Vec<Vec<Item>> = []
+    for l in lines(fixture("t3-shell-stream.jsonl")?) { for f in t3_message(l)? { if f is .Chunk { items, .. } && !items.is_empty() { out.push(items.clone()) } } }
+    out
+}
+
+/// The recorded card `name`.
+priv fn t3_recorded_card(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cards = json_of(fixture("t3-cards.json")?) ?? .Null
+    if cards.get_view(name) is .Some(c) { c.to_owned() } else { .Null }
+}
+
+test "the recorded stream shows the pending command live, clears it, then drops the removed thread" {
+    provide { std.sys.Host } {
+        let b = Board.new()
+        let seen: Vec<str> = []
+        for items in t3_recorded()? {
+            t3_apply(mut b, items, T3_NOW)
+            if !has_row(b, .T3, "ward-probe-t1") {
+                seen.push("gone")
+                continue
+            }
+            let s = row(b, .T3, "ward-probe-t1")
+            let ask = if s.top_ask() is .Some(a) { " ${a.summary} live=${a.live}" } else { "" }
+            seen.push("${s.state()} ${s.run ?? "-"}$ask")
+        }
+        assert seen[0] == "State.Done -"
+        assert seen[seen.len() - 1] == "gone"
+        let last = seen.len()
+        for i in 0..seen.len() { if seen[i].starts_with("State.NeedsApproval") { last = i } }
+        // A delta's ask is live; its card fills the summary later. The next delta clears it.
+        assert seen[last].ends_with(" command live=true")
+        assert seen[last + 1].starts_with("State.Running")
+        assert seen.contains("State.Running run:thread:ward-probe-t1:ordinal:4")
+        assert seen.find_index({ x => x.starts_with("State.Done run") }).is_none()
+    }
+}
+
+test "a T3 row has its title, its folder, its jump and where a message goes" {
+    let b = Board.new()
+    t3_apply(mut b, [t3_snap([t3_new("t1", "running")])], T3_NOW)
+    let s = row(b, .T3, "t1")
+    assert s.title == "Thread t1"
+    assert s.dir == "/Users/me/code/ward"
+    assert s.jump == .T3("t1")
+    assert s.prompt == .Some(.T3("t1"))
+    let tree = t3_new("t2", "running")
+    tree.worktree_path = .Some("/Users/me/.t3/worktrees/ward/t3-b7179871")
+    t3_apply(mut b, [t3_update(tree)], T3_NOW)
+    assert row(b, .T3, "t2").dir == "/Users/me/.t3/worktrees/ward/t3-b7179871"
+}
+
+test "a snapshot that only refreshes projects keeps every row" {
+    let b = Board.new()
+    t3_apply(mut b, [t3_snap([t3_new("t1", "running")])], T3_NOW)
+    t3_apply(mut b, [.Snapshot { sequence: 9, projects: [], threads: [], authoritative: false }], T3_NOW)
+    assert t3_ids(b) == ["t1"]
+    provide { std.sys.Host } {
+        let refreshes: u64 = 0
+        for items in t3_recorded()? { refreshes += items.filter({ i => i is .Snapshot { authoritative, .. } && !authoritative }).len() }
+        assert refreshes >= 2
+    }
+}
+
+test "only threads that ask, work or just finished get rows, out of thousands" {
+    let threads: Vec<Thread> = []
+    for i in 0..3000 { threads.push(if i % 3 == 0 { t3_new("idle$i", "idle") } else { t3_ended("idle$i", "completed", t3_at(1, 0)) }) }
+    let failed = t3_ended("failed", "failed", t3_at(6, 5))
+    failed.last_error = .Some("provider error: 529 overloaded")
+    let sub = t3_new("sub", "running")
+    sub.relationship_to_parent = .Some("subagent")
+    let sub_asks = t3_asks("sub-asks", "running", "r-sub", "command")
+    sub_asks.relationship_to_parent = .Some("subagent")
+    let archived = t3_new("archived", "running")
+    archived.archived_at = .Some(t3_at(6, 1))
+    for t in [t3_ended("done", "completed", t3_at(6, 10)), failed, t3_ended("old-failed", "failed", t3_at(2, 40)), sub, sub_asks, archived, t3_asks("asks", "idle", "r1", "user_input"), t3_new("works", "running"), t3_new("queued", "queued")] { threads.push(t.clone()) }
+    let b = Board.new()
+    t3_apply(mut b, [t3_snap(threads)], T3_NOW)
+    assert t3_ids(b) == ["asks", "done", "failed", "queued", "sub-asks", "works"]
+    assert row(b, .T3, "failed").detail == .Some("provider error: 529 overloaded")
+    assert state_of(b, .T3, "asks") == .Some(.NeedsInput)
+    assert !top(b, .T3, "asks").live
+}
+
+test "a row leaves with its thread, or when it is archived or idle" {
+    let b = Board.new()
+    t3_apply(mut b, [t3_snap([t3_new("a", "running"), t3_new("b", "running")])], T3_NOW)
+    t3_apply(mut b, [t3_snap([t3_new("a", "running")])], T3_NOW)
+    assert t3_ids(b) == ["a"]
+    let archived = t3_new("a", "running")
+    archived.archived_at = .Some(t3_at(6, 11))
+    t3_apply(mut b, [t3_update(t3_new("d", "running")), t3_update(archived)], T3_NOW)
+    assert t3_ids(b) == ["d"]
+    t3_apply(mut b, [t3_update(t3_new("d", "interrupted"))], T3_NOW)
+    assert t3_ids(b).is_empty()
+}
+
+test "an ask waits from when T3 Code raised it and a live one answered counts its wait" {
+    let b = Board.new()
+    t3_apply(mut b, [t3_snap([t3_new("t1", "running")])], T3_NOW)
+    t3_apply(mut b, [t3_update(t3_asks("t1", "running", "r1", "command"))], T3_NOW)
+    assert row(b, .T3, "t1").waiting_since() == .Some(T3_BASE + 660_000)
+    t3_apply(mut b, [t3_update(t3_new("t1", "running"))], T3_NOW)
+    assert b.take_answered() == [60_000]
+    assert state_of(b, .T3, "t1") == .Some(.Running)
+}
+
+/// The ask of `t1` once its request of `kind` and its card are read.
+priv fn t3_carded(kind: str, card: std.json.Value) -> Ask {
+    let request = str_path(card, "/item/requestId") ?? "r1"
+    let b = Board.new()
+    t3_apply(mut b, [t3_snap([t3_asks("t1", "running", request, kind)])], T3_NOW)
+    t3_apply_detail(mut b, "t1", request, card)
+    top(b, .T3, "t1")
+}
+
+test "a card gives allow and deny, or its one question's options, and no always" {
+    provide { std.sys.Host } {
+        let command = t3_recorded_card("command")?
+        let ask = t3_carded("command", command)
+        assert ask.summary == "command: touch rail-a.txt"
+        assert ask.reply == .Some(Reply { route: .T3 { thread: "t1", request: str_path(command, "/item/requestId") ?? "" }, shape: .Permission([]) })
+        let question = t3_carded("user_input", t3_recorded_card("question")?)
+        assert question.summary == "Which edge?"
+        assert question.reply is .Some(r) && r.shape == .Question { question: "Which edge?", field: "Which edge?", choices: [Choice { value: "Left", label: "Left" }, Choice { value: "Right", label: "Right" }], custom: false }
+    }
+}
+
+test "other request kinds and multi-question cards show with no buttons" {
+    let file = t3_carded("file-change", q("{'item':{'type':'approval_request','requestKind':'file-change','prompt':'src/lib.rs'}}"))
+    assert file.summary == "file change: src/lib.rs" && file.kind == .Approval && file.reply.is_none()
+    let two = t3_carded("user_input", q("{'item':{'type':'user_input_request','questions':[{'id':'a','question':'First?','options':[{'label':'Yes'}]},{'id':'b','question':'Second?','options':[{'label':'No'}]}]}}"))
+    assert two.summary == "First?" && two.reply.is_none()
+    assert t3_carded("mcp-elicitation", .Null).kind == .Input
+    let odd = t3_carded("teleport", .Null)
+    assert odd.summary == "teleport" && odd.reply.is_none()
+}
+
+// The card can come before the ask it belongs to, and an ask that left can come back; each card is
+// read once, so the rail keeps it.
+test "a card that comes before its ask, or whose ask leaves and comes back, still fills it" {
+    provide { std.sys.Host } {
+        let card = t3_recorded_card("command")?
+        let request = str_path(card, "/item/requestId") ?? ""
+        let b = Board.new()
+        t3_apply(mut b, [t3_snap([t3_new("t1", "running")])], T3_NOW)
+        t3_apply_detail(mut b, "t1", request, card)
+        for _ in 0..2 {
+            t3_apply(mut b, [t3_update(t3_asks("t1", "running", request, "command"))], T3_NOW)
+            assert top(b, .T3, "t1").summary == "command: touch rail-a.txt"
+            assert top(b, .T3, "t1").reply.is_some()
+            t3_apply(mut b, [t3_update(t3_new("t1", "running"))], T3_NOW)
+            assert row(b, .T3, "t1").asks.is_empty()
+        }
+    }
+}
+
+/// The command for `out` as JSON, or why nothing leaves.
+priv fn t3_sent(out: Outgoing) -> str {
+    let said = try t3_command(out, "ward-1")
+    match said {
+        .Ok(v) => v.encode()
+        .Err(e) => e.text()
+    }
+}
+
+priv fn t3_answer(shape: Shape, a: Answer) -> str { t3_sent(.Answer { to: Reply { route: .T3 { thread: "t1", request: "r1" }, shape: shape.clone() }, answer: a.clone() }) }
+priv fn t3_prompt(to: PromptTo, text: str, delivery: Delivery) -> str { t3_sent(.Prompt { to: to.clone(), text: text.clone(), delivery: delivery.clone() }) }
+
+test "allow accepts, deny declines with its reason, and always is never sent" {
+    let head = "{\"type\":\"runtime-request.respond\",\"commandId\":\"ward-1\",\"threadId\":\"t1\",\"requestId\":\"r1\","
+    let permission: Shape = .Permission([])
+    assert t3_answer(permission, .Allow) == "$head\"decision\":\"accept\"}"
+    assert t3_answer(permission, .Deny(.Some(" write b.txt instead "))) == "$head\"decision\":\"decline\",\"feedback\":\"write b.txt instead\"}"
+    assert t3_answer(permission, .Deny(.Some("  "))) == "$head\"decision\":\"decline\"}"
+    assert t3_answer(permission, .AllowAlways) == Refused.DoesNotFit.text()
+    assert t3_answer(permission, .Choose("Left")) == Refused.DoesNotFit.text()
+}
+
+priv fn t3_edge(custom: bool) -> Shape { .Question { question: "Which edge?", field: "Which edge?", choices: [Choice { value: "Left", label: "Left" }, Choice { value: "Right", label: "Right" }], custom } }
+
+test "a question's answer is keyed by the question and must be one of its options" {
+    assert t3_answer(t3_edge(false), .Choose("Right")) == "{\"type\":\"runtime-request.respond\",\"commandId\":\"ward-1\",\"threadId\":\"t1\",\"requestId\":\"r1\",\"answers\":{\"Which edge?\":\"Right\"}}"
+    assert t3_answer(t3_edge(true), .Text("Top")).contains("\"answers\":{\"Which edge?\":\"Top\"}")
+    assert t3_answer(t3_edge(false), .Text("Top")) == Refused.NotAChoice.text()
+    assert t3_answer(t3_edge(false), .Allow) == Refused.DoesNotFit.text()
+}
+
+test "a queued message waits behind a busy run and a steer names the run it targets" {
+    let queued = "{\"type\":\"message.dispatch\",\"commandId\":\"ward-1\",\"threadId\":\"t1\",\"messageId\":\"ward-1\",\"text\":\"go\",\"attachments\":[],\"dispatchMode\":{\"type\":\"queue_after_active\"},\"explicitQueue\":true,\"createdBy\":\"user\",\"creationSource\":\"web\"}"
+    assert json_of(t3_prompt(.T3("t1"), " go ", .Queue)) == json_of(queued)
+    let steered = json_of(t3_prompt(.T3("t1"), "go", .Steer("run:1"))) ?? .Null
+    assert steered.get_view("dispatchMode") is .Some(m) && m.to_owned() == q("{'type':'steer_active','targetRunId':'run:1'}")
+    assert steered.get_view("explicitQueue").is_none()
+    assert str_at(steered, "threadId") == .Some("t1") && str_at(steered, "text") == .Some("go")
+}
+
+test "a steer with no run never becomes a queue, and no other tool takes one" {
+    assert t3_prompt(.T3("t1"), "go", .Steer("")) == Refused.BadId.text()
+    assert t3_prompt(.OpenCode("s"), "hi", .Steer("run:1")) == Refused.OtherTool.text()
+    assert t3_prompt(.OpenCode("s"), "hi", .Queue) == Refused.OtherTool.text()
+    assert t3_prompt(.T3("t1"), " ", .Queue) == Refused.Empty.text()
+    assert t3_sent(.Answer { to: Reply { route: .Claude { session: "c", ask: "a" }, shape: .Permission([]) }, answer: .Allow }) == Refused.OtherTool.text()
+}
+
+/// How request 7 ended.
+priv fn t3_exit(exit: str) -> Result<std.json.Value, Failure> fails { JsonError } {
+    let frames = t3_message(q("{'_tag':'Exit','requestId':'7','exit':$exit}").encode())?
+    if frames[0] is .Exit { request, result } && request == "7" { result.clone() } else { .Err(.Other("not an exit")) }
+}
+
+priv fn t3_failed(why: str) -> str { "{'_tag':'Failure','cause':[{'_tag':'Fail','error':{'_tag':'OrchestrationV2DispatchCommandError','commandType':'runtime-request.respond','message':'$why'}}]}" }
+
+test "an answer that raced T3 Code reads as already answered and a deleted thread says so" {
+    assert t3_exit(t3_failed("Runtime request runtime-request:provider:claudeAgent:x is resolved."))? == .Err(.AlreadyAnswered)
+    assert t3_exit(t3_failed("No orchestration projection exists for thread no-such-thread-x."))? == .Err(.NoThread)
+    assert t3_exit(t3_failed("Provider session is gone"))? == .Err(.Other("Provider session is gone"))
+    assert t3_exit("{'_tag':'Success','value':{'sequence':2247393}}")? == .Ok(q("{'sequence':2247393}"))
+}
+
+test "frames and items the rail does not know are skipped and broken JSON is an error" {
+    let frames = t3_message("{\"_tag\":\"Pong\"}\n{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"thread.teleported\",\"x\":1},{\"kind\":\"thread.removed\",\"sequence\":5,\"threadId\":\"t9\"}]}\n{\"_tag\":\"Defect\",\"defect\":\"x\"}")?
+    assert frames[0] == .Pong
+    assert frames[1] == .Chunk { request: "1", items: [.Other, .ThreadRemoved { sequence: 5, thread: "t9" }] }
+    assert frames[2] == .Other
+    let broken = try t3_message("{\"_tag\":")
+    assert broken.is_err()
+}
+
+// One thread the rail could not read once failed its whole message before the resume point moved, so
+// every reconnect replayed it.
+test "one unreadable thread is skipped and the resume point still moves past it" {
+    let text = "{'_tag':'Chunk','requestId':'1','values':[{'kind':'snapshot','snapshot':{'snapshotSequence':10,'projects':[{'id':'p1','workspaceRoot':'/w'},{'id':7}],'threads':[{'id':'t-old','projectId':'p1','status':null},{'id':'t-a','projectId':'p1','status':'running'}]}},{'kind':'thread.updated','sequence':11,'thread':{'id':'t-b','projectId':'p1','status':'running'}},{'kind':'thread.updated','sequence':14,'thread':{'id':'t-bad','projectId':'p1','status':5}}]}"
+    let frames = t3_message(q(text).encode())?
+    let items = if frames[0] is .Chunk { items, .. } { items.clone() } else { [] }
+    assert t3_last_sequence(items) == .Some(14)
+    let b = Board.new()
+    t3_apply(mut b, items, T3_NOW)
+    assert t3_ids(b) == ["t-a", "t-b"]
+    assert row(b, .T3, "t-a").dir == "/w"
+}
+
+test "a reconnect resumes after the newest sequence, and each request is read from its card" {
+    provide { std.sys.Host } {
+        let items: Vec<Item> = []
+        for chunk in t3_recorded()? { for i in chunk { items.push(i.clone()) } }
+        assert t3_last_sequence(items) == .Some(2_248_116)
+        let resume = json_of(t3_subscribe(.Some(2_248_116))) ?? .Null
+        assert str_at(resume, "tag") == .Some("orchestration.subscribeShell") && str_at(resume, "id") == .Some("1")
+        assert u64_at(json_of(t3_subscribe(.Some(7))) ?? .Null, "x").is_none()
+        assert at_path(resume, "/payload/afterSequence") is .Some(n) && n.to_owned() == json_num(2_248_116)
+        assert at_path(json_of(t3_subscribe(.None)) ?? .Null, "/payload") is .Some(p) && p.to_owned() == json_obj([])
+        assert json_of(t3_ack("1")) == .Some(q("{'_tag':'Ack','requestId':'1'}"))
+        assert t3_pending_requests(items).len() == 1
+        // The id T3 Code gave the recorded approval card.
+        let card = t3_recorded_card("command")?
+        let call = json_of(t3_detail_request("2", "t", str_path(card, "/item/requestId") ?? "")) ?? .Null
+        assert str_at(call, "tag") == .Some("orchestration.getTurnItem")
+        assert str_path(call, "/payload/itemId") == str_path(card, "/item/id")
+    }
+}
+
+test "the desktop link names the environment and the thread" { assert t3_link("dd889736-f41a\n", "mcp:launch:6fe4") == "t3code://threads/dd889736-f41a/mcp%3Alaunch%3A6fe4" }
+
+// ---------------------------------------------------------------- why a thread asks
+
+test "a recorded file change shows the prompt and the agent's words but no diff T3 Code did not send" {
+    provide { std.sys.Host } {
+        let p = json_of(fixture("t3-projection.json")?) ?? .Null
+        let request = ""
+        for i in 0..count_at(p, "turnItems") { if item_at(p, "turnItems", i) is .Some(x) && is_type(x, "approval_request") { request = str_at(x, "requestId") ?? "" } }
+        let c = t3_context(p, request) ?? Context { asked: .None, said: .None, change: .None }
+        assert c.said == .Some("I will greet the reader.")
+        assert text_or(c.asked, "").starts_with("First write one short sentence")
+        assert c.change.is_none()
+    }
+}
+
+/// A projection of these items: each `ordinal kind`, then its fields.
+priv fn t3_items(all: Vec<(u64, str, str)>) -> std.json.Value {
+    let items = ["{'id':'i${x.0}','ordinal':${x.0},'type':'${x.1}'${if x.2.is_empty() { "" } else { "," }}${x.2}}" for x in all]
+    q("{'turnItems':[${std.text.join(items, ",")}]}")
+}
+
+test "only the turn of this request counts, not an older turn, a subagent or text after the call" {
+    let p = t3_items([
+        (1, "user_message", "'text':'old prompt'"), (2, "assistant_message", "'text':'old words'"), (3, "approval_request", "'requestId':'r-old','requestKind':'command'"),
+        (4, "user_message", "'text':'  clean the build  '"), (5, "assistant_message", "'text':'Removing target first.'"), (6, "assistant_message", "'text':'sub words','parentItemId':'i5'"),
+        (7, "command_execution", "'input':'rm -rf target'"), (9, "assistant_message", "'text':'after the call'"), (8, "approval_request", "'requestId':'r-new','requestKind':'command'"),
+    ])
+    assert t3_context(p, "r-new") == .Some(Context { asked: .Some("clean the build"), said: .Some("Removing target first."), change: .None })
+    assert t3_context(p, "r-old") == .Some(Context { asked: .Some("old prompt"), said: .Some("old words"), change: .None })
+}
+
+test "a file change that carries its old and new text shows its diff" {
+    let p = t3_items([(1, "user_message", "'text':'greet'"), (2, "file_change", "'fileName':'/w/README.md','oldStr':'hello world','newStr':'hi world'"), (3, "approval_request", "'requestId':'r1','requestKind':'file-change'")])
+    assert t3_context(p, "r1") is .Some(c) && c.change is .Some(x) && x.path == "/w/README.md" && x.added == 1 && x.removed == 1
+}
+
+test "a projection with no words or an odd shape has no context" {
+    for p in ["{}", "{'turnItems':'x'}", "{'turnItems':[{'id':'i1','ordinal':1,'type':'approval_request','requestId':'r1'}]}"] { assert t3_context(q(p), "r1").is_none() }
+    // A request the projection does not hold yet: the newest turn so far still explains it.
+    assert t3_context(t3_items([(1, "user_message", "'text':'go'"), (2, "assistant_message", "'text':'Going.'")]), "r-unknown") is .Some(c) && c.said == .Some("Going.")
+}
+
+// ---------------------------------------------------------------- any input
+
+test "a T3 command offers allow only on the command it shows" (seed: u64, mut t: std.Tape) {
+    let offered: u64 = 0
+    for _ in 0..60 {
+        let prompt = odd_json(mut t, 0)
+        let ask = t3_carded("command", json_obj([("item", json_obj([("type", json_str("approval_request")), ("requestKind", json_str("command")), ("prompt", prompt.clone())]))]))
+        if ask.reply is .Some(r) {
+            assert r.route == .T3 { thread: "t1", request: "r1" }
+            assert prompt is .Str(c) && !is_blank(c) && ask.summary == "command: $c"
+            offered += 1
+        }
+    }
+    assert offered > 0
+}
+
+test "an answer names the request it was built for" (seed: u64, mut t: std.Tape) {
+    let answers: Vec<Answer> = [.Allow, .Deny(.Some("no")), .Choose("x"), .Text("x")]
+    let built: u64 = 0
+    for _ in 0..80 {
+        let session = if t.bool() { "ses_${t.pick(99)}" } else { odd_text(mut t) }
+        let request = if t.bool() { "per_${t.pick(99)}" } else { odd_text(mut t) }
+        let shape: Shape = if t.bool() { .Question { question: "q", field: "f", choices: [], custom: true } } else { .Permission([]) }
+        let answer = answers[t.pick(4)].clone()
+        let sent = try t3_command(.Answer { to: Reply { route: .T3 { thread: session.clone(), request: request.clone() }, shape: shape.clone() }, answer: answer.clone() }, "ward-1")
+        if sent is .Ok(body) { assert str_at(body, "threadId") == .Some(session.clone()) && str_at(body, "requestId") == .Some(request.clone()) }
+        let called = try opencode_request(.Answer { to: Reply { route: .OpenCode { session: session.clone(), request: request.clone() }, shape }, answer })
+        if called is .Ok(r) {
+            let parts = r.path.split("/")
+            assert parts[3] == session && parts[5] == request
+            built += 1
+        }
+    }
+    assert built > 0
+}
+
+test "no feed input crashes" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        for _ in 0..25 {
+            let b = Board.new()
+            for _ in 0..4 {
+                let v = odd_json(mut t, 4)
+                let now = t.pick(4_000_000_000_000)
+                let line = if t.pick(4) == 0 { odd_text(mut t) } else { v.encode() }
+                opencode_event(mut b, v, now)
+                opencode_line(mut b, "data: $line", now)
+                opencode_reconcile(mut b, v, [OpenCodeDetail { info: v.clone(), permissions: v.clone(), forms: v.clone() }], now)
+                rex_line(mut b, line, now)
+                rex_reconcile(mut b, [BlockSnapshot { session: "s", block: "b", process: v.clone(), status: v.clone() }], now)
+                let _ = try claude_apply_one(mut b, line, now)
+                let _ = claude_session_file(line)
+                let frames = try t3_message(line)
+                if frames is .Ok(all) { for f in all { if f is .Chunk { items, .. } { t3_apply(mut b, items, now) } } }
+                t3_apply_detail(mut b, "t1", "r1", v)
+                let _ = t3_context(v, "r1")
+                let _ = try capy_threads(line)
+                let _ = try capy_messages(line)
+                let _ = context_from_opencode(v, .Some(v.clone()), "/w")
+                let _ = context_from_claude(line)
+                let _ = brief(line)
+                let _ = WaitLog.from_json(line)
+                assert b.rows(now).len() <= b.sessions.len()
+            }
+        }
+    }
+}
