@@ -866,3 +866,14 @@ fn a_deny_rule_with_a_redirection_denies_that_command() {
     deny("echo x > /etc/ward-out.txt", &[], "echo x > /etc/ward-out.txt");
     deny("cargo build > *", &[], "cargo build > out.log");
 }
+
+#[test]
+fn a_policy_file_nested_without_end_is_an_error_and_not_a_crash() {
+    // The hook reads a repo's file. A crash there lets the call run.
+    let deep = "[".repeat(200_000);
+    for text in [format!("allow_paths = {deep}"), format!("x = {}{}", "[".repeat(100_000), "]".repeat(100_000))] {
+        let err = PolicyConfig::parse_toml(&text).unwrap_err();
+        assert!(err.contains("nested too deep"), "{err}");
+    }
+    assert_eq!(ward_core::policy::add_repo_allow_command(&format!("x = {deep}"), "a"), format!("x = {deep}"));
+}
