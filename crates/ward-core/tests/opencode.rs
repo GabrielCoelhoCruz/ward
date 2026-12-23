@@ -292,6 +292,28 @@ fn a_form_field_without_a_description_falls_back_to_its_title_then_the_form_titl
     assert_eq!(b.get(&key()).unwrap().asks[0].summary, "Start edge");
 }
 
+/// What the rail shows as the question of a form with `fields`.
+fn asked(fields: serde_json::Value) -> String {
+    let mut b = Board::default();
+    feed(&mut b, &[created(), ev("form.created", json!({ "form": { "id": "frm_1", "sessionID": SES, "title": "Sign in", "fields": fields } }))], 1);
+    b.get(&key()).unwrap().asks[0].summary.clone()
+}
+
+/// OpenCode 2.4.4 marks a field it never asks with `hidden` (it sends the default), and one it asks
+/// only after certain answers with `when`. An `external` field, a link to open, always shows.
+#[test]
+fn a_form_asks_what_its_first_field_the_user_can_see_says() {
+    let hidden = json!({ "key": "flow", "type": "string", "description": "Internal flow id", "hidden": true, "default": "device" });
+    let visible = json!({ "key": "org", "type": "string", "description": "Which organization?" });
+    let when = |op: &str, value: &str| json!({ "key": "code", "type": "string", "description": "Paste the code", "when": [{ "key": "flow", "op": op, "value": value }] });
+    assert_eq!(asked(json!([hidden, visible])), "Which organization?");
+    assert_eq!(asked(json!([hidden, when("eq", "browser"), visible])), "Which organization?", "a condition the hidden default does not meet");
+    assert_eq!(asked(json!([hidden, when("eq", "device"), visible])), "Paste the code", "a condition the hidden default meets");
+    assert_eq!(asked(json!([hidden, when("neq", "browser"), visible])), "Paste the code");
+    assert_eq!(asked(json!([{ "key": "url", "type": "external", "description": "Open the sign-in page", "hidden": true }, visible])), "Open the sign-in page");
+    assert_eq!(asked(json!([hidden])), "Sign in", "nothing to ask: the form's title");
+}
+
 /// `session.created` carries only a slug; the title comes from `GET /api/session/{id}`.
 #[test]
 fn a_session_info_names_a_session_the_event_only_gave_a_slug() {
@@ -370,9 +392,9 @@ fn a_form_the_rail_cannot_answer_in_one_click_has_no_reply_target() {
 #[test]
 fn a_hidden_field_does_not_count() {
     let mut form = question_form("frm_1");
-    form["fields"] = json!([{ "key": "token", "type": "string", "hidden": true }, form["fields"][0].clone()]);
-    let Some(Reply { shape: Shape::Question { field, .. }, .. }) = form_reply(form) else { panic!("a form reply") };
-    assert_eq!(field, "q0");
+    form["fields"] = json!([{ "key": "token", "type": "string", "hidden": true, "description": "Session token" }, form["fields"][0].clone()]);
+    let Some(Reply { shape: Shape::Question { question, field, .. }, .. }) = form_reply(form) else { panic!("a form reply") };
+    assert_eq!((question.as_str(), field.as_str()), ("Should ward start on the left or the right screen edge?", "q0"));
 }
 
 // ---------------------------------------------------------------- after a deny

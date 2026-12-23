@@ -37,7 +37,7 @@ impl WaitLog {
         let mut sorted = self.waits.clone();
         sorted.sort_unstable();
         let mid = sorted.len() / 2;
-        Some(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2 })
+        Some(if sorted.len() % 2 == 1 { sorted[mid] } else { sorted[mid - 1].midpoint(sorted[mid]) })
     }
 
     pub fn to_json(&self) -> String {

@@ -251,11 +251,36 @@ fn add_ask(s: &mut Session, ask: Ask) {
     }
 }
 
-/// What a form asks: its first field's description (the question tool puts the question there),
-/// else that field's title, else the form's title. The question tool titles every form "Questions".
+/// What a form asks: the description of the first field the user sees (the question tool puts the
+/// question there), else that field's title, else the form's title. The question tool titles every
+/// form "Questions".
 fn form_summary(form: &Value) -> String {
-    let field = form.get("fields").and_then(Value::as_array).and_then(|f| f.first());
+    let field = first_seen(form);
     text_of(field, "description").or_else(|| text_of(field, "title")).or_else(|| text_of(Some(form), "title")).unwrap_or("question").to_owned()
+}
+
+/// The first field OpenCode (2.4.4) shows. It never asks a `hidden` field and answers it with its
+/// default; it shows a field with `when` only if the earlier answers meet every condition. Both rules
+/// spare an `external` field, a link to open.
+fn first_seen(form: &Value) -> Option<&Value> {
+    let mut answers: Vec<(&Value, &Value)> = Vec::new();
+    for field in form.get("fields").and_then(Value::as_array)? {
+        let met = |w: &Value| {
+            let answer = answers.iter().find(|(key, _)| Some(*key) == w.get("key")).map(|(_, answer)| *answer);
+            let (Some(answer), Some(value)) = (answer, w.get("value")) else { return false };
+            let same = answer.as_array().map_or(answer == value, |all| all.contains(value));
+            same == (w.get("op").and_then(Value::as_str) == Some("eq"))
+        };
+        let external = field.get("type").and_then(Value::as_str) == Some("external");
+        if !external && !field.get("when").and_then(Value::as_array).is_none_or(|all| all.iter().all(met)) {
+            continue;
+        }
+        if external || field.get("hidden").and_then(Value::as_bool) != Some(true) {
+            return Some(field);
+        }
+        answers.extend(field.get("key").zip(field.get("default")));
+    }
+    None
 }
 
 /// Where an answer to permission request `p` goes, with the patterns its `save` names: what an

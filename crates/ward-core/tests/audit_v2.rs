@@ -209,6 +209,20 @@ fn shell_c_strings_are_read_as_commands() {
     assert_eq!(labels("Bash", bash("sh -c 'rm -rf dist'"), REPO), ["rm -r"]);
 }
 
+/// No real command nests this deep. Read level by level it would overflow the stack, which ends the
+/// whole audit, so past a bound it is neither harmless nor risky.
+#[test]
+fn a_command_nested_past_reading_is_neither_harmless_nor_risky() {
+    let nested = |depth: usize, inner: &str| format!("{}{inner}{}", "echo \"$(".repeat(depth), ")\"".repeat(depth));
+    assert_eq!(signal("Bash", bash(&nested(20, "git status"))), AuditSignal::Harmless, "a depth ward reads");
+    assert_eq!(labels("Bash", bash(&nested(20, "rm -rf dist")), REPO), ["rm -r"], "a depth ward reads");
+    for deep in [nested(2_000, "git status"), nested(2_000, "rm -rf dist"), "echo \"$(".repeat(2_000), format!("{}rm -rf dist", "fd -x ".repeat(1_000))] {
+        assert_eq!(signal("Bash", bash(&deep)), AuditSignal::Other, "{}…", &deep[..20]);
+    }
+    let after = format!("{}; rm -rf dist", nested(2_000, "git status"));
+    assert_eq!(labels("Bash", bash(&after), REPO), ["rm -r"], "the rest of the line still counts");
+}
+
 #[test]
 fn every_danger_in_a_chain_is_found_once_and_the_signal_takes_the_worst() {
     let found = labels("Bash", bash("rm -rf dist && rm -rf target && git reset --hard && psql -c 'DROP TABLE t'"), REPO);
