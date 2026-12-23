@@ -341,3 +341,112 @@ fn audit_examples_never_print_a_credential_in_text_or_json() {
         assert!(!out.contains("Hunter2pw"), "a credential leaked:\n{out}");
     }
 }
+
+// ---- A judgement that dies or stalls ------------------------------------------------------------
+
+/// The hook's answer to `command` in `mode` when the step `fault` names dies as it says, and how long
+/// it took. Only a debug build of ward can be told to die.
+fn with_fault(repo: &Path, agent: &str, mode: &str, command: &str, fault: &str) -> (String, std::time::Duration) {
+    let call = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.to_str(), "permission_mode": mode, "tool_name": "Bash", "tool_input": { "command": command } }).to_string();
+    let start = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ward-cli"))
+        .args(["hook", agent, "--pre-tool"])
+        .current_dir(repo)
+        .env("XDG_CONFIG_HOME", repo.join(".test-config"))
+        .env("WARD_TEST_FAULT", fault)
+        .env("WARD_TEST_SAVE_MS", "1500")
+        .env_remove("WARD_POLICY_MODE")
+        .env_remove("WARD_EPHEMERAL")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(call.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "the hook always exits 0: {fault} {out:?}");
+    (stdout(&out), start.elapsed())
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_judgement_that_dies_denies_where_the_call_could_run_unseen_and_is_silent_elsewhere() {
+    let repo = &repo();
+    let why = &|out: &str| -> String {
+        let v: Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        v["hookSpecificOutput"]["permissionDecisionReason"].as_str().or(v["reason"].as_str()).unwrap().to_owned()
+    };
+    let dies = &|how: &str| {
+        for step in ["judge", "save"] {
+            let fault = format!("{step}:{how}");
+            for mode in ["bypassPermissions", "auto", "acceptEdits", "dontAsk", "a mode of tomorrow"] {
+                let (out, _) = with_fault(repo.path(), "claude", mode, "touch x", &fault);
+                assert!(out.contains("\"deny\"") && why(&out).contains("could not finish"), "{fault} {mode}: {out}");
+            }
+            let (out, _) = with_fault(repo.path(), "codex", "default", "touch x", &fault);
+            assert!(out.contains("\"block\"") && why(&out).contains("could not finish"), "{fault} codex: {out}");
+            for mode in ["default", "plan"] {
+                assert_eq!(with_fault(repo.path(), "claude", mode, "touch x", &fault).0, "", "{fault} {mode}: the tool asks");
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for how in ["panic", "abort", "overflow", "exit", "garbage"] {
+            s.spawn(move || dies(how));
+        }
+    });
+    assert_eq!(checkpoints(repo.path()), 0);
+    // A step that is never reached cannot fail.
+    assert!(with_fault(repo.path(), "claude", "bypassPermissions", "git status", "save:abort").0.contains("\"allow\""));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_judgement_that_stalls_is_stopped_within_the_hooks_limit() {
+    let repo = repo();
+    std::thread::scope(|s| {
+        for (fault, mode, least, most) in [("judge:stall", "bypassPermissions", 4, 12), ("judge:stall", "default", 4, 12), ("save:stall", "bypassPermissions", 1, 9)] {
+            let repo = repo.path();
+            s.spawn(move || {
+                let (out, took) = with_fault(repo, "claude", mode, "touch x", fault);
+                assert!(if mode == "default" { out.is_empty() } else { out.contains("\"deny\"") }, "{fault} {mode}: {out}");
+                assert!((least..most).contains(&took.as_secs()), "{fault}: {took:?}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_release_build_has_no_way_to_be_told_to_die() {
+    let binary = fs::read(env!("CARGO_BIN_EXE_ward-cli")).unwrap();
+    let named = binary.windows(15).any(|w| w == b"WARD_TEST_FAULT");
+    assert_eq!(named, cfg!(debug_assertions));
+}
+
+#[test]
+fn a_command_that_stalls_the_checkpoint_past_the_judges_limit_still_saves() {
+    // A large repo's first checkpoint takes longer than a judgement may. Its limit is its own.
+    let repo = repo();
+    let slow = repo.path().join("bin");
+    fs::create_dir(&slow).unwrap();
+    let git = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
+    fs::write(slow.join("git"), format!("#!/bin/sh\ncase \"$*\" in *write-tree*) sleep 6;; esac\nexec {} \"$@\"\n", git.trim())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(slow.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let call = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": repo.str(), "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": { "command": "touch x" } }).to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ward-cli"))
+        .args(["hook", "claude", "--pre-tool"])
+        .env("PATH", format!("{}:{}", slow.display(), std::env::var("PATH").unwrap()))
+        .env("XDG_CONFIG_HOME", repo.path().join(".test-config"))
+        .env_remove("WARD_POLICY_MODE")
+        .env_remove("WARD_EPHEMERAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(call.as_bytes()).unwrap();
+    let out = stdout(&child.wait_with_output().unwrap());
+    assert!(out.contains("\"allow\""), "{out}");
+    assert_eq!(checkpoints(repo.path()), 1);
+}

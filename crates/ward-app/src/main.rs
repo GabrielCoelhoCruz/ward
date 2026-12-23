@@ -18,7 +18,7 @@ use rune::{
 };
 use ward_app::settings::{self, Edge, LayoutMode, Settings};
 use ward_app::{alert, claude_hook, context_feed, demo, feeds, gfx, jump, ui};
-use ward_cli::commands;
+use ward_cli::{commands, supervise};
 use ward_cli::policy_eval::{self, HookEnv};
 use ward_core::pre_tool::{PreToolAgent, PreToolRequest};
 use ward_core::{Health, Key, Outgoing, PromptTo, Reply, Tool, WaitLog, checkpoint, problem};
@@ -40,6 +40,8 @@ fn main() {
         ["hook", "claude", "--pre-tool"] => return hook_pre_tool(PreToolAgent::Claude),
         ["hook", "codex"] => return hook_codex(),
         ["hook", "codex", "--pre-tool"] => return hook_pre_tool(PreToolAgent::Codex),
+        ["hook", "claude", "--pre-tool", supervise::JUDGE_FLAG] => return supervise::judge(PreToolAgent::Claude),
+        ["hook", "codex", "--pre-tool", supervise::JUDGE_FLAG] => return supervise::judge(PreToolAgent::Codex),
         ["run", rest @ ..] => {
             let socket = claude_hook::socket_path();
             return commands::run(rest, socket.exists().then_some(socket.as_path()));

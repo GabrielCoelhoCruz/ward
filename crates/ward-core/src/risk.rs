@@ -11,8 +11,10 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+
 /// How much a command risks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RiskLevel {
     Safe,
     /// Worth a look: it reaches the network, reads outside the repo, or deletes one file.
@@ -22,7 +24,7 @@ pub enum RiskLevel {
 }
 
 /// What a finding risks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RiskCategory {
     DestructiveFs,
     DestructiveGit,

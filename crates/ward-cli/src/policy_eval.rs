@@ -21,6 +21,8 @@ use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply, PreT
 use ward_core::risk::{self, RiskCategory, RiskLevel};
 use ward_core::{checkpoint, runner};
 
+use crate::supervise;
+
 /// Asks the rail about an escalated call: its answer, or `None` when no rail answered.
 pub type Escalate<'a> = &'a dyn Fn(&PreToolRequest) -> Option<HookReply>;
 
@@ -194,22 +196,39 @@ pub fn should_checkpoint_tool(tool_name: &str, tool_input: &Value) -> bool {
     }
 }
 
-/// `ward hook claude --pre-tool`: what to print for Claude Code's hook input, `None` for nothing.
+/// `ward hook claude --pre-tool`: what to print for Claude Code's hook input, `None` for nothing,
+/// with every step in this process. The hook itself runs them in a child ([`crate::supervise`]).
 pub fn evaluate_claude_pre_tool(stdin: &str, env: &HookEnv, escalate: Option<Escalate>) -> Option<String> {
-    let Some(mut req) = pre_tool::parse_claude(stdin) else {
-        return pre_tool::claude_output(&unread(stdin, PreToolAgent::Claude));
-    };
-    (req.config, req.pid) = (env.config.clone(), env.pid);
-    pre_tool::claude_output(&evaluate(&req, env, escalate))
+    evaluate(PreToolAgent::Claude, stdin, env, escalate)
 }
 
-/// `ward hook codex --pre-tool`: what to print for Codex's hook input, `None` for nothing.
+/// `ward hook codex --pre-tool`: what to print for Codex's hook input, as [`evaluate_claude_pre_tool`].
 pub fn evaluate_codex_pre_tool(stdin: &str, env: &HookEnv, escalate: Option<Escalate>) -> Option<String> {
-    let Some(mut req) = pre_tool::parse_codex(stdin) else {
-        return pre_tool::codex_pre_tool_output(&unread(stdin, PreToolAgent::Codex));
+    evaluate(PreToolAgent::Codex, stdin, env, escalate)
+}
+
+fn evaluate(agent: PreToolAgent, stdin: &str, env: &HookEnv, escalate: Option<Escalate>) -> Option<String> {
+    let reply = match parse(agent, stdin) {
+        Some(req) => answer(agent, stdin, env, escalate, &mut Here::new(&req, env)),
+        None => unread(stdin, agent),
     };
-    req.pid = env.pid;
-    pre_tool::codex_pre_tool_output(&evaluate(&req, env, escalate))
+    output(agent, &reply)
+}
+
+/// The tool call in `agent`'s hook input, `None` when it holds none.
+pub(crate) fn parse(agent: PreToolAgent, stdin: &str) -> Option<PreToolRequest> {
+    match agent {
+        PreToolAgent::Claude => pre_tool::parse_claude(stdin),
+        PreToolAgent::Codex => pre_tool::parse_codex(stdin),
+    }
+}
+
+/// `reply` as `agent` reads it.
+pub(crate) fn output(agent: PreToolAgent, reply: &PreToolReply) -> Option<String> {
+    match agent {
+        PreToolAgent::Claude => pre_tool::claude_output(reply),
+        PreToolAgent::Codex => pre_tool::codex_pre_tool_output(reply),
+    }
 }
 
 /// The reply to hook input that reads as no tool call.
@@ -221,38 +240,114 @@ fn unread(stdin: &str, agent: PreToolAgent) -> PreToolReply {
     }
 }
 
-fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> PreToolReply {
-    let cwd = Path::new(&req.cwd);
-    let (policy, repo_root) = load_effective_policy(&env.global_policy, cwd, env.policy_mode.as_deref());
-    let call = ToolCall { tool_name: &req.tool_name, tool_input: &req.tool_input, cwd: &req.cwd, repo_root: repo_root.as_deref().and_then(Path::to_str) };
-    let verdict = policy.evaluate(&call);
-    let save_if_runs = policy.checkpoint
-        && match &verdict {
-            Verdict::Allow { .. } => should_checkpoint_tool(&req.tool_name, &req.tool_input),
-            Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
-            Verdict::Deny { .. } => false,
-        };
-    let reply = decide(req, env, verdict, escalate, policy.broken.is_none());
-    // A call that may change files runs only once undo can put them back. Outside git there is
-    // nothing to snapshot.
-    if save_if_runs
-        && !matches!(reply, PreToolReply::Deny { .. })
-        && let Err(e) = checkpoint::create(cwd, &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms())
-        && repo_root.is_some()
-    {
-        return PreToolReply::Deny {
-            reason: format!("ward blocked: Undo unavailable: {e}. Fix the repository so ward can snapshot it, or turn checkpoints off in {}.", env.global_policy.display()),
-        };
+/// What the policy decides about a call, and what the rest of the hook reads from the policy.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Judged {
+    verdict: Verdict,
+    /// The effective policy at the call's folder is strict.
+    strict: bool,
+    /// The user's policy file was read, so a rule in it can take effect.
+    sound: bool,
+    /// The call may change files, so a checkpoint comes first when it runs.
+    saves: bool,
+}
+
+impl Judged {
+    pub(crate) fn to_json(&self) -> Value {
+        serde_json::json!({ "verdict": self.verdict, "strict": self.strict, "sound": self.sound, "saves": self.saves })
+    }
+
+    pub(crate) fn from_json(v: &Value) -> Option<Self> {
+        let flag = |key: &str| v.get(key).and_then(Value::as_bool);
+        Some(Self { verdict: serde_json::from_value(v.get("verdict")?.clone()).ok()?, strict: flag("strict")?, sound: flag("sound")?, saves: flag("saves")? })
+    }
+}
+
+/// A step that did not come to its end: it crashed, or ran out of time.
+#[derive(Debug)]
+pub(crate) struct Stopped;
+
+/// The steps of the hook that read what an agent or a repo wrote, or take time that grows with it.
+pub(crate) trait Steps {
+    /// The verdict on the call, `None` when the input holds none.
+    fn judge(&mut self) -> Result<Option<Judged>, Stopped>;
+    /// Takes the checkpoint before the call runs, or says why it cannot.
+    fn save(&mut self) -> Result<Result<(), String>, Stopped>;
+}
+
+/// [`Steps`] in this process.
+pub(crate) struct Here<'a> {
+    req: &'a PreToolRequest,
+    env: &'a HookEnv,
+    in_repo: bool,
+}
+
+impl<'a> Here<'a> {
+    pub(crate) fn new(req: &'a PreToolRequest, env: &'a HookEnv) -> Self {
+        Self { req, env, in_repo: false }
+    }
+}
+
+impl Steps for Here<'_> {
+    fn judge(&mut self) -> Result<Option<Judged>, Stopped> {
+        let req = self.req;
+        let (policy, repo_root) = load_effective_policy(&self.env.global_policy, Path::new(&req.cwd), self.env.policy_mode.as_deref());
+        let verdict = policy.evaluate(&ToolCall { tool_name: &req.tool_name, tool_input: &req.tool_input, cwd: &req.cwd, repo_root: repo_root.as_deref().and_then(Path::to_str) });
+        let saves = policy.checkpoint
+            && match &verdict {
+                Verdict::Allow { .. } => should_checkpoint_tool(&req.tool_name, &req.tool_input),
+                Verdict::Escalate { should_checkpoint, .. } => *should_checkpoint || should_checkpoint_tool(&req.tool_name, &req.tool_input),
+                Verdict::Deny { .. } => false,
+            };
+        self.in_repo = repo_root.is_some();
+        Ok(Some(Judged { verdict, strict: policy.mode == PolicyMode::Strict, sound: policy.broken.is_none(), saves }))
+    }
+
+    fn save(&mut self) -> Result<Result<(), String>, Stopped> {
+        let req = self.req;
+        let saved = checkpoint::create(Path::new(&req.cwd), &req.session_id, &req.tool_name, &checkpoint::label(&req.tool_name, &req.tool_input), ward_core::now_ms());
+        // Outside git there is nothing to snapshot.
+        Ok(saved.map(drop).or_else(|e| if self.in_repo { Err(e.to_string()) } else { Ok(()) }))
+    }
+}
+
+/// The reply to the hook input `stdin`, its steps run by `steps`. A step that does not come to its end
+/// denies the call where it could run unseen, and elsewhere leaves it to the tool.
+pub(crate) fn answer(agent: PreToolAgent, stdin: &str, env: &HookEnv, escalate: Option<Escalate>, steps: &mut dyn Steps) -> PreToolReply {
+    let judged = match steps.judge() {
+        Ok(Some(judged)) => judged,
+        Ok(None) => return unread(stdin, agent),
+        Err(Stopped) => return supervise::unfinished(agent, stdin, "judging this call"),
+    };
+    // Read here only once the judge has read it and lived.
+    let Some(mut req) = parse(agent, stdin) else { return unread(stdin, agent) };
+    req.pid = env.pid;
+    if agent == PreToolAgent::Claude {
+        req.config = env.config.clone();
+    }
+    let saves = judged.saves;
+    let reply = decide(&req, env, judged, escalate);
+    // A call that may change files runs only once undo can put them back.
+    if saves && !matches!(reply, PreToolReply::Deny { .. }) {
+        match steps.save() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return PreToolReply::Deny {
+                    reason: format!("ward blocked: Undo unavailable: {e}. Fix the repository so ward can snapshot it, or turn checkpoints off in {}.", env.global_policy.display()),
+                };
+            }
+            Err(Stopped) => return supervise::unfinished(agent, stdin, "saving the work tree"),
+        }
     }
     reply
 }
 
-/// `hint`: a denied Red Zone call may name the global exception that would allow it, when one can.
-fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Option<Escalate>, hint: bool) -> PreToolReply {
-    let (level, category, reason, waivable) = match verdict {
+fn decide(req: &PreToolRequest, env: &HookEnv, judged: Judged, escalate: Option<Escalate>) -> PreToolReply {
+    let (level, category, reason, waivable) = match judged.verdict {
         Verdict::Allow { reason } => return PreToolReply::Allow { reason: Some(reason) },
         Verdict::Deny { reason, .. } => return PreToolReply::Deny { reason: format!("ward blocked: {reason}") },
-        Verdict::Escalate { level, category, reason, rule_suggestion, .. } => (level, category, reason, rule_suggestion.is_some()),
+        // A denied Red Zone call may name the global exception that would allow it, when one can.
+        Verdict::Escalate { level, category, reason, rule_suggestion, .. } => (level, category, reason, judged.sound && rule_suggestion.is_some()),
     };
     // A Claude session outside a terminal (T3 Code, `claude -p`, the SDK) cannot be held for the
     // rail or a prompt: nothing tells when its ask ends.
@@ -265,21 +360,16 @@ fn decide(req: &PreToolRequest, env: &HookEnv, verdict: Verdict, escalate: Optio
     let unseen = req.agent == PreToolAgent::Codex || req.may_run_unseen();
     // Strict mode asks before every edit and unknown command: one the session would run unseen
     // is held like a RedZone call, so it never runs without an answer.
-    if unseen && (level == RiskLevel::RedZone || strict_at(req, env)) {
+    if unseen && (level == RiskLevel::RedZone || judged.strict) {
         let terminal = env.terminal.as_deref().filter(|_| interactive && req.mode() != PermissionMode::DontAsk);
         let red = RedZone { level, category, summary: shown_call(req), reason };
         return match terminal {
             Some(tty) => ask_terminal(tty, red),
-            None if (hint && waivable) || red.level != RiskLevel::RedZone => blocked(&red),
+            None if waivable || red.level != RiskLevel::RedZone => blocked(&red),
             None => PreToolReply::Deny { reason: format!("ward blocked: {}", red.reason) },
         };
     }
     if req.agent == PreToolAgent::Claude && !req.is_autonomous() { PreToolReply::Ask { reason: Some(reason) } } else { PreToolReply::Pass }
-}
-
-/// The effective policy at `req`'s folder is strict.
-fn strict_at(req: &PreToolRequest, env: &HookEnv) -> bool {
-    load_effective_policy(&env.global_policy, Path::new(&req.cwd), env.policy_mode.as_deref()).0.mode == PolicyMode::Strict
 }
 
 fn blocked(red: &RedZone) -> PreToolReply {

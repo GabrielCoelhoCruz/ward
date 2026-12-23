@@ -10,6 +10,7 @@
 //! repo's file never does, and no rule allows `mkfs`, `dd of=`, a secret, or a write outside the
 //! repo. A rule made only of wildcards (`* *`) is read as an error and ignored.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::risk::{self, Budget, RiskCategory, RiskFinding, RiskLevel};
@@ -99,7 +100,7 @@ pub struct ToolCall<'a> {
 }
 
 /// What the policy decides for a [`ToolCall`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     /// Run it without asking.
     Allow { reason: String },
