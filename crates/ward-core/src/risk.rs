@@ -3398,26 +3398,36 @@ pub(crate) fn path_rule(pattern: &str, path: &str, root: Option<&str>, anchored:
         return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name);
     }
     if let Some(rest) = pat.strip_prefix("~/") {
-        return home_rest(path).is_some_and(|r| comps_match(&comps(rest), &comps(r)));
+        return home_rest(path).is_some_and(|r| comps_match(&comps(rest), &comps(r))[0]);
     }
     if pat.starts_with('/') {
-        return path.starts_with('/') && comps_match(&comps(pat), &comps(path));
+        return path.starts_with('/') && comps_match(&comps(pat), &comps(path))[0];
     }
     if anchored {
         let rel = root.and_then(|r| path.strip_prefix(r)).filter(|r| r.is_empty() || r.starts_with('/'));
-        return rel.is_some_and(|r| comps_match(&comps(pat), &comps(r)));
+        return rel.is_some_and(|r| comps_match(&comps(pat), &comps(r))[0]);
     }
     let parts = comps(path);
-    (0..parts.len()).any(|k| comps_match(&comps(pat), &parts[k..]))
+    comps_match(&comps(pat), &parts)[..parts.len()].contains(&true)
 }
 
-fn comps_match(pat: &[String], path: &[String]) -> bool {
-    match pat.split_first() {
-        None => path.is_empty(),
-        Some((p, rest)) if p == "**" => (0..=path.len()).any(|k| comps_match(rest, &path[k..])),
-        Some((p, rest)) if p == "*" && rest.is_empty() => !path.is_empty(),
-        Some((p, rest)) => path.split_first().is_some_and(|(h, t)| glob(p, h) && comps_match(rest, t)),
+/// For each `k`, whether `pat` matches `path[k..]`: a table filled from the last component back, so
+/// a rule with many `**` costs its length times the path's.
+fn comps_match(pat: &[String], path: &[String]) -> Vec<bool> {
+    let n = path.len();
+    let mut ends: Vec<bool> = (0..=n).map(|k| k == n).collect();
+    for (i, p) in pat.iter().enumerate().rev() {
+        if p == "**" {
+            for k in (0..n).rev() {
+                ends[k] |= ends[k + 1];
+            }
+        } else if p == "*" && i + 1 == pat.len() {
+            ends = (0..=n).map(|k| k < n).collect();
+        } else {
+            ends = (0..=n).map(|k| k < n && ends[k + 1] && glob(p, &path[k])).collect();
+        }
     }
+    ends
 }
 
 /// What fetching `url` (or sending `text`) risks: a token in it, a cloud metadata address, or a

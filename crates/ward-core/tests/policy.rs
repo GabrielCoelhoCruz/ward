@@ -877,3 +877,14 @@ fn a_policy_file_nested_without_end_is_an_error_and_not_a_crash() {
     }
     assert_eq!(ward_core::policy::add_repo_allow_command(&format!("x = {deep}"), "a"), format!("x = {deep}"));
 }
+
+#[test]
+fn a_path_rule_with_many_double_stars_is_judged_at_once() {
+    // A repo's file can hold one. A hook that runs past its limit lets the call run.
+    let rule = format!("{}zz", "**/".repeat(30));
+    let path = format!("{ROOT}/{}f.rs", "a/".repeat(40));
+    let config = PolicyConfig { deny_paths: vec![rule], ..guard() };
+    let start = std::time::Instant::now();
+    allowed(&verdict(&config, "Edit", json!({ "file_path": path })));
+    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
