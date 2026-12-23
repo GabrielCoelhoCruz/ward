@@ -1,0 +1,108 @@
+/// The Blood `ward-cli` for `scripts/blood-guard-parity`, with the policy engine answered by the
+/// Rust one (`crates/ward-core/examples/oracle.rs`, named by `WARD_ORACLE`). So a difference the
+/// script finds is in the guard, not in the rules. Never shipped.
+namespace ward.parity
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    provide { Oracle, ward.guard.Rail.Absent } { ward.guard.cli(std.os.args()) }
+}
+
+priv fn js(text: str) -> str { std.json.encode<str>(text) }
+
+/// The text at `v[key]`.
+priv fn field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+/// Asks the Rust oracle one case; its answer.
+priv fn oracle(case: str) -> std.json.Value needs { std.sys.Process, std.sys.Env } {
+    let program = std.sys.Env.var("WARD_ORACLE") ?? ""
+    let answer = try {
+        let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions.piped())?
+        let _ = try child.write_all("$case\n")
+        std.sys.IoChild.close(move child)?.stdout
+    } catch {
+        // No answer reads as Red Zone in `judge`, so the script reports it as a difference.
+        std.sys.IoError { kind, .. } => "{\"failed\":${js(std.text.show(kind))}}"
+    }
+    std.json.Value.parse(answer) ?? .Null
+}
+
+/// `policy` as the TOML the oracle reads.
+priv fn toml(p: ward.guard.Policy) -> str {
+    let out = "mode = \"${if p.strict { "strict" } else { "guard" }}\"\ncheckpoint = ${p.checkpoint}\n"
+    out.push("allow_commands = ${std.json.encode<Vec<str>>(p.allow_commands)}\ndeny_commands = ${std.json.encode<Vec<str>>(p.deny_commands)}\n")
+    out
+}
+
+/// The list `key = [...]` in a policy file, one line long.
+priv fn list_in(text: str, key: str) -> Vec<str> {
+    for l in text.split("\n") {
+        if l.starts_with("$key = ") { return std.json.decode<Vec<str>>(l[key.len() + 3..].clone()) ?? [] }
+    }
+    []
+}
+
+priv const CATEGORIES: [(str, str); 10] = [
+    ("DestructiveFs", "destructive fs"), ("DestructiveGit", "destructive git"), ("ProtectedBranchPush", "protected branch push")
+    ("ScriptDestructive", "destructive script"), ("DatabaseDestructive", "destructive database"), ("InfraProd", "infra/prod")
+    ("SecretAccess", "secret access"), ("NetworkExfil", "network exfil"), ("ScopeEscape", "scope escape"), ("Unclassified", "unclassified")
+]
+
+priv fn category(label: str) -> ward.guard.Category {
+    for c in CATEGORIES { if c.1 == label { return ward.guard.Category { name: c.0.clone(), label: label.clone() } } }
+    ward.guard.Category { name: "?", label: label.clone() }
+}
+
+pub layer Oracle: ward.guard.Rules needs { std.sys.Process, std.sys.Env } {
+    fn defaults() -> ward.guard.Policy { ward.guard.Policy { protected_branches: ["main", "master"] } }
+    fn parse(text: str) -> ward.guard.Policy fails { ward.guard.BadPolicy } {
+        let v = oracle("{\"command\":\"ls\",\"policy\":${js(text)}}")
+        if v.get_view("policy") is .Some(p) && field(p, "verdict") == .Some("bad policy") { fail ward.guard.BadPolicy { why: field(p, "reason") ?? "" } }
+        ward.guard.Policy {
+            strict: text.contains("mode = \"strict\""), checkpoint: !text.contains("checkpoint = false")
+            allow_commands: list_in(text, "allow_commands"), deny_commands: list_in(text, "deny_commands"), protected_branches: ["main", "master"]
+        }
+    }
+    /// The oracle reads one file, so a repo's allow rules join the user's: close enough for commands
+    /// that are not Red Zone.
+    fn merge(base: ward.guard.Policy, repo: ward.guard.Policy, _root: str) -> ward.guard.Policy {
+        let both = base.clone()
+        for r in repo.allow_commands { both.allow_commands.push(r.clone()) }
+        both
+    }
+    fn judge(policy: ward.guard.Policy, call: ward.guard.ToolCall) -> ward.guard.Verdict {
+        let root = if call.root is .Some(r) { ",\"root\":${js(r)}" } else { "" }
+        let v = oracle("{\"tool\":${js(call.tool)},\"input\":${call.input.encode()},\"cwd\":${js(call.cwd)}$root,\"policy\":${js(toml(policy))}}")
+        let p = v.get("policy") ?? .Null
+        let verdict = field(p, "verdict") ?? ""
+        let reason = field(p, "reason") ?? "the oracle did not answer"
+        if verdict == "deny" { return .Deny { category: category(field(p, "category") ?? ""), reason } }
+        if policy.broken is .Some(why) { return .Escalate { level: .RedZone, category: category("unclassified"), reason: why.clone(), rule: .None, checkpoint: policy.checkpoint } }
+        if verdict == "allow" { return .Allow(reason) }
+        .Escalate {
+            level: if field(p, "level") == .Some("caution") { .Caution } else { .RedZone }, category: category(field(p, "category") ?? ""), reason
+            rule: field(p, "rule"), checkpoint: if p.get_view("checkpoint") is .Some(c) { c.as_bool() ?? false } else { false }
+        }
+    }
+    fn kind(tool: str) -> ward.guard.ToolKind {
+        for t in ["Read", "Glob", "Grep", "LS", "read", "glob", "grep", "list"] { if t == tool { return .Read } }
+        for t in ["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "write", "patch", "apply_patch", "multiedit"] { if t == tool { return .Edit } }
+        for t in ["Bash", "bash", "shell", "command", "local_shell"] { if t == tool { return .Shell } }
+        .Other
+    }
+    fn shell_command(input: std.json.Value) -> Option<str> {
+        let c = (try input.get("command")).ok() ?? (try input.get("cmd")).ok()?
+        if c is .Str(s) { return .Some(s.clone()) }
+        if !c.is_array() { return .None }
+        let args: Vec<str> = []
+        for i in 0..c.len() { if c.at_view(i) is .Some(.Str(a)) { args.push(a.clone()) } }
+        if args.len() >= 3 && args[0].ends_with("sh") && args[1].starts_with("-") && args[1].contains("c") { return .Some(args[2].clone()) }
+        .Some(std.text.join([ward.core.quote(a) for a in args], " "))
+    }
+    fn read_only(command: str) -> bool { oracle("{\"command\":${js(command)}}").get_view("read_only") is .Some(.Bool(true)) }
+    fn destructive(command: str) -> bool { if oracle("{\"command\":${js(command)}}").get_view("kinds") is .Some(k) { k.len() > 0 } else { true } }
+    fn only_wildcards(rule: str) -> bool { rule.replace("*", "").replace(" ", "").is_empty() }
+    fn repo_rule_problem(_rule: str) -> Option<str> { .None }
+    fn add_repo_allow(text: str, _rule: str) -> str { text.clone() }
+}

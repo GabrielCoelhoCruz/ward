@@ -1,0 +1,202 @@
+/// The hook protocol and the settings it edits, ported from `crates/ward-core/tests/pre_tool.rs`.
+namespace ward.guard
+
+priv const WARD: str = "/usr/local/bin/ward hook claude --pre-tool"
+priv const WARD_CODEX: str = "/usr/local/bin/ward hook codex --pre-tool"
+
+/// A Bash call's hook input with the extra members `more`.
+priv fn call_with(more: str) -> str { "{\"session_id\":\"c1\",\"cwd\":\"/work/app\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}$more}" }
+
+priv fn mode_of(mode: str) -> Request {
+    parse_request(call_with(",\"permission_mode\":${js(mode)}"), .Claude) ?? Request { agent: .Claude, session_id: "", tool_name: "" }
+}
+
+test "hook input parses with every field ward reads and ignores the rest" {
+    let text = "{\"session_id\":\"x1\",\"turn_id\":\"t1\",\"transcript_path\":null,\"cwd\":\"/w ü\",\"hook_event_name\":\"PreToolUse\",\"model\":{\"a\":[1]},\"agent\":\"claude\",\"permission_mode\":\"plan\",\"tool_name\":\"apply_patch\",\"tool_input\":{\"command\":\"p\"},\"tool_use_id\":\"call_1\"}"
+    let .Some(r) = parse_request(text, .Codex) else { return assert false }
+    assert (r.agent is .Codex) && r.session_id == "x1" && r.cwd == "/w ü" && r.tool_name == "apply_patch"
+    assert r.transcript_path.is_none() && r.tool_use_id == .Some("call_1") && (r.mode() is .Plan)
+    assert r.tool_input.encode() == "{\"command\":\"p\"}"
+    let .Some(bare) = parse_request("{\"session_id\":\"s\",\"tool_name\":\"ExitPlanMode\"}", .Claude) else { return assert false }
+    assert bare.cwd == "" && bare.tool_input.is_null() && (bare.mode() is .Default)
+}
+
+test "input that is no tool call does not parse" {
+    for text in ["", "not json", "[]", "null", "{", "{}", "{\"tool_name\":\"Bash\"}", "{\"session_id\":\"s\"}", "{\"session_id\":\"\",\"tool_name\":\"Bash\"}", "{\"session_id\":1,\"tool_name\":\"Bash\"}"] {
+        assert parse_request(text, .Claude).is_none()
+    }
+    for more in [",\"hook_event_name\":\"PostToolUse\"", ",\"cwd\":null", ",\"title\":3", ",\"permission_mode\":{}"] {
+        assert parse_request(call_with(more), .Claude).is_none()
+    }
+    assert parse_request(call_with(",\"hook_event_name\":\"PermissionRequest\""), .Claude).is_some()
+}
+
+/// A command with half an emoji in it is still judged. The Rust parser refuses the whole input, so
+/// its hook prints nothing and the call runs unseen.
+test "a lone surrogate does not hide a call" {
+    let text = "{\"session_id\":\"s\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf src\",\"description\":\"\\ud83d\"}}"
+    let .Some(r) = parse_request(text, .Claude) else { return assert false }
+    assert r.summary() == "shell: rm -rf src"
+}
+
+test "modes read by name, and only the ones that ask are seen" {
+    assert [mode_of(m).is_autonomous() for m in ["default", "plan", "yolo", "", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]] == [false, false, false, false, true, true, true, true]
+    assert [mode_of(m).may_run_unseen() for m in ["default", "plan", "yolo", "", "auto"]] == [false, false, true, true, true]
+    assert (parse_request(call_with(""), .Claude) ?? mode_of("default")).may_run_unseen()
+    assert mode_of("yolo").mode() == .Unknown("yolo")
+}
+
+test "each tool reads only the decisions it takes" {
+    let head = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":"
+    assert claude_output(.Allow(.Some("Allowed \"here\"\n"))) == .Some("$head\"allow\",\"permissionDecisionReason\":\"Allowed \\\"here\\\"\"}}")
+    assert claude_output(.Allow(.Some("  "))) == .Some("$head\"allow\"}}")
+    assert claude_output(.AllowAndSave { rule: "r", reason: .Some("Saved") }) == .Some("$head\"allow\",\"permissionDecisionReason\":\"Saved\"}}")
+    assert claude_output(.Deny(" ")) == .Some("$head\"deny\",\"permissionDecisionReason\":\"The user denied this from ward.\"}}")
+    assert claude_output(.Ask(.None)) == .Some("$head\"ask\"}}")
+    assert claude_output(.Pass).is_none() && codex_output(.Pass).is_none() && codex_permission_output(.Pass).is_none()
+    // Codex rejects an allow or an ask from this hook.
+    assert codex_output(.Allow(.Some("ok"))).is_none() && codex_output(.Ask(.None)).is_none()
+    assert codex_output(.Deny("Not on main")) == .Some("{\"decision\":\"block\",\"reason\":\"Not on main\"}")
+    let ask = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":"
+    assert codex_permission_output(.Allow(.None)) == .Some("$ask{\"behavior\":\"allow\"}}}")
+    assert codex_permission_output(.Deny("")) == .Some("$ask{\"behavior\":\"deny\",\"message\":\"The user denied this from ward.\"}}}")
+    assert codex_permission_output(.Ask(.None)).is_none()
+}
+
+/// `settings` after an install; `(same)` when nothing changed, else why it was refused.
+priv fn installed(settings: str, agent: Agent, command: str) -> str {
+    try {
+        let after = install_pre_tool(known(settings), agent, command, 60)?
+        if after is .Some(v) { v.encode() } else { "(same)" }
+    } catch { e => e.why.clone() }
+}
+
+priv fn removed(settings: str, agent: Agent) -> str {
+    if remove_pre_tool(known(settings), agent) is .Some(v) { v.encode() } else { "(same)" }
+}
+
+/// Settings whose `PreToolUse` list holds `groups`.
+priv fn with_groups(groups: str) -> str { "{\"hooks\":{\"PreToolUse\":[$groups]}}" }
+priv fn group(command: str) -> str { "{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":${js(command)}}]}" }
+
+test "install adds the entry last and keeps the user's keys in order and their hooks" {
+    let entry = pre_tool_entry(.Claude, WARD, 60).encode()
+    assert entry == "{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$WARD\",\"timeout\":60}]}"
+    let user = "{\"z\":1.50,\"model\":\"opus\",\"hooks\":{\"Stop\":[],\"PreToolUse\":[${group("lint")}],\"A\":[${group("/bin/ward hook claude")}]},\"a\":{\"y\":1,\"b\":2}}"
+    let after = installed(user, .Claude, WARD)
+    assert after == user.replace("${group("lint")}]", "${group("lint")},$entry]")
+    assert installed(after, .Claude, WARD) == "(same)"
+    assert removed(after, .Claude) == user
+    assert removed(user, .Claude) == "(same)"
+    assert installed("{}", .Claude, WARD) == with_groups(entry)
+    assert removed("{\"theme\":\"dark\",\"hooks\":{\"PreToolUse\":[$entry]}}", .Claude) == "{\"theme\":\"dark\"}"
+}
+
+test "install replaces older ward entries, also inside a shared group" {
+    let entry = pre_tool_entry(.Claude, WARD, 60).encode()
+    let old = "${group("'/Applications/Agent Rail.app/agent-rail' hook claude --pre-tool")},${group("/opt/ward hook claude --pre-tool ")}"
+    assert installed(with_groups(old), .Claude, WARD) == with_groups(entry)
+    let mixed = "{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"/old/ward hook claude --pre-tool\"},{\"type\":\"command\",\"command\":\"audit-log\"}]}"
+    assert installed(with_groups(mixed), .Claude, WARD) == with_groups("${group("audit-log")},$entry")
+    // Only looks like ward, or is another tool's.
+    for command in ["/bin/not-ward hook claude --pre-tool", "/bin/ward hook claude", WARD_CODEX, "hook claude --pre-tool"] {
+        assert removed(with_groups(group(command)), .Claude) == "(same)"
+    }
+}
+
+test "install leaves settings it cannot read unchanged and says why" {
+    assert installed("[]", .Claude, WARD) == "the settings are not a JSON object; left unchanged"
+    assert installed("null", .Claude, WARD) == "the settings are not a JSON object; left unchanged"
+    assert installed("{\"hooks\":[]}", .Claude, WARD) == "`hooks` is not an object; left unchanged"
+    assert installed("{\"hooks\":{\"PreToolUse\":{}}}", .Claude, WARD) == "`hooks.PreToolUse` is not a list; left unchanged"
+    assert removed("\"text\"", .Claude) == "(same)"
+}
+
+test "claude and codex entries live side by side" {
+    let both = installed(installed("{}", .Claude, WARD), .Codex, WARD_CODEX)
+    let codex = with_groups(pre_tool_entry(.Codex, WARD_CODEX, 60).encode())
+    assert codex.contains("\"timeout\":60,\"statusMessage\":\"Checking with ward\"")
+    assert removed(both, .Claude) == codex && ephemeral_hooks(.Codex, WARD_CODEX, 60) == codex
+}
+
+test "a summary shows the whole call" {
+    let shown = [
+        ("Bash", "{\"command\":\"  cd /\\nrm -rf *\"}", "shell:   cd /\nrm -rf *")
+        ("Bash", "{\"command\":[\"bash\",\"-lc\",\"rm -rf 'my dir'\"]}", "shell: bash -lc 'rm -rf '\\''my dir'\\'''")
+        ("Bash", "{}", "shell: ")
+        ("Edit", "{\"file_path\":\" /w/a.rs \",\"old_string\":\"a\"}", "Edit: /w/a.rs")
+        ("NotebookEdit", "{\"notebook_path\":\"/w/n.ipynb\"}", "NotebookEdit: /w/n.ipynb")
+        ("Grep", "{\"pattern\":\"TODO\",\"path\":\"src\"}", "Grep: TODO in src")
+        ("Glob", "{\"pattern\":\"**/*.rs\"}", "Glob: **/*.rs")
+        ("WebFetch", "{\"url\":\"https://x.y\",\"prompt\":\"p\"}", "WebFetch: https://x.y")
+        ("mcp__db__query", "{\"sql\":\"DROP\",\"n\":[1,null]}", "mcp__db__query: {\"sql\":\"DROP\",\"n\":[1,null]}")
+        ("mcp__db__list", "{}", "mcp__db__list")
+        ("ExitPlanMode", "null", "ExitPlanMode")
+        ("apply_patch", "{\"command\":\"garbage\"}", "apply_patch: {\"command\":\"garbage\"}")
+        ("apply_patch", "{\"input\":\"*** Update File: a.rs\\r\\n*** Add File: b.rs\\n+x\\n*** Delete File: c.rs\\n*** Update File: d.rs\\n*** Move to: e.rs\\n\"}", "apply_patch: a.rs, b.rs (new), c.rs (deleted), d.rs → e.rs")
+    ]
+    for s in shown { assert target_summary(s.0, known(s.1)) == s.2 }
+}
+
+test "redaction hides credentials and leaves other commands alone" {
+    let hidden = [
+        ("curl -u alice:hunter2pw https://a.b", "curl -u alice:*** https://a.b")
+        ("curl -ualice:pw1 x", "curl -ualice:*** x")
+        ("curl -u sk_live_x: https://a.b", "curl -u *** https://a.b")
+        ("git clone https://ghp_tok@github.com/o/r.git", "git clone https://***@github.com/o/r.git")
+        ("curl -H \"Authorization: Bearer abc\" x", "curl -H \"Authorization: ****** x")
+        ("mysqldump -u root -p'quoted pass' app", "mysqldump -u root -p'***' app")
+        ("export AWS_SECRET_ACCESS_KEY=aws && x", "export AWS_SECRET_ACCESS_KEY=*** && x")
+        ("curl -d '{\"token\": \"t2\", \"n\": 1}' x", "curl -d '{\"token\": \"***\", \"n\": 1}' x")
+        ("x --token --next ü", "x --token *** ü")
+        ("PASSWORD='日本 open", "PASSWORD='***")
+    ]
+    for h in hidden { assert redact(h.0) == h.1 }
+    for c in ["git push -u origin main", "ssh -p 22 host", "mysql -p app", "curl https://e.com/p?q=1", "git clone git@h:o/r", "echo \"token count: 5\" > out", "", ":", "\"", "-u", "--token", "日本: ü"] { assert redact(c) == c }
+}
+
+/// Commands that carry a credential where `{}` stands, as an agent would run them.
+priv fn templates() -> Vec<str> {
+    [
+    "shell: curl -u {}: https://api.stripe.example",
+    "shell: curl -H 'token: {}' https://x.example",
+    "shell: curl -H \"PRIVATE-TOKEN: {}\" https://gitlab.example",
+    "shell: curl -u deploy:{} https://api.example.com",
+    "shell: curl --user=deploy:{} https://api.example.com",
+    "shell: git remote add o https://deploy:{}@git.example.com/r.git",
+    "shell: git clone https://{}@github.com/o/r.git",
+    "shell: curl -H \"Authorization: Bearer {}\" https://x.example",
+    "shell: curl -H 'authorization:token {}' https://x.example",
+    "shell: curl -H \"X-API-Key:{}\" https://x.example",
+    "shell: curl -H 'X-Auth-Token: {}' https://x.example",
+    "shell: mysql -h db -uadmin -p{} shop",
+    "shell: mysqladmin -p\"{}\" status",
+    "shell: pg_dump --password={} shop",
+    "shell: PGPASSWORD={} psql -h db",
+    "shell: cd app && NPM_TOKEN={} npm publish",
+    "shell: export DB_PASSWORD='{}'; ./run",
+    "shell: env SLACK_SECRET={} STRIPE_API_KEY={} node x.js",
+    "shell: curl -d '{\"username\":\"u\",\"password\":\"{}\"}' https://x.example",
+    "shell: http POST x.example access_token:={} '{\"api_key\": \"{}\"}'",
+    "shell: terraform apply -var token={} --token {}",
+    ]
+}
+
+test "a saved summary never holds the credential its command carried" {
+    // Letters and digits twice over, and the `+,-.=_` of base64 and token formats.
+    let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789+,-.=_"
+    let commands = templates()
+    let x: u64 = 494
+    for n in 0..4200 {
+        let secret = ""
+        for _k in 0..6 + n % 19 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let at = (x / 65536) % chars.len()
+            secret.push(chars[at..at + 1])
+        }
+        let command = commands[n % commands.len()]
+        if command.contains(secret) { continue }
+        let shown = redact(command.replace("{}", secret))
+        assert !shown.contains(secret)
+    }
+}

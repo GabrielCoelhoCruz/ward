@@ -1,0 +1,736 @@
+/// Snapshots of a repository's working tree that `git status`, `git log` and `git stash` never see,
+/// and the undo that puts one back. Ported from `crates/ward-core/src/checkpoint.rs`.
+///
+/// A checkpoint is a commit under `refs/ward/checkpoints/<id>` whose tree is the working tree:
+/// tracked edits, staged edits and untracked files that `.gitignore` does not exclude. It is built
+/// in a throwaway index (`GIT_INDEX_FILE` in the temp folder), so the real index, `HEAD` and the
+/// branch never move. The commit message carries the metadata as one JSON line.
+///
+/// Linked worktrees share these refs through git's common dir, so each checkpoint names the worktree
+/// that took it. Everything that picks a checkpoint without an id, the dedup and the retention see
+/// only the current worktree's; a checkpoint from before this field restores only by its id.
+///
+/// What a checkpoint cannot hold byte for byte it leaves out and names in `uncovered`: a nested git
+/// repository, for one, would be saved as a bare commit pointer with none of its files. An undo
+/// leaves such paths alone, and refuses to run where it would have to change one.
+namespace ward.guard
+
+/// Where checkpoint refs live.
+pub const REF_PREFIX: str = "refs/ward/checkpoints/"
+
+/// How many checkpoints `create` keeps for each worktree; older ones are pruned, except each live
+/// session's starting checkpoints (`prune`). Removed worktrees keep this many between them.
+pub const DEFAULT_KEEP: u64 = 50
+
+/// The `tool` of the snapshot `restore` takes before it changes anything.
+pub const UNDO_TOOL: str = "ward-undo"
+priv const UNDO_SUMMARY: str = "pre-undo safety snapshot"
+
+priv const NESTED_REPO: str = "nested git repository: its files are not saved"
+priv const SUBMODULE: str = "submodule: only its commit is saved, not its files"
+
+@derive(Eq, Show)
+pub struct Checkpoint {
+    /// `<created_ms>-<seq>`, the leaf of `ref_name`.
+    pub id: str
+    pub ref_name: str
+    pub commit_oid: str
+    pub tree_oid: str
+    pub created_ms: u64
+    pub session: str
+    pub tool: str
+    /// A short label: the tool and its file paths or program name, never a command's arguments.
+    pub summary: str
+    /// The top folder of the worktree that took it. `None` for a checkpoint written before ward
+    /// recorded it: never picked without its id.
+    pub worktree: Option<str>
+    /// Paths the checkpoint does not hold, so an undo leaves them as they are.
+    pub uncovered: Vec<Uncovered>
+}
+
+/// A path a checkpoint cannot hold byte for byte, and why in plain words.
+@derive(Eq, Show)
+pub struct Uncovered { pub path: str, pub why: str }
+
+/// How the working tree differs from `HEAD`.
+@derive(Eq, Show)
+pub struct DiffStats {
+    /// `None` on a detached `HEAD`.
+    pub branch: Option<str> = .None
+    /// Tracked files that differ from `HEAD`, staged or not.
+    pub files_changed: u64 = 0
+    pub insertions: u64 = 0
+    pub deletions: u64 = 0
+    /// Files git does not track and `.gitignore` does not exclude.
+    pub untracked: u64 = 0
+}
+
+/// `+142 -38 · 4f`, then `· 2 new` for untracked files; `clean` when nothing differs.
+pub fn DiffStats.compact(s: DiffStats) -> str {
+    let parts: Vec<str> = []
+    if s.files_changed > 0 { parts.push("+${s.insertions} -${s.deletions} · ${s.files_changed}f") }
+    if s.untracked > 0 { parts.push("${s.untracked} new") }
+    if parts.is_empty() { "clean" } else { std.text.join(parts, " · ") }
+}
+
+pub struct RestoreResult {
+    pub restored: Checkpoint
+    /// The working tree as it was just before the restore, so the restore can be undone too.
+    /// `None` when that state already was the newest checkpoint.
+    pub safety: Option<Checkpoint>
+    /// Files written or removed.
+    pub files_restored: u64
+    /// Paths neither checkpoint holds (nested repositories, for one); the undo left them alone.
+    pub uncovered: Vec<Uncovered>
+}
+
+/// What every checkpoint call may use.
+pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
+
+// ---- What callers use -------------------------------------------------------------------------
+
+/// The top folder of the working tree that holds `cwd`.
+pub fn repo_root(cwd: str) -> str needs { Machine } fails { CheckpointError } {
+    let out = git(cwd, ["rev-parse", "--show-toplevel"]).answer()?
+    let top = out.text()
+    if !out.ok() || top.is_empty() { fail .NotAGitRepo }
+    try {
+        let real = std.sys.Fs.resolve(top)?
+        let _ = std.sys.Fs.stat(real)?
+        real
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io(io_text(std.sys.io(kind, path)))
+    }
+}
+
+/// Snapshots the working tree. `None` when it is the same as the newest checkpoint.
+pub fn create(cwd: str, session: str, tool: str, summary: str, now: u64) -> Option<Checkpoint> needs { Machine } fails { CheckpointError } {
+    let root = repo_root(cwd)?
+    let snap = snapshot(root)?
+    record(root, snap, session, tool, summary, now)?
+}
+
+/// Up to `limit` of this worktree's checkpoints, newest first.
+pub fn list(cwd: str, limit: u64) -> Vec<Checkpoint> needs { Machine } fails { CheckpointError } {
+    let all = mine(repo_root(cwd)?)?
+    all.truncate(limit)
+    all
+}
+
+/// A unified diff from checkpoint `id` to the working tree as it is now, untracked files included.
+pub fn diff_against_worktree(cwd: str, id: str) -> str needs { Machine } fails { CheckpointError } {
+    let root = repo_root(cwd)?
+    let cp = find(root, id)?
+    let now = snapshot(root)?.tree
+    raw(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", cp.tree_oid, now])?.run()?.lossy()
+}
+
+/// The first checkpoint ward took for `session` in this worktree at or after `since`: the work tree
+/// before that session's first change in the span, which a row's Undo puts back. An undo's safety
+/// snapshot belongs to no session.
+pub fn first_for_session(cwd: str, session: str, since: u64) -> Option<Checkpoint> needs { Machine } fails { CheckpointError } {
+    let found: Option<Checkpoint> = .None
+    for c in mine(repo_root(cwd)?)? {
+        if c.session == session && c.tool != UNDO_TOOL && c.created_ms >= since { found = .Some(c.clone()) }
+    }
+    found
+}
+
+/// How the working tree differs from checkpoint `id`: what restoring it would roll back. New files
+/// count as changed files. Reads only.
+pub fn stats_since(cwd: str, id: str) -> DiffStats needs { Machine } fails { CheckpointError } {
+    let root = repo_root(cwd)?
+    let cp = find(root, id)?
+    let now = snapshot(root)?.tree
+    let stats = DiffStats { branch: branch(root)? }
+    stats.add_numstat(raw(root, ["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", cp.tree_oid, now])?.run()?.lossy())
+    stats
+}
+
+/// How the working tree differs from `HEAD` (from nothing, before the first commit). Reads only.
+pub fn diff_stats(cwd: str) -> DiffStats needs { Machine } fails { CheckpointError } {
+    let root = repo_root(cwd)?
+    let base = head(root)? ?? empty_tree(root)?
+    let stats = DiffStats { branch: branch(root)? }
+    stats.add_numstat(raw(root, ["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", base])?.run()?.lossy())
+    stats.untracked = git(root, ["ls-files", "-z", "--others", "--exclude-standard"]).run()?.entries().len()
+    stats
+}
+
+/// Puts checkpoint `id` (any worktree's) or else this worktree's newest one not taken by an undo
+/// back into the working tree: its files are written, and files it did not have are removed, but
+/// ignored files stay. `HEAD`, the branch and the index do not move, so what the user staged stays
+/// staged. The state it replaces is checkpointed first. Paths neither checkpoint holds stay as they
+/// are; where the undo would have to change one, it changes nothing and says which (`Unsafe`).
+pub fn restore(cwd: str, id: Option<str>, now: u64) -> RestoreResult needs { Machine } fails { CheckpointError } {
+    let root = repo_root(cwd)?
+    let target = if id is .Some(want) { find(root, want)? } else { latest(mine(root)?)? }
+    let current = snapshot(root)?
+    let changes = changed_paths(root, current.tree, target.tree_oid)?
+    preflight(root, target, current, changes)?
+    let safety = record(root, current, "ward", UNDO_TOOL, UNDO_SUMMARY, now)?
+    let written: Vec<str> = [c.path.clone() for c in changes if !c.removed]
+    if !written.is_empty() { write_out(root, target.tree_oid, written)? }
+    // Writing a path may have replaced a folder or link on the way to a removed path; such a path is
+    // gone already, and following the link could reach outside the repo.
+    let removed: Vec<str> = []
+    for c in changes { if c.removed && in_real_folders(root, c.path) { removed.push(c.path.clone()) } }
+    // A file the restored `.gitignore` ignores was ignored when the checkpoint was taken, so the
+    // checkpoint never held it: it stays, like every other ignored file.
+    let kept: Set<str> = if removed.is_empty() { Set.new() } else { ignored(root, removed)? }
+    let gone: u64 = 0
+    for path in removed {
+        if kept.contains(path) { continue }
+        remove_with_empty_parents(root, path)?
+        gone += 1
+    }
+    let uncovered = merged(target.uncovered, current.uncovered)
+    RestoreResult { restored: target, safety, files_restored: written.len() + gone, uncovered }
+}
+
+/// Deletes all but this worktree's newest `keep` checkpoints, and says how many it deleted. A live
+/// session (one with a checkpoint among those `keep`) also keeps its oldest checkpoint and its
+/// latest run's first, the starts an Undo puts back. Other worktrees' checkpoints, and those that
+/// name none, stay.
+pub fn prune(cwd: str, keep: u64) -> u64 needs { Machine } fails { CheckpointError } {
+    let root = repo_root(cwd)?
+    prune_mine(root, mine(root)?, keep)?
+}
+
+// ---- Undo -------------------------------------------------------------------------------------
+
+/// The newest checkpoint not taken by an undo, else the newest.
+priv fn latest(all: Vec<Checkpoint>) -> Checkpoint fails { CheckpointError } {
+    for c in all { if c.tool != UNDO_TOOL { return c.clone() } }
+    if all.is_empty() { fail .NotFound("in this worktree") }
+    all[0].clone()
+}
+
+/// Writes `paths` from the tree `tree` into the working tree.
+priv fn write_out(root: str, tree: str, paths: Vec<str>) needs { Machine } fails { CheckpointError } {
+    let index = temp_index()
+    defer drop_index(index)
+    let _ = git(root, ["read-tree", tree.clone()]).through(index).run()?
+    let call = raw(root, ["checkout-index", "-f", "-z", "--stdin"])?.through(index)
+    call.input = .Some(nul_list(paths))
+    let _ = call.run()?
+}
+
+/// Checks the whole undo before it changes anything. Refuses one that would put an empty folder
+/// where a nested repository was, change files inside one, or overwrite or delete (as a file in the
+/// way, or inside a folder in the way) anything the safety checkpoint does not hold.
+priv fn preflight(root: str, target: Checkpoint, current: Snapshot, changes: Vec<Change>) needs { Machine } fails { CheckpointError } {
+    let pointers: Vec<str> = [c.path.clone() for c in changes if c.gitlink]
+    if !pointers.is_empty() {
+        fail .Unsafe { why: "checkpoint ${target.id} saved each nested git repository here only as a commit pointer, not its files, so undo cannot put them back", paths: pointers }
+    }
+    let nested: Vec<str> = []
+    for u in current.uncovered {
+        if u.why != NESTED_REPO { continue }
+        for c in changes {
+            if !c.removed && under(c.path, u.path) {
+                nested.push(u.path.clone())
+                break
+            }
+        }
+    }
+    if !nested.is_empty() {
+        fail .Unsafe { why: "undo would write into these nested git repositories, which no checkpoint can hold, so the undo could not itself be undone", paths: nested }
+    }
+    let written: Vec<str> = [c.path.clone() for c in changes if !c.removed]
+    if info_attributes(root)? is .Some(info) {
+        let changed = transformed(root, written)?
+        if !changed.is_empty() {
+            let attrs: Vec<str> = [c.why.clone() for c in changed]
+            attrs.sort()
+            let once: Vec<str> = []
+            for a in attrs { if once.is_empty() || once[once.len() - 1] != a { once.push(a.clone()) } }
+            fail .Unsafe {
+                why: "$info sets ${std.text.join(once, ", ")} for these files, which would change their bytes on the way out (and run any filter), so undo cannot put back what the checkpoint saved; remove those lines to undo"
+                paths: [c.path.clone() for c in changed]
+            }
+        }
+    }
+    let saved: Set<str> = Set.new()
+    for p in git(root, ["ls-tree", "-r", "-z", "--name-only", current.tree.clone()]).run()?.entries() { let _ = saved.insert(p.clone()) }
+    let lost: Vec<str> = []
+    for c in changes {
+        if c.removed { continue }
+        for p in in_the_way(root, c.path) {
+            // Writing a file over the same bytes and mode loses nothing.
+            if !saved.contains(p) && (p != c.path || !already_there(root, c)?) { lost.push(p.clone()) }
+        }
+    }
+    if lost.is_empty() { return }
+    lost.sort()
+    let paths: Vec<str> = []
+    for p in lost { if paths.is_empty() || paths[paths.len() - 1] != p { paths.push(p.clone()) } }
+    fail .Unsafe { why: "undo would overwrite or delete these, and no checkpoint holds them (ignored files, or files inside a folder in the way); move them out of the way first", paths }
+}
+
+/// What writing the file `rel` would replace: a file or link at a parent (where git puts a folder),
+/// or what is at `rel` itself, every file and link inside it when it is a folder. Never follows a
+/// link.
+priv fn in_the_way(root: str, rel: str) -> Vec<str> needs { Machine } {
+    let at = ""
+    for part in rel.split("/") {
+        if !at.is_empty() { at.push("/") }
+        at.push(part)
+        match look(std.path.join(root, at)) {
+            .None => return []
+            .Some(kind) => if !(kind is .Dir) { return [at] }
+        }
+    }
+    let found: Vec<str> = []
+    let stack: Vec<str> = [at]
+    while (try stack.pop()).ok() is .Some(dir) {
+        let inside = try { std.sys.Fs.list_lossless(std.path.join(root, dir))? } catch { std.sys.IoError { .. } => continue }
+        for e in inside.entries {
+            let path = "$dir/${e.name}"
+            if e.kind is .Dir { stack.push(path) } else { found.push(path) }
+        }
+        // A name that is not UTF-8 is in no list of saved paths, so it counts as lost.
+        for e in inside.invalid { found.push("$dir/${std.text.from_utf8_lossy(e)}") }
+    }
+    found
+}
+
+/// Whether the file or link at `c.path` already is what the undo would write there.
+priv fn already_there(root: str, c: Change) -> bool needs { Machine } fails { CheckpointError } {
+    let path = std.path.join(root, c.path)
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    let bytes: Vec<u8> = try {
+        match st.kind {
+            .Symlink => {
+                if c.mode != "120000" { return false }
+                std.bytes.of_str(std.sys.Fs.read_link(path)?)
+            }
+            .File => {
+                if c.mode != (if st.mode.to_u32() & 0x40 != 0 { "100755" } else { "100644" }) { return false }
+                std.sys.Fs.read(path)?
+            }
+            .Dir | .Other => return false
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail .Io(io_text(std.sys.io(kind, at)))
+    }
+    git_in(root, ["hash-object", "--no-filters", "--stdin"], bytes).run()?.text() == c.oid
+}
+
+/// Whether `path` is `top` or inside it.
+priv fn under(path: str, top: str) -> bool { path == top || path.starts_with("$top/") }
+
+/// `a` and `b` by path, each path once, sorted.
+priv fn merged(a: Vec<Uncovered>, b: Vec<Uncovered>) -> Vec<Uncovered> {
+    let out: Vec<Uncovered> = []
+    for u in a { out.push(u.clone()) }
+    for u in b { if !(a.any { x => x.path == u.path }) { out.push(u.clone()) } }
+    by_path(mut out)
+    out
+}
+
+priv fn by_path(mut all: Vec<Uncovered>) { all.sort_by { x, y => std.text.cmp(x.path, y.path) } }
+
+/// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link.
+priv fn in_real_folders(root: str, rel: str) -> bool needs { Machine } {
+    let parts = rel.split("/")
+    let at = root.clone()
+    for i in 0..parts.len() {
+        at = std.path.join(at, parts[i])
+        let .Some(kind) = look(at) else { return false }
+        if (kind is .Dir) == (i + 1 == parts.len()) { return false }
+    }
+    true
+}
+
+/// Which of `paths` `.gitignore` and the other exclude files ignore now.
+priv fn ignored(root: str, paths: Vec<str>) -> Set<str> needs { Machine } fails { CheckpointError } {
+    let out = git_in(root, ["check-ignore", "-z", "--stdin"], nul_list(paths)).answer()?
+    // 1 means none of them is ignored.
+    if !out.ok() && !(out.code is .Some(1)) { fail .GitFailed("git check-ignore: ${trimmed(out.err)}") }
+    let all: Set<str> = Set.new()
+    for p in out.entries() { let _ = all.insert(p.clone()) }
+    all
+}
+
+/// Removes `rel` and then each parent folder left empty, up to `root`. A folder that still holds an
+/// ignored file stays.
+priv fn remove_with_empty_parents(root: str, rel: str) needs { Machine } fails { CheckpointError } {
+    try { std.sys.Fs.remove(std.path.join(root, rel))? } catch {
+        std.sys.IoError { kind, path } => if !(kind is .NotFound) { fail .Io(io_text(std.sys.io(kind, path))) }
+    }
+    let parts = rel.split("/")
+    while parts.len() > 1 {
+        parts.truncate(parts.len() - 1)
+        // Fails on a folder that is not empty.
+        if (try std.sys.Fs.remove(std.path.join(root, std.text.join(parts, "/")))).is_err() { return }
+    }
+}
+
+// ---- Retention --------------------------------------------------------------------------------
+
+/// A session that takes no checkpoint for this long has ended a run; its next checkpoint starts
+/// another.
+priv const RUN_GAP_MS: u64 = 60_000
+
+/// `prune` over `all`, this worktree's checkpoints newest first. Each live session keeps its oldest
+/// checkpoint and the start of its latest run (its first after a `RUN_GAP_MS` pause), so both a
+/// whole-session and a this-run Undo still reach their start.
+priv fn prune_mine(root: str, all: Vec<Checkpoint>, keep: u64) -> u64 needs { Machine } fails { CheckpointError } {
+    if all.len() <= keep { return 0 }
+    let stays: Set<str> = Set.new()
+    let live: Set<str> = Set.new()
+    for i in 0..keep {
+        let c = all[i].clone()
+        if c.tool == UNDO_TOOL || !live.insert(c.session.clone()) { continue }
+        // Newest first: the first gap found is the latest run's start, the last seen the oldest.
+        let later: Option<Checkpoint> = .None
+        let run_found = false
+        for t in all {
+            if t.session != c.session || t.tool == UNDO_TOOL { continue }
+            if later is .Some(l) && !run_found && l.created_ms >= t.created_ms && l.created_ms - t.created_ms >= RUN_GAP_MS {
+                let _ = stays.insert(l.id.clone())
+                run_found = true
+            }
+            later = .Some(t.clone())
+        }
+        if later is .Some(oldest) { let _ = stays.insert(oldest.id.clone()) }
+    }
+    let gone: Vec<Checkpoint> = []
+    for i in keep..all.len() { if !stays.contains(all[i].id) { gone.push(all[i].clone()) } }
+    delete(root, gone)?
+}
+
+/// Deletes all but the newest `keep` checkpoints of worktrees whose folder is gone, which no
+/// worktree's own retention sees.
+priv fn prune_orphans(root: str, all: Vec<Checkpoint>, keep: u64) -> u64 needs { Machine } fails { CheckpointError } {
+    let gone: Vec<Checkpoint> = []
+    let seen: u64 = 0
+    for c in all {
+        if c.worktree is .Some(w) && !is_dir(w) {
+            seen += 1
+            if seen > keep { gone.push(c.clone()) }
+        }
+    }
+    delete(root, gone)?
+}
+
+priv fn delete(root: str, gone: Vec<Checkpoint>) -> u64 needs { Machine } fails { CheckpointError } {
+    if gone.is_empty() { return 0 }
+    let script = std.bytes.Bytes.new()
+    for c in gone { script.push_str("delete ${c.ref_name} ${c.commit_oid}\n") }
+    let _ = git_in(root, ["update-ref", "--stdin"], std.bytes.Bytes.into_vec(move script)).run()?
+    gone.len()
+}
+
+// ---- Snapshot ---------------------------------------------------------------------------------
+
+/// The working tree as a tree object, and what it leaves out.
+priv struct Snapshot { tree: str, uncovered: Vec<Uncovered> }
+
+/// A path for a temp index file, not yet created.
+priv fn temp_index() -> str needs { Machine } { std.path.join(std.sys.temp_dir(), unique("ward-index")) }
+
+/// Removes a temp index with its lock file.
+priv fn drop_index(index: str) needs { Machine } {
+    let _ = try std.sys.Fs.remove(index)
+    let _ = try std.sys.Fs.remove("$index.lock")
+}
+
+/// Copies the real index to `to`, with its time: git reads a file again only when the index is no
+/// newer than the file, so a copy with a fresh time would hide an edit made in the same second.
+priv fn copy_index(from: str, to: str) needs { Machine } fails { CheckpointError } {
+    let .Some(st) = look_through(from) else { return }
+    if !(st.kind is .File) { return }
+    try {
+        std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+        std.sys.Fs.set_times(to, .Omit, .At(st.modified))?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io(io_text(std.sys.io(kind, path)))
+    }
+}
+
+/// The working tree as a tree object, written through a copy of the real index so the real one is
+/// never touched and unchanged files are not hashed again. Files are stored byte for byte (`raw`);
+/// where the real index may hold converted blobs, every file is hashed again. An untracked nested
+/// repository is left out (git would store an empty pointer, or fail on one with no commit); a
+/// submodule git tracks stays a pointer. Both are named in `uncovered`.
+priv fn snapshot(root: str) -> Snapshot needs { Machine } fails { CheckpointError } {
+    let index = temp_index()
+    defer drop_index(index)
+    copy_index(git_path(root, "index")?, index)?
+    let uncovered = nested_repos(root)?
+    let converted: Vec<str> = []
+    if info_attributes(root)? is .Some(info) {
+        let listed = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).through(index).run()?.entries()
+        let paths: Vec<str> = [p.clone() for p in listed if !p.ends_with("/")]
+        for t in transformed(root, paths)? {
+            converted.push(t.path.clone())
+            uncovered.push(Uncovered { path: t.path.clone(), why: "`${t.why}` in $info would change its bytes" })
+        }
+    }
+    let excludes: Vec<str> = [":(exclude,literal)${u.path}" for u in uncovered]
+    add(root, index, ["add", "-A"], excludes)?
+    // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
+    if may_convert(root)? { add(root, index, ["add", "-u", "--renormalize"], excludes)? }
+    if !converted.is_empty() {
+        // The copy of the real index still has their staged blobs; the checkpoint holds none.
+        let _ = git_in(root, ["update-index", "-z", "--force-remove", "--stdin"], nul_list(converted)).through(index).run()?
+    }
+    for e in git(root, ["ls-files", "-s", "-z"]).through(index).run()?.entries() {
+        if !e.starts_with("160000 ") { continue }
+        if (try std.text.split_once(e, "\t")).ok() is .Some(cut) { uncovered.push(Uncovered { path: cut.after.clone(), why: SUBMODULE }) }
+    }
+    by_path(mut uncovered)
+    Snapshot { tree: git(root, ["write-tree"]).through(index).run()?.text(), uncovered }
+}
+
+/// `git add` through the temp index, without the paths in `excludes`.
+priv fn add(root: str, index: str, args: Vec<str>, excludes: Vec<str>) needs { Machine } fails { CheckpointError } {
+    let all = args.clone()
+    if !excludes.is_empty() {
+        all.push("--pathspec-from-file=-")
+        all.push("--pathspec-file-nul")
+    }
+    let call = raw(root, all)?.through(index)
+    if !excludes.is_empty() { call.input = .Some(nul_list(excludes)) }
+    let _ = call.run()?
+}
+
+/// Where git keeps `name` for this worktree.
+priv fn git_path(root: str, name: str) -> str needs { Machine } fails { CheckpointError } {
+    std.path.join(root, git(root, ["rev-parse", "--git-path", name.clone()]).run()?.text())
+}
+
+/// `$GIT_DIR/info/attributes` as git names it, when it has a line that could set an attribute. No
+/// flag turns that file off, so `raw` still reads it.
+priv fn info_attributes(root: str) -> Option<str> needs { Machine } fails { CheckpointError } {
+    let rel = git(root, ["rev-parse", "--git-path", "info/attributes"]).run()?.text()
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(root, rel))?) } catch { std.sys.IoError { .. } => return .None }
+    for l in text.split("\n") {
+        let line = trimmed(l)
+        if !line.is_empty() && !line.starts_with("#") { return .Some(rel) }
+    }
+    .None
+}
+
+/// Which of `paths` an attribute would convert on the way into or out of git (with `.gitattributes`
+/// and `core.attributesFile` off, as `raw` runs it), each with the first such attribute as
+/// `name=value`.
+priv fn transformed(root: str, paths: Vec<str>) -> Vec<Uncovered> needs { Machine } fails { CheckpointError } {
+    let found: Vec<Uncovered> = []
+    if paths.is_empty() { return found }
+    let call = raw(root, ["check-attr", "-z", "--stdin", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"])?
+    call.input = .Some(nul_list(paths))
+    let f = call.run()?.lossy().split("\u{0}")
+    let i: u64 = 0
+    while i + 2 < f.len() {
+        let path = f[i].clone()
+        let attr = f[i + 1].clone()
+        let value = f[i + 2].clone()
+        i += 3
+        // A filter, eol or encoding with no value names nothing to convert with.
+        let idle = value == "unspecified" || value == "unset" || (value == "set" && (attr == "filter" || attr == "working-tree-encoding" || attr == "eol"))
+        if idle || (!found.is_empty() && found[found.len() - 1].path == path) { continue }
+        found.push(Uncovered { path, why: if value == "set" { attr } else { "$attr=$value" } })
+    }
+    found
+}
+
+/// Untracked git repositories inside the working tree that `.gitignore` does not exclude; git lists
+/// each as one entry ending in `/`.
+priv fn nested_repos(root: str) -> Vec<Uncovered> needs { Machine } fails { CheckpointError } {
+    let all = git(root, ["ls-files", "-z", "--others", "--exclude-standard"]).run()?.entries()
+    [Uncovered { path: p[..p.len() - 1].clone(), why: NESTED_REPO } for p in all if p.ends_with("/")]
+}
+
+/// `summary`, then the paths the checkpoint does not hold.
+priv fn noted(summary: str, uncovered: Vec<Uncovered>) -> str {
+    let shown: u64 = 5
+    if uncovered.is_empty() { return summary.clone() }
+    let parts: Vec<str> = []
+    for i in 0..std.num.min(shown, uncovered.len()) {
+        let u = uncovered[i].clone()
+        let why = u.why.split(":")
+        parts.push("${u.path} (${why[0]})")
+    }
+    if uncovered.len() > shown { parts.push("${uncovered.len() - shown} more") }
+    "$summary [not covered: ${std.text.join(parts, ", ")}]"
+}
+
+priv fn empty_tree(root: str) -> str needs { Machine } fails { CheckpointError } {
+    git_in(root, ["hash-object", "-t", "tree", "--stdin"], []).run()?.text()
+}
+
+/// `git` in `root` with no `.gitattributes` and no `core.autocrlf`, so a file goes into a checkpoint
+/// and back out with the same bytes: no line-ending conversion and no clean or smudge filter.
+/// `$GIT_DIR/info/attributes` still applies: `snapshot` leaves out the files it would convert, and
+/// `restore` refuses to write them.
+priv fn raw(root: str, args: Vec<str>) -> Call needs { Machine } fails { CheckpointError } {
+    let all: Vec<str> = ["-c", "attr.tree=${empty_tree(root)?}", "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
+    for a in args { all.push(a.clone()) }
+    git(root, all)
+}
+
+/// Whether git may have converted files on their way into the real index: a `.gitattributes` in the
+/// work tree (tracked or not: git reads both when it stages), an attributes file in the config or
+/// `$GIT_DIR/info`, or `core.autocrlf`.
+priv fn may_convert(root: str) -> bool needs { Machine } fails { CheckpointError } {
+    let tracked = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]).run()?
+    if !tracked.out.is_empty() || look_through(std.path.join(root, ".gitattributes")).is_some() { return true }
+    let autocrlf = git(root, ["config", "--type=bool-or-str", "core.autocrlf"]).answer()?.text()
+    if autocrlf == "true" || autocrlf == "input" || is_file(git_path(root, "info/attributes")?) { return true }
+    if !git(root, ["config", "core.attributesFile"]).answer()?.text().is_empty() { return true }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".config")
+    is_file(std.path.join(config, "git/attributes"))
+}
+
+// ---- The record -------------------------------------------------------------------------------
+
+/// Commits the snapshot's tree as a checkpoint on top of `HEAD`, unless this worktree's newest
+/// checkpoint has that tree and was taken for the same session (an undo's safety snapshot: for any
+/// session), so each session's run keeps its own starting point.
+priv fn record(root: str, snap: Snapshot, session: str, tool: str, summary: str, now: u64) -> Option<Checkpoint> needs { Machine } fails { CheckpointError } {
+    let existing = all_checkpoints(root)?
+    let own: Vec<Checkpoint> = [c.clone() for c in existing if c.worktree == .Some(root.clone())]
+    if !own.is_empty() && own[0].tree_oid == snap.tree && (tool == UNDO_TOOL || own[0].session == session) { return .None }
+    let cp = Checkpoint {
+        id: "", ref_name: "", commit_oid: "", tree_oid: snap.tree.clone(), created_ms: now, session: session.clone(), tool: tool.clone()
+        summary: noted(redact(summary), snap.uncovered), worktree: .Some(root.clone()), uncovered: snap.uncovered.clone()
+    }
+    let heading = lines(cp.summary)
+    let subject = if heading.is_empty() { "" } else { heading[0].clone() }
+    let args: Vec<str> = ["commit-tree", "--no-gpg-sign", snap.tree.clone()]
+    if head(root)? is .Some(parent) {
+        args.push("-p")
+        args.push(parent.clone())
+    }
+    let commit = git_in(root, args, std.bytes.of_str("ward checkpoint: $subject\n\n${cp.meta()}\n"))
+    commit.vars = [("GIT_AUTHOR_NAME", "ward"), ("GIT_AUTHOR_EMAIL", "ward@local"), ("GIT_COMMITTER_NAME", "ward"), ("GIT_COMMITTER_EMAIL", "ward@local")]
+    cp.commit_oid = commit.run()?.text()
+    // The empty old value makes git refuse to overwrite a checkpoint another process just wrote;
+    // then the next free id is tried, so parallel hooks in one millisecond all keep theirs.
+    let taken: Set<str> = Set.new()
+    for c in existing { let _ = taken.insert(c.id.clone()) }
+    let seq: u64 = 0
+    loop {
+        cp.id = "$now-$seq"
+        cp.ref_name = "$REF_PREFIX${cp.id}"
+        seq += 1
+        if taken.contains(cp.id) { continue }
+        let saved = git(root, ["update-ref", cp.ref_name.clone(), cp.commit_oid.clone(), ""])
+        let out = saved.answer()?
+        if out.ok() { break }
+        if !git(root, ["rev-parse", "-q", "--verify", cp.ref_name.clone()]).answer()?.ok() { let _ = saved.run()? }
+    }
+    // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
+    let now_own: Vec<Checkpoint> = [cp.clone()]
+    for c in own { now_own.push(c.clone()) }
+    let _ = try prune_mine(root, now_own, DEFAULT_KEEP)
+    let _ = try prune_orphans(root, existing, DEFAULT_KEEP)
+    .Some(cp)
+}
+
+/// What a checkpoint commit's message stores, as one JSON line; the rest comes from git.
+priv fn Checkpoint.meta(c: Checkpoint) -> str {
+    let out = "{\"created_ms\":${c.created_ms},\"session\":${js(c.session)},\"tool\":${js(c.tool)},\"summary\":${js(c.summary)}"
+    if c.worktree is .Some(w) { out.push(",\"worktree\":${js(w)}") }
+    if !c.uncovered.is_empty() {
+        let all: Vec<str> = ["{\"path\":${js(u.path)},\"why\":${js(u.why)}}" for u in c.uncovered]
+        out.push(",\"uncovered\":[${std.text.join(all, ",")}]")
+    }
+    out.push("}")
+    out
+}
+
+/// This worktree's checkpoints, newest first.
+priv fn mine(root: str) -> Vec<Checkpoint> needs { Machine } fails { CheckpointError } {
+    [c.clone() for c in all_checkpoints(root)? if c.worktree == .Some(root.clone())]
+}
+
+/// Every worktree's checkpoints, newest first. Refs whose message is not checkpoint metadata are
+/// skipped.
+priv fn all_checkpoints(root: str) -> Vec<Checkpoint> needs { Machine } fails { CheckpointError } {
+    let format = "--format=%(objectname)%00%(tree)%00%(refname)%00%(contents:body)%00"
+    let f = git(root, ["for-each-ref", format, REF_PREFIX]).run()?.lossy().split("\u{0}")
+    let all: Vec<Checkpoint> = []
+    let i: u64 = 0
+    while i + 3 < f.len() {
+        if checkpoint_of(trimmed(f[i]), trimmed(f[i + 1]), trimmed(f[i + 2]), trimmed(f[i + 3])) is .Some(c) { all.push(c.clone()) }
+        i += 4
+    }
+    all.sort_by { a, b => if a.created_ms == b.created_ms { seq_of(b.id).cmp(seq_of(a.id)) } else { b.created_ms.cmp(a.created_ms) } }
+    all
+}
+
+priv fn seq_of(id: str) -> u64 {
+    let parts = id.split("-")
+    if parts.len() < 2 { 0 } else { std.num.parse_u64(parts[parts.len() - 1]) ?? 0 }
+}
+
+priv fn checkpoint_of(commit: str, tree: str, ref_name: str, body: str) -> Option<Checkpoint> {
+    if !ref_name.starts_with(REF_PREFIX) { return .None }
+    let v = known(body)
+    let .Some(.Number(ms)) = v.get_view("created_ms") else { return .None }
+    let .Some(created_ms) = (try std.num.parse_u64(ms.text)).ok() else { return .None }
+    let uncovered: Vec<Uncovered> = []
+    if v.get_view("uncovered") is .Some(list) {
+        if !list.is_array() { return .None }
+        for i in 0..list.len() {
+            let .Some(u) = list.at_view(i) else { return .None }
+            uncovered.push(Uncovered { path: field(u, "path")?, why: field(u, "why")? })
+        }
+    }
+    .Some(Checkpoint {
+        id: ref_name[REF_PREFIX.len()..].clone(), ref_name: ref_name.clone(), commit_oid: commit.clone(), tree_oid: tree.clone(), created_ms
+        session: field(v, "session")?, tool: field(v, "tool")?, summary: field(v, "summary")?, worktree: field(v, "worktree"), uncovered
+    })
+}
+
+priv fn find(root: str, id: str) -> Checkpoint needs { Machine } fails { CheckpointError } {
+    for c in all_checkpoints(root)? { if c.id == id { return c.clone() } }
+    fail .NotFound(id.clone())
+}
+
+/// A path that differs between two trees: `removed` when the second tree lacks it, `gitlink` when
+/// either tree has a nested repository's commit pointer there, and the second tree's `mode` and blob
+/// `oid` there.
+priv struct Change { path: str, removed: bool, gitlink: bool, mode: str, oid: str }
+
+priv fn changed_paths(root: str, from: str, to: str) -> Vec<Change> needs { Machine } fails { CheckpointError } {
+    let f = git(root, ["diff-tree", "-r", "-z", "--no-renames", "--raw", from.clone(), to.clone()]).run()?.lossy().split("\u{0}")
+    let all: Vec<Change> = []
+    let i: u64 = 0
+    while i + 1 < f.len() {
+        // `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+        let w = f[i].replace(":", "").split(" ")
+        if w.len() >= 5 {
+            all.push(Change { path: f[i + 1].clone(), removed: w[4] == "D", gitlink: w[0] == "160000" || w[1] == "160000", mode: w[1].clone(), oid: w[3].clone() })
+        }
+        i += 2
+    }
+    all
+}
+
+/// `HEAD`'s commit, `None` before the first commit.
+priv fn head(root: str) -> Option<str> needs { Machine } fails { CheckpointError } {
+    let out = git(root, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]).answer()?
+    if out.ok() { .Some(out.text()) } else { .None }
+}
+
+/// `HEAD`'s branch, `None` on a detached `HEAD`.
+priv fn branch(root: str) -> Option<str> needs { Machine } fails { CheckpointError } {
+    let out = git(root, ["symbolic-ref", "-q", "--short", "HEAD"]).answer()?
+    if out.ok() { .Some(out.text()) } else { .None }
+}
+
+/// Adds `git diff --numstat`'s lines.
+priv fn DiffStats.add_numstat(mut s: DiffStats, numstat: str) {
+    for line in lines(numstat) {
+        let f = line.split("\t")
+        // Binary files show `-` for both counts.
+        s.insertions += std.num.parse_u64(f[0]) ?? 0
+        if f.len() > 1 { s.deletions += std.num.parse_u64(f[1]) ?? 0 }
+        s.files_changed += 1
+    }
+}

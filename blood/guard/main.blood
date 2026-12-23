@@ -1,0 +1,279 @@
+/// `ward-cli`: ward's firewall, `ward run` and shadow checkpoints, with no app and no rail. Ported
+/// from `crates/ward-cli/src/{main,commands}.rs`. Each command prints what it did and exits
+/// non-zero on failure: 2 for a usage error, 1 for anything else.
+namespace ward.guard
+
+priv const VERSION: str = "0.3.0"
+
+priv const USAGE: str = """
+    ward-cli: a local firewall and shadow checkpoint engine for coding agents, without the HUD.
+
+    usage:
+      ward-cli audit [--days N] [--json] [--examples]   measure approval friction and silent risks
+      ward-cli run [--strict] claude|codex [args...]    guard one session with zero config edits
+      ward-cli init [--force]                  write a starter .ward.toml in this repo
+      ward-cli policy show|test <cmd>|allow <pattern>   inspect, test, or update .ward.toml policy
+      ward-cli checkpoints [--limit N]         list shadow git checkpoints for this repo
+      ward-cli checkpoint [summary]            take a manual shadow checkpoint now
+      ward-cli undo [checkpoint-id]            restore the working tree from a shadow checkpoint
+      ward-cli diff [checkpoint-id]            show unified diff since a shadow checkpoint
+      ward-cli hook claude|codex --pre-tool    what Claude Code and Codex run; not for you
+      ward-cli --version
+
+    """
+
+/// Everything a command may use.
+pub bundle Cli = { Firewall, std.sys.Signals }
+
+/// Why a command stopped, and its exit code.
+pub struct Stop { pub why: str, pub code: u8 }
+
+/// Runs one command line and returns its exit code.
+pub fn cli(args: Vec<str>) -> u8 needs { Cli } {
+    try { dispatch(args)? } catch {
+        Stop { why, code } => {
+            std.sys.Stdio.eprintln(why)
+            code
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ward: ${io_text(std.sys.io(kind, path))}")
+            1
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { Cli } fails { Stop, std.sys.IoError } {
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    let rest = args.slice(std.num.min(1, args.len()), args.len())
+    if command == "hook" && !rest.is_empty() && (rest[0] == "claude" || rest[0] == "codex") {
+        // `ward run` also installs the `PermissionRequest` hook. With no rail to ask, it prints
+        // nothing and the tool's own dialog decides.
+        if rest.len() == 1 { return 0 }
+        if rest.len() == 2 && rest[1] == "--pre-tool" { return hook_pre_tool(if rest[0] == "codex" { .Codex } else { .Claude }) }
+    }
+    if command == "run" { return run(rest, .None)? }
+    if command == "init" { init(rest)? }
+    else if command == "policy" { return policy(rest)? }
+    else if command == "checkpoint" { checkpoint(rest)? }
+    else if command == "checkpoints" { checkpoints(rest)? }
+    else if command == "undo" { undo(rest)? }
+    else if command == "diff" { diff(rest)? }
+    else if command == "audit" { fail Stop { why: "ward-cli audit: not in the Blood version yet", code: 1 } }
+    else if args.len() == 1 && (command == "--version" || command == "-V") { say("ward-cli $VERSION")? }
+    else if args.len() == 1 && (command == "--help" || command == "-h" || command == "help") { std.sys.Stdio.write_out(USAGE)? }
+    else {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    0
+}
+
+/// Codex's config folder: `$CODEX_HOME`, else `~/.codex`.
+pub fn codex_home() -> str needs { std.sys.Env } { var("CODEX_HOME") ?? std.path.join(home(), ".codex") }
+
+/// `ward hook claude|codex --pre-tool`: reads the hook's input on stdin and prints the decision.
+/// Always exits 0.
+pub fn hook_pre_tool(agent: Agent) -> u8 needs { Firewall } {
+    let b = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut b)? > 0 {}
+        let env = HookEnv.from_env()
+        if agent is .Codex { env.pid = parent_pid() }
+        if evaluate_pre_tool(agent, b.to_str()?, env) is .Some(out) { say(out)? }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return 0
+    }
+    0
+}
+
+/// The process that ran this one: Codex, for its hooks. `std` names no parent, so `ps` says.
+priv fn parent_pid() -> Option<u32> needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    cmd.args = ["-o", "ppid=", "-p", "${std.sys.Process.pid()}"]
+    let out = (try std.sys.Process.run(cmd)).ok()?
+    let n = (try std.num.parse_u64(trimmed(out.stdout))).ok()?
+    .Some(n.to_u32())
+}
+
+/// `ward run [--strict] claude|codex [args...]`: one session under ward's hooks, with no edit to the
+/// user's settings. `socket`: the rail's, when one listens.
+pub fn run(args: Vec<str>, socket: Option<str>) -> u8 needs { Cli } fails { Stop } {
+    let parsed = try { parse_run_args(args)? } catch { RunFailed { why } => fail Stop { why, code: 2 } }
+    let bin = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch {
+        std.sys.IoError { kind, path } => fail Stop { why: "ward run: cannot find this binary: ${io_text(std.sys.io(kind, path))}", code: 1 }
+    }
+    let scratch = unique_scratch_dir(std.sys.temp_dir())
+    try {
+        let plan = match parsed.target {
+            .Claude => plan_claude_run(bin, parsed.args, scratch, socket, parsed.mode())?
+            .Codex => plan_codex_run(bin, parsed.args, codex_home(), scratch, socket, parsed.mode())?
+        }
+        execute(plan)?
+    } catch {
+        RunFailed { why } => fail Stop { why, code: 1 }
+    }
+}
+
+/// `ward init [--force]`: a starter `.ward.toml` at the repo root (or here).
+pub fn init(args: Vec<str>) needs { Cli } fails { Stop, std.sys.IoError } {
+    let force = args.len() == 1 && args[0] == "--force"
+    if !args.is_empty() && !force { fail Stop { why: "usage: ward init [--force]", code: 2 } }
+    let root = (try repo_root(here()?)).ok() ?? here()?
+    let path = std.path.join(root, ".ward.toml")
+    if look_through(path).is_some() && !force { fail Stop { why: "ward init: $path already exists (use --force to overwrite)", code: 1 } }
+    try { write_in_place(path, default_repo_policy_toml(repo_name(root)))? } catch {
+        std.sys.IoError { kind, path: at } => fail Stop { why: "ward init: $path: ${io_text(std.sys.io(kind, at))}", code: 1 }
+    }
+    say("Wrote $path")?
+}
+
+/// `items` as Rust's `{:?}` prints a list of strings.
+priv fn debug_list(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in items { out.push("\"${printable(i.replace("\\", "\\\\").replace("\"", "\\\""))}\"") }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// `ward policy show | test <command> | allow <pattern>`.
+pub fn policy(args: Vec<str>) -> u8 needs { Cli } fails { Stop, std.sys.IoError } {
+    let verb = if args.is_empty() { "show" } else { args[0].clone() }
+    let text = std.text.join(args.slice(std.num.min(1, args.len()), args.len()), " ")
+    if !((verb == "show" && args.len() <= 1) || ((verb == "test" || verb == "allow") && args.len() > 1)) {
+        fail Stop { why: "usage: ward policy show | test <command> | allow <pattern>", code: 2 }
+    }
+    let at = here()?
+    let e = load_policy(global_policy_path(), at, std.sys.Env.var("WARD_POLICY_MODE"), .None)
+    // Never shows a policy that is not the one in force.
+    if e.policy.broken is .Some(why) { fail Stop { why: "ward policy: $why", code: 1 } }
+    if verb == "test" { return policy_test(e, at, text)? }
+    if verb == "allow" { policy_allow(e, at, text)? } else { policy_show(e)? }
+    0
+}
+
+priv fn policy_show(e: Effective) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = e.policy.clone()
+    say("mode: ${if p.strict { "Strict" } else { "Guard" }}")?
+    say("checkpoint: ${p.checkpoint}")?
+    say("repo_root: ${e.root ?? "(none)"}")?
+    say("protected_branches: ${debug_list(p.protected_branches)}")?
+    say("allow_commands: ${debug_list(p.allow_commands)}")?
+    say("repo_allow_commands: ${debug_list(p.repo_allow_commands)} (never a Red Zone command)")?
+    say("deny_commands: ${debug_list(p.deny_commands)}")?
+    say("allow_paths: ${debug_list(p.allow_paths)}")?
+    say("deny_paths: ${debug_list(p.deny_paths)}")?
+    for w in p.warnings { say("warning: $w")? }
+}
+
+/// The verdict for the shell command `command` under `e`.
+priv fn judge_command(e: Effective, at: str, command: str) -> Verdict needs { Rules } {
+    Rules.judge(e.policy, ToolCall { tool: "Bash", input: known("{\"command\":${js(command)}}"), cwd: at.clone(), root: e.root.clone() })
+}
+
+/// Where an exception to a Red Zone command can go, if anywhere.
+priv fn exception(possible: bool) -> str needs { std.sys.Env } {
+    if possible { "To allow exactly this command, add it to allow_commands in ${global_policy_path()}." } else { "No policy rule can allow it; approve it once from Ward when it comes up." }
+}
+
+priv fn policy_test(e: Effective, at: str, command: str) -> u8 needs { Cli } fails { std.sys.IoError } {
+    match judge_command(e, at, command) {
+        .Allow(reason) => say("ALLOW: $reason")?
+        .Deny { category, reason } => {
+            say("DENY (${category.name}): $reason")?
+            return 1
+        }
+        .Escalate { level, category, reason, rule, checkpoint } => {
+            say("ESCALATE (${level_name(level)} · ${category.name}): $reason")?
+            if checkpoint { say("  checkpoint: yes")? }
+            if level is .RedZone {
+                say("  ${exception(rule.is_some())}")?
+            } else if rule is .Some(r) {
+                // Only a rule that would work is worth suggesting.
+                let with = load_policy(global_policy_path(), at, std.sys.Env.var("WARD_POLICY_MODE"), .Some(r.clone()))
+                if judge_command(with, at, command) is .Allow(_) { say("  allow rule suggestion: ward policy allow '$r'")? }
+            }
+        }
+    }
+    0
+}
+
+priv fn level_name(level: RiskLevel) -> str {
+    match level {
+        .Safe => "Safe"
+        .Caution => "Caution"
+        .RedZone => "RedZone"
+    }
+}
+
+priv fn policy_allow(e: Effective, at: str, pattern: str) needs { Cli } fails { Stop, std.sys.IoError } {
+    // Refuse before writing a rule that could never take effect.
+    match judge_command(e, at, pattern) {
+        .Escalate { level, reason, rule, .. } => if level is .RedZone {
+            fail Stop { why: "ward policy allow: `$pattern` is Red Zone ($reason), and a rule in .ward.toml never allows it. ${exception(rule.is_some())}", code: 1 }
+        }
+        .Deny { reason, .. } => fail Stop { why: "ward policy allow: $reason, and a deny rule always wins over an allow rule", code: 1 }
+        .Allow(_) => ()
+    }
+    let path = try { save_repo_allow_command(at, pattern)? } catch { BadRule { why } => fail Stop { why: "ward policy allow: $why", code: 1 } }
+    say("Added `$pattern` to $path")?
+    let now = load_policy(global_policy_path(), at, std.sys.Env.var("WARD_POLICY_MODE"), .None)
+    if judge_command(now, at, pattern) is .Escalate { reason, .. } { say("Note: `$pattern` still asks: $reason")? }
+}
+
+/// `ward checkpoint [summary]`: a shadow checkpoint of the work tree now.
+pub fn checkpoint(args: Vec<str>) needs { Cli } fails { Stop, std.sys.IoError } {
+    let summary = if args.is_empty() { "manual checkpoint" } else { std.text.join(args, " ") }
+    let at = here()?
+    let made = try { create(at, "cli", "manual", summary, now_ms())? } catch { e => fail stopped("checkpoint", e) }
+    if made is .Some(cp) {
+        say("Created checkpoint ${cp.id} (${cp.summary})")?
+    } else {
+        say("Working tree matches the latest checkpoint; nothing new saved.")?
+    }
+}
+
+priv fn stopped(command: str, e: CheckpointError) -> Stop { Stop { why: "ward $command: ${e.message()}", code: 1 } }
+
+/// `ward checkpoints [--limit N]`: this worktree's checkpoints, newest first.
+pub fn checkpoints(args: Vec<str>) needs { Cli } fails { Stop, std.sys.IoError } {
+    let limit: u64 = 20
+    if !args.is_empty() {
+        let n: Option<u64> = if args.len() == 2 && args[0] == "--limit" { (try std.num.parse_u64(args[1])).ok() } else { .None }
+        let .Some(given) = n else { fail Stop { why: "usage: ward checkpoints [--limit N]", code: 2 } }
+        limit = given
+    }
+    let at = here()?
+    let all = try { list(at, limit)? } catch { e => fail stopped("checkpoints", e) }
+    if all.is_empty() { say("No checkpoints in this worktree yet.")? }
+    for cp in all {
+        let tool = cp.tool.clone()
+        while tool.char_count() < 10 { tool.push(" ") }
+        say("${cp.id}  $tool ${cp.summary}")?
+    }
+}
+
+/// `ward undo [checkpoint-id]`: the work tree as a checkpoint saved it (this worktree's latest by
+/// default; another worktree's only by its id), after a safety checkpoint of the tree as it is now.
+pub fn undo(args: Vec<str>) needs { Cli } fails { Stop, std.sys.IoError } {
+    if args.len() > 1 { fail Stop { why: "usage: ward undo [checkpoint-id]", code: 2 } }
+    let at = here()?
+    let r = try { restore(at, args.get_cloned(0), now_ms())? } catch { e => fail stopped("undo", e) }
+    say("Restored checkpoint ${r.restored.id} (${r.files_restored} files changed): ${r.restored.summary}")?
+    if r.safety is .Some(s) { say("Pre-undo state saved as checkpoint ${s.id} (run `ward undo ${s.id}` to revert this undo).")? }
+}
+
+/// `ward diff [checkpoint-id]`: a unified diff from a checkpoint (the latest by default) to the work
+/// tree.
+pub fn diff(args: Vec<str>) needs { Cli } fails { Stop, std.sys.IoError } {
+    if args.len() > 1 { fail Stop { why: "usage: ward diff [checkpoint-id]", code: 2 } }
+    let at = here()?
+    let id = args.get_cloned(0) ?? ""
+    if args.is_empty() {
+        let newest = try { list(at, 1)? } catch { e => fail stopped("diff", e) }
+        if newest.is_empty() { fail Stop { why: "ward diff: no checkpoints in this worktree", code: 1 } }
+        id = newest[0].id.clone()
+    }
+    let text = try { diff_against_worktree(at, id)? } catch { e => fail stopped("diff", e) }
+    std.sys.Stdio.write_out(text)?
+}

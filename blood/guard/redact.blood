@@ -1,0 +1,208 @@
+/// Takes credentials out of a command before any of it is written down.
+namespace ward.guard
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// `summary` with every credential it seems to carry replaced by `***`, before it goes into a
+/// checkpoint's commit message: the password in `-u user:pass`, `--user user:pass` and
+/// `scheme://user:pass@` (the whole user part when there is no password), the value of an
+/// `Authorization:`, `Cookie:` or `*-key:`/`*-token:` header (to the end of the line when it is
+/// not quoted), `mysql -pSECRET`, a `--password=`/`--token`-style flag's value, a
+/// `*_TOKEN=`/`*_SECRET=`/`*_API_KEY=`/`*PASSWORD=` assignment, a JSON `"password"`/`"token"`/
+/// `"secret"` field, and the word after `Bearer` or `Basic`. Where the end of a value is unclear it
+/// masks more, never less.
+pub fn redact(summary: str) -> str {
+    let spans: Vec<Span> = []
+    url_userinfo(summary, mut spans)
+    headers(summary, mut spans)
+    json_fields(summary, mut spans)
+    flags_and_assignments(summary, mut spans)
+    if spans.is_empty() { return summary.clone() }
+    spans.sort_by { a, b => if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) } }
+    let b: [u8] = summary
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for s in spans {
+        if s.to <= at { continue }
+        let from = std.num.max(s.from, at)
+        out.push_bytes(b[at..from])
+        out.push_str("***")
+        at = s.to
+    }
+    out.push_bytes(b[at..])
+    std.text.from_utf8_lossy(out)
+}
+
+/// Words in a name that mark its value as a credential.
+priv const SENSITIVE: [str; 11] = ["password", "passwd", "token", "secret", "api_key", "apikey", "private_key", "credential", "auth", "cookie", "session"]
+
+priv fn sensitive(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name).replace("-", "_")
+    for w in SENSITIVE { if n.contains(w) { return true } }
+    n == "pwd" || n.ends_with("_pwd") || n.ends_with("key")
+}
+
+/// The byte at `i`; NUL past the end.
+priv fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+/// Where the first byte in `set` at or after `from` is; the end when there is none.
+priv fn next_of(s: str, from: u64, set: str) -> u64 {
+    let i = from
+    while i < s.len() && !ward.core.one_of(s.byte(i), set) { i += 1 }
+    std.num.min(i, s.len())
+}
+
+/// Past the spaces at `from`.
+priv fn past_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    std.num.min(i, s.len())
+}
+
+/// Where a value that starts at `at` lies: inside its quotes when quoted, else up to the next
+/// blank. A quoted value with no closing quote runs to the end.
+priv fn value_span(s: str, at: u64) -> Span {
+    let c = byte_at(s, at)
+    let i = at + 1
+    if c == '"' || c == '\'' {
+        while i < s.len() && !(s.byte(i) == c && (c == '\'' || s.byte(i - 1) != '\\')) { i += 1 }
+        return Span { from: at + 1, to: i }
+    }
+    if c == '\\' && byte_at(s, i) == '"' {
+        i += 1
+        while i < s.len() && !(s.byte(i) == '\\' && byte_at(s, i + 1) == '"') { i += 1 }
+        return Span { from: at + 2, to: i }
+    }
+    i = at
+    while i < s.len() && !is_space(s.byte(i)) { i += 1 }
+    Span { from: at, to: i }
+}
+
+priv fn mark(mut spans: Vec<Span>, s: Span) { if s.to > s.from { spans.push(s) } }
+
+priv fn url_userinfo(s: str, mut spans: Vec<Span>) {
+    for i in 0..s.len() {
+        if !std.text.matches_at(s, i, "://") { continue }
+        let from = i + 3
+        let end = next_of(s, from, "@/?#\"' \t\n")
+        if byte_at(s, end) != '@' { continue }
+        let colon = from
+        while colon < end && s.byte(colon) != ':' { colon += 1 }
+        if colon < end {
+            mark(mut spans, Span { from: colon + 1, to: end })
+        } else if !(end - from == 3 && std.text.matches_at(s, from, "git")) {
+            mark(mut spans, Span { from, to: end })
+        }
+    }
+}
+
+/// `Name: value` where `Name` reads as a credential header.
+priv fn headers(s: str, mut spans: Vec<Span>) {
+    for colon in 0..s.len() {
+        if s.byte(colon) != ':' || std.text.matches_at(s, colon + 1, "//") { continue }
+        let from = colon
+        while from > 0 && (std.text.is_ascii_alnum(s.byte(from - 1)) || ward.core.one_of(s.byte(from - 1), "-_")) { from -= 1 }
+        if from == colon { continue }
+        let quote: u8 = if from > 0 && ward.core.one_of(s.byte(from - 1), "\"'") { s.byte(from - 1) } else { 0 }
+        if from > 0 && quote == 0 && !is_space(s.byte(from - 1)) { continue }
+        let name = std.text.ascii_lower_str(s[from..colon].clone())
+        let known_name = name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie"
+        if !known_name && !((name.contains("-") || name.starts_with("x") || quote != 0) && sensitive(name)) { continue }
+        let value = past_spaces(s, colon + 1)
+        let end = value
+        let stop: u8 = if quote == 0 { '\n' } else { quote }
+        while end < s.len() && s.byte(end) != stop { end += 1 }
+        mark(mut spans, Span { from: value, to: end })
+    }
+}
+
+/// `"name": value` (also with `\"` quotes) where `name` reads as a credential.
+priv fn json_fields(s: str, mut spans: Vec<Span>) {
+    for open in 0..s.len() {
+        if s.byte(open) != '"' { continue }
+        let close = next_of(s, open + 1, "\"")
+        if close >= s.len() { return }
+        let end = if s.byte(close - 1) == '\\' { close - 1 } else { close }
+        if end <= open + 1 { continue }
+        let name: str = s[open + 1..end].clone()
+        if name.contains("\\") || words(name).len() != 1 || trimmed(name) != name || !sensitive(name) { continue }
+        let after = past_spaces(s, close + 1)
+        if byte_at(s, after) != ':' { continue }
+        let value = past_spaces(s, after + 1)
+        let c = byte_at(s, value)
+        mark(mut spans, if c == '"' || c == '\\' { value_span(s, value) } else { Span { from: value, to: next_of(s, value, ",} \n") } })
+    }
+}
+
+/// The password after the colon in the value at `at`; the whole value when nothing follows the
+/// colon (`-u sk_live_xxx:`), and nothing when it has none.
+priv fn colon_password(s: str, at: u64) -> Span {
+    let v = value_span(s, at)
+    for i in v.from..v.to {
+        if s.byte(i) == ':' { return if i + 1 == v.to { v } else { Span { from: i + 1, to: v.to } } }
+    }
+    Span { from: at, to: at }
+}
+
+/// `-u user:pass`, `-pSECRET` (for mysql tools), `--name=value` and `--name value` flags,
+/// `NAME=value` assignments, and the word after `Bearer` or `Basic`.
+priv fn flags_and_assignments(s: str, mut spans: Vec<Span>) {
+    let ws: Vec<Span> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        while i < s.len() && !is_space(s.byte(i)) { i += 1 }
+        if i > from { ws.push(Span { from, to: i }) }
+        i += 1
+    }
+    let mysql = false
+    for w in ws {
+        let word: str = s[w.from..w.to].clone()
+        if skip_any(word, "(\"'").starts_with("mysql") || word.starts_with("mariadb") { mysql = true }
+    }
+    for n in 0..ws.len() {
+        let at = ws[n].from
+        let word: str = s[at..ws[n].to].clone()
+        // Where the next word starts; the end, where no value is, after the last.
+        let next = if n + 1 < ws.len() { ws[n + 1].from } else { s.len() }
+        if word == "-u" || word == "--user" {
+            mark(mut spans, colon_password(s, next))
+        } else if word.starts_with("--user=") {
+            mark(mut spans, colon_password(s, at + 7))
+        } else if word.len() > 2 && word.starts_with("-u") && word.contains(":") {
+            mark(mut spans, colon_password(s, at + 2))
+        } else if mysql && word.len() > 2 && word.starts_with("-p") {
+            mark(mut spans, value_span(s, at + 2))
+        } else if word.starts_with("--") {
+            let eq = next_of(word, 2, "=")
+            let name: str = word[2..eq].clone()
+            if eq < word.len() {
+                if sensitive(name) { mark(mut spans, value_span(s, at + eq + 1)) }
+            } else if sensitive(name) && !name.starts_with("with") && !name.starts_with("no-") && !name.ends_with("-stdin") {
+                // The next word, even one that looks like a flag; switches take none.
+                mark(mut spans, value_span(s, next))
+            }
+        } else if std.text.eq_ignore_ascii_case(word, "bearer") || std.text.eq_ignore_ascii_case(word, "basic") {
+            mark(mut spans, value_span(s, next))
+        }
+        assignment(s, at, word, mut spans)
+    }
+}
+
+/// `NAME=value` (and httpie's `name:=value`), also after `export` or `env`, or glued to `;`, `&&`
+/// or `(`.
+priv fn assignment(s: str, at: u64, word: str, mut spans: Vec<Span>) {
+    let from: u64 = 0
+    while from < word.len() && ward.core.one_of(word.byte(from), ";&|(") { from += 1 }
+    let eq = next_of(word, from, "=")
+    if eq == word.len() { return }
+    let end = if eq > from && word.byte(eq - 1) == ':' { eq - 1 } else { eq }
+    if end == from || ward.core.is_digit(word.byte(from)) { return }
+    for i in from..end {
+        if !std.text.is_ascii_alnum(word.byte(i)) && word.byte(i) != '_' { return }
+    }
+    if sensitive(word[from..end].clone()) { mark(mut spans, value_span(s, at + eq + 1)) }
+}

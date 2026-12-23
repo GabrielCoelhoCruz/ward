@@ -1,0 +1,117 @@
+/// `ward run`, ported from `crates/ward-core/tests/runner.rs`.
+namespace ward.guard
+
+/// `parse_run_args` over the words of `line`: `<agent> <strict> <args>`, or the first line of why not.
+priv fn parsed(line: str) -> str {
+    try {
+        let a = parse_run_args(words(line))?
+        "${if a.target is .Codex { "codex" } else { "claude" }} ${a.strict} ${std.text.join(a.args, " ")}"
+    } catch { e => e.why.clone() }
+}
+
+test "run takes ward's flags, then the agent, then its args verbatim" {
+    assert parsed("claude --dangerously-skip-permissions -p hi") == "claude false --dangerously-skip-permissions -p hi"
+    assert parsed("--strict codex --strict") == "codex true --strict"
+    assert parsed("--strict -- claude -p") == "claude true -p"
+    assert parsed("claude -- -p -- x") == "claude false -p -- x"
+    assert parsed("claude -p --") == "claude false -p --"
+    assert parsed("") == "ward run: name the agent to run\n$RUN_USAGE" && parsed("--strict") == parsed("")
+    assert parsed("opencode -p") == "ward run: unknown agent `opencode`; ward runs claude or codex\n$RUN_USAGE"
+    assert parsed("--yolo claude") == "ward run: unknown option `--yolo`\n$RUN_USAGE"
+}
+
+/// The settings a `claude` run with the args in `line` gets, or why it did not start.
+priv fn claude_settings(bin: str, line: Vec<str>) -> str needs { std.sys.Fs } {
+    try { std.json.Value.parse(plan_claude_run(bin, line, "/tmp/s", .None, .None)?.files[0].holds)?.encode() } catch {
+        RunFailed { why } => why.clone()
+        std.json.Bad { .. } => "not JSON"
+    }
+}
+
+test "claude gets one settings file with both hooks, after the user's own" {
+    provide { std.sys.MemFs } {
+        let plan = plan_claude_run("/b/ward", ["-p", "--settings", "{\"model\":\"opus\",\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"Bash\"}],\"Stop\":[]}}", "-v"], "/tmp/s", .Some("/tmp/rail.sock"), .Some("strict"))?
+        assert plan.args == ["--settings", "/tmp/s/claude-settings.json", "-p", "-v"]
+        assert plan.vars == [("WARD_POLICY_MODE", "strict"), ("WARD_EPHEMERAL", "1"), ("WARD_CLAUDE_SOCKET", "/tmp/rail.sock")]
+        let ours = "{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"/b/ward hook claude\",\"timeout\":3600}]}"
+        assert known(plan.files[0].holds).encode() == "{\"model\":\"opus\",\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"Bash\"},$ours],\"Stop\":[],\"PreToolUse\":[${ours.replace("claude", "claude --pre-tool")}]}}"
+        assert claude_settings("/opt/it's/ward", []).contains("\"'/opt/it'\\\\''s/ward' hook claude\"")
+        assert plan_claude_run("/b/ward", [], "/tmp/s", .None, .None)?.vars == [("WARD_EPHEMERAL", "1")]
+    }
+}
+
+test "settings ward cannot read or merge stop the run with the reason" {
+    provide { std.sys.MemFs } {
+        assert claude_settings("w", ["--settings", "/nope/x.json"]) == "ward run: --settings /nope/x.json: No such file or directory (os error 2)"
+        assert claude_settings("w", ["--settings", "{not json"]).starts_with("ward run: --settings {not json: not valid JSON (")
+        assert claude_settings("w", ["--settings={\"hooks\":{\"PreToolUse\":{}}}"]).ends_with(": `hooks.PreToolUse` is not a list")
+        assert claude_settings("w", ["--settings", "{}", "--settings={}"]).contains("--settings once")
+        assert claude_settings("w", ["-p", "--settings"]) == "ward run: --settings needs a value"
+    }
+}
+
+/// Runs `body` in a fresh folder.
+priv fn in_folder(body: str -> () from { body } fails E) needs { std.sys.Fs, std.sys.Env } fails { E, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("ward-run")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    body(t.path())?
+}
+
+test "codex gets a home that links everything but hooks.json, and cleanup spares the real one" {
+    provide { std.sys.Host } {
+        in_folder { top =>
+            for f in ["auth.json", "hooks.json", "sessions/one ü.jsonl"] { put(top, "real/$f", "real")? }
+            std.sys.Fs.symlink("nowhere", "$top/real/dangling")?
+            let scratch = "$top/scratch"
+            let plan = plan_codex_run("/b/ward", ["-s"], "$top/real", scratch, .None, .None)?
+            assert plan.args == ["-s"] && plan.vars == [("WARD_EPHEMERAL", "1"), ("CODEX_HOME", "$scratch/codex-home")]
+            assert [leaf(l.path) for l in plan.links] == ["auth.json", "dangling", "sessions"]
+            materialize(plan)?
+            assert text_of(scratch, "codex-home/auth.json") == "real" && text_of(scratch, "codex-home/sessions/one ü.jsonl") == "real"
+            assert text_of(scratch, "codex-home/hooks.json").contains("\"command\": \"/b/ward hook codex --pre-tool\"")
+            assert look("$scratch/codex-home/dangling").is_none()
+            assert (try materialize(plan)).is_err()
+            assert text_of(scratch, "codex-home/auth.json") == "real"
+            remove_scratch(scratch)
+            assert look(scratch).is_none() && text_of(top, "real/sessions/one ü.jsonl") == "real" && text_of(top, "real/hooks.json") == "real"
+            assert plan_codex_run("w", [], "$top/none", scratch, .None, .None)?.links.is_empty()
+        }?
+    }
+}
+
+test "a path outside the run's folder is refused and leaves nothing" {
+    provide { std.sys.Host } {
+        in_folder { top =>
+            for path in ["$top/outside.json", "$top/s/../outside.json", "$top/s", "$top/s/"] {
+                let plan = RunPlan { program: "true", args: [], files: [Item { path: "$top/s/ok", holds: "x" }, Item { path: path.clone(), holds: "x" }], scratch: "$top/s" }
+                assert (try materialize(plan)).is_err()
+                assert look("$top/s").is_none() && look("$top/outside.json").is_none()
+            }
+        }?
+    }
+}
+
+test "execute passes args and variables, forwards the exit code and cleans up" {
+    provide { std.sys.Host } {
+        in_folder { top =>
+            let plan = RunPlan {
+                program: "sh", args: ["-c", "printf '%s %s %s' \"$$1\" \"$$WARD_POLICY_MODE\" \"$$(cat \"$$2\")\" > \"$$3\"; exit 7", "sh", "a b", "$top/s/d/f", "$top/out"]
+                vars: [("WARD_POLICY_MODE", "guard")], files: [Item { path: "$top/s/d/f", holds: "{}" }], scratch: "$top/s"
+            }
+            assert execute(plan)? == 7
+            assert text_of(top, "out") == "a b guard {}" && look("$top/s").is_none()
+            assert execute(RunPlan { args: ["-c", "kill -TERM $$$$"], ..plan.clone() })? == 143
+            let why = try {
+                let _ = execute(RunPlan { program: "ward-no-such-agent", ..plan.clone() })?
+                ""
+            } catch { e => e.why.clone() }
+            assert why == "ward run: `ward-no-such-agent` is not on PATH" && look("$top/s").is_none()
+        }?
+    }
+}
+
+test "the starter policy names the repo and cannot be broken out of" {
+    let toml = default_repo_policy_toml("evil\nmode = \"off\"")
+    assert toml.starts_with("# .ward.toml for evil mode = \"off\": how ward") && toml.ends_with("\"]\n")
+    assert [l.clone() for l in lines(toml) if !l.starts_with("#") && !l.is_empty()] == ["mode = \"guard\"", "checkpoint = true", "protected_branches = [\"main\", \"master\"]"]
+}
