@@ -47,6 +47,63 @@ pub fn positionals(args: Vec<str>) -> Vec<str> {
     out
 }
 
+/// The program `word` runs, whatever folder it is in, a GNU tool that Homebrew and MacPorts install
+/// with a `g` before its name (`gtimeout`, `grm`) under its usual one.
+pub fn program_name(word: str) -> str {
+    let name = base(word)
+    if after(name, "g") is .Some(n) {
+        if among(n, "timeout env nice nohup stdbuf xargs time rm unlink shred mv cp ln install chmod chown chgrp dd touch mkdir rmdir truncate tee sort sed tar find patch cat printenv base64") { return n }
+    }
+    name
+}
+
+/// An option a word gives, and its value when that word holds it too.
+pub struct Opt { pub name: str, pub value: Option<str> }
+
+/// The first option among `valued`, options that take a value, that the word `arg` gives:
+/// `--output=x`, `-ox`, `-uox`; no value when it is the next word (`--output`, `-o`, `-uo`). A long
+/// option may be cut short, as GNU tools read it. `clusters`: the program reads `-uo` as `-u -o`; one
+/// that does not (`cc -fno-x`, `arch -arm64`) has a one-letter option only at the start of a word.
+/// Every option with a value is read here.
+pub fn option(arg: str, valued: str, clusters: bool) -> Option<Opt> {
+    if !arg.starts_with("-") || arg.len() < 2 { return .None }
+    if arg.starts_with("--") {
+        let name = arg.clone()
+        let value: Option<str> = .None
+        if split_once(arg, "=") is .Some(p) {
+            name = p.0.clone()
+            value = .Some(p.1.clone())
+        }
+        if among(name, valued) { return .Some(Opt { name, value }) }
+        if name.len() > 2 { for v in valued.split(" ") { if v.starts_with("--") && v.starts_with(name) { return .Some(Opt { name: v.clone(), value }) } } }
+        return .None
+    }
+    if among(arg, valued) { return .Some(Opt { name: arg.clone(), value: .None }) }
+    // An option is a letter or a digit; past anything else (`-f.env`) stands a value.
+    for i in 1..arg.len() {
+        if !(is_alpha(arg.byte(i)) || is_digit(arg.byte(i))) || (i > 1 && !clusters) { break }
+        let flag = "-${arg[i..i + 1]}"
+        if among(flag, valued) { return .Some(Opt { name: flag, value: if i + 1 < arg.len() { .Some(arg[i + 1..].clone()) } else { .None } }) }
+    }
+    .None
+}
+
+/// `arg` gives one of the options `valued`, whose value is the next word.
+pub fn takes_next(arg: str, valued: str, clusters: bool) -> bool { if option(arg, valued, clusters) is .Some(o) { o.value.is_none() } else { false } }
+
+/// The value each of `args` gives one of the options `names`, where `others` take a value too.
+pub fn values_of(args: Vec<str>, names: str, others: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let valued = "${names} ${others}"
+    for i in 0..args.len() {
+        if option(args[i], valued, true) is .Some(o) {
+            if !among(o.name, names) { continue }
+            if o.value is .Some(v) { out.push(v.clone()) } else if i + 1 < args.len() { out.push(args[i + 1].clone()) }
+        }
+    }
+    out
+}
+
 /// Where the program starts in a command's words, whether `sudo` runs it, and whether `xargs` runs
 /// it on many inputs.
 @derive(Copy)
@@ -62,7 +119,7 @@ pub fn program_start(words: Vec<str>) -> Start {
             s.at += 1
             continue
         }
-        let name = base(w)
+        let name = program_name(w)
         if is_keyword(name) {
             s.at += 1
         } else if name == "function" {
@@ -70,12 +127,13 @@ pub fn program_start(words: Vec<str>) -> Start {
             s.at += 2
         } else if among(name, "for case select in") || (name == "command" && among(nth(words, s.at + 1), "-v -V")) {
             s.at = words.len()
-        } else if among(name, "sudo doas env nohup time nice exec command builtin coproc xargs timeout stdbuf caffeinate chronic unbuffer ionice setsid busybox") {
+        } else if is_wrapper(name) {
             if among(name, "sudo doas") { s.sudo = true }
             if name == "xargs" { s.many = true }
             s.at += 1
-            while s.at < words.len() && flagged(words[s.at]) { s.at += if among(words[s.at], valued(name)) { 2 } else { 1 } }
-            if name == "timeout" { s.at += 1 }
+            while s.at < words.len() && flagged(words[s.at]) { s.at += if takes_next(words[s.at], valued(name), clustered(name)) { 2 } else { 1 } }
+            // A word of its own before the command (`timeout 5 …`).
+            if among(name, "timeout chroot taskset chrt") { s.at += 1 }
         } else {
             break
         }
@@ -85,7 +143,58 @@ pub fn program_start(words: Vec<str>) -> Start {
     s
 }
 
-/// The options of the wrapper `name` that take the next word as their value.
+/// The wrappers ward has long read past, and the ones it once took for a program it did not know.
+const KNOWN_WRAPPERS: str = "sudo doas env nohup time nice exec command builtin coproc xargs timeout stdbuf caffeinate chronic unbuffer ionice setsid busybox"
+const NEW_WRAPPERS: str = "arch sandbox-exec taskpolicy xcrun chroot taskset chrt strace dtruss"
+
+priv fn is_wrapper(name: str) -> bool { among(name, KNOWN_WRAPPERS) || among(name, NEW_WRAPPERS) }
+
+/// The one-letter options of the wrapper `name` combine.
+priv fn clustered(name: str) -> bool { !among(name, "arch xcrun") }
+
+/// The wrappers `words` hold one, or a cluster of options (`sudo -nu root`), that ward once took for
+/// the program itself, so it asked about the command and read each of its words as a file. It still
+/// does: what it reads past the wrapper only adds to that.
+pub fn new_wrapper(words: Vec<str>) -> bool {
+    let last = ""
+    for word in words {
+        let name = program_name(word)
+        if among(base(word), NEW_WRAPPERS) || (base(word) != name && is_wrapper(name)) { return true }
+        if !last.is_empty() && word.len() > 2 && !word.starts_with("--") && !among(word, valued(last)) && takes_next(word, valued(last), clustered(last)) { return true }
+        if is_wrapper(name) { last = name }
+    }
+    false
+}
+
+/// The folders the wrappers `words` change to before the command, each from the one before (`env -C
+/// dir`, `sudo -D dir`).
+pub fn wrapped_in(words: Vec<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let now = ""
+    let dir: Option<str> = .None
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if option(word, valued(now), clustered(now)) is .Some(o) {
+            let value = o.value.clone()
+            if value.is_none() {
+                value = words.get_cloned(i)
+                i += 1
+            }
+            // Of two in one wrapper, the last counts.
+            if (now == "env" && among(o.name, "-C --chdir")) || (now == "sudo" && among(o.name, "-D --chdir")) { dir = value }
+        } else if is_wrapper(program_name(word)) {
+            if dir is .Some(d) { dirs.push(d.clone()) }
+            dir = .None
+            now = program_name(word)
+        }
+    }
+    if dir is .Some(d) { dirs.push(d.clone()) }
+    dirs
+}
+
+/// The options of the wrapper `name` that take a value.
 priv fn valued(name: str) -> str {
     match name {
         "sudo" => "-u -g -C -D -p -h -r -t -T -R -U --user --group --close-from --chdir --prompt --host --role --type --command-timeout --chroot --other-user"
@@ -99,33 +208,37 @@ priv fn valued(name: str) -> str {
         "time" => "-o -f --output --format"
         "caffeinate" => "-t -w"
         "stdbuf" => "-i -o -e --input --output --error"
+        "arch" => "-arch -e"
+        "sandbox-exec" => "-f -n -p -D"
+        "taskpolicy" => "-c -d -g -t -l -m -p -j"
+        "xcrun" => "-sdk --sdk -toolchain --toolchain"
+        "chroot" => "-u -g -G"
+        "taskset" => "-p"
+        "chrt" => "-T -P -D"
+        "strace" => "-e -o -p -s -u -E -a -O -S -P -I -b -X"
+        "dtruss" => "-n -p -t -b"
         _ => ""
     }
 }
 
 /// The command line an `env -S '…'` (`--split-string`) among the wrappers `words` splits and runs.
 pub fn split_string(words: Vec<str>) -> Option<str> {
-    let .Some(env) = words.find_index({ w => base(w) == "env" }) else { return .None }
-    for i in env + 1..words.len() {
-        let w = words[i].clone()
-        if among(w, "-S --split-string") { return words.get_cloned(i + 1) }
-        if after(w, "--split-string=") is .Some(v) { return .Some(v) }
-        if w.len() > 2 { if after(w, "-S") is .Some(v) { return .Some(v) } }
-    }
-    .None
+    let env = words.find_index({ w => program_name(w) == "env" })?
+    values_of(tail(words, env + 1), "-S --split-string", valued("env")).get_cloned(0)
 }
 
 /// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the
 /// environment (`env`, `sudo env -0`, `env FOO=1`). `env -S '…'` runs its string instead.
 pub fn bare_env(words: Vec<str>) -> bool {
     let at = words.len()
-    while at > 0 && base(words[at - 1]) != "env" { at -= 1 }
+    while at > 0 && program_name(words[at - 1]) != "env" { at -= 1 }
     if at == 0 { return false }
     while at < words.len() {
         let w = words[at].clone()
-        if w == "--split-string" || w.starts_with("-S") || w.starts_with("--split-string=") { return false }
+        let o = option(w, valued("env"), true)
+        if o is .Some(given) { if among(given.name, "-S --split-string") { return false } }
         if !w.starts_with("-") && !assignment(w) { return false }
-        at += if among(w, "-u --unset -C --chdir -P") { 2 } else { 1 }
+        at += if takes_next(w, valued("env"), true) { 2 } else { 1 }
     }
     true
 }
@@ -135,7 +248,7 @@ pub fn bare_env(words: Vec<str>) -> bool {
 pub fn program_of(words: Vec<str>) -> str {
     let start = program_start(words).at
     if words.is_empty() { return "" }
-    let name = base(words[std.num.min(start, words.len() - 1)])
+    let name = program_name(words[std.num.min(start, words.len() - 1)])
     if start == words.len() && name != "env" { return "" }
     if is_shell(name) || is_network(name) || is_sql(name) || among(name, "fetch env printenv set export declare echo printf cat zcat gunzip bzcat xzcat") { name } else { "" }
 }
@@ -151,8 +264,8 @@ pub fn decoder(words: Vec<str>) -> bool {
     let start = program_start(words).at
     if start >= words.len() { return false }
     let args = tail(words, start + 1)
-    match base(words[start]) {
-        "base64" | "gbase64" | "basenc" | "base32" => any_short(args, "dD") || args.contains("--decode")
+    match program_name(words[start]) {
+        "base64" | "basenc" | "base32" => any_short(args, "dD") || args.contains("--decode")
         "xxd" => any_short(args, "r") || args.contains("-revert")
         "openssl" => among(nth(args, 0), "enc base64") && args.contains("-d")
         "gpg" => any_short(args, "d") || args.contains("--decrypt")
@@ -169,7 +282,7 @@ pub fn stdin_text(s: Simple, prev: Option<Simple>) -> Option<str> {
     let words = p.texts()
     let start = program_start(words).at
     if start >= words.len() { return .None }
-    let name = base(words[start])
+    let name = program_name(words[start])
     if among(name, "echo printf") { return .Some(std.text.join(tail(words, start + 1), " ")) }
     if name == "cat" && words.len() == start + 1 { p.stdin.clone() } else { .None }
 }

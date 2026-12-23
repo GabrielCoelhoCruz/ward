@@ -369,7 +369,7 @@ priv fn snap(name: str, path: str, dark: bool, ms: u64) -> u8 needs { ui.WindowH
 priv const USAGE: str = "usage: ward-blood [--edge left|right] [--feeds opencode,claude,rex,t3,capy] [--scene NAME [--snap FILE [--light] [--at SECONDS]]] [--list-scenes]"
 
 /// The app on the real tools.
-priv fn live_on(tools: Tools, once: Option<bool>) -> u8 needs { Outside, ui.WindowHost, ward.os.Desk, std.sys.Env } {
+priv fn live_on(tools: Tools, once: Option<bool>) -> u8 needs { Outside, std.os.Libc, ui.WindowHost, ward.os.Desk, std.sys.Env } {
     provide { Link.Live(tools) } { live(.None, Judge.policy(), once) }
 }
 

@@ -1,41 +1,79 @@
 /// The files a command reads and writes, and what a write there risks.
 namespace ward.core
 
-/// The files a command names.
-priv struct Files { reads: Vec<str> = [], writes: Vec<str> = [] }
+/// The words of a command that name files.
+priv struct Files {
+    reads: Vec<str> = []
+    writes: Vec<str> = []
+    /// Values an option ward does not know holds in its own word (`grep -f.env`), which count only when
+    /// they name a secret.
+    named: Vec<str> = []
+    /// Words that hold a program, never a path.
+    text: Vec<str> = []
+}
 
 /// Which arguments of `name` it reads and which it writes, then the secrets, sensitive writes and
 /// writes outside the repo among them.
 pub fn Run.paths(mut r: Run, name: str, args: Vec<str>, s: Simple, mut out: Vec<Finding>) needs { std.sys.Fs } {
     let f = Files {}
+    let fed: Vec<str> = []
     for x in s.redirects {
         let t = x.target.text.clone()
         if x.op.contains("<<") || t.is_empty() || (x.op.ends_with("&") && descriptor(t)) { continue }
-        if x.op.contains(">") { f.writes.push(t) } else { f.reads.push(t) }
+        if x.op.contains(">") { f.writes.push(t) } else { fed.push(t) }
     }
     // The arguments of these are text, never paths.
-    if !name.is_empty() && !among(name, "echo printf true false : cd pushd popd export ssh tr") { roles(name, args, mut f) }
+    if !name.is_empty() && !among(name, "echo printf true false : cd pushd popd export ssh tr") { roles(name, args, mut r.budget, mut f) }
     // `rsync` writes to another machine too; every other write names a file here, whatever
     // characters its name holds.
-    if name == "rsync" { f.writes.retain({ w => pathish(w) }) }
+    if name == "rsync" { f.writes.retain({ w => !remote_spec(w) }) }
+    let all = s.texts()
+    let start = program_start(all).at
+    if new_wrapper(head(all, start)) || (start < all.len() && base(all[start]) != name) {
+        for w in all { if !w.starts_with("-") { f.named.push(w.clone()) } else if split_once(w, "=") is .Some(p) { f.named.push(p.1.clone()) } }
+        f.named.append_cloned(fed)
+    }
     let words = Spoken { globs: Set.new(), plain: Set.new(), expands: Set.new() }
     for w in s.words { words.add(w) }
     for x in s.redirects { words.add(x.target) }
     // `ls` arguments are names it lists, not files it reads.
-    for w in f.reads { if name != "ls" || f.writes.contains(w) { r.check_secret(w, words, mut out) } }
-    for w in f.writes { r.check_secret(w, words, mut out) }
+    let secrets: Vec<str> = []
+    for w in fed { if name != "ls" || f.writes.contains(w) { secrets.push(w.clone()) } }
+    for w in f.reads { if name != "ls" || f.writes.contains(w) { secrets.push(w.clone()) } }
+    secrets.append_cloned(f.writes)
+    secrets.append_cloned(f.named)
+    let seen: Set<str> = Set.new()
+    for w in secrets {
+        if !seen.insert(w.clone()) { continue }
+        if !r.budget.spend(WORD) { return }
+        r.check_secret(name, w, mut words, mut out)
+    }
     if r.remote { return }
     // These change the link itself, never the file it points to.
     let follows = !among(name, "rm unlink rmdir mv ln")
-    for w in f.writes { r.check_write(Write { path: w.clone(), expands: !words.plain.contains(w) || words.expands.contains(w), follows }, mut out) }
+    let written: Set<str> = Set.new()
+    for w in f.writes { if written.insert(w.clone()) { r.check_write(Write { path: w.clone(), expands: !words.literal(w), follows }, mut out) } }
     // The program text of `awk` and `jq` holds spaces and may start with `/`.
-    let program_text = among(name, "awk gawk mawk nawk jq yq")
-    for w in f.reads {
-        if !pathish(w) || (program_text && has_space(w)) { continue }
-        if resolve(w, r.dir, r.home) is .Some(p) {
-            if outside(p, r.root, r.allowed) { caution(mut out, .ScopeEscape, "read outside repo", "reads ${w}, outside the repo") }
+    let reads = fed.clone()
+    for w in f.reads { if !(has_space(w) && f.text.contains(w)) { reads.push(w.clone()) } }
+    let read: Set<str> = Set.new()
+    for w in reads {
+        if w.is_empty() || foreign(name, w) || !read.insert(w.clone()) { continue }
+        if r.place(w, words) is .Some(p) {
+            if r.outside(p, false) { caution(mut out, .ScopeEscape, "read outside repo", "reads ${w}, outside the repo") }
         }
     }
+}
+
+/// Where `w` points. A `$` or backtick the shell leaves as a letter is part of the name.
+priv fn Run.place(r: Run, w: str, words: Spoken) -> Option<str> {
+    let to = resolve(w, r.dir, r.home)
+    if to is .None && words.literal(w) { resolve_literal(w, r.dir, r.home) } else { to }
+}
+
+/// A URL or `host:path` where the program takes one.
+priv fn foreign(name: str, w: str) -> bool {
+    (is_network(name) || is_downloader(name) || among(name, "git docker podman open gh")) && (w.contains("://") || remote_spec(w))
 }
 
 /// How the shell reads the words of a command, by their text.
@@ -45,16 +83,22 @@ priv struct Spoken {
     /// Words that expand nothing, and words that expand a variable or substitution.
     plain: Set<str>
     expands: Set<str>
+    /// How long the globs are together.
+    size: u64 = 0
 }
 
+/// Every word with this text expands nothing.
+priv fn Spoken.literal(s: Spoken, text: str) -> bool { s.plain.contains(text) && !s.expands.contains(text) }
+
 priv fn Spoken.add(mut s: Spoken, w: Word) {
-    if w.glob { let _ = s.globs.insert(w.text.clone()) }
+    if w.glob && s.globs.insert(w.text.clone()) { s.size += w.text.len() }
     let _ = if w.vars.is_empty() && w.subs.is_empty() { s.plain.insert(w.text.clone()) } else { s.expands.insert(w.text.clone()) }
 }
 
 /// `text` is a word left as a glob, or part of one (`--x=*.pem`).
-priv fn Spoken.globbed(s: Spoken, text: str) -> bool {
+priv fn Spoken.globbed(s: Spoken, text: str, mut b: Budget) -> bool {
     if s.globs.contains(text) { return true }
+    if !b.spend(s.size) { return false }
     for g in s.globs.items_view() { if g.contains(text) { return true } }
     false
 }
@@ -66,13 +110,13 @@ pub fn descriptor(t: str) -> bool {
 }
 
 /// Adds the secret `w` names, or reaches through a link (`envlink -> .env`).
-priv fn Run.check_secret(mut r: Run, w: str, words: Spoken, mut out: Vec<Finding>) needs { std.sys.Fs } {
+priv fn Run.check_secret(mut r: Run, name: str, w: str, mut words: Spoken, mut out: Vec<Finding>) needs { std.sys.Fs } {
     // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
-    let literal = wild(w) && !words.globbed(w)
-    let kind = if literal { secret(literal_glob(w)) } else { secret(w) }
-    if kind is .None && !r.remote && pathish(w) {
-        if resolve(w, r.dir, r.home) is .Some(p) {
-            if r.budget.real(p) is .Some(to) { kind = if literal { secret(literal_glob(to)) } else { secret(to) } }
+    let literal = wild(w) && !words.globbed(w, mut r.budget)
+    let kind = secret(if literal { literal_glob(w) } else { w.clone() }, mut r.budget)
+    if kind is .None && !r.remote && !w.is_empty() && !foreign(name, w) {
+        if r.place(w, words) is .Some(p) {
+            if r.budget.real(p) is .Some(to) { kind = secret(if literal { literal_glob(to) } else { to }, mut r.budget) }
         }
     }
     if kind is .Some(k) { red(mut out, .SecretAccess, k, "touches ${w}") }
@@ -88,7 +132,8 @@ pub struct Write {
 }
 
 /// Adds what a write risks: a sensitive place, a place outside the repo, or a place that cannot be
-/// told (a variable or substitution ward does not expand, a dangling link).
+/// told (a variable or substitution ward does not expand, a dangling link, a relative path after a `cd`
+/// ward cannot follow).
 pub fn Run.check_write(mut r: Run, to_file: Write, mut out: Vec<Finding>) needs { std.sys.Fs } {
     let w = to_file.path.clone()
     if r.remote || w.is_empty() { return }
@@ -99,6 +144,10 @@ pub fn Run.check_write(mut r: Run, to_file: Write, mut out: Vec<Finding>) needs 
     }
     // A `$` or backtick the shell leaves as a letter is part of the name.
     if place is .None { place = resolve_literal(w, r.dir, r.home) }
+    if place is .None && ((r.lost && !starts_with_any(w, "/~")) || w == "~-" || w.starts_with("~-/")) {
+        unknown_write(mut out, "cannot tell where ${w} is")
+        return
+    }
     if place.clone() is .Some(p) {
         if r.budget.real(p) is .Some(to) {
             place = .Some(to)
@@ -110,31 +159,24 @@ pub fn Run.check_write(mut r: Run, to_file: Write, mut out: Vec<Finding>) needs 
     if sensitive_write(place ?? w.clone()) is .Some(kind) {
         red(mut out, .ScopeEscape, kind, "writes ${w}")
     } else if place is .Some(p) {
-        if outside(p, r.real_root, r.allowed) { red(mut out, .ScopeEscape, "write outside repo", "writes ${w}, outside the repo") }
+        if r.outside(p, true) { red(mut out, .ScopeEscape, "write outside repo", "writes ${w}, outside the repo") }
     }
 }
 
 pub fn unknown_write(mut out: Vec<Finding>, detail: str) { red(mut out, .ScopeEscape, "unknown write destination", detail) }
 
-/// `path` is outside `root`, not a scratch place, and not in a folder the user opened.
-priv fn outside(path: str, root: Option<str>, allowed: Vec<str>) -> bool {
-    let .Some(r) = root else { return false }
-    !within(path, r) && !is_temp(path) && !allowed.any({ a => path_rule(a, path, root, true) })
+/// `path` is outside the repo (`real`: with its links resolved), not a scratch place, and not in a
+/// folder the user opened.
+priv fn Run.outside(mut r: Run, path: str, real: bool) -> bool {
+    let .Some(root) = if real { r.real_root.clone() } else { r.root.clone() } else { return false }
+    if within(path, root) || is_temp(path) { return false }
+    for a in r.allowed { if path_rule(a, path, .Some(root.clone()), true, mut r.budget) { return false } }
+    true
 }
 
-/// The value of the first of `args` that gives one of the options `names`: the next word, `--name=x`
-/// or `-nx`.
-priv fn value_of(args: Vec<str>, names: str) -> Option<str> {
-    for i in 0..args.len() {
-        for n in names.split(" ") {
-            if args[i] == n {
-                if i + 1 < args.len() { return .Some(args[i + 1].clone()) }
-            } else if after(args[i], if n.starts_with("--") { "${n}=" } else { n }) is .Some(v) {
-                return .Some(v)
-            }
-        }
-    }
-    .None
+/// The options of `patch`, or of `git apply` (`git`), that take a value.
+priv fn patch_valued(git: bool) -> str {
+    if git { "-p --directory --include --exclude -C --whitespace" } else { "-p --strip -d --directory -i --input -o --output -r --reject-file -D --ifdef -F --fuzz -B --prefix -z --suffix -V --version-control" }
 }
 
 /// The files `patch` or `git apply` (`git`) changes: its `-o` output, the file it names, or the
@@ -148,21 +190,21 @@ pub fn Run.patch_writes(mut r: Run, git: bool, args: Vec<str>, stdin: Option<str
     } else if any_among(args, "--dry-run -C --check") {
         return
     }
-    let valued = if git { "-p --directory --include --exclude -C --whitespace" } else { "-p --strip -d --directory -i --input -o --output -r --reject-file -D --ifdef -F --fuzz -B --prefix -z --suffix -V --version-control" }
+    let valued = patch_valued(git)
     let files: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
-        if among(args[i], valued) { i += 1 } else if !flagged(args[i]) { files.push(args[i].clone()) }
+        if takes_next(args[i], valued, true) { i += 1 } else if !flagged(args[i]) { files.push(args[i].clone()) }
         i += 1
     }
-    let from_file = !(value_of(args, "-i --input") is .None)
+    let from_file = !(values_of(args, "-i --input", valued).get_cloned(0) is .None)
     if git {
-        let prefix = if value_of(args, "--directory") is .Some(d) { "${trim_end_of(d, "/")}/" } else { "" }
-        r.patched(if files.is_empty() && !from_file { stdin.clone() } else { .None }, strip_count(args, 1), prefix, mut out)
+        let prefix = if values_of(args, "--directory", valued).get_cloned(0) is .Some(d) { "${trim_end_of(d, "/")}/" } else { "" }
+        r.patched(if files.is_empty() && !from_file { stdin.clone() } else { .None }, strip_count(args, valued, 1), prefix, mut out)
         return
     }
     let dir = r.dir.clone()
-    if value_of(args, "-d --directory") is .Some(d) {
+    if values_of(args, "-d --directory", valued).get_cloned(0) is .Some(d) {
         r.dir = resolve(d, dir, r.home)
         if r.dir is .None {
             r.dir = dir
@@ -170,20 +212,20 @@ pub fn Run.patch_writes(mut r: Run, git: bool, args: Vec<str>, stdin: Option<str
             return
         }
     }
-    if value_of(args, "-o --output") is .Some(o) {
+    if values_of(args, "-o --output", valued).get_cloned(0) is .Some(o) {
         r.check_write(Write { path: o }, mut out)
     } else if !files.is_empty() && (from_file || files.len() >= 2) {
         // `patch file patchfile`: the file it changes is named.
         r.check_write(Write { path: files[0].clone() }, mut out)
     } else {
-        r.patched(if from_file { .None } else { stdin.clone() }, strip_count(args, 0), "", mut out)
+        r.patched(if from_file { .None } else { stdin.clone() }, strip_count(args, valued, 0), "", mut out)
     }
     r.dir = dir
 }
 
 /// The folders `-p` strips from each name, `usual` when it gives no number.
-priv fn strip_count(args: Vec<str>, usual: u64) -> u64 {
-    let .Some(n) = value_of(args, "-p --strip") else { return usual }
+priv fn strip_count(args: Vec<str>, valued: str, usual: u64) -> u64 {
+    let .Some(n) = values_of(args, "-p --strip", valued).get_cloned(0) else { return usual }
     let digits = after(n, "+") ?? n.clone()
     if digits.is_empty() || !descriptor(digits) || digits.contains("-") { return usual }
     std.num.parse_u64(digits) catch {
@@ -202,15 +244,46 @@ priv fn Run.patched(mut r: Run, text: Option<str>, strip: u64, prefix: str, mut 
     for line in lines_of(patch) {
         for mark in ["+++ ", "--- "] {
             if after(line, mark) is .Some(p) {
-                let path = trim(until(p, "\t"))
+                let path = header_path(p)
                 if path != "/dev/null" { named.push(std.text.join(tail(path.split("/"), strip), "/")) }
             }
         }
-        for mark in ["rename to ", "rename from ", "copy to "] { if after(line, mark) is .Some(p) { named.push(p) } }
+        for mark in ["rename to ", "rename from ", "copy to "] { if after(line, mark) is .Some(p) { named.push(if p.starts_with("\"") { header_path(p) } else { p.clone() }) } }
     }
     named.retain({ p => !p.is_empty() })
     if named.is_empty() { unknown_write(mut out, "applies a patch that names no file") }
     for path in named { r.check_write(Write { path: "${prefix}${path}" }, mut out) }
+}
+
+/// The file a patch's `--- ` or `+++ ` line names, before any tab and date. diff and git write a name
+/// with a space or an odd character in double quotes, with C escapes.
+pub fn header_path(text: str) -> str {
+    let .Some(q) = after(trim(text), "\"") else { return trim(until(text, "\t")) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < q.len() && q.byte(i) != '"' {
+        let c = q.byte(i)
+        i += 1
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if i >= q.len() { break }
+        let e = q.byte(i)
+        i += 1
+        if e >= '0' && e <= '7' {
+            let n = (e - '0').to_u64()
+            for _ in 0..2 {
+                if i >= q.len() || q.byte(i) < '0' || q.byte(i) > '7' { break }
+                n = n * 8 + (q.byte(i) - '0').to_u64()
+                i += 1
+            }
+            out.push_byte((n & 255).to_u8())
+        } else {
+            out.push_byte(match e { 'a' => 7, 'b' => 8, 't' => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13, _ => e })
+        }
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// `ln` whose target is a secret, or is outside the repo: a link in the repo that later writes
@@ -227,10 +300,10 @@ pub fn Run.links(mut r: Run, args: Vec<str>, pos: Vec<str>, mut out: Vec<Finding
         let to = resolve(t, from, r.home)
         if to.clone() is .Some(p) { to = .Some(r.budget.real(p) ?? p) }
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
-        let kind = secret(t)
-        if kind is .None { if to is .Some(p) { kind = secret(p) } }
+        let kind = secret(t, mut r.budget)
+        if kind is .None { if to is .Some(p) { kind = secret(p, mut r.budget) } }
         if kind is .Some(k) { red(mut out, .SecretAccess, k, "links to ${t}") }
-        let escapes = if to is .Some(p) { outside(p, r.real_root, r.allowed) } else { true }
+        let escapes = if to is .Some(p) { r.outside(p, true) } else { true }
         if escapes { red(mut out, .ScopeEscape, "link outside repo", "links to ${t}, outside the repo") }
     }
 }
@@ -238,9 +311,10 @@ pub fn Run.links(mut r: Run, args: Vec<str>, pos: Vec<str>, mut out: Vec<Finding
 /// The options of `name` whose value is a file it writes.
 priv fn write_flags(name: str) -> str {
     match name {
-        "curl" => "-o --output -c --cookie-jar"
-        "wget" => "-O --output-document -o --output-file -P --directory-prefix"
-        "sort" | "cc" | "gcc" | "clang" | "rustc" | "go" => "-o"
+        "curl" => "-o --output -c --cookie-jar -D --dump-header --trace --trace-ascii --stderr --output-dir --etag-save --hsts --alt-svc --libcurl"
+        "wget" => "-O --output-document -o --output-file -a --append-output -P --directory-prefix"
+        "sort" | "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" => "-o --output"
+        "rustc" | "go" => "-o"
         "tar" => "-C --directory"
         "cp" | "mv" | "install" | "ln" => "-t --target-directory"
         "unzip" => "-d"
@@ -252,9 +326,8 @@ priv fn write_flags(name: str) -> str {
 priv fn text_flags(name: str) -> str {
     match name {
         "git" => "-c -m --message --author --grep -S -G --date -b -B"
-        "curl" => "-H --header -X --request -u --user -A --user-agent -e --referer"
+        "curl" => CURL_TEXT
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => "-e --regexp -g --glob -t --type -T -A -B -C -m --include --exclude --exclude-dir"
-        "sed" => "-e --expression"
         "find" => "-name -iname -path -ipath -wholename -iwholename -regex -iregex -lname -ilname"
         "scp" | "sftp" | "rsync" => "-i -o -P -e -F -J"
         n if !(lang(n) is .None) => "-c -e -E --eval -p --print -m -W -X"
@@ -263,10 +336,32 @@ priv fn text_flags(name: str) -> str {
     }
 }
 
+/// Other options of `name` with a value, so its letters are not read as options.
+priv fn other_flags(name: str) -> str {
+    match name {
+        "curl" => CURL_FILES
+        "wget" => "-e -i -B -t -T -w -Q -l -A -R -D -I -X -U"
+        "grep" | "egrep" | "fgrep" | "rg" => "-f --file"
+        "sort" => "-k -S -t -T"
+        "tar" => "-f -T -X -b -g -I -K -L -N -V -F -H"
+        "cp" | "mv" | "ln" | "install" => "-S -m -o -g"
+        "unzip" => "-x -P"
+        _ => ""
+    }
+}
+
 /// Sorts the arguments of `name` into the files it reads and the files it writes.
-priv fn roles(name: str, args: Vec<str>, mut f: Files) {
+priv fn roles(name: str, args: Vec<str>, mut b: Budget, mut f: Files) {
+    if name == "sed" {
+        let edit = sed_edit(args, mut b)
+        f.reads.append_cloned(edit.reads)
+        f.writes.append_cloned(edit.writes)
+        return
+    }
     let written = write_flags(name)
     let skipped = text_flags(name)
+    let valued = "${written} ${skipped} ${other_flags(name)}"
+    let clusters = !among(name, "cc gcc clang c++ g++ clang++ rustc go find openssl")
     let pos: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -278,14 +373,44 @@ priv fn roles(name: str, args: Vec<str>, mut f: Files) {
         }
         if !flagged(a) {
             pos.push(a)
-        } else if split_once(a, "=") is .Some(p) {
-            if among(p.0, written) { f.writes.push(p.1.clone()) } else if !among(p.0, skipped) { f.reads.push(p.1.clone()) }
-        } else if among(a, written) {
-            if i < args.len() { f.writes.push(args[i].clone()) }
-            i += 1
-        } else if among(a, skipped) {
-            i += 1
+            continue
         }
+        if among(a, skipped) {
+            i += 1
+            continue
+        }
+        if option(a, valued, clusters) is .Some(o) {
+            if among(o.name, written) {
+                if o.value is .Some(v) {
+                    f.writes.push(after(v, "=") ?? v.clone())
+                } else {
+                    if i < args.len() { f.writes.push(args[i].clone()) }
+                    i += 1
+                }
+            } else if among(o.name, skipped) {
+                // `commit -am 'a b'`: text. Without a space it is still read as a name.
+                if o.value is .None && i < args.len() && has_space(args[i]) {
+                    f.named.push(args[i].clone())
+                    i += 1
+                }
+            } else if o.value is .Some(v) {
+                f.named.push(v.clone())
+            }
+        } else if clusters && !a.starts_with("--") {
+            let to = step(a, 1)
+            if to == 2 && a.len() > 2 { f.named.push(a[2..].clone()) }
+            let k: u64 = 1
+            while k < a.len() && (is_alpha(a.byte(k)) || is_digit(a.byte(k))) { k += 1 }
+            if k < a.len() && !(k == 2 && to == 2) { f.named.push(a[k..].clone()) }
+        }
+        if split_once(a, "=") is .Some(p) { if !among(p.0, written) && !among(p.0, skipped) { f.reads.push(p.1.clone()) } }
+    }
+    if among(name, "awk gawk mawk nawk") {
+        let text = awk_programs(args)
+        f.text = text.programs.clone()
+        f.text.append_cloned(text.values)
+    } else if among(name, "jq yq") {
+        f.text = jq_text(args)
     }
     match name {
         "rm" | "unlink" | "rmdir" | "shred" | "mv" | "touch" | "mkdir" | "truncate" | "tee" => f.writes.append_cloned(pos)
@@ -294,11 +419,8 @@ priv fn roles(name: str, args: Vec<str>, mut f: Files) {
             if name != "ln" || !(args.contains("--symbolic") || any_short(args, "s")) { f.reads.append_cloned(pos) }
         }
         "chmod" | "chown" | "chgrp" => f.writes.append_cloned(tail(pos, 1))
-        "sed" | "perl" => {
-            let given = any_among(args, "-e --expression -f") || (name == "perl" && any_short(args, "eE"))
-            // `sed -i '' …` on macOS: the empty word is the backup suffix, not the program.
-            let words = if nth(pos, 0).is_empty() && has_suffix_word(args) { tail(pos, 1) } else { pos.clone() }
-            let files = if given { words } else { tail(words, 1) }
+        "perl" => {
+            let files = if args.contains("-f") || any_short(args, "eE") { pos } else { tail(pos, 1) }
             if any_short(args, "i") || args.any({ a => a.starts_with("--in-place") }) { f.writes.append_cloned(files) } else { f.reads.append_cloned(files) }
         }
         "dd" => for a in args {
@@ -323,18 +445,29 @@ priv fn roles(name: str, args: Vec<str>, mut f: Files) {
     }
 }
 
-/// An empty word follows a short option that ends in `i`.
-priv fn has_suffix_word(args: Vec<str>) -> bool {
-    for i in 1..args.len() {
-        let flag = args[i - 1].clone()
-        if args[i].is_empty() && flag.starts_with("-") && !flag.starts_with("--") && flag.ends_with("i") { return true }
+/// The words of `jq` and `yq` that are text: the program (the first word that is no option, unless a
+/// file holds it), and the names and values of `--arg` and its kind.
+priv fn jq_text(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let given = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if among(a, "--arg --argjson --slurpfile --rawfile") {
+            if i < args.len() { out.push(args[i].clone()) }
+            if i + 1 < args.len() && among(a, "--arg --argjson") { out.push(args[i + 1].clone()) }
+            i += 2
+        } else if among(a, "--indent -L -f --from-file") {
+            if among(a, "-f --from-file") { given = true }
+            i += 1
+        } else if !given && !flagged(a) && !among(a, "eval e eval-all ea") {
+            given = true
+            out.push(a)
+        }
     }
-    false
+    out
 }
-
-/// A word a command reads that can name a local file: no URL, no `host:path`, no `NAME=value`. A
-/// space says nothing: the shell passes a quoted path with one as a single word.
-pub fn pathish(word: str) -> bool { !word.is_empty() && !word.contains("://") && !remote_spec(word) && !assignment(word) }
 
 /// `host:path` or `user@host:path`, as `scp` and `rsync` name another machine.
 pub fn remote_spec(word: str) -> bool { !starts_with_any(word, "/.~") && until(word, "/").contains(":") }

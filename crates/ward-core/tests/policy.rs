@@ -909,12 +909,13 @@ fn a_unicode_escape_takes_only_hex_digits() {
 fn a_call_built_to_cost_time_is_judged_at_once_and_stopped() {
     let start = std::time::Instant::now();
     let many: String = (0..60_000).map(|i| format!("+++ b/f{i}\n")).collect();
-    escalated(&verdict(&guard(), "apply_patch", json!({ "command": many })), RiskLevel::RedZone, RiskCategory::Unclassified);
+    // A deny rule may match in what a limit left unread, so it is refused and never asked about.
+    assert!(matches!(verdict(&guard(), "apply_patch", json!({ "command": many })), Verdict::Deny { .. }));
     let some: String = (0..2_000).map(|i| format!("+++ b/f{i}\n")).collect();
     allowed(&verdict(&guard(), "apply_patch", json!({ "command": some })));
     allowed(&verdict(&guard(), "Edit", json!({ "file_path": "a/".repeat(500_000) })));
     let rules = PolicyConfig { deny_commands: (0..20_000).map(|i| format!("a{i} *")).collect(), ..guard() };
-    escalated(&bash(&rules, &"ls; ".repeat(20_000)), RiskLevel::RedZone, RiskCategory::Unclassified);
+    assert!(matches!(bash(&rules, &"ls; ".repeat(20_000)), Verdict::Deny { .. }));
     allowed(&bash(&rules, "ls; pwd"));
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }

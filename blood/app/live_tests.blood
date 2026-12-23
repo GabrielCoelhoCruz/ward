@@ -45,7 +45,7 @@ priv fn hook(session: str, command: str, socket: str) -> str needs { ward.live.W
 priv fn real_rig() -> Rig { rig(Rail.new(Judge.policy())) }
 
 /// Presses Allow on a routine command and on a destructive one, each held by a hook, and says what came of it.
-priv fn pressed(tools: Tools) -> Vec<str> needs { Outside } {
+priv fn pressed(tools: Tools) -> Vec<str> needs { Outside, std.os.Libc } {
     provide { ward.live.Wake.Never, Link.Live(tools) } {
         scope {
             let running = fork { (try ward.live.run(tools.link, tools.places, tools.feeds)).is_ok() }
@@ -94,7 +94,7 @@ test "a command the policy has not looked at takes two presses and offers no rul
     assert j.kinds("ls") == [UNJUDGED] && j.repo_rule("ls").is_none()
 }
 
-priv fn judge_at(mut r: Rail, tools: Tools, clock: u64) needs { Outside } { provide { Link.Live(tools) } { r.judge_asks(clock) } }
+priv fn judge_at(mut r: Rail, tools: Tools, clock: u64) needs { Outside, std.os.Libc } { provide { Link.Live(tools) } { r.judge_asks(clock) } }
 
 test "the policy judges each command again, since the link it writes through can move" {
     provide { Real } {

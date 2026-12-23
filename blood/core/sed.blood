@@ -1,0 +1,284 @@
+/// `sed`: the files its arguments and its script read and write, and the commands its script runs.
+namespace ward.core
+
+/// What a `sed` command does past printing.
+pub struct SedEdit {
+    pub reads: Vec<str> = []
+    pub writes: Vec<str> = []
+    /// The commands its script runs; an empty one runs the text it edits.
+    pub runs: Vec<str> = []
+    /// Its scripts only edit text.
+    pub text_only: bool = false
+}
+
+/// A word that is no option, and whether BSD's `-i` takes it as a suffix.
+priv struct SedWord { text: str, suffix: bool }
+
+/// Reads the arguments of `sed` as both the BSD (macOS) and the GNU one do. BSD's `-i` takes the next
+/// word as the backup suffix (`sed -i '' script file`); GNU's never does (`sed -i script file`), so
+/// there `sed -i '' file` edits `file` with an empty script. Where the two differ, a word is a file
+/// `sed` writes unless it is plainly a script.
+pub fn sed_edit(args: Vec<str>, mut b: Budget) -> SedEdit {
+    let out = SedEdit {}
+    let words: Vec<SedWord> = []
+    let scripts: Vec<str> = []
+    let script_files: Vec<str> = []
+    let in_place = false
+    let given = false
+    let suffix = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            for w in tail(args, i) { words.push(SedWord { text: w.clone(), suffix: false }) }
+            break
+        }
+        if !flagged(a) {
+            words.push(SedWord { text: a, suffix })
+            suffix = false
+            continue
+        }
+        suffix = false
+        if short(a, 'i') { in_place = true }
+        let .Some(o) = option(a, "-e --expression -f --file -i -I --in-place -l --line-length", true) else { continue }
+        if among(o.name, "-i -I --in-place") {
+            in_place = true
+            suffix = o.value.is_none() && !a.starts_with("--")
+            // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
+            if o.value is .Some(v) { if v.contains("/") { out.writes.push(v.replace("*", "x")) } }
+        } else if among(o.name, "-l --line-length") {
+            if o.value.is_none() && i < args.len() && trim_start_of(args[i], "0123456789").is_empty() { i += 1 }
+        } else {
+            given = true
+            let value = o.value.clone()
+            if value.is_none() {
+                value = args.get_cloned(i)
+                i += 1
+            }
+            if value is .Some(v) { if among(o.name, "-e --expression") { scripts.push(v.clone()) } else { script_files.push(v.clone()) } }
+        }
+    }
+    let first = if words.is_empty() { "" } else { words[0].text.clone() }
+    let files: u64 = 0
+    if !given && !words.is_empty() {
+        files = 1
+        let taken = words[0].suffix && !plain_script(first)
+        if !taken || sed_script(first).whole { scripts.push(first.clone()) }
+        if taken && words.len() > 1 {
+            if sed_script(words[1].text).whole { scripts.push(words[1].text.clone()) }
+            if plain_script(words[1].text) { files = 2 }
+        }
+    }
+    let script = std.text.join(scripts, "\n")
+    let _ = b.spend(script.len())
+    let read = sed_script(script)
+    let edits = read.whole && read.reads.is_empty() && read.writes.is_empty() && read.runs.is_empty()
+    out.text_only = script_files.is_empty() && looks_text_only(first) && (edits || (!read.whole && scripts.all({ s => looks_text_only(s) })))
+    let named: Vec<str> = []
+    for k in files..words.len() { named.push(words[k].text.clone()) }
+    named.append_cloned(script_files)
+    if in_place { out.writes.append_cloned(named) } else { out.reads.append_cloned(named) }
+    out.reads.append_cloned(read.reads)
+    out.writes.append_cloned(read.writes)
+    out.runs = read.runs.clone()
+    out
+}
+
+/// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.
+pub fn sed_edits_text(args: Vec<str>) -> bool {
+    let b = Budget.new(0, .None)
+    sed_edit(args, mut b).text_only
+}
+
+/// `script` shows no `e` (run a command), `w` (write a file) or `r` (read one) command or flag: a quick
+/// look that also stops where `sed_script` cannot read on.
+priv fn looks_text_only(script: str) -> bool {
+    for part in script.replace("\n", ";").replace("}", ";").split(";") {
+        let cmd = trim_start_of(part, "0123456789 ,$$!{")
+        if starts_with_any(cmd, "ewWrR") { return false }
+        if cmd.len() < 2 || cmd.byte(0) != 's' { continue }
+        let mark = cmd[1..step(cmd, 1)].clone()
+        if has_any(nth(cmd.split(mark), 3), "ew") { return false }
+    }
+    true
+}
+
+/// `word` is a `sed` script and no file's name: it reads as one to its end, and starts with an address
+/// (`/x/d`, `1,5p`), an `s` or `y`, or is one short command (`p`). A path in a home or system folder
+/// (`/etc/d`) or through `..` is taken for a file.
+priv fn plain_script(word: str) -> bool {
+    let read = sed_script(word)
+    if !read.whole { return false }
+    if word.starts_with("/") && (word.contains("/../") || home_rest(word).is_some() || sensitive_write(word).is_some()) { return false }
+    read.addressed || one_of(read.lead, "sy") || (read.lead == '{' && word != "{}") || (word.len() == 1 && read.lead != 0)
+}
+
+/// What a `sed` script reads, writes and runs.
+priv struct SedScript {
+    reads: Vec<str> = []
+    writes: Vec<str> = []
+    runs: Vec<str> = []
+    /// It reads as a script to its end.
+    whole: bool = false
+    /// Its first command has an address, and that command's letter.
+    addressed: bool = false
+    lead: u8 = 0
+}
+
+/// Reads `script`. A delimiter inside `[…]` is a letter to some versions of `sed` and ends the pattern
+/// for others, so a script with a bracket is read both ways.
+priv fn sed_script(script: str) -> SedScript {
+    let read = SedReader { t: script.clone(), brackets: true, out: SedScript {} }
+    read.out.whole = read.commands()
+    if !script.contains("[") { return read.out.clone() }
+    let other = SedReader { t: script.clone(), brackets: false, out: SedScript {} }
+    other.out.whole = other.commands()
+    let out = read.out.clone()
+    out.reads.append_cloned(other.out.reads)
+    out.writes.append_cloned(other.out.writes)
+    out.runs.append_cloned(other.out.runs)
+    if other.out.whole { out.whole = true }
+    if other.out.addressed { out.addressed = true }
+    out
+}
+
+priv struct SedReader { t: str, i: u64 = 0, brackets: bool, out: SedScript }
+
+priv fn SedReader.peek(r: SedReader) -> u8 { if r.i < r.t.len() { r.t.byte(r.i) } else { 0 } }
+
+priv fn SedReader.skip(mut r: SedReader, marks: str) { while r.i < r.t.len() && one_of(r.t.byte(r.i), marks) { r.i += 1 } }
+
+/// Every command up to the end; false where the script stops reading as one.
+priv fn SedReader.commands(mut r: SedReader) -> bool {
+    loop {
+        r.skip(" \t\r\n;}")
+        if r.i >= r.t.len() { return true }
+        let from = r.i
+        if !r.address() { return false }
+        let addressed = r.i > from
+        if addressed {
+            r.skip(" \t")
+            if r.peek() == ',' {
+                r.i += 1
+                r.skip(" \t+~")
+                let second = r.i
+                if !r.address() || r.i == second { return false }
+            }
+        }
+        r.skip(" \t!")
+        let command = r.peek()
+        if r.out.lead == 0 {
+            r.out.lead = command
+            r.out.addressed = addressed
+        }
+        r.i += 1
+        if command == '{' { continue }
+        if one_of(command, "=dDgGhHnNpPxzF") {
+            if !r.ends() { return false }
+        } else if one_of(command, "lLqQ") {
+            r.skip(" \t0123456789")
+            if !r.ends() { return false }
+        } else if one_of(command, "aic") {
+            while r.i < r.t.len() && r.t.byte(r.i) != '\n' { r.i += if r.t.byte(r.i) == '\\' { 2 } else { 1 } }
+        } else if one_of(command, ":btTv") {
+            while r.i < r.t.len() && !one_of(r.t.byte(r.i), "\n;}") { r.i += 1 }
+        } else if command == '#' {
+            let _ = r.line()
+        } else if one_of(command, "rR") {
+            let name = r.line()
+            r.out.reads.push(name)
+        } else if one_of(command, "wW") {
+            let name = r.line()
+            r.out.writes.push(name)
+        } else if command == 'e' {
+            let run = r.line()
+            r.out.runs.push(run)
+        } else if one_of(command, "sy") {
+            let mark = r.mark()
+            if mark == 0 { return false }
+            if !r.part(mark, command == 's' && r.brackets) || !r.part(mark, false) { return false }
+            if command == 's' { if !r.flags() { return false } } else if !r.ends() { return false }
+        } else {
+            return false
+        }
+    }
+}
+
+/// The flags of an `s`, among them `e` (run the text) and `w file`.
+priv fn SedReader.flags(mut r: SedReader) -> bool {
+    loop {
+        let c = r.peek()
+        if one_of(c, "gpiImM0123456789") {
+            r.i += 1
+        } else if c == 'e' {
+            r.i += 1
+            r.out.runs.push("")
+        } else if c == 'w' {
+            r.i += 1
+            let name = r.line()
+            r.out.writes.push(name)
+            return true
+        } else {
+            return r.ends()
+        }
+    }
+}
+
+/// The command ends here.
+priv fn SedReader.ends(mut r: SedReader) -> bool {
+    r.skip(" \t\r")
+    r.i >= r.t.len() || one_of(r.t.byte(r.i), ";\n}#")
+}
+
+/// Reads past an address when one is here: a line number, `$`, `/x/` or `\cxc`; false when it does not
+/// close.
+priv fn SedReader.address(mut r: SedReader) -> bool {
+    let c = r.peek()
+    if is_digit(c) {
+        r.skip("0123456789~")
+    } else if c == '$' {
+        r.i += 1
+    } else if c == '/' || c == '\\' {
+        r.i += 1
+        let mark = if c == '/' { c } else { r.mark() }
+        if mark == 0 || !r.part(mark, r.brackets) { return false }
+        r.skip("IM")
+    }
+    true
+}
+
+/// The delimiter here, 0 when none can stand.
+priv fn SedReader.mark(mut r: SedReader) -> u8 {
+    let mark = r.peek()
+    r.i += 1
+    if mark < 128 && mark != '\n' && mark != '\\' { mark } else { 0 }
+}
+
+/// Reads past the text up to the next `mark`; `brackets`: one in `[…]` is a letter.
+priv fn SedReader.part(mut r: SedReader, mark: u8, brackets: bool) -> bool {
+    while r.i < r.t.len() {
+        let c = r.t.byte(r.i)
+        r.i += 1
+        if c == mark { return true }
+        if c == '\\' {
+            r.i += 1
+        } else if c == '[' && brackets {
+            // A `]` first in the class is a letter of it.
+            r.skip("^")
+            if r.peek() == ']' { r.i += 1 }
+            while r.i < r.t.len() && r.t.byte(r.i) != ']' { r.i += 1 }
+            r.i += 1
+        }
+    }
+    false
+}
+
+/// The rest of the line, without the spaces before it: a file's name or a command.
+priv fn SedReader.line(mut r: SedReader) -> str {
+    r.skip(" \t")
+    let from = std.num.min(r.i, r.t.len())
+    while r.i < r.t.len() && r.t.byte(r.i) != '\n' { r.i += 1 }
+    let to = std.num.max(std.num.min(r.i, r.t.len()), from)
+    if r.t.is_char_boundary(from) { r.t[from..to].clone() } else { "" }
+}

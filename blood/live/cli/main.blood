@@ -12,18 +12,20 @@ priv const USAGE: str = """
       ward-blood login-item on|off                         open ward at login
       ward-blood capy login|logout                         Capy's API key, on stdin
       ward-blood audit [--days N] [--json] [--examples]    what your agents ran without asking
+      ward-blood run claude|codex [args…]                  one session behind ward, no global settings
+      ward-blood init | policy | checkpoint | checkpoints | undo | diff    as `ward-cli --help` says
       ward-blood hook claude|codex [--pre-tool]            what the tools run; not for you
       ward-blood watch                                     a ward with no window, for tests
 
     """
 
 /// What `watch` and the commands may use.
-bundle App = { ward.live.Host, std.sys.Env }
+bundle App = { ward.live.Host, std.sys.Env, ward.guard.Fault, std.sys.Signals }
 
 pub fn main() -> u8 {
     provide {
         ward.live.OnMac, ward.live.Wake.Never
-        ward.live.KeyStore.Login(ward.live.KEY_SERVICE), ward.guard.Rules.Core
+        ward.live.KeyStore.Login(ward.live.KEY_SERVICE), ward.guard.Rules.Core, ward.guard.Fault.Never, std.sys.Signals.Live
     } {
         let args = std.os.args()
         try {
@@ -51,6 +53,18 @@ priv fn command(args: Vec<str>) -> u8 needs { App } fails { ward.live.Failed } {
         return provide { ward.live.RailAt(p.socket, ward.live.HOLD) } { ward.guard.hook_pre_tool(if args[1] == "codex" { .Codex } else { .Claude }) }
     }
     if args.len() > 0 && args[0] == "audit" { return ward.audit.run(args.slice(1, args.len())) }
+    // The hook's own child, and what `ward-cli` does without a rail.
+    if line == "hook claude --pre-tool --judge" || line == "hook codex --pre-tool --judge" || (args.len() > 0 && is_guards(args[0])) {
+        return provide { ward.guard.Rail.Absent } { ward.guard.cli(args) }
+    }
+    if args.len() > 0 && args[0] == "run" {
+        return provide { ward.guard.Rail.Absent } {
+            try { ward.guard.run(args.slice(1, args.len()), .Some(p.socket))? } catch { ward.guard.Stop { why, code } => {
+                std.sys.Stdio.eprintln(why)
+                code
+            } }
+        }
+    }
     if line == "try" {
         ward.live.try_demo(p.socket)?
         return 0
@@ -74,6 +88,9 @@ priv fn command(args: Vec<str>) -> u8 needs { App } fails { ward.live.Failed } {
     else { return usage() }
     0
 }
+
+/// The commands `ward.guard` does alone.
+priv fn is_guards(command: str) -> bool { match command { "init" | "policy" | "checkpoint" | "checkpoints" | "undo" | "diff" => true, _ => false } }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(USAGE)

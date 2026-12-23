@@ -1,17 +1,33 @@
 /// Globs, path rules and brace words.
 namespace ward.core
 
-/// `text` matches `pattern`, where `*` is any run of characters and `?` one.
-pub fn glob(pattern: str, text: str) -> bool {
+/// `text` matches `pattern`, where `*` is any run of characters and `?` one. It matches nothing once
+/// the budget is spent.
+pub fn glob(pattern: str, text: str, mut b: Budget) -> bool {
     if !has_any(pattern, "*?") { return pattern == text }
+    if !b.spend(pattern.len() + text.len()) { return false }
+    let m = glob_steps(pattern, text, b.left())
+    b.spend(m.steps / 1024 * 1024) && m.hit
+}
+
+/// Whether a text matched, and the steps it took.
+@derive(Copy)
+priv struct Matched { hit: bool, steps: u64 }
+
+/// `glob`, which stops without a match after `most` steps.
+priv fn glob_steps(pattern: str, text: str, most: u64) -> Matched {
+    if !has_any(pattern, "*?") { return Matched { hit: pattern == text, steps: 0 } }
     let p = scalars(pattern)
     let t = scalars(text)
+    let steps: u64 = 0
     let pi: u64 = 0
     let ti: u64 = 0
     // Just past the last `*`, 0 before one, and where the text it takes ends.
     let star: u64 = 0
     let mark: u64 = 0
     while ti < t.len() {
+        steps += 1
+        if steps > most + 1024 { return Matched { hit: false, steps } }
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1
             ti += 1
@@ -24,11 +40,11 @@ pub fn glob(pattern: str, text: str) -> bool {
             mark += 1
             ti = mark
         } else {
-            return false
+            return Matched { hit: false, steps }
         }
     }
     while pi < p.len() && p[pi] == '*' { pi += 1 }
-    pi == p.len()
+    Matched { hit: pi == p.len(), steps }
 }
 
 priv fn comps(s: str) -> Vec<str> {
@@ -41,32 +57,33 @@ priv fn comps(s: str) -> Vec<str> {
 /// `.env*` never matches an example). `~/…` matches under any home folder; `/…` the absolute path;
 /// other rules match under `root` when `anchored`, else at any depth (`.git/hooks/*`). `**` spans
 /// folders; a trailing `/*` covers everything under the folder.
-pub fn path_rule(pattern: str, path: str, root: Option<str>, anchored: bool) -> bool {
+pub fn path_rule(pattern: str, path: str, root: Option<str>, anchored: bool, mut b: Budget) -> bool {
     let pat = trim_end_of(pattern, "/")
     if !pat.contains("/") {
         let name = base(path)
-        return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name)
+        return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name, mut b)
     }
     if after(pat, "~/") is .Some(rest) {
         let .Some(under) = home_rest(path) else { return false }
-        return comps_match(comps(rest), comps(under))[0]
+        return comps_match(comps(rest), comps(under), mut b)[0]
     }
-    if pat.starts_with("/") { return path.starts_with("/") && comps_match(comps(pat), comps(path))[0] }
+    if pat.starts_with("/") { return path.starts_with("/") && comps_match(comps(pat), comps(path), mut b)[0] }
     if anchored {
         let .Some(r) = root else { return false }
         let .Some(rel) = after(path, r) else { return false }
-        return (rel.is_empty() || rel.starts_with("/")) && comps_match(comps(pat), comps(rel))[0]
+        return (rel.is_empty() || rel.starts_with("/")) && comps_match(comps(pat), comps(rel), mut b)[0]
     }
     let parts = comps(path)
-    let from = comps_match(comps(pat), parts)
+    let from = comps_match(comps(pat), parts, mut b)
     for k in 0..parts.len() { if from[k] { return true } }
     false
 }
 
 /// For each `k`, whether `pat` matches `path` from `k` on: a table filled from the last component
 /// back, so a rule with many `**` costs its length times the path's.
-priv fn comps_match(pat: Vec<str>, path: Vec<str>) -> Vec<bool> {
+priv fn comps_match(pat: Vec<str>, path: Vec<str>, mut b: Budget) -> Vec<bool> {
     let n = path.len()
+    if !b.spend(pat.len() * (n + 1)) { return Vec.filled(n + 1, false) }
     let ends: Vec<bool> = [k == n for k in 0..n + 1]
     for back in 0..pat.len() {
         let i = pat.len() - 1 - back
@@ -75,7 +92,7 @@ priv fn comps_match(pat: Vec<str>, path: Vec<str>) -> Vec<bool> {
                 let j = n - 1 - k
                 ends[j] = ends[j] || ends[j + 1]
             } else {
-                ends[k] = if pat[i] == "*" && back == 0 { true } else { ends[k + 1] && glob(pat[i], path[k]) }
+                ends[k] = if pat[i] == "*" && back == 0 { true } else { ends[k + 1] && glob(pat[i], path[k], mut b) }
             }
         }
         if pat[i] != "**" { ends[n] = false }
@@ -95,7 +112,7 @@ pub fn literal_glob(word: str) -> str { word.replace("[", "[[]").replace("*", "[
 /// glob with no letter or digit of its own (`*`, `*.*`) is not taken to aim at a secret unless it
 /// starts with `.` (`.*` and `.???` do reach `.env`).
 pub fn could_be(part: str, name: str) -> bool {
-    if !wild(part) { return if wild(name) { glob(name, part) } else { part == name } }
+    if !wild(part) { return if wild(name) { glob_steps(name, part, 1 << 40).hit } else { part == name } }
     if !part.starts_with(".") && (name.starts_with(".") || !own_letters(part)) { return false }
     overlap(toks(part), toks(name))
 }
@@ -210,12 +227,14 @@ const BRACE_WORDS: u64 = 64
 /// The words `word`'s braces expand to (`.{env,x}` gives `.env` and `.x`; a `{a..z}` range reads
 /// as `*`), expanded without recursion. A word too long or with too many braces to expand, or one
 /// that expands past 64 words, also counts as `flat`.
-pub fn braces(word: str) -> Vec<str> {
+pub fn braces(word: str, mut b: Budget) -> Vec<str> {
     if !word.contains("{") { return [word.clone()] }
     if word.len() > 4096 || std.text.count(word, "{") > BRACE_WORDS { return [flat(word)] }
     let out: Vec<str> = []
     let todo: Vec<str> = [word.clone()]
     while todo.try_pop() is .Some(w) {
+        // Each brace may look to the word's end for the one that closes it.
+        if !b.spend(w.len() * (1 + std.text.count(w, "{"))) { return out }
         let alts = first_brace(w)
         if alts.is_empty() { out.push(w.clone()) }
         for back in 0..alts.len() { todo.push(alts[alts.len() - 1 - back].clone()) }

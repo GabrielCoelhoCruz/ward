@@ -1,0 +1,6 @@
+/// `ward-cli` that can be told to crash or stall, for `scripts/blood-guard-parity`. Never shipped.
+Package {
+    name: "ward.faulty"
+    entry: "ward.faulty.main"
+    deps: [Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }]
+}

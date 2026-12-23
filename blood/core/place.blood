@@ -109,24 +109,47 @@ const FS_BUDGET: u64 = 4096
 /// A path longer than this names nothing on any system ward runs on.
 const PATH_MAX: u64 = 4096
 
-/// The file system work one analysis may do, and what it has resolved so far.
+/// The most work one judgement does, in characters read (or steps that cost about as much), however
+/// often it reads the same ones: nested command lines, calls inside calls, globs and rules. Past it
+/// the command is Red Zone as too large. A release build does it all in about a second.
+const WORK: u64 = 33554432
+
+/// What it costs to check one word as a path, in the same steps.
+const WORD: u64 = 96
+
+/// The work one judgement may do, and what it has resolved so far. Every check that could read the same
+/// text again and again asks here first, so no input makes the hook outlast its limit.
 pub struct Budget {
     limit: u64
     /// Whose folder may sit where the system mounts on demand.
     root: Option<str>
     used: u64 = 0
+    work: u64 = 0
     /// The analysis asked for more than it may do.
     pub spent: bool = false
     reals: Map<str, Option<str>>
     files: Map<str, Option<str>>
     folders: Map<str, Vec<str>>
+    /// Folders and files that do not exist, so what is under them is not looked for again.
+    missing: Set<str>
 }
 
 /// A budget of `limit` calls, for the repo at `root`.
-pub fn Budget.new(limit: u64, root: Option<str>) -> Budget { Budget { limit, root: root.clone(), reals: Map.new(), files: Map.new(), folders: Map.new() } }
+pub fn Budget.new(limit: u64, root: Option<str>) -> Budget { Budget { limit, root: root.clone(), reals: Map.new(), files: Map.new(), folders: Map.new(), missing: Set.new() } }
 
+/// Takes `n` steps of work from the budget; false once it is spent.
+pub fn Budget.spend(mut b: Budget, n: u64) -> bool {
+    b.work += n
+    if b.work > WORK { b.spent = true }
+    !b.spent
+}
+
+/// The work left.
+pub fn Budget.left(b: Budget) -> u64 { if b.spent || b.work > WORK { 0 } else { WORK - b.work } }
+
+/// Takes one file system call from the budget; false once it is spent.
 priv fn Budget.take(mut b: Budget) -> bool {
-    if b.used >= b.limit {
+    if b.spent || b.used >= b.limit {
         b.spent = true
         return false
     }
@@ -150,13 +173,17 @@ priv fn Budget.follow(mut b: Budget, path: str) -> Option<str> needs { std.sys.F
     // The part of `path` still to find; what follows it does not exist.
     let to = path.len()
     loop {
-        if !b.take() { return .Some(path.clone()) }
         if to <= PATH_MAX {
             let head = if to == 0 { "/" } else { path[..to].clone() }
-            if b.canonical(head) is .Some(found) { return .Some(normalize("${found}/${path[to..]}")) }
+            if !b.spend(to) { return .Some(path.clone()) }
+            if !b.missing.contains(head) {
+                if !b.take() { return .Some(path.clone()) }
+                if b.canonical(head) is .Some(found) { return .Some(normalize("${found}/${path[to..]}")) }
+                if !b.take() { return .Some(path.clone()) }
+                if to > 0 && stands(head) { return .None }
+                let _ = b.missing.insert(head)
+            }
         }
-        if !b.take() { return .Some(path.clone()) }
-        if to <= PATH_MAX && to > 0 && stands(path[..to]) { return .None }
         if to == 0 { return .Some(path.clone()) }
         to -= 1
         while path.byte(to) != '/' { to -= 1 }
@@ -209,7 +236,10 @@ priv fn Budget.entry(mut b: Budget, folder: str, name: str) -> str needs { std.s
 /// The text of the small file at `path` (absolute). `.None` when it is missing, is a folder, is over
 /// 1 MiB, or the budget is spent.
 pub fn Budget.read(mut b: Budget, path: str) -> Option<str> needs { std.sys.Fs } {
-    if b.files.get_view(path) is .Some(hit) { return hit.to_owned() }
+    if b.files.get_view(path) is .Some(hit) {
+        let text: Option<str> = hit.to_owned()
+        return if b.spend((text.clone() ?? "").len()) { text } else { .None }
+    }
     if !path.starts_with("/") || b.on_demand(path) || !b.take() { return .None }
     let text: Option<str> = try {
         let at = std.path.OsPath.from_str(path)
@@ -220,5 +250,5 @@ pub fn Budget.read(mut b: Budget, path: str) -> Option<str> needs { std.sys.Fs }
         std.Malformed { .. } => .None
     }
     b.files.insert(path.clone(), text.clone())
-    text
+    if b.spend((text.clone() ?? "").len()) { text } else { .None }
 }

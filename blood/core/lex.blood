@@ -238,10 +238,14 @@ pub fn same_command(a: str, b: str) -> bool {
     true
 }
 
-/// The variable a `$` at `at` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`.
+/// The variable a `$` at `at` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`, `$1`, `$@`, `$*`.
+/// `.None` for `$$`, `$?`, `$#` and `$!`: a number, which never moves a path.
 priv fn var_at(s: str, at: u64) -> Option<str> {
     let j = at + 1
-    if j < s.len() && s.byte(j) == '{' {
+    let braced = j < s.len() && s.byte(j) == '{'
+    let first = if braced { j + 1 } else { j }
+    if first < s.len() && (is_digit(s.byte(first)) || one_of(s.byte(first), "@*")) { return .Some(s[first..first + 1].clone()) }
+    if braced {
         j += 1
         if j < s.len() && one_of(s.byte(j), "#!") { j += 1 }
     } else if !(j < s.len() && (is_alpha(s.byte(j)) || s.byte(j) == '_')) {

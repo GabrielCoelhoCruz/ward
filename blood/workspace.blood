@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "oracle", "guard", "guard/cli", "audit", "feeds", "feeds/oracle", "live", "live/cli", "os", "plugins", "app", "pkg/**"]
-    default: ["core", "oracle", "guard", "guard/cli", "audit", "feeds", "feeds/oracle", "live", "live/cli", "os", "plugins", "app"]
+    members: ["core", "oracle", "guard", "guard/cli", "guard/faulty", "audit", "feeds", "feeds/oracle", "live", "live/cli", "os", "plugins", "app", "pkg/**"]
+    default: ["core", "oracle", "guard", "guard/cli", "guard/faulty", "audit", "feeds", "feeds/oracle", "live", "live/cli", "os", "plugins", "app"]
     toolchain: "0.0.20"
 }

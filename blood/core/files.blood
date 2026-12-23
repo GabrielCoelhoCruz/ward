@@ -2,13 +2,13 @@
 namespace ward.core
 
 /// Where a call runs: its folder, the folder it may write in, and the home folder above them.
-pub struct Place { pub cwd: str, pub root: str, pub home: Option<str>, budget: Budget }
+pub struct Place { pub cwd: str, pub root: str, pub home: Option<str>, pub budget: Budget }
 
 pub fn Place.of(call: ToolCall) -> Place needs { std.sys.Fs } {
     let cwd = normalize(call.cwd)
     let named = if call.root is .Some(r) { normalize(r) } else { cwd.clone() }
-    // The paths a tool names are few, so nothing bounds the work on them.
-    let budget = Budget.new(std.u64.MAX, .Some(named.clone()))
+    // Each file a tool names is worth a few calls.
+    let budget = Budget.new(FS_BUDGET + 4 * MAX_FILES, .Some(named.clone()))
     let root = budget.real(named) ?? named
     let home = home_above(.Some(root.clone()), .Some(cwd.clone()))
     Place { cwd, root, home, budget }
@@ -35,14 +35,28 @@ priv struct Target {
 }
 
 /// `path` matches one of `allow_paths`.
-priv fn PolicyConfig.opened(c: PolicyConfig, path: str, place: Place) -> bool {
-    c.allow_paths.any({ r => path_rule(place.expand(r), path, .Some(place.root.clone()), true) })
+priv fn PolicyConfig.opened(c: PolicyConfig, path: str, mut place: Place) -> bool {
+    for r in c.allow_paths { if path_rule(place.expand(r), path, .Some(place.root.clone()), true, mut place.budget) { return true } }
+    false
+}
+
+/// The deny rule the file `t` matches, by its name or where its links lead.
+priv fn PolicyConfig.denied_file(c: PolicyConfig, t: Target, mut place: Place) -> Option<str> {
+    let root = place.root.clone()
+    for r in c.deny_paths { if denies(r, t.probe, root, mut place.budget) || denies(r, t.named, root, mut place.budget) { return .Some(r.clone()) } }
+    .None
+}
+
+/// The secret `t` names or leads to.
+priv fn Target.secret(t: Target, mut b: Budget) -> Option<str> {
+    let kind = secret(t.probe, mut b)
+    if kind is .None { secret(t.named, mut b) } else { kind }
 }
 
 /// Also without letter case, as macOS names files: `.ENV` is `.env`.
-priv fn denies(rule: str, path: str, root: str) -> bool {
-    path_rule(rule, path, .Some(root.clone()), false)
-        || path_rule(std.text.ascii_lower_str(rule), std.text.ascii_lower_str(path), .Some(std.text.ascii_lower_str(root)), false)
+priv fn denies(rule: str, path: str, root: str, mut b: Budget) -> bool {
+    path_rule(rule, path, .Some(root.clone()), false, mut b)
+        || path_rule(std.text.ascii_lower_str(rule), std.text.ascii_lower_str(path), .Some(std.text.ascii_lower_str(root)), false, mut b)
 }
 
 pub fn PolicyConfig.files(c: PolicyConfig, call: ToolCall, write: bool) -> Verdict needs { std.sys.Fs } {
@@ -52,30 +66,33 @@ pub fn PolicyConfig.files(c: PolicyConfig, call: ToolCall, write: bool) -> Verdi
         // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
         return stop(.Unclassified, "cannot tell which file ${call.tool} changes", .None, c.checkpoint)
     }
-    if targets.len() > MAX_FILES { return stop_too_large(c.checkpoint) }
+    // Every file is held against the deny rules first, so a stop on one never hides a refusal.
+    for t in targets {
+        if c.denied_file(t, mut place) is .Some(rule) {
+            return deny(if t.secret(mut place.budget) is .None { .ScopeEscape } else { .SecretAccess }, "${t.shown} matches the deny rule `${rule}`")
+        }
+        if place.budget.spent { return deny_too_large() }
+    }
     for t in targets {
         // The path as named and, through its links, the file it reaches (`envlink -> .env`).
-        let kind = secret(t.probe)
-        if kind is .None { kind = secret(t.named) }
-        if c.deny_paths.find_index({ r => denies(r, t.probe, place.root) || denies(r, t.named, place.root) }) is .Some(i) {
-            return deny(if kind is .None { .ScopeEscape } else { .SecretAccess }, "${t.shown} matches the deny rule `${c.deny_paths[i]}`")
-        }
-        if kind is .Some(k) { return stop(.SecretAccess, "${k}: ${t.shown}", .None, write && c.checkpoint) }
+        if t.secret(mut place.budget) is .Some(k) { return stop(.SecretAccess, "${k}: ${t.shown}", .None, write && c.checkpoint) }
         if write { if sensitive_write(t.probe) is .Some(k) { return stop(.ScopeEscape, "${k}: ${t.shown}", .None, c.checkpoint) } }
     }
+    if targets.len() > MAX_FILES { return deny_too_large() }
     let all_opened = true
     for t in targets {
         let .Some(path) = t.scope.clone() else {
             if write { return stop(.ScopeEscape, "cannot tell where ${t.shown} points", .None, c.checkpoint) }
             continue
         }
-        let opened = c.opened(path, place)
+        let opened = c.opened(path, mut place)
         if !opened { all_opened = false }
         if within(path, place.root) || is_temp(path) || opened { continue }
         let rule: Option<str> = .Some("${if t.folder { path.clone() } else { folder_of(path) ?? path.clone() }}/**")
         return if write { stop(.ScopeEscape, "writes ${t.shown}, outside the repo", rule, c.checkpoint) } else { ask(.ScopeEscape, "reads ${t.shown}, outside the repo", rule, false) }
     }
     if write && c.mode == PolicyMode.Strict && !all_opened { return ask(.Unclassified, "strict mode asks before every edit", .None, c.checkpoint) }
+    if place.budget.spent { return deny_too_large() }
     allow(if write { "edits inside the repo" } else { "reads inside the repo" })
 }
 
@@ -148,7 +165,9 @@ priv fn patch_files(patch: str) -> Vec<str> {
         let file = ""
         for mark in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] { if after(line, mark) is .Some(f) { file = trim(f) } }
         for mark in ["+++ ", "--- "] {
-            if after(line, mark) is .Some(f) { file = trim(if starts_with_any(f, "ab") && std.text.matches_at(f, 1, "/") { f[2..].clone() } else { f.clone() }) }
+            if after(line, mark) is .Some(f) { let name = if f.starts_with("\"") { header_path(f) } else { trim(f) }
+                file = trim(if starts_with_any(name, "ab") && std.text.matches_at(name, 1, "/") { name[2..].clone() } else { name })
+            }
         }
         if !file.is_empty() && file != "/dev/null" && seen.insert(file.clone()) { out.push(file) }
     }

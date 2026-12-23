@@ -184,20 +184,40 @@ pub fn should_checkpoint_tool(tool: str, input: std.json.Value) -> bool needs { 
     }
 }
 
-/// `ward hook claude|codex --pre-tool`: what to print for the hook's input, `None` for nothing.
-pub fn evaluate_pre_tool(agent: Agent, stdin: str, env: HookEnv) -> Option<str> needs { Firewall } {
-    let .Some(req) = parse_request(stdin, agent) else {
-        if !unreadable_may_run_unseen(stdin, agent) { return .None }
-        let reply = Reply.Deny { reason: "ward blocked: it could not read this call, and the call could run unseen." }
-        return if agent is .Codex { codex_output(reply) } else { claude_output(reply) }
-    }
-    req.pid = env.pid
-    if agent is .Codex { return codex_output(evaluate(req, env)) }
-    req.config = env.config.clone()
-    claude_output(evaluate(req, env))
+/// What the policy decides about a call, and what the rest of the hook reads from the policy.
+@derive(Eq, Show, std.Json)
+pub struct Judged {
+    pub verdict: Verdict
+    /// The effective policy at the call's folder is strict.
+    pub strict: bool
+    /// The user's policy file was read, so a rule in it can take effect.
+    pub sound: bool
+    /// The call may change files, so a checkpoint comes first when it runs.
+    pub saves: bool
 }
 
-priv fn evaluate(req: Request, env: HookEnv) -> Reply needs { Firewall } {
+/// `ward hook claude|codex --pre-tool`: what to print for the hook's input, `None` for nothing, with
+/// every step in this process. The hook itself runs them in a child (`supervised`).
+pub fn evaluate_pre_tool(agent: Agent, stdin: str, env: HookEnv) -> Option<str> needs { Firewall } {
+    let .Some(req) = parse_request(stdin, agent) else { return output(agent, unread(agent, stdin)) }
+    let e = judge(req, env)
+    let reply = answer(agent, stdin, env, e.call)
+    if !e.call.saves || (reply is .Deny(_)) { return output(agent, reply) }
+    output(agent, after_save(reply, save(req, e.root), env))
+}
+
+/// `reply` as `agent` reads it.
+fn output(agent: Agent, reply: Reply) -> Option<str> { if agent is .Codex { codex_output(reply) } else { claude_output(reply) } }
+
+/// The reply to hook input that reads as no tool call.
+fn unread(agent: Agent, stdin: str) -> Reply {
+    if unreadable_may_run_unseen(stdin, agent) { .Deny("ward blocked: it could not read this call, and the call could run unseen.") } else { .Pass }
+}
+
+/// A judged call. `root`: the git repo its folder is in.
+struct Weighed { call: Judged, root: Option<str> }
+
+fn judge(req: Request, env: HookEnv) -> Weighed needs { Firewall } {
     let e = load_policy(env.global_policy, req.cwd, env.policy_mode, .None)
     let verdict = Rules.judge(e.policy, ToolCall { tool: req.tool_name.clone(), input: req.tool_input.clone(), cwd: req.cwd.clone(), root: e.root.clone() })
     let writes = match verdict {
@@ -205,19 +225,32 @@ priv fn evaluate(req: Request, env: HookEnv) -> Reply needs { Firewall } {
         .Escalate { checkpoint, .. } => checkpoint || should_checkpoint_tool(req.tool_name, req.tool_input)
         .Deny { .. } => false
     }
-    let reply = decide(req, env, verdict, e.policy)
-    if !writes || !e.policy.checkpoint || (reply is .Deny(_)) { return reply }
-    // A call that may change files runs only once undo can put them back. Outside git there is
-    // nothing to snapshot.
+    Weighed { call: Judged { verdict, strict: e.policy.strict, sound: e.policy.broken.is_none(), saves: writes && e.policy.checkpoint }, root: e.root.clone() }
+}
+
+/// Takes the checkpoint before a call runs; why it could not. Outside git there is nothing to snapshot.
+fn save(req: Request, root: Option<str>) -> Option<str> needs { Machine, Rules } {
     try {
         // The root is where the policy looked; asking git for it again would say the same.
-        let _ = create_at(e.root ?? repo_root(req.cwd)?, req.session_id, req.tool_name, label(req.tool_name, req.tool_input), now_ms())?
-    } catch {
-        why => if e.root.is_some() {
-            return .Deny("ward blocked: Undo unavailable: ${why.message()}. Fix the repository so ward can snapshot it, or turn checkpoints off in ${env.global_policy}.")
-        }
-    }
-    reply
+        let _ = create_at(root ?? repo_root(req.cwd)?, req.session_id, req.tool_name, label(req.tool_name, req.tool_input), now_ms())?
+        .None
+    } catch { why => if root.is_some() { .Some(why.message()) } else { .None } }
+}
+
+/// The reply to the hook input `stdin`, judged as `call`, before any checkpoint.
+fn answer(agent: Agent, stdin: str, env: HookEnv, call: Judged) -> Reply needs { Firewall } {
+    // Read here only once the judge has read it and lived.
+    let .Some(req) = parse_request(stdin, agent) else { return unread(agent, stdin) }
+    req.pid = env.pid
+    if agent is .Claude { req.config = env.config.clone() }
+    decide(req, env, call)
+}
+
+/// `reply` once the checkpoint is taken, or `failed` for a reason: a call that may change files runs only
+/// once undo can put them back.
+fn after_save(reply: Reply, failed: Option<str>, env: HookEnv) -> Reply {
+    let .Some(why) = failed else { return reply.clone() }
+    .Deny("ward blocked: Undo unavailable: $why. Fix the repository so ward can snapshot it, or turn checkpoints off in ${env.global_policy}.")
 }
 
 /// A Red Zone call no rail answered, as the terminal shows it, or (at `Caution`) a call strict mode
@@ -230,15 +263,15 @@ pub struct Held {
     pub reason: str
 }
 
-priv fn decide(req: Request, env: HookEnv, verdict: Verdict, policy: Policy) -> Reply needs { Firewall } {
-    match verdict {
+priv fn decide(req: Request, env: HookEnv, call: Judged) -> Reply needs { Firewall } {
+    match call.verdict {
         .Allow(reason) => .Allow(.Some(reason.clone()))
         .Deny { reason, .. } => .Deny("ward blocked: $reason")
         .Escalate { level, category, reason, rule, .. } => {
             let command: Option<str> = if Rules.kind(req.tool_name) is .Shell { Rules.shell_command(req.tool_input) } else { .None }
             let held = Held { level, category: category.clone(), summary: command ?? req.summary(), reason: reason.clone() }
             // A denied Red Zone call may name the global exception that would allow it, when one can.
-            escalated(req, env, held, policy.broken.is_none() && rule.is_some(), policy.strict)
+            escalated(req, env, held, call.sound && rule.is_some(), call.strict)
         }
     }
 }

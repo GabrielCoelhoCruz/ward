@@ -80,6 +80,12 @@ priv fn cargo_passes(sub: str, passed: Vec<str>) -> bool {
 /// `NAME=value` or path to the program, no flag outside its list, and nothing `destructive`
 /// (`cat .env`). Anything else takes two presses.
 pub fn routine(command: str) -> bool needs { std.sys.Fs } {
+    let b = Budget.new(FS_BUDGET, .None)
+    routine_within(command, mut b)
+}
+
+/// `routine`, its work counted in `b`.
+pub fn routine_within(command: str, mut b: Budget) -> bool needs { std.sys.Fs } {
     if has_any(command, "><$$`#\\") { return false }
     let any = false
     for s in lex(command) {
@@ -93,7 +99,12 @@ pub fn routine(command: str) -> bool needs { std.sys.Fs } {
         for a in head(args, end) { if a.starts_with("+") || (a.starts_with("-") && !allowed_flag(program, a)) { return false } }
         if !listed(program, args) || !cargo_passes(nth(args, 0), tail(args, end + 1)) { return false }
     }
-    any && !destructive(command)
+    any && !stops(assess_within(command, .None, .None, [], [], mut b))
+}
+
+/// One of `pipes` holds a Red Zone finding.
+priv fn stops(pipes: Vec<Pipeline>) -> bool {
+    pipes.any({ p => p.findings.any({ f => f.level == RiskLevel.RedZone }) || p.commands.any({ c => c.findings.any({ f => f.level == RiskLevel.RedZone }) }) })
 }
 
 /// True when every command in `command` only reads: a reader with no flag that writes or runs
