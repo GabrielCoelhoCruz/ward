@@ -28,8 +28,8 @@ priv fn worst(findings: Vec<Finding>) -> Option<RiskCategory> {
 
 /// A Red Zone finding an exact allow rule may cover. Formatting a disk, writing raw bytes, secrets
 /// and writes outside the repo are never covered (`allow_paths` opens a folder instead), nor is
-/// turning ward off.
-priv fn waivable(f: Finding) -> bool { f.category != RiskCategory.SecretAccess && f.category != RiskCategory.ScopeEscape && f.kind != "mkfs" && f.kind != "dd of=" }
+/// turning ward off, or what ward did not read to its end, which could be any of them.
+priv fn waivable(f: Finding) -> bool { f.category != RiskCategory.SecretAccess && f.category != RiskCategory.ScopeEscape && !among(f.kind.replace(" ", "_"), "mkfs dd_of= too_large_to_inspect nested_too_deep") }
 
 priv fn told(f: Finding) -> str { "${f.kind}: ${f.detail}" }
 
@@ -43,35 +43,45 @@ pub fn PolicyConfig.shell(c: PolicyConfig, call: ToolCall) -> Verdict needs { st
         if text_at(call.input, key) is .Some(d) { cwd = resolve(d, .Some(place.cwd.clone()), place.home) ?? place.cwd.clone() }
     }
     let opened: Vec<str> = [place.expand(r) for r in c.allow_paths]
-    let pipes = assess(command, .Some(cwd), .Some(place.root.clone()), c.protected_branches, opened)
-    let commands: u64 = 0
-    for p in pipes { commands += p.commands.len() }
-    if commands * (c.deny_commands.len() + c.allow_commands.len() + c.repo_allow_commands.len()) > MAX_MATCHES { return stop_too_large(c.checkpoint) }
-    if c.denied(pipes) is .Some(v) { return v }
+    let budget = Budget.new(FS_BUDGET, .Some(place.root.clone()))
+    let pipes = assess_within(command, .Some(cwd), .Some(place.root.clone()), c.protected_branches, opened, mut budget)
+    let refuses = !c.deny_commands.is_empty()
+    if refuses {
+        if c.denied(pipes, mut budget) is .Some(v) { return v }
+        if budget.spent { return deny_too_large() }
+    }
+    let own: Vec<Exact> = [Exact { rule: r.clone(), text: canonical(r) } for r in c.allow_commands]
+    let repo: Vec<str> = [canonical(r) for r in c.repo_allow_commands]
+    let rules: Vec<Rule> = [Rule.of(r) for r in c.allow_commands]
+    for r in c.repo_allow_commands { rules.push(Rule.of(r)) }
     for p in pipes {
         // Only the user's own exact rule waives the Red Zone; any rule covers what is left.
-        let whole = !p.moved && c.allow_commands.any({ r => same_rule(r, p.text, command) })
+        let whole = !p.moved && names(mut own, p.text, command, mut budget)
         for cmd in p.commands {
-            let own = whole || (!p.moved && c.allow_commands.any({ r => same_rule(r, cmd.text, command) }))
-            if c.stopped(cmd.findings, own, cmd.text, p.moved) is .Some(v) { return v }
+            let waived = whole || (!p.moved && names(mut own, cmd.text, command, mut budget))
+            if c.stopped(cmd.findings, waived, cmd.text, p.moved) is .Some(v) { return v }
         }
         if c.stopped(p.findings, whole, p.text, p.moved) is .Some(v) { return v }
     }
+    let asked: Option<Verdict> = .None
     for p in pipes {
-        let whole = !p.moved && (c.allow_commands.any({ r => same_rule(r, p.text, command) }) || c.repo_allow_commands.any({ r => canonical(r) == p.text }))
+        let whole = !p.moved && names(mut own, p.text, command, mut budget)
+        if !whole && !p.moved { for r in repo { if budget.spend(1) && r == p.text { whole = true } } }
         if whole { continue }
         for cmd in p.commands {
-            if c.allow_commands.any({ r => matches_rule(r, cmd.words) }) || c.repo_allow_commands.any({ r => matches_rule(r, cmd.words) }) { continue }
+            if asked.is_some() { break }
+            if covered(rules, cmd.words, mut budget) { continue }
             // Allowed above by an exact rule.
             if cmd.findings.any({ f => f.level == RiskLevel.RedZone }) { continue }
             if cmd.findings.find_index({ f => f.level == RiskLevel.Caution }) is .Some(i) {
-                return ask(cmd.findings[i].category, told(cmd.findings[i]), suggest(cmd), false)
-            }
-            if !((c.mode == PolicyMode.Guard && guard_safe(cmd)) || routine(cmd.text)) {
-                return ask(.Unclassified, "`${cmd.text}` is not a known local command", suggest(cmd), false)
+                asked = .Some(ask(cmd.findings[i].category, told(cmd.findings[i]), suggest(cmd), false))
+            } else if !((c.mode == PolicyMode.Guard && guard_safe(cmd)) || routine_within(cmd.text, mut budget)) {
+                asked = .Some(ask(.Unclassified, "`${cmd.text}` is not a known local command", suggest(cmd), false))
             }
         }
     }
+    if budget.spent { return stop_too_large(c.checkpoint) }
+    if asked is .Some(v) { return v.clone() }
     allow("local command")
 }
 
@@ -86,11 +96,12 @@ priv fn PolicyConfig.stopped(c: PolicyConfig, findings: Vec<Finding>, waived: bo
 }
 
 /// The refusal for the first command or pipe a deny rule matches.
-priv fn PolicyConfig.denied(c: PolicyConfig, pipes: Vec<Pipeline>) -> Option<Verdict> needs { std.sys.Fs } {
-    if c.deny_commands.is_empty() { return .None }
+priv fn PolicyConfig.denied(c: PolicyConfig, pipes: Vec<Pipeline>, mut b: Budget) -> Option<Verdict> {
+    let rules: Vec<Rule> = [Rule.of(r) for r in c.deny_commands]
+    let glued: Vec<Rule> = [Rule.of(glue_redirects(r)) for r in c.deny_commands]
     for p in pipes {
         for cmd in p.commands {
-            if c.deny_rule(cmd.words, cmd.start, 0) is .Some(rule) { return .Some(deny(worst(cmd.findings) ?? .Unclassified, "`${cmd.text}` matches the deny rule `${rule}`")) }
+            if deny_rule(rules, cmd.words, cmd.start, 0, mut b) is .Some(k) { return .Some(deny(worst(cmd.findings) ?? .Unclassified, "`${cmd.text}` matches the deny rule `${c.deny_commands[k]}`")) }
         }
     }
     // A rule that names a redirection matches the command or pipeline as written, with it.
@@ -98,8 +109,16 @@ priv fn PolicyConfig.denied(c: PolicyConfig, pipes: Vec<Pipeline>) -> Option<Ver
         let written: Vec<str> = [cmd.text.clone() for cmd in p.commands]
         written.push(p.text.clone())
         for text in written {
+            if !b.spend(text.len()) { return .None }
             let words = words_of(text, "")
-            let .Some(i) = c.deny_commands.find_index({ r => matches_rule(r, words) || matches_rule(glue_redirects(r), words) }) else { continue }
+            let hit: Option<u64> = .None
+            for k in 0..rules.len() {
+                if rules[k].covers(words, mut b) || glued[k].covers(words, mut b) {
+                    hit = .Some(k)
+                    break
+                }
+            }
+            let .Some(i) = hit else { continue }
             let category: Option<RiskCategory> = .None
             for cmd in p.commands { if category is .None { category = worst(cmd.findings) } }
             return .Some(deny(category ?? .Unclassified, "`${text}` matches the deny rule `${c.deny_commands[i]}`"))
@@ -111,20 +130,22 @@ priv fn PolicyConfig.denied(c: PolicyConfig, pipes: Vec<Pipeline>) -> Option<Ver
 /// The deny rule one simple command (`words`, its program at `start`) matches: as written, from
 /// its program on, with its program named without its folder (`/usr/bin/git`), and for a command
 /// that runs another command line (`bash -c '…'`, `eval …`, `find -exec …`) any command in that line.
-priv fn PolicyConfig.deny_rule(c: PolicyConfig, words: Vec<str>, start: u64, depth: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn deny_rule(rules: Vec<Rule>, words: Vec<str>, start: u64, depth: u64, mut b: Budget) -> Option<u64> {
     let program = tail(words, start)
-    let name = base(nth(program, 0))
+    let name = program_name(nth(program, 0))
     let args = tail(program, 1)
     let bare = program.clone()
-    if !bare.is_empty() { bare[0] = name.clone() }
+    if !bare.is_empty() { bare[0] = base(program[0]) }
     // `git -C dir push` is `git push`: git's own options come before its subcommand.
     let plain = bare.clone()
+    // A GNU tool under its other name (`grm` is `rm`).
+    if !plain.is_empty() { plain[0] = name.clone() }
     if name == "git" {
         plain = ["git"]
         plain.append_cloned(tail(args, git_subcommand(args)))
     }
-    if c.deny_commands.find_index({ r => matches_rule(r, words) || matches_rule(r, program) || matches_rule(r, bare) || matches_rule(r, plain) }) is .Some(i) {
-        return .Some(c.deny_commands[i].clone())
+    for k in 0..rules.len() {
+        if rules[k].covers(words, mut b) || rules[k].covers(program, mut b) || rules[k].covers(bare, mut b) || rules[k].covers(plain, mut b) { return .Some(k) }
     }
     if depth >= 8 { return .None }
     let inner: Vec<str> = []
@@ -153,37 +174,57 @@ priv fn PolicyConfig.deny_rule(c: PolicyConfig, words: Vec<str>, start: u64, dep
         }
     }
     for line in inner {
-        for p in assess(line, .None, .None, [], []) {
-            for cmd in p.commands { if c.deny_rule(cmd.words, cmd.start, depth + 1) is .Some(rule) { return .Some(rule) } }
-        }
+        for cmd in commands_in(line, mut b) { if deny_rule(rules, cmd.words, cmd.start, depth + 1, mut b) is .Some(k) { return .Some(k) } }
     }
     .None
 }
 
-/// The exact allow rule `rule` names the command whose `canonical` text is `text`, in the call's
-/// command line `raw`. Canonical text drops quoting, so `'$OUT'`, `"$OUT"` and `$OUT` read alike
-/// though a shell expands them differently. When `text` holds anything an expansion, quoting or a
-/// redirection could change (`$`, a backtick, a glob, `~`, a quote, a backslash, braces, `>`), the
-/// rule must be the whole command line, quoted and expanded the same way (`same_command`);
-/// otherwise the call needs review.
-priv fn same_rule(rule: str, text: str, raw: str) -> bool {
-    if canonical(rule) != text { return false }
-    for i in 0..text.len() {
-        let c = text.byte(i)
-        if !(is_alpha(c) || is_digit(c) || one_of(c, " -_./:=@%+,|;")) { return same_command(rule, raw) }
+/// An allow rule as it names one exact command. `whole`: the rule is the call's whole command line, read
+/// once when it matters.
+priv struct Exact { rule: str, text: str, whole: Option<bool> = .None }
+
+/// One of `rules` names the command whose `canonical` text is `text`, in the call's command line `raw`.
+/// Canonical text drops quoting, so `'$OUT'`, `"$OUT"` and `$OUT` read alike though a shell expands
+/// them differently. When `text` holds anything an expansion, quoting or a redirection could change
+/// (`$`, a backtick, a glob, `~`, a quote, a backslash, braces, `>`), the rule must be the whole command
+/// line, quoted and expanded the same way (`same_command`); otherwise the call needs review.
+priv fn names(mut rules: Vec<Exact>, text: str, raw: str, mut b: Budget) -> bool {
+    for i in 0..rules.len() {
+        if !b.spend(1) { return false }
+        if rules[i].text != text { continue }
+        if plain_text(text) { return true }
+        if rules[i].whole is .None { rules[i].whole = .Some(same_command(rules[i].rule, raw)) }
+        if rules[i].whole == .Some(true) { return true }
     }
+    false
+}
+
+priv fn plain_text(text: str) -> bool {
+    for i in 0..text.len() { if !(is_alpha(text.byte(i)) || is_digit(text.byte(i)) || one_of(text.byte(i), " -_./:=@%+,|;")) { return false } }
     true
 }
 
-/// `rule` covers the command `words`: word by word, `*` inside a word is any text, and a last word
-/// `*` is any further words (`docker compose *`).
-priv fn matches_rule(rule: str, words: Vec<str>) -> bool {
-    let pattern = words_of(rule, "")
-    let open = !pattern.is_empty() && pattern[pattern.len() - 1] == "*"
-    if open { pattern.truncate(pattern.len() - 1) }
-    if pattern.is_empty() || words.len() < pattern.len() || (!open && words.len() > pattern.len()) { return false }
-    for i in 0..pattern.len() { if !glob(pattern[i], words[i]) { return false } }
+/// A command rule split into its words. `open`: its last word is `*`, any further words.
+priv struct Rule { words: Vec<str>, open: bool }
+
+priv fn Rule.of(rule: str) -> Rule {
+    let words = words_of(rule, "")
+    let open = !words.is_empty() && words[words.len() - 1] == "*"
+    if open { words.truncate(words.len() - 1) }
+    Rule { words, open }
+}
+
+/// The rule covers the command `words`: word by word, `*` inside a word is any text, and a last word `*`
+/// is any further words (`docker compose *`).
+priv fn Rule.covers(r: Rule, words: Vec<str>, mut b: Budget) -> bool {
+    if !b.spend(1) || r.words.is_empty() || words.len() < r.words.len() || (!r.open && words.len() > r.words.len()) { return false }
+    for i in 0..r.words.len() { if !glob(r.words[i], words[i], mut b) { return false } }
     true
+}
+
+priv fn covered(rules: Vec<Rule>, words: Vec<str>, mut b: Budget) -> bool {
+    for r in rules { if r.covers(words, mut b) { return true } }
+    false
 }
 
 /// `rule` with each redirection joined to its target (`> /dev/null` → `>/dev/null`), the way
@@ -227,6 +268,7 @@ priv fn subcommand(word: str) -> bool {
 /// building, testing, formatting and local git. Package installs, network tools, deploys,
 /// interpreters and unknown programs are not on it.
 priv fn guard_safe(c: Command) -> bool {
+    if new_wrapper(head(c.words, c.start)) { return false }
     for w in head(c.words, c.start) { if among(base(w), "sudo doas") || (w.contains("=") && !w.starts_with("-")) { return false } }
     let words = tail(c.words, c.start)
     if words.is_empty() { return true }
@@ -243,7 +285,7 @@ priv fn guard_safe(c: Command) -> bool {
         "env" => args.is_empty()
         "find" => !(any_starts(args, "-exec") || any_starts(args, "-ok") || any_starts(args, "-fprint") || any_among(args, "-delete -fls"))
         "fd" | "fdfind" => !any_among(args, "-x --exec -X --exec-batch")
-        "sed" => pos.is_empty() || sed_safe(sub)
+        "sed" => sed_edits_text(args)
         "awk" => !args.any({ a => mentions(a, ["system", "|", ">", "getline"]) })
         "git" => match sub {
             "status" | "diff" | "log" | "show" | "add" | "commit" | "switch" | "checkout" | "branch" | "fetch" | "rev-parse" | "blame" | "ls-files" | "describe" | "shortlog" | "merge-base" | "tag" | "restore" | "reset" | "init" | "mv" | "grep" => true
@@ -263,16 +305,3 @@ priv fn guard_safe(c: Command) -> bool {
 }
 
 priv fn risky_name(s: str) -> bool { mentions(s, ["deploy", "publish", "release", "destroy", "prod", "upload", "push"]) }
-
-/// A `sed` script that only edits text: no `e` (run a command), `w` (write a file) or `r` (read
-/// one) command or flag.
-priv fn sed_safe(script: str) -> bool {
-    for part in script.replace("\n", ";").replace("}", ";").split(";") {
-        let cmd = trim_start_of(part, "0123456789 ,$$!{")
-        if starts_with_any(cmd, "ewWrR") { return false }
-        if cmd.len() < 2 || cmd.byte(0) != 's' { continue }
-        let mark = cmd[1..step(cmd, 1)].clone()
-        if has_any(nth(cmd.split(mark), 3), "ew") { return false }
-    }
-    true
-}

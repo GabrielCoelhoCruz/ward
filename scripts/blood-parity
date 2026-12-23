@@ -2,7 +2,7 @@
 """Runs the same cases through the Rust firewall and its Blood port and prints every difference.
 
 Cases, all from one seed: every string in the Rust firewall tests, read as a command; random shell
-lines; the same lines under other folders, policies and tools; policy files, sound and broken; file,
+lines; commands and rules built to cost time; the same lines under other folders, policies and tools; policy files, sound and broken; file,
 patch and web tools; and calls in a scratch repo with real links and git files. Every field the Rust
 side answers is compared.
 
@@ -12,7 +12,7 @@ import argparse, collections, concurrent.futures, json, os, pathlib, random, re,
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ["crates/ward-core/tests/policy.rs", "crates/ward-core/tests/risk.rs", "crates/ward-core/tests/props_risk.rs",
-         "crates/ward-core/tests/props_firewall.rs", "crates/ward-core/tests/props_policy.rs", "crates/ward-core/src/risk.rs",
+         "crates/ward-core/tests/review.rs", "crates/ward-core/tests/props_firewall.rs", "crates/ward-core/tests/props_policy.rs", "crates/ward-core/src/risk.rs",
          "crates/ward-core/src/policy.rs", "crates/ward-cli/tests/pre_tool.rs", "verify/firewall/firewall.rs"]
 CWD = "/Users/me/code/app"
 # How many processes answer at once on each side.
@@ -26,7 +26,8 @@ PROGRAMS = """rm unlink shred env printenv set export declare typeset find fd rs
 bun ruby perl psql mysql sqlite3 watch parallel su script flock osascript awk gawk hostname scutil hostnamectl drop redis-cli mongosh terraform pulumi kubectl helm aws gcloud gsutil fly vercel netlify cargo npm pnpm
 yarn npx bunx twine uv docker podman gh security gpg curl wget nc scp ssh ls cat head rg grep sed jq tee touch mkdir sort tar unzip make go pytest ruff tsc ward ward-cli open cd pushd popd echo printf base64 xxd openssl
 /usr/bin/git ./run.sh WARD tree which stash true""".split()
-WRAPS = ["", "", "", "", "", "sudo", "sudo -u root", "env A=1", "env", "env -S 'rm -r x'", "nohup", "timeout 5", "timeout", "xargs", "xargs -n 1", "nice -n 5", "A=1", "time", "command", "command -v", "exec -a x", "then", "function f {", "for x in", "doas", "busybox"]
+WRAPS = ["", "", "", "", "", "sudo", "sudo -u root", "env A=1", "env", "env -S 'rm -r x'", "nohup", "timeout 5", "timeout", "xargs", "xargs -n 1", "nice -n 5", "A=1", "time", "command", "command -v", "exec -a x", "then", "function f {", "for x in", "doas", "busybox",
+         "arch -arm64", "arch -arch x86_64", "gtimeout 5", "genv -C /etc", "env -C src", "env -C .. env -C src", "env -iC ..", "sudo -nD /etc", "script -q /dev/null", "sandbox-exec -f p.sb", "flock l", "taskpolicy -c utility", "xcrun", "chroot /x", "gxargs -0I {}", "sudo -nu root", "env -iS'rm -r x'"]
 WORDS = """reset --hard --h clean -fd -n push origin main master HEAD HEAD:main feature +main :main --force -f --force-with-lease --mirror --all --tags --follow-tags --delete -d -D -M -C checkout -- . ./a -b -B switch
 restore --staged -S -W --worktree branch stash drop clear list pop reflog expire filter-branch filter-repo gc --prune=now prune worktree add remove update-ref config --global --get core.hooksPath core.hooksPath=/x -c user.name clone
 mv rm apply commit -m status log diff show remote rev-parse init --cached --index --check --stat -p1 -p --directory=/etc -r -R -rf -i -o -a -s -x --exec -exec ; + {} -name -type -delete -print --recursive 777 0777 755 of=/dev/disk1 of=out if=.env /dev/null
@@ -52,13 +53,13 @@ OPTIONS = {k: v.split("|") if "|" in v else v.split() for k, v in {
     "docker": "exec -it -e A=1 -u root web rm -rf /x compose push up run -- sh -c",
     "kubectl": "delete apply exec -it pod -- rm -rf /x get pods scale edit -n prod",
     "npm": "run test publish --dry-run deploy build exec dlx x rm -rf -y unpublish release:prod lint",
-    "cargo": "test build fmt clippy --check -- --fix -D warnings publish --dry-run -n run +nightly -p ward-cli policy allow x init --force --config a=b",
+    "cargo": "r r run -- -- +stable --color never -C crates/ward-cli --manifest-path w/Cargo.toml --bin ward --example x -pward-app claude-hook uninstall login-item off test build fmt clippy --check -- --fix -D warnings publish --dry-run -n run +nightly -p ward-cli policy allow x init --force --config a=b",
     "npx": "-p x --package y -y rm -rf z git push -f",
     "curl": "-X POST PUT get -XDELETE --request=PATCH --request= --request put -d x @.env --data=x --json --form -T -sT -F -fsSL -o /etc/x --output=a -c jar -H .env https://x.y https://a.webhook.site http://metadata.google.internal/x xoxb-1234567890-abcdefgh -u a:b",
     "wget": "--post-data=x --body-file=.env --method=PUT --method=get --method=HEAD -O /etc/x -P ../d https://x.y",
     "ssh": "-p 22 -i ~/.ssh/id_rsa host user@host rm -rf /x -t sudo -o A=b git push -f origin main",
     "scp": "-i k a.txt host:/x .env",
-    "rsync": "-av --delete --delete-after a.txt host:/x rsync://h/x ../out -e ssh .env out/",
+    "rsync": "A=1/../../../../x foo/b://../../../../x -av --delete --delete-after a.txt host:/x rsync://h/x ../out -e ssh .env out/",
     "find": ". -name *.pem -exec -execdir -ok rm -r {} + ; \\; sh -c ls -delete git push -f -fprint x -type f",
     "fd": "-e rs -x -X --exec rm {} -rf -tf x .env",
     "xargs": "-I {} -n1 -n 2 -0 rm -rf git push -f sh -c ls --max-args 3 cat .env",
@@ -66,7 +67,12 @@ OPTIONS = {k: v.split("|") if "|" in v else v.split() for k, v in {
     "cp": "-r a.txt b.txt ../x -t /etc --target-directory=.git/hooks .env out/",
     "ln": "-s -sf --symbolic a.txt ../x ~ .env src h /etc/hosts",
     "tar": "-xf a.tar -C /etc --directory=../x -czf out.tar .env src",
-    "sed": "-i -e s/a/b/ s/a/b/w 1e s,a,b,e --in-place=.b -n --expression a.rs ../x .env p r 1,5d}w;x",
+    "sed": "-i|-i|''|-I|.bak|-i.bak|-i'/etc/*'|-Ei|-ni|-e|-es/a/b/|-ne's/a/b/p'|-fscript.sed|-f|../s.sed|--file=x.sed|--expression=s/a/b/|--expr=1e|s/a/b/|s/a/b/w 1e|s,a,b,e|--in-place=.b|--in-place|-n|--expression|a.rs|../x|.env|p|r|1,5d}w;x|/etc/hosts|~/.zshrc|/a b/d|/a/w/etc/hosts|/a/,$!{s/[/]/b/g;p;}|1e rm -r x|w ../x|r .env|s|a|b|gw ../x|/foo/c/../../etc/hosts|/etc/d|--|-l|5|$!N;y/ab/cd/;ta",
+    "gsed": "-i s/a/b/ 1d /etc/hosts a.rs -n", "grm": "-r -f a.txt ../x", "gcp": "a.txt /etc/x -t/etc", "gtimeout": "5 -s KILL rm -r x cargo test git push -f",
+    "jq": "-r|.|.a b|--arg|x|/a b|-f|/Users/someone/a b|a.json|../x|.env|--slurpfile|--indent|2",
+    "yq": "-i|e|eval|.|/a b|/Users/someone/a b/x|a.yaml|-o|json",
+    "cd": "$X - ~- .. src /etc /Users/me/code/app $(pwd)", "popd": "-n +1", "pushd": "src ..", "touch": "a.txt $1 ~-/x ~$1 $$ x.$$ ${1} $@ ../x b",
+    "gcc": "-c a.c -o/etc/x -o x -I/usr/include -fno-common --output=/etc/y", "unzip": "a.zip -d/etc -od ../x -x y", "arch": "-arm64 -x86_64 -arch -e A=1 rm -r x cargo test",
     "perl": "-e -pi -ne -i unlink('a') s/a/b/ a.rs ../x -E .env",
     "awk": '-F|,|-v|a=1|-f|p.awk|--|{print}|BEGIN{system("ls")}|{system("rm "$1)}|{print \\| "sh"}|-e|--source|a.txt|.env|/a b/',
     "grep": "-e pat -r -rn --include=*.rs --include *.env -f pats .env src /etc/x ~/x --file",
@@ -86,13 +92,13 @@ OPTIONS = {k: v.split("|") if "|" in v else v.split() for k, v in {
     "command": "-v -V rm -r x -p ls",
     "export": "-p A=1 A X -n", "declare": "-p -f -F -x A=1 API_TOKEN", "printenv": "PATH API_KEY my_secret -0", "set": "-e -- x", "hostname": "-f x -F y --file -s",
     "openssl": "enc base64 -d -in .env rsa -out x.pem", "base64": "-d -D --decode -i .env -w0", "security": "find-generic-password dump-keychain -w list-keychains",
-    "ward": "claude-hook codex-hook uninstall install policy allow show test init --force undo --config x",
-    "open": "-a Ward.app -n --args --args claude-hook uninstall policy allow x -b dev.ward https://x.y",
+    "ward": "login-item off on claude-hook codex-hook uninstall install policy allow show test init --force undo --config x",
+    "open": "-aWard-0.3.1.app /tmp/copy.app --arg login-item off -a Ward.app -n --args --args claude-hook uninstall policy allow x -b dev.ward https://x.y",
     "make": "test check deploy -f x A=1 -j4 release prod", "python3": "-c -m pytest unittest http.server x.py -u -",
     "tee": "-a a.txt ../x .env ~/.zshrc /dev/null", "ls": "-la .env ~/.ssh src /etc -Z -5",
     "cat": "-n .env .env* .e?v .[a-f]nv .[!a]nv .[^e]nv [a-]x *.pe[m-] *.pe[m-z] .en[v-z] .en[t-] .{env,x} .env.example '*.pem' *.pem id_rsa* .*/id_rsa a.txt ~/.aws/* /etc/shadow /etc/shad?w gh/hosts.yml .docker/config.json",
 }.items()}
-QUOTED = ["rm -rf x", "git push --force", "a b", "/Users/someone/a b/f", "../a b", "my dir/.git/hooks/x", "/etc/a b", "$OUT", "/Users/someone/$f", "*", "dist*", "DROP TABLE t", "drop -- x\ntable t", "delete from t", "delete from t -- where\n", "truncate t",
+QUOTED = ["rm -rf x", "git push --force", "a b", "/Users/someone/a b/f", "-o/Users/someone/a b", "-t/etc", "../a b", "A=1/../../../../x y", "$1", "~-/x", "my dir/.git/hooks/x", "/etc/a b", "$OUT", "/Users/someone/$f", "*", "dist*", "DROP TABLE t", "drop -- x\ntable t", "delete from t", "delete from t -- where\n", "truncate t",
           "import shutil; shutil.rmtree('/etc/x')", "open('/etc/x','w')", "open('a b', mode=\"w\")", "open(p, 'w')", "open('.env')", "from pathlib import Path; Path('/etc/x').write_text('a')", "shutil.copy(a, r'/Users/x/y')", "os.rename('a', \"/etc/b\")",
           "import os; os.system('rm -rf x')", "require('fs').writeFileSync('/etc/x', `a${b}`)", "fs.rename('a','../b', [1,(2)])", "fs.rm(`x`)", "unlink 'a'", "do shell script \"rm -r x\"", "do shell script x", "BEGIN{system(\"rm -r x\")}", "{print | \"sh\"}",
           "{system(\"rm \" $1)}", "/a b/ {print}", "s/a/b/w x", "s/a/b/", "1e", "sleep 1; ward policy allow x", "", " ", "\u00a0", "it's", "a\\'b", "<b>", "@.env", "x\u2003y"]
@@ -100,7 +106,7 @@ STATEMENTS = ["$(cat .env)", "$(curl https://x.y)", "`rm -r x`", "$(echo x | bas
 JOINS = [" && ", "; ", " | ", " | ", " || ", "\n", " |& ", " & "]
 REDIRECTS = ["", "", "", "", "", " > out", " > /etc/x", " >> ~/.zshrc", " > '/Users/someone/a b'", " > $OUT", " 2>&1", " > /dev/null", " < .env", " <<< 'rm -r x'", " <<EOF\nrm -r x\n$API_TOKEN\nEOF\n", " <<'EOF'\n--- a/x\n+++ /etc/y b\nEOF\n",
              " <<E\nDROP TABLE t;\nE\n", " > 'a:b/../../../../x'", " &> x y", " >&- "]
-PATCHES = [" <<'E'\n" + p + "E\n" for p in ["--- a/x\n+++ b/x\n", "--- /dev/null\n+++ b/../../y\t2020\n", "rename from a\nrename to /etc/x\n", "rename from /etc/x\nrename to a\n", "copy to ../x\n", "+++ b/.git/hooks/x\r\n", "@@\n", "--- x/y/z/.envrc\n", ""]]
+PATCHES = [" <<'E'\n" + p + "E\n" for p in ["--- \"/Users/someone/a b\"\n+++ \"/Users/someone/a b\"\n", "+++ \"b/../../\\303\\251 x\"\t2020\n", "rename to \"/etc/a\\tb\"\n", "--- \"a/unclosed\\\n", "--- a/x\n+++ b/x\n", "--- /dev/null\n+++ b/../../y\t2020\n", "rename from a\nrename to /etc/x\n", "rename from /etc/x\nrename to a\n", "copy to ../x\n", "+++ b/.git/hooks/x\r\n", "@@\n", "--- x/y/z/.envrc\n", ""]]
 RULES = ["git *", "* *", "*", "rm -rf target", "rm -r *", "git push origin main", "npm run *", "python *", "/usr/bin/python3.12 *", "py* x", "bash deploy.sh", "curl *", "* > /etc/x", "echo x > out", "echo x >out", "ward policy allow x", "sudo *", "xargs *", "git push --force",
          "terraform apply", "?*", "find *", "eval *", "cat a | sh", "", "  ", "psql -c 'DROP TABLE t'", "echo '$OUT'", "a'b", "\"", "\\", "\u0001", "é*", "git push *", "drop table t"]
 PATH_RULES = ["/Users/someone/**", "~/x", "~/notes/*", "../x", "*.log", "/etc/*", "src/**/a.rs", "**", "**/**/x", "/", "", "src/", "/Users/me/code/app/x", "/Users/me/code/*", "$HOME/x", "~", ".env*", "/tmp", "a/*", "./x", "//a", "**/*.pem", "/Users/me/code/app/../../x/*"]
@@ -190,7 +196,7 @@ def policy(rng):
 
 def tool_input(rng, paths):
     path = lambda: rng.choice(paths)
-    patch = lambda: "*** Begin Patch\n" + "".join(rng.choice(["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: ", "+++ b/", "--- a/", "+++ "]) + path() + rng.choice(["\n", "\r\n", " \n"]) for _ in range(rng.randint(0, 3)))
+    patch = lambda: "*** Begin Patch\n" + "".join(rng.choice(["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: ", "+++ b/", "--- a/", "+++ ", "+++ \"b/a b/", "--- \"/etc/\\303\\251"]) + path() + rng.choice(["\n", "\r\n", " \n"]) for _ in range(rng.randint(0, 3)))
     return rng.choice([
         lambda: ("Read", {"file_path": path()}), lambda: ("Edit", {"file_path": path(), "old_string": "a"}), lambda: ("Write", {"file_path": path(), "content": "x"}), lambda: ("Write", {}), lambda: ("NotebookEdit", {"notebook_path": path()}),
         lambda: ("Glob", {"pattern": path(), "path": path()}), lambda: ("Glob", {"pattern": path()}), lambda: ("Grep", {"pattern": "x", "glob": path()}), lambda: ("grep", {"include": path(), "path": path()}), lambda: ("LS", {"path": path()}),
@@ -234,7 +240,33 @@ def scratch(seed):
     return base, names, [(str(a), str(b) if b else None) for a, b in places]
 
 
+def long_cases():
+    """Commands and rules built to cost time: both sides must give up at the same step."""
+    each = lambda f, n: " ".join(f(i) for i in range(n))
+    nested = "rm -rf x"
+    for _ in range(7):
+        nested = "sh -c '" + nested.replace("'", "'\\''") + "'"
+    for c in ["touch " + "a " * 100_000, "awk '" + "system(" * 28_000 + "'", 'python3 -c "' + "open(" * 40_000 + '"', 'node -e "' + "rm(" * 66_000 + '"', "cd a;" * 40_000, "cat " + each(lambda i: f"a{i}*", 25_000), "echo " + each(lambda i: f"$T{i}_TOKEN", 14_000),
+              "cat " + "[" * 200_000, "cat ." + "a*" * 100_000, "$(" * 100_000, "find . -exec " * 15_000 + ";", "python3 -c \"Path('a')" + ".write_text()" * 15_000 + '"', "cat " + each(lambda i: f"a{i}*", 10_000) + " " + each(lambda i: f"'b{i}*'", 10_000) + " ../x",
+              "parallel " * 8 + "echo " + "a " * 50_000, "watch " * 8 + "echo " + "'a b' " * 30_000, ('node -e "' + "rm(" * 1_700 + '";') * 45, "awk '" + 'system("ls");' * 18_000 + "'", "git push;" * 28_000, each(lambda i: "cat " + "{" * 60 + "a," * 1_900, 60),
+              each(lambda i: "cat " + "{a,b}" * 6 + "a" * 4_000, 60), "cat " + each(lambda i: ".e[" + "0-0" * 80 + "]v", 1_000), each(lambda i: f"touch /x{i}" + "/a" * 60 + ";", 1_900), "sed " + "-e 's/a/b/e' " * 19_000, "cat <<E\n$A\nE\n" * 18_000 + "rm -rf x", nested]:
+        yield {"command": c, "cwd": CWD, "root": CWD}
+    edit = lambda tool, given, policy="": {"command": "x", "tool": tool, "input": given, "policy": policy, "cwd": CWD, "root": CWD}
+    for n, more in [(4_096, ""), (4_096, "*** Update File: .env\n"), (60_000, "*** Update File: .env\n")]:
+        yield edit("apply_patch", {"command": "".join(f"*** Update File: {'a/' * 5}f{i}.txt\n" for i in range(n)) + more})
+    for pattern in ["*" + "a" * 50_000 + "b", "*" + "?a" * 25_000 + "b"]:
+        rules = f'deny_paths = ["{pattern}"]\ndeny_commands = ["{pattern}"]\n'
+        yield edit("Edit", {"file_path": "a" * 100_000}, rules)
+        yield {"command": "a" * 100_000, "policy": rules, "cwd": CWD, "root": CWD}
+    rules = lambda key, some: f"{key} = [{','.join(map(json.dumps, some))}]\n"
+    yield {"command": "echo '$x1' ../y;" * 16_000, "policy": rules("allow_commands", [f"echo '$x{i}'" for i in range(2_000)]), "cwd": CWD, "root": CWD}
+    for first in ["badcmd x; ", ""]:
+        yield {"command": first + "ls; " * 20_000, "policy": rules("deny_commands", ["badcmd *"] + [f"r{i} *" for i in range(20_000)]), "cwd": CWD, "root": CWD}
+    yield {"command": "echo hi", "policy": "\ufeff" * 200_000 + "allow_commands = []\n", "cwd": CWD, "root": CWD}
+
+
 def cases(n, seed, base, names, places):
+    yield from long_cases()
     found = list(dict.fromkeys(s for t in TESTS for s in strings(t) if s and len(s) < 4000))
     rng = random.Random(seed)
     lines = found + [soup(rng) if i % 3 else line(rng) for i in range(n)] + [line(rng) for _ in range(n)]
@@ -266,7 +298,7 @@ def cases(n, seed, base, names, places):
 def run(cmd, lines):
     """What `cmd` answers to each case, split over `JOBS` processes."""
     def part(some):
-        r = subprocess.run(cmd, input="".join(some), capture_output=True, text=True, timeout=300)
+        r = subprocess.run(cmd, input="".join(some), capture_output=True, text=True, timeout=600)
         if r.returncode:
             sys.exit(f"{cmd[0]} failed ({r.returncode}):\n{r.stderr[-2000:]}")
         return [json.loads(answer) for answer in r.stdout.split("\n") if answer]

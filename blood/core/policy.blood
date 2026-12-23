@@ -47,13 +47,18 @@ pub struct PolicyConfig {
     pub broken: Option<str> = .None
 }
 
-/// The most files one tool call may name, and the most times one shell call may try a rule on a
-/// command. Past either, judging it could outlast the hook, so it stops as Red Zone.
+/// The most files one tool call may name. Past it, or past the work one judgement may do (`Budget`),
+/// judging the call could outlast the hook.
 pub const MAX_FILES: u64 = 4096
-pub const MAX_MATCHES: u64 = 1000000
 
-/// The stop for a call past `MAX_FILES` or `MAX_MATCHES`.
-pub fn stop_too_large(checkpoint: bool) -> Verdict { stop(.Unclassified, "too large to inspect: command too large to inspect", .None, checkpoint) }
+const TOO_LARGE: str = "too large to inspect: command too large to inspect"
+
+/// The stop for a call too large to judge that no deny rule matches.
+pub fn stop_too_large(checkpoint: bool) -> Verdict { stop(.Unclassified, TOO_LARGE, .None, checkpoint) }
+
+/// The refusal of a call too large to judge while a deny rule might match in what was not read: a limit
+/// never turns a deny into an ask.
+pub fn deny_too_large() -> Verdict { deny(.Unclassified, "${TOO_LARGE}, so a deny rule may match it") }
 
 /// One tool call an agent wants to make. `cwd` is where it runs; `root` bounds where it may write
 /// (`cwd` when there is no repo).
@@ -237,8 +242,8 @@ pub fn only_wildcards(rule: str) -> bool { has_any(rule, "*?") && words_of(rule,
 /// `program` (named with or without its folder) runs whatever code or command it is given, so a
 /// wildcard after it allows anything: shells, interpreters (also `python3.12`) and wrappers.
 pub fn runs_anything(program: str) -> bool {
-    let name = base(program)
-    if among(name, "sh bash zsh fish dash ksh ash csh tcsh pwsh python python3 node ruby perl php deno osascript eval exec command builtin sudo doas env xargs ssh source . nohup nice time timeout") { return true }
+    let name = program_name(program)
+    if among(name, "sh bash zsh fish dash ksh ash csh tcsh pwsh python python3 node ruby perl php deno osascript eval exec command builtin sudo doas env xargs ssh source . nohup nice time timeout coproc stdbuf caffeinate chronic unbuffer ionice setsid busybox arch sandbox-exec taskpolicy xcrun chroot taskset chrt strace dtruss watch parallel su script flock") { return true }
     "python pypy perl ruby php node".split(" ").any({ p => name.starts_with(p) && versioned(name, p.len()) })
 }
 

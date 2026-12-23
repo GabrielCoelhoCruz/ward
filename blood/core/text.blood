@@ -37,11 +37,6 @@ pub fn after(s: str, prefix: str) -> Option<str> {
     if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
 }
 
-/// `s` without its trailing `suffix`; `.None` when it does not end with it.
-pub fn before(s: str, suffix: str) -> Option<str> {
-    if s.ends_with(suffix) { .Some(s[..s.len() - suffix.len()].clone()) } else { .None }
-}
-
 /// What stands before and after the first `mark`.
 pub fn split_once(s: str, mark: str) -> Option<(str, str)> {
     let at = s.find(mark) catch { NotFound {} => return .None }

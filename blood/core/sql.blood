@@ -19,7 +19,7 @@ pub fn sql(args: Vec<str>, s: Simple, prev: Option<Simple>, stdin: Option<str>, 
     if stdin is .Some(text) { statements.push(text.clone()) }
     drops(std.text.join(statements, "\n"), mut out)
     for part in statements { unscoped_deletes(part, mut out) }
-    let from_file = args.any({ a => among(a, "-f --file -i") || a.starts_with("--file=") || a.contains(".read ") || a.starts_with(".read") })
+    let from_file = args.any({ a => among(a, "-f --file -i") || a.contains(".read ") || a.starts_with(".read") }) || !values_of(args, "-f --file -i", "-c -d -e -F -h -L -o -p -P -R -T -U -v -u -Q -S -H -D").is_empty()
     let redirected = s.redirects.any({ r => r.op == "<" && !r.target.text.is_empty() })
     let piped_file = false
     if prev is .Some(p) {

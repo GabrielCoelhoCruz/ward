@@ -120,6 +120,8 @@ pub struct Run {
     pub budget: Budget
     pub dir: Option<str>
     pub moved: bool = false
+    /// A `cd` went where ward cannot follow (`cd $X`, `popd`, `cd -`), so a relative path is anywhere.
+    pub lost: bool = false
     /// How many command lines hold the one being read.
     pub depth: u64 = 0
 }
@@ -131,7 +133,8 @@ const MAX_INPUT: u64 = 262144
 /// it runs cannot be told.
 const DEPTH: u64 = 8
 
-/// The answer for a command ward will not read whole: too long, or past the file system budget.
+/// The answer for a command ward will not read whole: too long, or past its budget. No rule waives it:
+/// what was left unread could be anything.
 priv fn too_large(command: str) -> Pipeline {
     let why = Finding { level: .RedZone, category: .Unclassified, kind: "too large to inspect", detail: "command too large to inspect" }
     Pipeline { text: command.clone(), findings: [why], moved: false }
@@ -139,17 +142,47 @@ priv fn too_large(command: str) -> Pipeline {
 
 /// What each command and pipe of `command` risks, nested substitutions first.
 pub fn assess(command: str, cwd: Option<str>, root: Option<str>, protected: Vec<str>, allowed: Vec<str>) -> Vec<Pipeline> needs { std.sys.Fs } {
-    if command.len() > MAX_INPUT { return [too_large(command)] }
-    let dir: Option<str> = if cwd is .Some(d) { .Some(normalize(d)) } else { .None }
-    let bound: Option<str> = if root is .Some(r) { .Some(normalize(r)) } else { dir.clone() }
-    let budget = Budget.new(FS_BUDGET, bound)
-    let real_root: Option<str> = if bound is .Some(r) { .Some(budget.real(r) ?? r.clone()) } else { .None }
-    let home = home_above(bound, dir)
-    let run = Run { root: bound, real_root, home, protected: protected.clone(), allowed: allowed.clone(), budget, dir }
+    let bound = root.clone()
+    if bound is .None { bound = cwd.clone() }
+    let budget = Budget.new(FS_BUDGET, if bound is .Some(r) { .Some(normalize(r)) } else { .None })
+    assess_within(command, cwd, root, protected, allowed, mut budget)
+}
+
+/// `assess`, its work counted in `budget`.
+pub fn assess_within(command: str, cwd: Option<str>, root: Option<str>, protected: Vec<str>, allowed: Vec<str>, mut budget: Budget) -> Vec<Pipeline> needs { std.sys.Fs } {
     let out: Vec<Pipeline> = []
-    run.pipelines(command, mut out)
-    if run.budget.spent { out.push(too_large(command)) }
+    if command.len() > MAX_INPUT {
+        budget.spent = true
+    } else {
+        let dir: Option<str> = if cwd is .Some(d) { .Some(normalize(d)) } else { .None }
+        let bound: Option<str> = if root is .Some(r) { .Some(normalize(r)) } else { dir.clone() }
+        let real_root: Option<str> = if bound is .Some(r) { .Some(budget.real(r) ?? r.clone()) } else { .None }
+        let home = home_above(bound, dir)
+        let run = Run { root: bound, real_root, home, protected: protected.clone(), allowed: allowed.clone(), budget: std.mem.replace(mut budget, Budget.new(0, .None)), dir }
+        run.pipelines(command, mut out)
+        budget = std.mem.replace(mut run.budget, Budget.new(0, .None))
+    }
+    if budget.spent { out.push(too_large(command)) }
     out
+}
+
+/// The words of a command, and where its program starts.
+pub struct CommandWords { pub words: Vec<str>, pub start: u64 }
+
+/// Each command in `line` and in its substitutions: what `assess` reads, without judging it.
+pub fn commands_in(line: str, mut budget: Budget) -> Vec<CommandWords> {
+    let out: Vec<CommandWords> = []
+    commands_below(line, 0, mut budget, mut out)
+    out
+}
+
+priv fn commands_below(line: str, depth: u64, mut budget: Budget, mut out: Vec<CommandWords>) {
+    if depth > DEPTH || !budget.spend(line.len()) { return }
+    for s in lex(line) {
+        for body in s.subs() { commands_below(body, depth + 1, mut budget, mut out) }
+        let words = s.texts()
+        out.push(CommandWords { start: program_start(words).at, words })
+    }
 }
 
 /// The home folder above `root`, else the one above `dir`.
@@ -201,6 +234,7 @@ pub fn Run.pipelines(mut r: Run, line: str, mut out: Vec<Pipeline>) needs { std.
         }
         return
     }
+    if !r.budget.spend(line.len()) { return }
     let simples = lex(line)
     let i: u64 = 0
     while i < simples.len() {
@@ -226,11 +260,13 @@ pub fn Run.pipelines(mut r: Run, line: str, mut out: Vec<Pipeline>) needs { std.
 priv fn Run.inside(mut r: Run, line: str, mut out: Vec<Pipeline>) needs { std.sys.Fs } {
     let dir = r.dir.clone()
     let moved = r.moved
+    let lost = r.lost
     r.depth += 1
     r.pipelines(line, mut out)
     r.depth -= 1
     r.dir = dir
     r.moved = moved
+    r.lost = lost
 }
 
 /// What one simple command risks, and what the pipe into it risks (`curl … | sh`).
@@ -247,15 +283,20 @@ pub fn Run.nested(mut r: Run, text: str, mut into: Vec<Finding>) needs { std.sys
 /// The risks of `words` run as one command (`find -exec …`, `npx …`). `many`: it runs once per
 /// file, or on many files at once.
 pub fn Run.nested_words(mut r: Run, words: Vec<str>, many: bool, mut into: Vec<Finding>) needs { std.sys.Fs } {
+    let size: u64 = 0
+    for w in words { size += w.len() + 1 }
+    if !r.budget.spend(size) { return }
     let s = Simple { words: [Word { text: w.clone() } for w in words] }
     let found = Found {}
     let dir = r.dir.clone()
     let moved = r.moved
+    let lost = r.lost
     r.depth += 1
     let _ = r.judge(s, .None, many, mut found)
     r.depth -= 1
     r.dir = dir
     r.moved = moved
+    r.lost = lost
     for f in found.mine { push(mut into, f) }
     for f in found.pipe { push(mut into, f) }
 }
@@ -276,7 +317,7 @@ priv fn only_prints(args: Vec<str>) -> bool { args.all({ a => a == "-p" }) }
 priv fn flushes(args: Vec<str>) -> bool { args.any({ a => among(std.text.ascii_lower_str(a), "flushall flushdb") }) }
 
 /// `hostname x` or `hostname -F file` sets the name; other options only print it.
-priv fn names_a_host(args: Vec<str>) -> bool { any_among(args, "-F --file") || args.any({ a => !a.starts_with("-") }) }
+priv fn names_a_host(args: Vec<str>) -> bool { args.any({ a => !a.starts_with("-") || a.starts_with("-F") || a == "--file" }) }
 priv fn hostname_change(mut out: Vec<Finding>) { red(mut out, .InfraProd, "hostname change", "renames this machine") }
 
 /// Substitutions in `words` that download or decode what a shell then runs.
@@ -320,7 +361,21 @@ priv fn Run.judge(mut r: Run, s: Simple, prev: Option<Simple>, each: bool, mut f
         secret_vars(s, mut found.mine)
         return start
     }
-    let name = if bare { "env" } else { base(words[start]) }
+    let name = if bare { "env" } else { program_name(words[start]) }
+    // `env -C dir`, `sudo -D dir`: the command runs there, the ones after it do not. A program that
+    // wraps `cd` moves itself, not the shell.
+    let folders = wrapped_in(head(words, start))
+    let apart = !folders.is_empty() || new_wrapper(head(words, start))
+    // The shell opens the redirections before it runs the command, so those files are where it is now.
+    let inner = s.clone()
+    if !folders.is_empty() || among(name, "cd pushd popd") {
+        r.paths("", [], Simple { redirects: s.redirects.clone() }, mut found.mine)
+        inner.redirects = []
+    }
+    let dir = r.dir.clone()
+    let moved = r.moved
+    let lost = r.lost
+    for d in folders { r.enter(d) }
     let args = tail(words, start + 1)
     let stdin = stdin_text(s, prev)
     if among(name, "rm unlink") {
@@ -333,9 +388,28 @@ priv fn Run.judge(mut r: Run, s: Simple, prev: Option<Simple>, each: bool, mut f
     network(name, args, mut found.mine)
     if name == "ssh" { r.over_ssh(args, mut found.mine) }
     if prev is .Some(p) { piped_into(name, p.texts(), mut found.pipe) }
-    r.paths(name, args, s, mut found.mine)
+    r.paths(name, args, inner, mut found.mine)
     secret_vars(s, mut found.mine)
+    if apart {
+        r.dir = dir
+        r.moved = moved
+        r.lost = lost
+    }
     start
+}
+
+/// Follows a `cd` to `target`.
+priv fn Run.enter(mut r: Run, target: str) {
+    let to: Option<str> = if target == "-" { .None } else { resolve(target, r.dir, r.home) }
+    r.moved = true
+    // No such folder when its name is that long, and each step would cost more.
+    if (to.clone() ?? "").len() > PATH_MAX {
+        r.budget.spent = true
+        return
+    }
+    // Without a folder to start from, a relative one says nothing new.
+    r.lost = to.is_none() && (r.lost || r.dir.is_some() || among(target, "- ~-") || target.starts_with("~-/") || has_any(target, "$$`"))
+    r.dir = to
 }
 
 /// `rm` and `unlink`: `ops` are the files they name.
@@ -369,16 +443,8 @@ priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64
     let pos = positionals(args)
     let rest = s.words.slice(std.num.min(start + 1, s.words.len()), s.words.len())
     match name {
-        "cd" | "pushd" => {
-            let to = resolve(if pos.is_empty() { "~" } else { pos[0].clone() }, r.dir, r.home)
-            // No such folder when its name is that long, and each step would cost more.
-            if (to.clone() ?? "").len() > PATH_MAX { r.budget.spent = true } else { r.dir = to }
-            r.moved = true
-        }
-        "popd" => {
-            r.dir = .None
-            r.moved = true
-        }
+        "cd" | "pushd" => r.enter(if pos.is_empty() { "~" } else { pos[0].clone() })
+        "popd" => r.enter("-")
         "shred" => red(mut out, .DestructiveFs, "shred", "overwrites files so they cannot be recovered")
         "env" => env_dump(mut out)
         "printenv" if pos.is_empty() => env_dump(mut out)
@@ -417,6 +483,9 @@ priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64
         "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" | "pgcli" | "mycli" => sql(args, s, prev, stdin, mut out)
         "watch" | "parallel" | "su" | "script" | "flock" | "osascript" => r.payload(name, args, mut out)
         "awk" | "gawk" | "mawk" | "nawk" => r.awk(args, mut out)
+        "sed" => for run in sed_edit(args, mut r.budget).runs {
+            if run.is_empty() { hidden_payload(mut out, "runs the text sed edits as a command") } else { r.nested(run, mut out) }
+        }
         "hostname" if names_a_host(args) => hostname_change(mut out)
         "scutil" if args.contains("--set") => hostname_change(mut out)
         "hostnamectl" if among(nth(pos, 0), "set-hostname hostname") && pos.len() > 1 => hostname_change(mut out)
@@ -426,7 +495,7 @@ priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64
         _ => if lang(name) is .Some(l) {
             for code in code_of(l, name, args, stdin) { r.script(l, code, mut out) }
         } else {
-            ward_command(name, args, pos, mut out)
+            r.ward_command(name, args, mut out)
             r.infra(name, args, pos, mut out)
         }
     }
@@ -447,7 +516,7 @@ priv fn Run.finds(mut r: Run, name: str, args: Vec<str>, mut out: Vec<Finding>) 
             cmd.push(args[i].clone())
             i += 1
         }
-        if among(base(nth(cmd, 0)), "rm unlink shred") {
+        if among(program_name(nth(cmd, 0)), "rm unlink shred") {
             red(mut out, .DestructiveFs, "find -exec rm", "deletes every file it finds")
         } else {
             r.nested_words(cmd, true, mut out)
