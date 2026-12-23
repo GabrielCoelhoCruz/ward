@@ -730,7 +730,7 @@ fn a_command_built_to_cost_time_is_judged_in_time_that_follows_its_length() {
 fn a_limit_on_work_never_hides_what_a_command_does() {
     for (command, kind) in [
         (format!("touch {} && rm -r src", (0..500).map(|i| format!("/x{i}")).collect::<Vec<_>>().join(" ")), "rm -r"),
-        (format!("awk 'BEGIN{{{}system(\"rm -r x\")}}'", "system(\"ls\");".repeat(500)), "hidden payload"),
+        (format!("awk 'BEGIN{{{}system(\"rm -r x\")}}'", "system(\"ls\");".repeat(500)), "rm -r"),
         (format!("python3 -c \"{}open('/etc/x','w')\"", "f(".repeat(3) + &"open(".repeat(40_000)), "unknown write destination"),
         (format!("{} echo x > .zshrc", "cd aaaaaaaaaaaaaaaaaaa;".repeat(400)), "too large to inspect"),
     ] {
