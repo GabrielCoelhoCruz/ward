@@ -11,6 +11,7 @@ use ward_core::pre_tool::PreToolAgent;
 use ward_core::runner;
 
 use crate::policy_eval::{self, Escalate, HookEnv};
+use crate::supervise;
 
 fn fail(message: impl std::fmt::Display, code: i32) -> ! {
     eprintln!("{message}");
@@ -30,7 +31,7 @@ pub fn codex_home() -> PathBuf {
 }
 
 /// `ward hook claude|codex --pre-tool`: reads the hook's input on stdin and prints the decision
-/// ([`policy_eval::evaluate_claude_pre_tool`]). `escalate` reaches the rail; `ward-cli` has none.
+/// ([`supervise::answer`]). `escalate` reaches the rail; `ward-cli` has none.
 /// Always exits 0.
 pub fn hook_pre_tool(agent: PreToolAgent, escalate: Option<Escalate>) {
     // Input cut short or not UTF-8 is judged as it reads: silence would let the call run unseen.
@@ -38,14 +39,10 @@ pub fn hook_pre_tool(agent: PreToolAgent, escalate: Option<Escalate>) {
     let _ = std::io::stdin().read_to_end(&mut bytes);
     let stdin = String::from_utf8_lossy(&bytes);
     let mut env = HookEnv::from_env();
-    let out = match agent {
-        PreToolAgent::Claude => policy_eval::evaluate_claude_pre_tool(&stdin, &env, escalate),
-        PreToolAgent::Codex => {
-            env.pid = parent_pid();
-            policy_eval::evaluate_codex_pre_tool(&stdin, &env, escalate)
-        }
-    };
-    if let Some(out) = out {
+    if agent == PreToolAgent::Codex {
+        env.pid = parent_pid();
+    }
+    if let Some(out) = supervise::answer(agent, &stdin, &env, escalate) {
         println!("{out}");
     }
 }

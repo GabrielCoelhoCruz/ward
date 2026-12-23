@@ -9,8 +9,12 @@
 //! shell, an SQL client or an interpreter, `find -exec`, `xargs`, `npx`, and commands sent over
 //! `ssh` or `docker exec`.
 
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
 /// How much a command risks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RiskLevel {
     Safe,
     /// Worth a look: it reaches the network, reads outside the repo, or deletes one file.
@@ -20,7 +24,7 @@ pub enum RiskLevel {
 }
 
 /// What a finding risks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RiskCategory {
     DestructiveFs,
     DestructiveGit,
@@ -70,9 +74,7 @@ pub fn analyze_shell(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     let mut out: Vec<RiskFinding> = Vec::new();
     for p in assess(command, cwd, repo_root, protected_branches, &[]) {
         for f in p.commands.into_iter().flat_map(|c| c.findings).chain(p.findings) {
-            if !out.iter().any(|o| o.kind == f.kind && o.detail == f.detail) {
-                out.push(f);
-            }
+            push(&mut out, f.level, f.category, f.kind, f.detail);
         }
     }
     out
@@ -288,6 +290,11 @@ fn allowed_flag(program: &str, arg: &str) -> bool {
 /// `sudo`, `NAME=value` or path to the program, no flag outside [`FLAGS`], and nothing
 /// [`destructive`] (`cat .env`). Anything else takes two presses.
 pub fn routine(command: &str) -> bool {
+    routine_within(command, &Budget::new(None))
+}
+
+/// [`routine`], its work counted in `budget`.
+pub(crate) fn routine_within(command: &str, budget: &Budget) -> bool {
     let commands = commands(command);
     !commands.is_empty()
         && !command.contains(['>', '<', '$', '`', '#', '\\'])
@@ -308,7 +315,7 @@ pub fn routine(command: &str) -> bool {
             };
             !writes && ROUTINE.iter().any(listed)
         })
-        && !destructive(command)
+        && !assess_within(command, None, None, &[], &[], budget).iter().any(|p| p.commands.iter().flat_map(|c| &c.findings).chain(&p.findings).any(|f| f.level == RiskLevel::RedZone))
 }
 
 /// True when every command in `command` only reads: a reader on [`reader`]'s list with no flag
@@ -405,7 +412,7 @@ const LOCALE: char = '\u{7}';
 
 /// One simple command: its words, its redirections (`2>&1`, `> out`, `<<EOF`), what a heredoc or
 /// `<<<` feeds it, and whether a `|` feeds it the previous command's output.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Simple {
     words: Vec<Word>,
     redirects: Vec<(String, Word)>,
@@ -594,10 +601,15 @@ struct Heredoc {
     expands: bool,
 }
 
-/// The variable a `$` at `c[at]` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`.
+/// The variable a `$` at `c[at]` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`, `$1`, `$@`,
+/// `$*`. None for `$$`, `$?`, `$#` and `$!`: a number, which never moves a path.
 fn var_at(c: &[char], at: usize) -> Option<String> {
     let mut j = at + 1;
-    if c.get(j) == Some(&'{') {
+    let braced = c.get(j) == Some(&'{');
+    if let Some(ch) = c.get(j + usize::from(braced)).filter(|ch| ch.is_ascii_digit() || matches!(ch, '@' | '*')) {
+        return Some(ch.to_string());
+    }
+    if braced {
         j += 1;
         if matches!(c.get(j), Some('#' | '!')) {
             j += 1;
@@ -985,22 +997,65 @@ struct Ctx<'a> {
 
 /// The longest command read at all; a longer one is Red Zone as [`too_large`].
 const MAX_INPUT: usize = 256 * 1024;
+/// The most findings of one kind kept, so a command that names thousands of files costs no more
+/// than its length. The first of each kind decides, and no kind is lost.
+const SAME_KIND: usize = 64;
+/// A path longer than this names nothing on any system ward runs on.
+const PATH_MAX: usize = 4096;
 /// The most filesystem calls one analysis makes; past it the command is Red Zone as [`too_large`].
 const FS_BUDGET: usize = 4096;
+/// The most work one analysis does, in characters read (or steps that cost about as much), however
+/// often it reads the same ones: nested command lines, calls inside calls, globs and rules. Past it
+/// the command is Red Zone as [`too_large`]. A release build does it all in about a second.
+const WORK: usize = 1 << 25;
+/// What it costs to check one word as a path, in the same steps.
+const WORD: usize = 96;
 
-/// The filesystem work one analysis may do, and what it has resolved so far.
+/// The work one judgement may do, and what it has resolved so far. Every check that could read the
+/// same text again and again asks here first, so no input makes the hook outlast its limit.
 #[derive(Default)]
-struct Budget {
+pub(crate) struct Budget {
+    /// Whose folder may sit where the system mounts on demand ([`on_demand`]).
+    root: Option<String>,
+    /// The most filesystem calls.
+    calls: usize,
     used: std::cell::Cell<usize>,
+    work: std::cell::Cell<usize>,
     exhausted: std::cell::Cell<bool>,
     real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
+    /// Folders and files that do not exist, so what is under them is not looked for again.
+    missing: std::cell::RefCell<HashSet<String>>,
     files: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
 }
 
 impl Budget {
+    pub(crate) fn new(root: Option<&str>) -> Self {
+        Self { root: root.map(str::to_owned), calls: FS_BUDGET, ..Self::default() }
+    }
+
+    /// A budget for a tool that names `files` files, each worth a few filesystem calls.
+    pub(crate) fn for_files(root: Option<&str>, files: usize) -> Self {
+        Self { calls: FS_BUDGET + 4 * files, ..Self::new(root) }
+    }
+
+    /// The judgement asked for more than it may do, so what it found is not all there is.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exhausted.get()
+    }
+
+    /// Takes `n` steps of work from the budget; false once it is spent.
+    pub(crate) fn spend(&self, n: usize) -> bool {
+        let work = self.work.get().saturating_add(n);
+        self.work.set(work);
+        if work > WORK {
+            self.exhausted.set(true);
+        }
+        !self.exhausted.get()
+    }
+
     /// Takes one filesystem call from the budget; false once it is spent.
     fn take(&self) -> bool {
-        if self.used.get() >= FS_BUDGET {
+        if self.exhausted.get() || self.used.get() >= self.calls {
             self.exhausted.set(true);
             return false;
         }
@@ -1008,36 +1063,76 @@ impl Budget {
         true
     }
 
-    /// [`real`], cached, within the budget. Past the budget the path stays as it is, and the
-    /// analysis ends Red Zone.
-    fn real(&self, path: &str) -> Option<String> {
+    /// `path` (absolute) with the symlinks in the part of it that exists resolved, so a link in the
+    /// repo (`h -> ~`) cannot make a write outside it (`h/.zshrc`) look inside. `None` when the path
+    /// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
+    /// stay as they are on Windows, for relative paths, and [`on_demand`]. Past the budget the path
+    /// stays as it is, and the judgement ends Red Zone.
+    pub(crate) fn real(&self, path: &str) -> Option<String> {
         if let Some(hit) = self.real.borrow().get(path) {
             return hit.clone();
         }
-        let out = real_with(path, &mut || self.take());
+        let out = self.follow(path);
         if !self.exhausted.get() {
             self.real.borrow_mut().insert(path.to_owned(), out.clone());
         }
         out
     }
 
+    fn follow(&self, path: &str) -> Option<String> {
+        if cfg!(windows) || !path.starts_with('/') || on_demand(path, self.root.as_deref()) {
+            return Some(path.to_owned());
+        }
+        // The part of `path` still to find; what follows it does not exist.
+        let mut to = path.len();
+        loop {
+            // Asking about a name longer than [`PATH_MAX`] always fails, and copies it.
+            if to <= PATH_MAX {
+                let head = if to == 0 { "/" } else { &path[..to] };
+                if !self.spend(to) {
+                    return Some(path.to_owned());
+                }
+                if !self.missing.borrow().contains(head) {
+                    if !self.take() {
+                        return Some(path.to_owned());
+                    }
+                    if let Ok(found) = std::fs::canonicalize(head) {
+                        return Some(found.to_str().map_or_else(|| path.to_owned(), |f| normalize(&format!("{f}/{}", &path[to..]))));
+                    }
+                    if !self.take() {
+                        return Some(path.to_owned());
+                    }
+                    if to > 0 && std::fs::symlink_metadata(head).is_ok() {
+                        return None; // a dangling link, or one that cannot be followed
+                    }
+                    self.missing.borrow_mut().insert(head.to_owned());
+                }
+            }
+            if to == 0 {
+                return Some(path.to_owned());
+            }
+            to = path[..to].rfind('/').unwrap_or(0);
+        }
+    }
+
     /// The text of the small file at `path` (absolute), cached, within the budget. `None` when it
     /// is missing, is a folder, is over 1 MiB, or the budget is spent.
     fn read(&self, path: &str) -> Option<String> {
         if let Some(hit) = self.files.borrow().get(path) {
-            return hit.clone();
+            return hit.clone().filter(|text| self.spend(text.len()));
         }
-        if !path.starts_with('/') || !self.take() {
+        if !path.starts_with('/') || on_demand(path, self.root.as_deref()) || !self.take() {
             return None;
         }
         let text = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20).and_then(|_| std::fs::read_to_string(path).ok());
         self.files.borrow_mut().insert(path.to_owned(), text.clone());
-        text
+        text.filter(|text| self.spend(text.len()))
     }
 }
 
-/// The finding for a command ward will not read whole: too long, or past the filesystem budget.
-fn too_large() -> RiskFinding {
+/// The finding for a command ward will not read whole: too long, or past its [`Budget`]. No rule
+/// waives it: what was left unread could be anything.
+pub(crate) fn too_large() -> RiskFinding {
     RiskFinding { level: RiskLevel::RedZone, category: RiskCategory::Unclassified, kind: "too large to inspect", detail: "command too large to inspect".to_owned() }
 }
 
@@ -1045,25 +1140,71 @@ fn too_large() -> RiskFinding {
 struct Cwd {
     dir: Option<String>,
     moved: bool,
+    /// A `cd` went where ward cannot follow (`cd $X`, `popd`, `cd -`), so a relative path is anywhere.
+    lost: bool,
+}
+
+impl Cwd {
+    fn new(dir: Option<String>) -> Self {
+        Self { dir, moved: false, lost: false }
+    }
+
+    /// Follows a `cd` to `target`.
+    fn enter(&mut self, target: &str, ctx: &Ctx) {
+        let to = if target == "-" { None } else { resolve(target, self.dir.as_deref(), ctx.home.as_deref()) };
+        self.moved = true;
+        if to.as_ref().is_some_and(|d| d.len() > PATH_MAX) {
+            ctx.budget.exhausted.set(true); // no such folder, and each step would cost more
+            return;
+        }
+        // Without a folder to start from, a relative one says nothing new.
+        self.lost = to.is_none() && (self.lost || self.dir.is_some() || matches!(target, "-" | "~-") || target.starts_with("~-/") || target.contains(['$', '`']));
+        self.dir = to;
+    }
 }
 
 /// What each command and pipe of `command` risks, nested substitutions first. See [`analyze_shell`].
 pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, protected: &[String], allowed: &[String]) -> Vec<Pipeline> {
+    assess_within(command, cwd, repo_root, protected, allowed, &Budget::new(repo_root.or(cwd).map(normalize).as_deref()))
+}
+
+/// [`assess`], its work counted in `budget`.
+pub(crate) fn assess_within(command: &str, cwd: Option<&str>, repo_root: Option<&str>, protected: &[String], allowed: &[String], budget: &Budget) -> Vec<Pipeline> {
     let cwd = cwd.map(normalize);
     let root = repo_root.map(normalize).or_else(|| cwd.clone());
     let home = root.as_deref().and_then(home_of).or_else(|| cwd.as_deref().and_then(home_of));
-    let too_big = |findings| vec![Pipeline { text: command.to_owned(), commands: Vec::new(), findings, moved: false }];
-    if command.len() > MAX_INPUT {
-        return too_big(vec![too_large()]);
-    }
-    let budget = Budget::default();
-    let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
-    let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, budget: &budget };
     let mut out = Vec::new();
-    pipelines(command, &ctx, &mut Cwd { dir: cwd, moved: false }, &mut out, 0);
-    if budget.exhausted.get() {
-        out.extend(too_big(vec![too_large()]));
+    if command.len() > MAX_INPUT {
+        budget.exhausted.set(true);
+    } else {
+        let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
+        let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, budget };
+        pipelines(command, &ctx, &mut Cwd::new(cwd), &mut out, 0);
     }
+    if budget.exhausted() {
+        out.push(Pipeline { text: command.to_owned(), commands: Vec::new(), findings: vec![too_large()], moved: false });
+    }
+    out
+}
+
+/// The words of each command in `line` and in its substitutions, each with where its program
+/// starts: what [`assess`] reads, without judging it.
+pub(crate) fn commands_in(line: &str, budget: &Budget) -> Vec<(Vec<String>, usize)> {
+    fn read(line: &str, budget: &Budget, depth: usize, out: &mut Vec<(Vec<String>, usize)>) {
+        if depth > DEPTH || !budget.spend(line.len()) {
+            return;
+        }
+        for s in lex(line) {
+            for body in s.subs() {
+                read(body, budget, depth + 1, out);
+            }
+            let words = s.texts();
+            let start = program_start(&words.iter().map(String::as_str).collect::<Vec<_>>()).0;
+            out.push((words, start));
+        }
+    }
+    let mut out = Vec::new();
+    read(line, budget, 0, &mut out);
     out
 }
 
@@ -1082,6 +1223,9 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
             too_deep(&mut findings);
             out.push(Pipeline { text: line.to_owned(), commands: Vec::new(), findings, moved: at.moved });
         }
+        return;
+    }
+    if !ctx.budget.spend(line.len()) {
         return;
     }
     let simples = lex(line);
@@ -1119,9 +1263,14 @@ struct Found {
 
 fn push(out: &mut Vec<RiskFinding>, level: RiskLevel, category: RiskCategory, kind: &'static str, detail: impl Into<String>) {
     let detail = detail.into();
-    if !out.iter().any(|f| f.kind == kind && f.detail == detail) {
-        out.push(RiskFinding { level, category, kind, detail });
+    let mut same = 0;
+    for f in out.iter().filter(|f| f.kind == kind) {
+        same += 1;
+        if same == SAME_KIND || f.detail == detail {
+            return;
+        }
     }
+    out.push(RiskFinding { level, category, kind, detail });
 }
 
 fn red(out: &mut Vec<RiskFinding>, category: RiskCategory, kind: &'static str, detail: impl Into<String>) {
@@ -1147,6 +1296,9 @@ fn nested(text: &str, ctx: &Ctx, at: &Cwd, depth: usize, into: &mut Vec<RiskFind
 /// The risks of `words` run as one command (`find -exec …`, `npx …`). `many`: it runs once per
 /// file, or on many files at once.
 fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, into: &mut Vec<RiskFinding>) {
+    if !ctx.budget.spend(words.iter().map(|w| w.len() + 1).sum()) {
+        return;
+    }
     let s = Simple { words: words.iter().map(|w| Word::plain(w)).collect(), ..Simple::default() };
     let mut found = Found::default();
     judge(&s, None, ctx, &mut at.clone(), many, depth + 1, &mut found);
@@ -1158,12 +1310,61 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
 /// The risks of `text` run on another machine: no local paths.
 fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
     let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true, budget: ctx.budget };
-    nested(text, &far, &Cwd { dir: None, moved: false }, depth, into);
+    nested(text, &far, &Cwd::new(None), depth, into);
 }
 
 /// The last path component.
 fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
+}
+
+/// GNU tools that Homebrew and MacPorts install with a `g` before their name (`gtimeout`, `grm`).
+const G_NAMES: &[&str] = &[
+    "timeout", "env", "nice", "nohup", "stdbuf", "xargs", "time", "rm", "unlink", "shred", "mv", "cp", "ln", "install", "chmod", "chown", "chgrp", "dd", "touch", "mkdir", "rmdir", "truncate",
+    "tee", "sort", "sed", "tar", "find", "patch", "cat", "printenv", "base64",
+];
+
+/// The program `word` runs, whatever folder it is in, a GNU tool under its usual name.
+pub(crate) fn program_name(word: &str) -> &str {
+    let name = base(word);
+    name.strip_prefix('g').filter(|n| G_NAMES.contains(n)).unwrap_or(name)
+}
+
+/// The first option among `valued`, options that take a value, that the word `arg` gives, and its
+/// value when that word holds it too: `--output=x`, `-ox`, `-uox`; `None` for the value when it is
+/// the next word (`--output`, `-o`, `-uo`). A long option may be cut short, as GNU tools read it.
+/// `clusters`: the program reads `-uo` as `-u -o`; one that does not (`cc -fno-x`, `arch -arm64`)
+/// has a one-letter option only at the start of a word. Every option with a value is read here.
+fn option<'a>(arg: &'a str, valued: &[&'static str], clusters: bool) -> Option<(&'static str, Option<&'a str>)> {
+    if !arg.starts_with('-') || arg.len() < 2 {
+        return None;
+    }
+    if arg.starts_with("--") {
+        let (name, value) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v)));
+        let named = || valued.iter().find(|v| name.len() > 2 && v.starts_with("--") && v.starts_with(name));
+        return valued.iter().find(|v| **v == name).or_else(named).map(|v| (*v, value));
+    }
+    if let Some(whole) = valued.iter().find(|v| **v == arg) {
+        return Some((whole, None));
+    }
+    // An option is a letter or a digit; past anything else (`-f.env`) stands a value.
+    let letters = arg.char_indices().skip(1).take_while(|(_, c)| c.is_ascii_alphanumeric());
+    for (i, _) in letters.take(if clusters { usize::MAX } else { 1 }) {
+        if let Some(v) = valued.iter().find(|v| v.len() == 2 && arg[i..].starts_with(&v[1..])) {
+            return Some((v, Some(&arg[i + 1..]).filter(|rest| !rest.is_empty())));
+        }
+    }
+    None
+}
+
+/// The value each of `args` gives one of the options `names`, where `others` take a value too.
+fn values_of<'a>(args: &[&'a str], names: &[&'static str], others: &[&'static str]) -> Vec<&'a str> {
+    let valued = [names, others].concat();
+    let value = |(i, a): (usize, &&'a str)| match option(a, &valued, true) {
+        Some((name, value)) if names.contains(&name) => value.or_else(|| args.get(i + 1).copied()),
+        _ => None,
+    };
+    args.iter().enumerate().filter_map(value).collect()
 }
 
 /// A short flag cluster (`-rf`) that holds `flag`.
@@ -1196,7 +1397,103 @@ const DOWNLOADERS: &[&str] = &["curl", "wget", "http", "https", "xh", "fetch"];
 const NETWORK: &[&str] = &["curl", "wget", "http", "https", "xh", "nc", "netcat", "ncat", "socat", "telnet", "ssh", "scp", "sftp", "rsync"];
 const SQL: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "duckdb", "pgcli", "mycli"];
 /// Programs whose arguments are text, never paths.
-const TEXT: &[&str] = &["echo", "printf", "true", "false", ":", "cd", "pushd", "popd", "export", "ssh"];
+const TEXT: &[&str] = &["echo", "printf", "true", "false", ":", "cd", "pushd", "popd", "export", "ssh", "tr"];
+
+/// A program that runs the command after its options: the ones that take a value, whether its
+/// one-letter options combine, and how many words of its own stand before the command.
+struct Wrapper {
+    name: &'static str,
+    valued: &'static [&'static str],
+    clusters: bool,
+    operands: usize,
+}
+
+const fn w(name: &'static str, valued: &'static [&'static str]) -> Wrapper {
+    Wrapper { name, valued, clusters: true, operands: 0 }
+}
+
+/// [`w`] with `operands` words of its own before the command (`timeout 5 …`).
+const fn after(operands: usize, w: Wrapper) -> Wrapper {
+    Wrapper { operands, ..w }
+}
+
+/// The wrappers, in one table.
+const WRAPPERS: &[Wrapper] = &[
+    w(
+        "sudo",
+        &[
+            "-u", "-g", "-C", "-D", "-p", "-h", "-r", "-t", "-T", "-R", "-U", "--user", "--group", "--close-from", "--chdir", "--prompt", "--host", "--role", "--type", "--command-timeout", "--chroot",
+            "--other-user",
+        ],
+    ),
+    w("doas", &["-u", "-C"]),
+    w("env", ENV_VALUED),
+    w("nohup", &[]),
+    w("time", &["-o", "-f", "--output", "--format"]),
+    w("nice", &["-n", "--adjustment"]),
+    w("exec", &["-a"]),
+    w("command", &[]),
+    w("builtin", &[]),
+    w("coproc", &[]),
+    w(
+        "xargs",
+        &["-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E", "-J", "-R", "-S", "--max-args", "--max-lines", "--max-procs", "--delimiter", "--arg-file", "--max-chars", "--eof"],
+    ),
+    after(1, w("timeout", &["-s", "-k", "--signal", "--kill-after"])),
+    w("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"]),
+    w("caffeinate", &["-t", "-w"]),
+    w("chronic", &[]),
+    w("unbuffer", &[]),
+    w("ionice", &["-n", "-c", "-p", "--class", "--classdata", "--pid"]),
+    w("setsid", &[]),
+    w("busybox", &[]),
+    Wrapper { clusters: false, ..w("arch", &["-arch", "-e"]) },
+    w("sandbox-exec", &["-f", "-n", "-p", "-D"]),
+    w("taskpolicy", &["-c", "-d", "-g", "-t", "-l", "-m", "-p", "-j"]),
+    Wrapper { clusters: false, ..w("xcrun", &["-sdk", "--sdk", "-toolchain", "--toolchain"]) },
+    after(1, w("chroot", &["-u", "-g", "-G"])),
+    after(1, w("taskset", &["-p"])),
+    after(1, w("chrt", &["-T", "-P", "-D"])),
+    w("strace", &["-e", "-o", "-p", "-s", "-u", "-E", "-a", "-O", "-S", "-P", "-I", "-b", "-X"]),
+    w("dtruss", &["-n", "-p", "-t", "-b"]),
+];
+const ENV_VALUED: &[&str] = &["-u", "-C", "-S", "-P", "--unset", "--chdir", "--split-string"];
+
+/// The wrappers `words` hold one, or a cluster of options (`sudo -nu root`), that ward once took for
+/// the program itself, so it asked about the command and read each of its words as a file. It still
+/// does: what it reads past the wrapper only adds to that.
+pub(crate) fn new_wrapper(words: &[&str]) -> bool {
+    const KNOWN: usize = 19;
+    words.iter().enumerate().any(|(i, word)| {
+        let clustered = |w: &Wrapper| word.len() > 2 && !w.valued.contains(word) && matches!(option(word, w.valued, w.clusters), Some((_, None)));
+        let before = words[..i].iter().rev().find_map(|b| WRAPPERS.iter().find(|w| w.name == program_name(b)));
+        WRAPPERS[KNOWN..].iter().any(|w| w.name == base(word)) || (base(word) != program_name(word) && WRAPPERS.iter().any(|w| w.name == program_name(word))) || (!word.starts_with("--") && before.is_some_and(clustered))
+    })
+}
+
+/// The folders the wrappers `words` change to before the command, each from the one before (`env -C
+/// dir`, `sudo -D dir`).
+fn wrapped_in<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let (mut dirs, mut now, mut dir, mut i) = (Vec::new(), None::<&Wrapper>, None, 0);
+    while let Some(&word) = words.get(i) {
+        i += 1;
+        if let Some((name, (flag, value))) = now.and_then(|w| Some((w.name, option(word, w.valued, w.clusters)?))) {
+            let value = value.or_else(|| {
+                i += 1;
+                words.get(i - 1).copied()
+            });
+            // Of two in one wrapper, the last counts.
+            if matches!((name, flag), ("env", "-C" | "--chdir") | ("sudo", "-D" | "--chdir")) {
+                dir = value;
+            }
+        } else if let Some(w) = WRAPPERS.iter().find(|w| w.name == program_name(word)) {
+            dirs.extend(dir.take());
+            now = Some(w);
+        }
+    }
+    dirs.extend(dir);
+    dirs
+}
 
 /// Where the program starts in `words`, after `NAME=value`, shell keywords and wrappers that run
 /// the rest (`sudo`, `env`, `timeout 5`, `xargs -n 1`), with their options; whether `sudo` runs
@@ -1204,7 +1501,7 @@ const TEXT: &[&str] = &["echo", "printf", "true", "false", ":", "cd", "pushd", "
 fn program_start(words: &[&str]) -> (usize, bool, bool) {
     let (mut i, mut sudo, mut many) = (0, false, false);
     while let Some(&w) = words.get(i) {
-        let name = base(w);
+        let name = program_name(w);
         if w.contains('=') && !w.starts_with('-') {
             i += 1;
             continue;
@@ -1215,44 +1512,16 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
             "function" => i += 2,
             "for" | "case" | "select" | "in" => return (words.len(), sudo, many),
             "command" if matches!(words.get(i + 1), Some(&("-v" | "-V"))) => return (words.len(), sudo, many),
-            "sudo" | "doas" | "env" | "nohup" | "time" | "nice" | "exec" | "command" | "builtin" | "coproc" | "xargs" | "timeout" | "stdbuf" | "caffeinate" | "chronic" | "unbuffer" | "ionice" | "setsid" | "busybox" => {
+            name => {
+                let Some(w) = WRAPPERS.iter().find(|w| w.name == name) else { break };
                 sudo |= matches!(name, "sudo" | "doas");
                 many |= name == "xargs";
                 i += 1;
                 while let Some(o) = words.get(i).filter(|o| o.starts_with('-') && o.len() > 1) {
-                    i += 1;
-                    // The options that take the next word as their value, short and long.
-                    let takes = match name {
-                        "sudo" => matches!(
-                            *o,
-                            "-u" | "-g" | "-C" | "-D" | "-p" | "-h" | "-r" | "-t" | "-T" | "-R" | "-U" | "--user" | "--group" | "--close-from" | "--chdir" | "--prompt" | "--host"
-                                | "--role" | "--type" | "--command-timeout" | "--chroot" | "--other-user"
-                        ),
-                        "doas" => matches!(*o, "-u" | "-C"),
-                        "env" => matches!(*o, "-u" | "-C" | "-S" | "-P" | "--unset" | "--chdir" | "--split-string"),
-                        "nice" => matches!(*o, "-n" | "--adjustment"),
-                        "ionice" => matches!(*o, "-n" | "-c" | "-p" | "--class" | "--classdata" | "--pid"),
-                        "xargs" => matches!(
-                            *o,
-                            "-I" | "-n" | "-P" | "-L" | "-d" | "-a" | "-s" | "-E" | "-J" | "-R" | "-S" | "--max-args" | "--max-lines" | "--max-procs" | "--delimiter" | "--arg-file"
-                                | "--max-chars" | "--eof"
-                        ),
-                        "timeout" => matches!(*o, "-s" | "-k" | "--signal" | "--kill-after"),
-                        "exec" => *o == "-a",
-                        "time" => matches!(*o, "-o" | "-f" | "--output" | "--format"),
-                        "caffeinate" => matches!(*o, "-t" | "-w"),
-                        "stdbuf" => matches!(*o, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
-                        _ => false,
-                    };
-                    if takes {
-                        i += 1;
-                    }
+                    i += if matches!(option(o, w.valued, w.clusters), Some((_, None))) { 2 } else { 1 };
                 }
-                if name == "timeout" {
-                    i += 1;
-                }
+                i += w.operands;
             }
-            _ => break,
         }
     }
     // A wrapper cut short (`timeout`, `sudo -u`) skips a word that is not there.
@@ -1261,29 +1530,19 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
 
 /// The command line an `env -S '…'` (`--split-string`) among the wrappers `words` splits and runs.
 fn split_string(words: &[&str]) -> Option<String> {
-    let env = words.iter().position(|w| base(w) == "env")?;
-    let mut opts = words[env + 1..].iter();
-    while let Some(&w) = opts.next() {
-        if matches!(w, "-S" | "--split-string") {
-            return opts.next().map(|v| (*v).to_owned());
-        }
-        if let Some(v) = w.strip_prefix("--split-string=").or_else(|| w.strip_prefix("-S").filter(|v| !v.is_empty())) {
-            return Some(v.to_owned());
-        }
-    }
-    None
+    let env = words.iter().position(|w| program_name(w) == "env")?;
+    values_of(&words[env + 1..], &["-S", "--split-string"], ENV_VALUED).first().map(|v| (*v).to_owned())
 }
 
 /// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the
 /// environment (`env`, `sudo env -0`, `env FOO=1`). `env -S '…'` runs its string instead.
 fn bare_env(words: &[&str]) -> bool {
-    let Some(at) = words.iter().rposition(|w| base(w) == "env") else { return false };
+    let Some(at) = words.iter().rposition(|w| program_name(w) == "env") else { return false };
     let mut rest = words[at + 1..].iter();
     while let Some(w) = rest.next() {
         match *w {
-            "-S" | "--split-string" => return false,
-            w if w.starts_with("-S") || w.starts_with("--split-string=") => return false,
-            "-u" | "--unset" | "-C" | "--chdir" | "-P" => {
+            w if option(w, ENV_VALUED, true).is_some_and(|(o, _)| matches!(o, "-S" | "--split-string")) => return false,
+            w if matches!(option(w, ENV_VALUED, true), Some((_, None))) => {
                 rest.next();
             }
             w if w.starts_with('-') || (w.contains('=') && assignment(w)) => {}
@@ -1297,8 +1556,8 @@ fn bare_env(words: &[&str]) -> bool {
 fn program_of(words: &[&str]) -> Option<&'static str> {
     let (start, _, _) = program_start(words);
     let name = match words.get(start) {
-        Some(w) => base(w),
-        None => words.last().map(|w| base(w)).filter(|w| *w == "env")?,
+        Some(w) => program_name(w),
+        None => words.last().map(|w| program_name(w)).filter(|w| *w == "env")?,
     };
     [SHELLS, DOWNLOADERS, NETWORK, SQL, &["env", "printenv", "set", "export", "declare", "echo", "printf", "cat", "zcat", "gunzip", "bzcat", "xzcat"]]
         .iter()
@@ -1323,8 +1582,8 @@ fn decoder(words: &[&str]) -> bool {
     let (start, _, _) = program_start(words);
     let Some((program, args)) = words.get(start..).and_then(<[&str]>::split_first) else { return false };
     let flag = |f: char, long_name: &str| args.iter().any(|a| short(a, f) || *a == long_name);
-    match base(program) {
-        "base64" | "gbase64" | "basenc" | "base32" => flag('d', "--decode") || flag('D', "--decode"),
+    match program_name(program) {
+        "base64" | "basenc" | "base32" => flag('d', "--decode") || flag('D', "--decode"),
         "xxd" => flag('r', "-revert"),
         "openssl" => matches!(args.first().copied(), Some("enc" | "base64")) && args.contains(&"-d"),
         "gpg" => flag('d', "--decrypt"),
@@ -1358,41 +1617,39 @@ fn hidden_payload(out: &mut Vec<RiskFinding>, detail: &str) {
 /// The command another program runs: `watch`, `parallel`, `su -c`, `script`, `flock`, and the
 /// `do shell script` of `osascript`. Each is read like any command line.
 fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
-    // The value of `-c`, `--command x` or `--command=x`, also in a cluster (`su -lc`).
-    let command_flag = || {
-        args.iter().enumerate().find_map(|(i, a)| match *a {
-            "-c" | "--command" => args.get(i + 1).copied(),
-            a if a.starts_with("--command=") => a.strip_prefix("--command="),
-            a if short(a, 'c') && a.ends_with('c') && name == "su" => args.get(i + 1).copied(),
-            _ => None,
-        })
-    };
+    // The value of `-c`, `--command x` or `--command=x`, also in a cluster (`su -lc`). A `-c` may
+    // belong to the command that follows, so each is read.
+    let command_flags = || values_of(args, &["-c", "--command"], &[]);
     // The words after the options, where `valued` options take the next word.
-    let after = |valued: &[&str]| {
+    let after = |valued: &[&'static str]| {
         let mut i = 0;
         while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
-            i += if valued.contains(a) { 2 } else { 1 };
+            i += if matches!(option(a, valued, true), Some((_, None))) { 2 } else { 1 };
         }
         &args[i.min(args.len())..]
     };
+    // Words joined with spaces for `sh -c`, losing their quotes, are read both as that line and as the
+    // words they were. Where no word has anything to lose, the two are the same.
+    let joined = |words: &[&str], out: &mut Vec<RiskFinding>| {
+        nested_words(words, false, ctx, at, depth, out);
+        if words.iter().any(|w| quote(w) != *w) {
+            nested(&words.join(" "), ctx, at, depth, out);
+        }
+    };
     match name {
         "watch" => {
-            // `watch` joins its words with spaces for `sh -c`, losing their quotes; they are read
-            // both as that line and as the words they were.
             let rest = after(&["-n", "--interval", "-q", "--equexit"]);
-            if !rest.is_empty() {
+            if args.iter().any(|a| matches!(*a, "-x" | "--exec")) {
                 nested_words(rest, false, ctx, at, depth, out);
-                if !args.iter().any(|a| matches!(*a, "-x" | "--exec")) {
-                    nested(&rest.join(" "), ctx, at, depth, out);
-                }
+            } else if !rest.is_empty() {
+                joined(rest, out);
             }
         }
         "parallel" => {
             let rest = after(&["-j", "-J", "-S", "-a", "-N", "-n", "-L", "-d", "-I", "-E", "--jobs", "--sshlogin", "--arg-file", "--delay", "--timeout", "--joblog", "--results", "--colsep", "--delimiter", "--tagstring", "--workdir", "--env", "--halt"]);
             let end = rest.iter().position(|a| a.starts_with(":::")).unwrap_or(rest.len());
             if end > 0 {
-                nested_words(&rest[..end], false, ctx, at, depth, out);
-                nested(&rest[..end].join(" "), ctx, at, depth, out);
+                joined(&rest[..end], out);
             } else {
                 for a in rest.iter().skip(1).filter(|a| !a.starts_with(":::")) {
                     nested(a, ctx, at, depth, out);
@@ -1400,7 +1657,7 @@ fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
             }
         }
         "su" => {
-            if let Some(c) = command_flag() {
+            for c in command_flags() {
                 nested(c, ctx, at, depth, out);
             }
         }
@@ -1408,10 +1665,10 @@ fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
         // cmd …` or `flock lock -c cmd`. A `-c` may belong to the command that follows the file,
         // so both readings count.
         "script" | "flock" => {
-            if let Some(c) = command_flag() {
+            for c in command_flags() {
                 nested(c, ctx, at, depth, out);
             }
-            let valued: &[&str] = if name == "script" { &["-t", "-T", "-I", "-O", "-B", "--timing", "-E", "--echo", "-m", "--logging-format"] } else { &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"] };
+            let valued: &[&'static str] = if name == "script" { &["-t", "-T", "-I", "-O", "-B", "--timing", "-E", "--echo", "-m", "--logging-format"] } else { &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"] };
             if let Some(cmd) = after(valued).get(1..).filter(|c| !c.is_empty()) {
                 nested_words(cmd, false, ctx, at, depth, out);
             }
@@ -1447,42 +1704,47 @@ fn applescript_string(rest: &str) -> String {
     out
 }
 
+/// The programs in awk's arguments (each `-e`, else the first word that is no option unless `-f`
+/// names a file) and the values of `-F` and `-v`, which are text too.
+fn awk_programs<'a>(args: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+    const VALUED: &[&str] = &["-e", "--source", "-f", "--file", "-F", "-v", "--field-separator", "--assign", "-i", "--include", "-l", "--load", "-E", "--exec"];
+    let (mut programs, mut text) = (Vec::new(), Vec::new());
+    let (mut i, mut from_file) = (0, false);
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        if let Some((name, value)) = option(a, VALUED, true) {
+            let value = value.or_else(|| {
+                i += 1;
+                args.get(i - 1).copied()
+            });
+            match name {
+                "-e" | "--source" => programs.extend(value),
+                "-F" | "-v" | "--field-separator" | "--assign" => text.extend(value),
+                "-f" | "--file" | "-E" | "--exec" => from_file = true,
+                _ => {}
+            }
+        } else if a == "--" || !a.starts_with('-') || a.len() == 1 {
+            if !from_file && programs.is_empty() {
+                programs.extend(if a == "--" { args.get(i).copied() } else { Some(a) });
+            }
+            break;
+        }
+    }
+    (programs, text)
+}
+
 /// An awk program: the commands its `system("…")` calls and the text it prints into a shell
 /// (`print … | "sh"`) are read like any command line. A command built from input data cannot be
 /// read, so it is Red Zone.
 fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
-    let mut programs = Vec::new();
-    let mut i = 0;
-    let mut from_file = false;
-    while let Some(&a) = args.get(i) {
-        i += 1;
-        match a {
-            "-e" | "--source" => programs.extend(args.get(i).copied()),
-            "-f" | "--file" => from_file = true,
-            "-F" | "-v" | "--field-separator" | "--assign" => {}
-            "--" => {
-                if !from_file && programs.is_empty() {
-                    programs.extend(args.get(i).copied());
-                }
-                break;
-            }
-            a if a.starts_with('-') && a.len() > 1 => continue,
-            a => {
-                if !from_file && programs.is_empty() {
-                    programs.push(a);
-                }
-                break;
-            }
-        }
-        if matches!(a, "-e" | "--source" | "-f" | "--file" | "-F" | "-v" | "--field-separator" | "--assign") {
-            i += 1;
-        }
-    }
-    for program in programs {
+    for program in awk_programs(args).0 {
         let to_shell = program.match_indices('|').any(|(k, _)| {
             let rest = program[k + 1..].trim_start();
             SHELLS.iter().any(|sh| rest.strip_prefix('"').is_some_and(|r| r.strip_prefix(sh).is_some_and(|r| r.starts_with([' ', '"']))))
         });
+        if !ctx.budget.spend(program.len()) {
+            return;
+        }
         let mut calls = Vec::new();
         for (k, _) in program.match_indices("system(") {
             let body = &program[k + "system(".len()..];
@@ -1495,7 +1757,11 @@ fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
                 };
                 depth_paren == 0
             });
-            calls.push(end.map_or(body, |(e, _)| &body[..e]).trim());
+            let call = end.map_or(body, |(e, _)| &body[..e]);
+            if !ctx.budget.spend(call.len()) {
+                return;
+            }
+            calls.push(call.trim());
         }
         if to_shell {
             for lit in literals(program) {
@@ -1524,7 +1790,7 @@ fn stdin_text(s: &Simple, prev: Option<&Simple>) -> Option<String> {
         let words = prev.texts();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let (start, _, _) = program_start(&words);
-        match base(words.get(start)?) {
+        match program_name(words.get(start)?) {
             "echo" | "printf" => Some(words[start + 1..].join(" ")),
             "cat" if words.len() == start + 1 => prev.stdin.clone(),
             _ => None,
@@ -1552,7 +1818,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
     }
     let name = match words.get(start) {
-        Some(w) => base(w),
+        Some(w) => program_name(w),
         // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
         None if bare_env(&words) => "env",
         None => {
@@ -1561,6 +1827,20 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             return start;
         }
     };
+    // `env -C dir`, `sudo -D dir`: the command runs there, the ones after it do not.
+    let mut there = at.clone();
+    let dirs = wrapped_in(&words[..start]);
+    // The shell opens the redirections before it runs the command, so those files are where it is now.
+    let mut inner = None;
+    if !dirs.is_empty() || matches!(name, "cd" | "pushd" | "popd") {
+        paths("", &[], &Simple { redirects: s.redirects.clone(), ..Simple::default() }, ctx, at, out);
+        inner = Some(Simple { redirects: Vec::new(), ..s.clone() });
+    }
+    for dir in &dirs {
+        there.enter(dir, ctx);
+    }
+    // A program that wraps `cd` moves itself, not the shell.
+    let at = if dirs.is_empty() && !new_wrapper(&words[..start]) { at } else { &mut there };
     let rest = (start + 1).min(s.words.len());
     let wargs = &s.words[rest..];
     let args: Vec<&str> = words[rest..].to_vec();
@@ -1569,14 +1849,9 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     let stdin = stdin_text(s, prev);
     match name {
         "cd" | "pushd" => {
-            let target = pos.first().copied().unwrap_or("~");
-            at.dir = resolve(target, at.dir.as_deref(), ctx.home.as_deref());
-            at.moved = true;
+            at.enter(pos.first().copied().unwrap_or("~"), ctx);
         }
-        "popd" => {
-            at.dir = None;
-            at.moved = true;
-        }
+        "popd" => at.enter("-", ctx),
         "rm" | "unlink" => {
             let ops: Vec<&Word> = wargs.iter().filter(|w| !w.text.starts_with('-') || w.text.len() == 1).collect();
             if name == "rm" && (long(&args, "--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R'))) {
@@ -1614,7 +1889,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
                 let from = i + k + 1;
                 let cmd: Vec<&str> = args[from..].iter().take_while(|a| !matches!(**a, ";" | "+" | "\\;")).copied().collect();
                 i = from + cmd.len();
-                if cmd.first().is_some_and(|p| matches!(base(p), "rm" | "unlink" | "shred")) {
+                if cmd.first().is_some_and(|p| matches!(program_name(p), "rm" | "unlink" | "shred")) {
                     red(out, C::DestructiveFs, "find -exec rm", "deletes every file it finds");
                 } else {
                     nested_words(&cmd, true, ctx, at, depth, out);
@@ -1674,7 +1949,15 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         p if SQL.contains(&p) => sql(&args, s, prev, stdin.as_deref(), out),
         "watch" | "parallel" | "su" | "script" | "flock" | "osascript" => payload(name, &args, ctx, at, depth, out),
         "awk" | "gawk" | "mawk" | "nawk" => awk(&args, ctx, at, depth, out),
-        "hostname" if args.iter().any(|a| !a.starts_with('-') || matches!(*a, "-F" | "--file")) => hostname_change(out),
+        "sed" => {
+            for run in sed_edit(&args, ctx.budget).runs {
+                match run {
+                    Some(c) => nested(&c, ctx, at, depth, out),
+                    None => hidden_payload(out, "runs the text sed edits as a command"),
+                }
+            }
+        }
+        "hostname" if args.iter().any(|a| !a.starts_with('-') || a.starts_with("-F") || *a == "--file") => hostname_change(out),
         "scutil" if has("--set") => hostname_change(out),
         "hostnamectl" if matches!(pos.first().copied(), Some("set-hostname" | "hostname")) && pos.len() > 1 => hostname_change(out),
         p if p.eq_ignore_ascii_case("drop") => drops(&format!("{p} {}", args.join(" ")), out),
@@ -1684,6 +1967,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "mongosh" | "mongo" if ["dropDatabase", ".drop(", "deleteMany({})", "remove({})"].iter().any(|m| args.iter().any(|a| a.contains(m))) => {
             red(out, C::DatabaseDestructive, "mongo drop", "deletes a database or collection");
         }
+        "open" | "cargo" => {
+            ward(name, &args, ctx, at, out);
+            infra(name, &args, &pos, ctx, at, depth, out);
+        }
+        p if wardish(p) => ward(name, &args, ctx, at, out),
         _ => infra(name, &args, &pos, ctx, at, depth, out),
     }
     network(name, &args, &pos, ctx, depth, out);
@@ -1702,9 +1990,110 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             red(&mut found.pipe, C::NetworkExfil, "env to network", "sends environment variables, often tokens, over the network");
         }
     }
-    paths(name, &args, s, ctx, at, &mut found.mine);
+    paths(name, &args, inner.as_ref().unwrap_or(s), ctx, at, &mut found.mine);
     secret_vars(s, &mut found.mine);
     start
+}
+
+/// `name` is ward's program or app, also one that carries a version or a prefix (`Ward-0.3.1.app`,
+/// `blood-ward-cli`): `ward`, maybe with digits, is one of its words, in any case, as macOS names files.
+fn wardish(name: &str) -> bool {
+    name.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|n| n.strip_prefix("ward").is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// An argument of `cargo run` that names ward's app or a package or path of it: `ward`, `ward-cli`
+/// or `ward-app` as a whole name (`--package=ward-cli`), or anywhere in a short option, whose value
+/// may be joined to it (`-pward-cli`).
+fn names_ward(arg: &str) -> bool {
+    let arg = arg.to_ascii_lowercase();
+    let joined = arg.starts_with('-') && !arg.starts_with("--") && arg.contains("ward");
+    joined || arg.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').any(|n| matches!(n, "ward" | "ward-cli" | "ward-app"))
+}
+
+/// The ward commands that turn it off or loosen it, run as `name args`. An agent that runs one
+/// unseen is no longer guarded, so no rule waives them (the category sees to it).
+fn ward(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    let own = match name {
+        // Ward's app reads the words after `--args`, whatever its copy is called.
+        "open" => args.iter().position(|a| a.len() > 4 && "--args".starts_with(a)).map_or(&[][..], |i| &args[i + 1..]),
+        "cargo" => cargo_run(args).map_or(&[][..], |i| &args[i..]),
+        _ => args,
+    };
+    let (kind, detail) = match own {
+        ["claude-hook" | "codex-hook", "uninstall", ..] => ("ward hook uninstall", "turns ward off for this agent"),
+        ["policy", "allow", ..] => ("ward policy allow", "lets more commands run without asking"),
+        ["init", "--force", ..] => ("ward init --force", "replaces this repo's ward rules"),
+        ["login-item", "off", ..] => ("ward login-item off", "stops ward from opening at login"),
+        _ => return,
+    };
+    if name != "cargo" || runs_ward(&args[..args.len() - own.len()], ctx, at) {
+        red(out, RiskCategory::ScopeEscape, kind, detail);
+    }
+}
+
+/// The options of `cargo` and `cargo run` that take a value.
+const CARGO_VALUED: &[&str] = &[
+    "-p", "--package", "--bin", "--example", "-F", "--features", "--profile", "-j", "--jobs", "--target", "--target-dir", "--manifest-path", "--message-format", "--color", "--config", "-Z", "-C",
+    "--lockfile-path", "--artifact-dir", "--explain",
+];
+
+/// Where the words `cargo run` (`cargo r`, or an alias ward does not know) gives the program start:
+/// after `--`, else at the first word that is no option.
+fn cargo_run(args: &[&str]) -> Option<usize> {
+    const OTHERS: &[&str] = &[
+        "build", "b", "check", "c", "test", "t", "clippy", "fmt", "doc", "d", "bench", "add", "remove", "rm", "update", "tree", "metadata", "clean", "publish", "install", "uninstall", "fix", "fetch", "new", "init",
+        "search", "vendor", "package", "nextest", "help", "login", "logout", "owner", "yank", "info", "locate-project", "pkgid", "generate-lockfile", "rustc", "rustdoc", "report", "version", "verify-project",
+    ];
+    let (mut i, mut sub) = (0, false);
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            return sub.then_some(i);
+        }
+        if a.starts_with('-') {
+            i += usize::from(matches!(option(a, CARGO_VALUED, true), Some((_, None))));
+        } else if sub {
+            return Some(i - 1);
+        } else if !a.starts_with('+') {
+            if OTHERS.contains(&a) {
+                return None;
+            }
+            sub = true;
+        }
+    }
+    None
+}
+
+/// `cargo run` with the options `args` builds and runs ward: they name it, or they name no other
+/// target and the manifest it reads does, or cannot be read.
+fn runs_ward(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
+    if args.iter().any(|a| names_ward(a)) {
+        return true;
+    }
+    let targets = values_of(args, &["-p", "--package", "--bin", "--example"], CARGO_VALUED);
+    if !targets.is_empty() {
+        return targets.iter().any(|t| t.contains(['$', '`', '*', '?', '[']));
+    }
+    let mut dir = at.dir.clone();
+    for d in values_of(args, &["-C"], CARGO_VALUED) {
+        dir = resolve(d, dir.as_deref(), ctx.home.as_deref());
+    }
+    let named = values_of(args, &["--manifest-path"], CARGO_VALUED).last().copied();
+    let manifest = match (named, dir) {
+        (Some(m), dir) => resolve(m, dir.as_deref(), ctx.home.as_deref()).and_then(|m| ctx.budget.read(&m)),
+        // Told nothing about where it runs, ward cannot say it is its own repo.
+        (None, None) => return at.lost,
+        (None, Some(mut dir)) => loop {
+            if let Some(text) = ctx.budget.read(&format!("{}/Cargo.toml", dir.trim_end_matches('/'))) {
+                break Some(text);
+            }
+            if dir == "/" || !dir.starts_with('/') || ctx.budget.exhausted() {
+                break None;
+            }
+            dir = parent_dir(&dir).to_owned();
+        },
+    };
+    manifest.is_none_or(|text| text.lines().any(names_ward))
 }
 
 /// A finding for a command that prints every environment variable.
@@ -1790,7 +2179,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
         "npx" | "bunx" => {
             let mut i = 0;
             while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-                i += if matches!(*a, "-p" | "--package") { 2 } else { 1 };
+                i += if matches!(option(a, &["-p", "--package"], true), Some((_, None))) { 2 } else { 1 };
             }
             nested_words(&args[i.min(args.len())..], false, ctx, at, depth, out);
         }
@@ -1803,7 +2192,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
                 let i = args.iter().position(|a| *a == "exec").map_or(args.len(), |i| i + 1);
                 let mut j = i;
                 while let Some(a) = args.get(j).filter(|a| a.starts_with('-')) {
-                    j += if matches!(*a, "-e" | "--env" | "-u" | "--user" | "-w" | "--workdir" | "--env-file" | "--index") { 2 } else { 1 };
+                    j += if matches!(option(a, &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"], true), Some((_, None))) { 2 } else { 1 };
                 }
                 if let Some(cmd) = args.get(j + 1..) {
                     remote(&cmd.join(" "), ctx, depth, out);
@@ -1816,7 +2205,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
             ("release", "delete") => red(out, C::InfraProd, "gh release delete", "deletes a release"),
             ("auth", "token") => red(out, C::SecretAccess, "gh auth token", "prints your GitHub token"),
             ("auth", "status") if has("-t") || has("--show-token") => red(out, C::SecretAccess, "gh auth token", "prints your GitHub token"),
-            ("api", _) if args.windows(2).any(|w| matches!(w[0], "-X" | "--method") && w[1].eq_ignore_ascii_case("delete")) || has("-XDELETE") || has("--method=DELETE") => {
+            ("api", _) if values_of(args, &["-X", "--method"], &["-f", "-F", "-H", "-q", "-t", "--field", "--raw-field", "--header", "--jq", "--template", "--input"]).iter().any(|m| m.eq_ignore_ascii_case("delete")) => {
                 red(out, C::InfraProd, "gh api delete", "deletes something on GitHub");
             }
             _ => {}
@@ -1829,28 +2218,26 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
     }
 }
 
+/// The options of `curl` whose value is text, and the ones whose value may name a file it reads.
+const CURL_TEXT: &[&str] = &["-H", "--header", "-X", "--request", "-u", "--user", "-A", "--user-agent", "-e", "--referer"];
+const CURL_FILES: &[&str] = &["-b", "--cookie", "-C", "-d", "-E", "-F", "-K", "-m", "-P", "-Q", "-r", "-t", "-T", "-U", "-w", "-x", "-y", "-Y", "-z"];
+
 /// Network tools: what they send out, and the remote commands of `ssh`.
 fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     match name {
         "curl" => {
-            let mut upload = false;
+            let mut upload = values_of(args, &["-X", "--request"], &[CURL_TEXT, CURL_FILES].concat()).iter().any(|m| ["POST", "PUT", "DELETE", "PATCH"].iter().any(|x| m.eq_ignore_ascii_case(x)));
             let mut i = 0;
             while let Some(&a) = args.get(i) {
-                let method = if matches!(a, "-X" | "--request") {
+                i += 1;
+                if matches!(a, "-X" | "--request") {
                     i += 1;
-                    args.get(i).copied()
-                } else {
-                    a.strip_prefix("--request=").or_else(|| a.strip_prefix("-X").filter(|m| !m.is_empty()))
-                };
-                if let Some(m) = method {
-                    upload |= ["POST", "PUT", "DELETE", "PATCH"].iter().any(|x| m.eq_ignore_ascii_case(x));
                 } else if a.starts_with("--data") || a.starts_with("--json") || a.starts_with("--form") || a.starts_with("--upload-file") {
                     upload = true;
-                } else if a.starts_with('-') && !a.starts_with("--") {
+                } else if a.starts_with('-') && !a.starts_with("--") && !a.starts_with("-X") {
                     upload |= a[1..].contains(['d', 'F', 'T']);
                 }
-                i += 1;
             }
             if upload {
                 red(out, C::NetworkExfil, "curl upload", "sends data to a server");
@@ -1877,9 +2264,8 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out
             while let Some(&a) = args.get(i) {
                 i += 1;
                 if a.starts_with('-') {
-                    if matches!(a, "-p" | "-i" | "-l" | "-o" | "-F" | "-J" | "-L" | "-R" | "-D" | "-E" | "-b" | "-c" | "-e" | "-m" | "-O" | "-Q" | "-S" | "-W" | "-w" | "-B" | "-I") {
-                        i += 1;
-                    }
+                    const VALUED: &[&str] = &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-E", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-W", "-w", "-B", "-I"];
+                    i += usize::from(matches!(option(a, VALUED, true), Some((_, None))));
                 } else if host.is_none() {
                     host = Some(a);
                     break;
@@ -2284,28 +2670,38 @@ fn lang(name: &str) -> Option<Lang> {
 /// The code an interpreter runs from its arguments (`-c`, `-e`, `--eval`), else from standard
 /// input when it names no script.
 fn code_of(lang: Lang, name: &str, args: &[&str], stdin: Option<&str>) -> Vec<String> {
-    let flags: &[&str] = match lang {
-        Lang::Python => &["-c"],
-        Lang::Js => &["-e", "--eval", "-p", "--print"],
-        Lang::Ruby => &["-e"],
-        Lang::Perl => &["-e", "-E"],
+    let (flags, valued): (&[&'static str], &[&'static str]) = match lang {
+        Lang::Python => (&["-c"], &["-W", "-X"]),
+        Lang::Js => (&["-e", "--eval", "-p", "--print"], &["-r", "--require", "--import", "--loader"]),
+        Lang::Ruby => (&["-e"], &["-r", "-I", "-C", "-E", "-K"]),
+        Lang::Perl => (&["-e", "-E"], &["-M", "-m", "-I", "-i", "-C", "-D", "-F"]),
     };
+    let all = [flags, valued].concat();
     let (mut out, mut script) = (Vec::new(), false);
     let mut i = 0;
     while let Some(&a) = args.get(i) {
-        let perl = matches!(lang, Lang::Perl) && a.starts_with('-') && !a.starts_with("--") && (a.ends_with('e') || a.ends_with('E'));
-        if flags.contains(&a) || perl || (name == "deno" && a == "eval") {
-            out.extend(args.get(i + 1).map(|c| (*c).to_owned()));
-            i += 2;
+        i += 1;
+        // A cluster that ends in the option takes the next word (`perl -pie`, `node -pe`).
+        let ends = !a.starts_with("--") && a.len() > 2 && matches!(lang, Lang::Perl | Lang::Js) && a.ends_with(['e', 'E', 'p']) && a.starts_with('-') && !(matches!(lang, Lang::Perl) && a.ends_with('p'));
+        let next = |out: &mut Vec<String>, i: &mut usize| {
+            out.extend(args.get(*i).map(|c| (*c).to_owned()));
+            *i += 1;
+        };
+        if ends || (name == "deno" && a == "eval") {
+            next(&mut out, &mut i);
             continue;
         }
-        if let Some(code) = a.strip_prefix("--eval=").or_else(|| a.strip_prefix("--print=")) {
-            out.push(code.to_owned());
-        } else if a == "-m" || !a.starts_with('-') {
-            script = true;
-            break;
+        match option(a, &all, true) {
+            Some((o, Some(code))) if flags.contains(&o) => out.push(code.to_owned()),
+            Some((o, None)) if flags.contains(&o) => next(&mut out, &mut i),
+            Some((o, None)) if o != "-i" && o != "-C" && o != "-F" => i += 1,
+            Some(_) => {}
+            None if a == "-m" || !a.starts_with('-') => {
+                script = true;
+                break;
+            }
+            None => {}
         }
-        i += 1;
     }
     if out.is_empty() && !script {
         out.extend(stdin.map(str::to_owned));
@@ -2326,7 +2722,7 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
     if marks.iter().any(|m| code.contains(m)) || moves_away {
         red(out, C::ScriptDestructive, kind, "a one-line script deletes files");
     }
-    for (dest, follows) in script_writes(lang, code) {
+    for (dest, follows) in script_writes(lang, code, ctx.budget) {
         match dest {
             Some(d) => check_write(&d, false, follows, ctx, at, out),
             None => unknown_write(out, "a script writes to a path built at run time".to_owned()),
@@ -2334,7 +2730,7 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
     }
     let shells_out = ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"].iter().any(|m| code.contains(m));
     for lit in literals(code) {
-        if let Some(k) = secret(&lit) {
+        if let Some(k) = secret(&lit, ctx.budget) {
             red(out, C::SecretAccess, k, format!("a script opens {lit}"));
         }
         if shells_out {
@@ -2351,7 +2747,7 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
 /// a link there (a delete or rename does not): `open(…, 'w')`, `Path(…).write_text`, `shutil`
 /// copies and moves, `os.remove`/`rename`, `fs.writeFileSync` and the like. `None` for a
 /// destination that is not a plain string literal.
-fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
+fn script_writes(lang: Lang, code: &str, budget: &Budget) -> Vec<(Option<String>, bool)> {
     // (call, which arguments it writes, whether the write follows links)
     let calls: &[(&str, &[usize], bool)] = match lang {
         Lang::Python => &[
@@ -2386,12 +2782,20 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
     };
     let mut out = Vec::new();
     for &(call, which, follows) in calls {
-        for args in call_args(code, call) {
+        for args in call_args(code, call, budget) {
+            let Some(args) = args else {
+                out.push((None, follows));
+                continue;
+            };
             out.extend(which.iter().filter_map(|&i| args.get(i)).map(|a| (string_literal(a), follows)));
         }
     }
     if matches!(lang, Lang::Python) {
-        for args in call_args(code, "open") {
+        for args in call_args(code, "open", budget) {
+            let Some(args) = args else {
+                out.push((None, true));
+                continue;
+            };
             let mode = args.iter().find_map(|a| a.strip_prefix("mode=")).or_else(|| args.get(1).map(String::as_str).filter(|a| !a.contains('='))).and_then(string_literal);
             let path = args.iter().find_map(|a| a.strip_prefix("file=")).or_else(|| args.first().map(String::as_str).filter(|a| !a.contains('=')));
             if mode.is_some_and(|m| m.contains(['w', 'a', 'x', '+'])) {
@@ -2401,6 +2805,12 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
         for method in [".write_text(", ".write_bytes("] {
             for (k, _) in code.match_indices(method) {
                 let receiver = &code[..k];
+                // Each looks back for its `Path(`, over the calls before it.
+                let back = receiver.rfind("Path(").map_or(k, |open| k - open);
+                if !budget.spend(back) {
+                    out.push((None, true));
+                    break;
+                }
                 let path = receiver.strip_suffix(')').and_then(|r| {
                     let open = r.rfind("Path(")?;
                     let before = r[..open].chars().next_back();
@@ -2415,15 +2825,22 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
 
 /// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
 /// longer identifier), split at the commas outside brackets and quotes, trimmed.
-fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+/// Calls inside calls are read once for each call around them, so past the budget one `None` stands
+/// for the rest.
+fn call_args(code: &str, name: &str, budget: &Budget) -> Vec<Option<Vec<String>>> {
     let mut out = Vec::new();
     for (k, _) in code.match_indices(&format!("{name}(")) {
         let head = name.split('.').next().unwrap_or(name);
         if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && !head.is_empty() {
             continue;
         }
+        if budget.exhausted() {
+            out.push(None);
+            break;
+        }
+        let from = k + name.len() + 1;
         let (mut args, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None::<char>);
-        let mut chars = code[k + name.len() + 1..].chars();
+        let mut chars = code[from..].chars();
         while let Some(c) = chars.next() {
             match (quote, c) {
                 (Some(q), c) if c == q => quote = None,
@@ -2449,7 +2866,8 @@ fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
         if !cur.trim().is_empty() {
             args.push(cur.trim().to_owned());
         }
-        out.push(args);
+        budget.spend(code.len() - from - chars.as_str().len());
+        out.push(Some(args));
     }
     out
 }
@@ -2508,13 +2926,14 @@ fn sql(args: &[&str], s: &Simple, prev: Option<&Simple>, stdin: Option<&str>, ou
     for part in statements {
         unscoped_deletes(part, out);
     }
-    let file_flag = args.iter().any(|a| matches!(*a, "-f" | "--file" | "-i") || a.starts_with("--file=") || a.contains(".read ") || a.starts_with(".read"));
+    const OTHERS: &[&str] = &["-c", "-d", "-e", "-F", "-h", "-L", "-o", "-p", "-P", "-R", "-T", "-U", "-v", "-u", "-Q", "-S", "-H", "-D"];
+    let file_flag = !values_of(args, &["-f", "--file", "-i"], OTHERS).is_empty() || args.iter().any(|a| matches!(*a, "-f" | "--file" | "-i") || a.contains(".read ") || a.starts_with(".read"));
     let redirected = s.redirects.iter().any(|(op, t)| op == "<" && !t.text.is_empty());
     let piped_file = prev.is_some_and(|p| {
         let texts = p.texts();
         let words: Vec<&str> = texts.iter().map(String::as_str).collect();
         let (start, _, _) = program_start(&words);
-        words.get(start).is_some_and(|w| matches!(base(w), "cat" | "zcat" | "gunzip" | "bzcat" | "xzcat")) && words.len() > start + 1
+        words.get(start).is_some_and(|w| matches!(program_name(w), "cat" | "zcat" | "gunzip" | "bzcat" | "xzcat")) && words.len() > start + 1
     });
     if file_flag || redirected || piped_file {
         red(out, RiskCategory::DatabaseDestructive, "SQL script", "runs an SQL file against a database");
@@ -2600,26 +3019,59 @@ fn unscoped_deletes(sql: &str, out: &mut Vec<RiskFinding>) {
 /// writes outside the repo among them.
 fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
-    let (mut reads, mut writes): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    let (mut fed, mut f) = (Vec::new(), Files::default());
     for (op, t) in &s.redirects {
         let dup = op.ends_with('&') && t.text.chars().all(|c| c.is_ascii_digit() || c == '-');
         if op.contains("<<") || t.text.is_empty() || dup {
             continue;
         }
-        if op.contains('>') { writes.push(&t.text) } else { reads.push(&t.text) }
+        if op.contains('>') { f.writes.push(t.text.clone()) } else { fed.push(t.text.clone()) }
     }
     if !TEXT.contains(&name) && !name.is_empty() {
-        roles(name, args, &mut reads, &mut writes);
+        roles(name, args, ctx.budget, &mut f);
     }
+    // `rsync` writes to another machine too; every other write names a file here, whatever
+    // characters its name holds.
+    if name == "rsync" {
+        f.writes.retain(|w| !remote_spec(w));
+    }
+    let all = s.texts();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let start = program_start(&all).0;
+    if new_wrapper(&all[..start]) || all.get(start).is_some_and(|w| base(w) != name) {
+        let value = |w: &&&str| if w.starts_with('-') { w.split_once('=').map(|(_, v)| v.to_owned()) } else { Some((**w).to_owned()) };
+        f.named.extend(all.iter().filter_map(|w| value(&w)));
+        f.named.extend(fed.iter().cloned());
+    }
+    let Files { reads, writes, named, text } = f;
     // `ls` arguments are names it lists, not files it reads.
-    let named = |w: &&&str| name != "ls" || writes.contains(*w);
+    let listed = |w: &&String| name != "ls" || writes.contains(*w);
     // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
-    let globbed = |w: &str| s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).any(|x| x.glob && x.text.contains(w));
-    for w in reads.iter().chain(&writes).filter(named) {
+    let words = || s.words.iter().chain(s.redirects.iter().map(|(_, t)| t));
+    let globs: HashSet<&str> = words().filter(|x| x.glob).map(|x| x.text.as_str()).collect();
+    let globs_len: usize = globs.iter().map(|g| g.len()).sum();
+    let globbed = |w: &str| globs.contains(w) || (ctx.budget.spend(globs_len) && globs.iter().any(|g| g.contains(w)));
+    // A `$` or backtick the shell leaves as a letter (`'$OUT'`): every word with this text
+    // expands nothing.
+    let (plain, expanding): (Vec<&Word>, Vec<&Word>) = words().partition(|x| x.vars.is_empty() && x.subs.is_empty());
+    let texts = |ws: Vec<&'_ Word>| ws.into_iter().map(|x| x.text.clone()).collect::<HashSet<String>>();
+    let (plain, expanding) = (texts(plain), texts(expanding));
+    let literal_word = |w: &str| plain.contains(w) && !expanding.contains(w);
+    let place = |w: &str| {
+        let home = ctx.home.as_deref();
+        resolve(w, at.dir.as_deref(), home).or_else(|| resolve_literal(w, at.dir.as_deref(), home).filter(|_| literal_word(w)))
+    };
+    // A URL or `host:path` where the program takes one.
+    let foreign = |w: &str| (NETWORK.contains(&name) || DOWNLOADERS.contains(&name) || matches!(name, "git" | "docker" | "podman" | "open" | "gh")) && (w.contains("://") || remote_spec(w));
+    let mut seen = HashSet::new();
+    for w in fed.iter().chain(&reads).chain(&writes).filter(listed).chain(&named).filter(|w| seen.insert(*w)) {
+        if !ctx.budget.spend(WORD) {
+            return;
+        }
         // A read through a link reads what the link points to (`envlink -> .env`).
-        let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).filter(|_| !ctx.remote && pathish(w)).and_then(|p| ctx.budget.real(&p));
+        let linked = || place(w).filter(|_| !ctx.remote && !w.is_empty() && !foreign(w)).and_then(|p| ctx.budget.real(&p));
         let literal = wild(w) && !globbed(w);
-        let check = |p: &str| if literal { secret(&literal_glob(p)) } else { secret(p) };
+        let check = |p: &str| if literal { secret(&literal_glob(p), ctx.budget) } else { secret(p, ctx.budget) };
         if let Some(kind) = check(w).or_else(|| linked().as_deref().and_then(check)) {
             red(out, C::SecretAccess, kind, format!("touches {w}"));
         }
@@ -2629,28 +3081,41 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     }
     // These change the link itself, never the file it points to.
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
-    // A `$` or backtick the shell leaves as a letter (`'$OUT'`): every word with this text
-    // expands nothing.
-    let literal_word = |w: &str| {
-        let mut same = s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).filter(|x| x.text == w).peekable();
-        same.peek().is_some() && same.all(|x| x.vars.is_empty() && x.subs.is_empty())
-    };
-    for w in &writes {
+    let mut seen = HashSet::new();
+    for w in writes.iter().filter(|w| seen.insert(*w)) {
         check_write(w, !literal_word(w), follows, ctx, at, out);
     }
-    for w in reads.iter().filter(|w| pathish(w)) {
-        if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
+    // The program text of `awk` and `jq` holds spaces and may start with `/`.
+    let program_text = |w: &String| w.contains(char::is_whitespace) && text.contains(w);
+    let mut seen = HashSet::new();
+    for w in fed.iter().chain(reads.iter().filter(|w| !program_text(w))).filter(|w| !w.is_empty() && !foreign(w) && seen.insert(*w)) {
+        if place(w).is_some_and(|p| outside(&p, ctx.root.as_deref(), ctx)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
     }
 }
 
+/// The words of a command that name files: the ones it reads and writes, `named`: values an option
+/// ward does not know holds in its own word (`grep -f.env`), which count only when they name a
+/// secret, and `text`: words that hold a program, never a path.
+#[derive(Default)]
+struct Files {
+    reads: Vec<String>,
+    writes: Vec<String>,
+    named: Vec<String>,
+    text: Vec<String>,
+}
+
 /// Adds what a write to `w` risks: a sensitive place, a place outside the repo, or a place that
-/// cannot be told (a variable or substitution ward does not expand, a dangling link). `follows`:
+/// cannot be told (a variable or substitution ward does not expand, a dangling link, a relative path
+/// after a `cd` ward cannot follow). `follows`:
 /// the write goes through a link at `w` to what it points to.
 fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     if ctx.remote {
+        return;
+    }
+    if w.is_empty() {
         return;
     }
     let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
@@ -2658,7 +3123,10 @@ fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: 
         unknown_write(out, format!("cannot tell where {w} is"));
         return;
     }
-    if !pathish(w) {
+    // A `$` or backtick the shell leaves as a letter is part of the name.
+    let resolved = resolved.or_else(|| resolve_literal(w, at.dir.as_deref(), ctx.home.as_deref()));
+    if resolved.is_none() && ((at.lost && !w.starts_with(['/', '~'])) || w == "~-" || w.starts_with("~-/")) {
+        unknown_write(out, format!("cannot tell where {w} is"));
         return;
     }
     let p = match resolved {
@@ -2674,7 +3142,7 @@ fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: 
     };
     if let Some(kind) = sensitive_write(p.as_deref().unwrap_or(w)) {
         red(out, C::ScopeEscape, kind, format!("writes {w}"));
-    } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx.allowed)) {
+    } else if p.as_deref().is_some_and(|p| outside(p, ctx.real_root.as_deref(), ctx)) {
         red(out, C::ScopeEscape, "write outside repo", format!("writes {w}, outside the repo"));
     }
 }
@@ -2688,31 +3156,19 @@ fn unknown_write(out: &mut Vec<RiskFinding>, detail: String) {
 /// `-p` folders stripped. A patch read from a file or a pipe cannot be seen, so where it writes
 /// cannot be told. Checks (`--dry-run`, `--check`, `--stat`) write nothing.
 fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
-    let value = |names: &[&str]| -> Option<&str> {
-        args.iter().enumerate().find_map(|(i, a)| {
-            names.iter().find_map(|n| {
-                if a == n {
-                    args.get(i + 1).copied()
-                } else if n.starts_with("--") {
-                    a.strip_prefix(n).and_then(|v| v.strip_prefix('='))
-                } else {
-                    a.strip_prefix(n).filter(|v| !v.is_empty())
-                }
-            })
-        })
-    };
+    let valued: &[&'static str] = if git { &["-p", "--directory", "--include", "--exclude", "-C", "--whitespace"] } else { &["-p", "--strip", "-d", "--directory", "-i", "--input", "-o", "--output", "-r", "--reject-file", "-D", "--ifdef", "-F", "--fuzz", "-B", "--prefix", "-z", "--suffix", "-V", "--version-control"] };
+    let value = |names: &[&'static str]| values_of(args, names, valued).first().copied();
     let has = |names: &[&str]| args.iter().any(|a| names.contains(a));
     let checks = if git { has(&["--check", "--stat", "--numstat", "--summary"]) && !has(&["--apply"]) } else { has(&["--dry-run", "-C", "--check"]) };
     if checks || (git && has(&["--cached"]) && !has(&["--index"])) {
         return;
     }
     let strip: usize = value(&["-p", "--strip"]).and_then(|n| n.parse().ok()).unwrap_or(usize::from(git));
-    let valued: &[&str] = if git { &["-p", "--directory", "--include", "--exclude", "-C", "--whitespace"] } else { &["-p", "--strip", "-d", "--directory", "-i", "--input", "-o", "--output", "-r", "--reject-file", "-D", "--ifdef", "-F", "--fuzz", "-B", "--prefix", "-z", "--suffix", "-V", "--version-control"] };
     let mut files = Vec::new();
     let mut i = 0;
     while let Some(&a) = args.get(i) {
         i += 1;
-        if valued.contains(&a) {
+        if matches!(option(a, valued, true), Some((_, None))) {
             i += 1;
         } else if !a.starts_with('-') || a == "-" {
             files.push(a);
@@ -2742,10 +3198,10 @@ fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &C
         let path = line
             .strip_prefix("+++ ")
             .or_else(|| line.strip_prefix("--- "))
-            .map(|p| p.split('\t').next().unwrap_or(p).trim())
-            .filter(|p| *p != "/dev/null")
+            .map(header_path)
+            .filter(|p| p != "/dev/null")
             .map(|p| p.split('/').skip(strip).collect::<Vec<_>>().join("/"));
-        let renamed = ["rename to ", "rename from ", "copy to "].iter().find_map(|k| line.strip_prefix(k)).map(str::to_owned);
+        let renamed = ["rename to ", "rename from ", "copy to "].iter().find_map(|k| line.strip_prefix(k)).map(|p| if p.starts_with('"') { header_path(p) } else { p.to_owned() });
         named.extend(path.into_iter().chain(renamed).filter(|p| !p.is_empty()));
     }
     if named.is_empty() {
@@ -2757,9 +3213,45 @@ fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &C
     }
 }
 
+/// The file a patch's `--- ` or `+++ ` line names, before any tab and date. diff and git write a name
+/// with a space or an odd character in double quotes, with C escapes.
+pub(crate) fn header_path(text: &str) -> String {
+    let Some(quoted) = text.trim().strip_prefix('"') else { return text.split('\t').next().unwrap_or(text).trim().to_owned() };
+    let (b, mut out, mut i) = (quoted.as_bytes(), Vec::new(), 0);
+    while let Some(&c) = b.get(i).filter(|c| **c != b'"') {
+        i += 1;
+        if c != b'\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(&e) = b.get(i) else { break };
+        i += 1;
+        out.push(match e {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'0'..=b'7' => {
+                let mut n = u32::from(e - b'0');
+                for _ in 0..2 {
+                    let Some(d) = b.get(i).filter(|d| (b'0'..=b'7').contains(d)) else { break };
+                    n = n * 8 + u32::from(d - b'0');
+                    i += 1;
+                }
+                (n & 255) as u8
+            }
+            other => other,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `path` is outside `root`, not a scratch place, and not in a folder the user opened.
-fn outside(path: &str, root: Option<&str>, allowed: &[String]) -> bool {
-    root.is_some_and(|r| !within(path, r)) && !is_temp(path) && !allowed.iter().any(|a| path_rule(a, path, root, true))
+fn outside(path: &str, root: Option<&str>, ctx: &Ctx) -> bool {
+    root.is_some_and(|r| !within(path, r)) && !is_temp(path) && !ctx.allowed.iter().any(|a| path_rule(a, path, root, true, ctx.budget))
 }
 
 /// `ln` whose target is a secret, or is outside the repo: a link in the repo that later writes
@@ -2778,10 +3270,10 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
     for t in targets {
         let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| ctx.budget.real(&p).unwrap_or(p));
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
-        if let Some(kind) = secret(t).or_else(|| resolved.as_deref().and_then(secret)) {
+        if let Some(kind) = secret(t, ctx.budget).or_else(|| resolved.as_deref().and_then(|p| secret(p, ctx.budget))) {
             red(out, RiskCategory::SecretAccess, kind, format!("links to {t}"));
         }
-        let escapes = resolved.is_none_or(|p| outside(&p, ctx.real_root.as_deref(), ctx.allowed));
+        let escapes = resolved.is_none_or(|p| outside(&p, ctx.real_root.as_deref(), ctx));
         if escapes {
             red(out, RiskCategory::ScopeEscape, "link outside repo", format!("links to {t}, outside the repo"));
         }
@@ -2795,28 +3287,49 @@ fn parent_dir(path: &str) -> &str {
 
 /// Sorts the arguments of `name` into the files it reads and the files it writes. Flag values
 /// that are patterns, messages, code or headers are neither.
-fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mut Vec<&'a str>) {
-    let write_flags: &[&str] = match name {
-        "curl" => &["-o", "--output", "-c", "--cookie-jar"],
-        "wget" => &["-O", "--output-document", "-o", "--output-file", "-P", "--directory-prefix"],
-        "sort" | "cc" | "gcc" | "clang" | "rustc" | "go" => &["-o"],
+fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
+    let write_flags: &[&'static str] = match name {
+        "curl" => &["-o", "--output", "-c", "--cookie-jar", "-D", "--dump-header", "--trace", "--trace-ascii", "--stderr", "--output-dir", "--etag-save", "--hsts", "--alt-svc", "--libcurl"],
+        "wget" => &["-O", "--output-document", "-o", "--output-file", "-a", "--append-output", "-P", "--directory-prefix"],
+        "sort" | "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" => &["-o", "--output"],
+        "rustc" | "go" => &["-o"],
         "tar" => &["-C", "--directory"],
         "cp" | "mv" | "install" | "ln" => &["-t", "--target-directory"],
         "unzip" => &["-d"],
         _ => &[],
     };
-    let skip_flags: &[&str] = match name {
+    let skip_flags: &[&'static str] = match name {
         "git" => &["-c", "-m", "--message", "--author", "--grep", "-S", "-G", "--date", "-b", "-B"],
-        "curl" => &["-H", "--header", "-X", "--request", "-u", "--user", "-A", "--user-agent", "-e", "--referer"],
+        "curl" => CURL_TEXT,
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => &["-e", "--regexp", "-g", "--glob", "-t", "--type", "-T", "-A", "-B", "-C", "-m", "--include", "--exclude", "--exclude-dir"],
-        "sed" => &["-e", "--expression"],
         "find" => &["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname"],
         "scp" | "sftp" | "rsync" => &["-i", "-o", "-P", "-e", "-F", "-J"],
         n if lang(n).is_some() => &["-c", "-e", "-E", "--eval", "-p", "--print", "-m", "-W", "-X"],
         n if SQL.contains(&n) => &["-c", "--command", "-e", "--execute", "-Q", "-q", "-U", "-h", "-H", "-u", "--user", "--host"],
         _ => &[],
     };
-    let mut pos: Vec<&'a str> = Vec::new();
+    // Other options with a value, so its letters are not read as options.
+    let other_flags: &[&'static str] = match name {
+        "curl" => CURL_FILES,
+        "wget" => &["-e", "-i", "-B", "-t", "-T", "-w", "-Q", "-l", "-A", "-R", "-D", "-I", "-X", "-U"],
+        "grep" | "egrep" | "fgrep" | "rg" => &["-f", "--file"],
+        "sort" => &["-k", "-S", "-t", "-T"],
+        "tar" => &["-f", "-T", "-X", "-b", "-g", "-I", "-K", "-L", "-N", "-V", "-F", "-H"],
+        "cp" | "mv" | "ln" | "install" => &["-S", "-m", "-o", "-g"],
+        "unzip" => &["-x", "-P"],
+        _ => &[],
+    };
+    if name == "sed" {
+        let edit = sed_edit(args, budget);
+        f.reads.extend(edit.reads);
+        f.writes.extend(edit.writes);
+        return;
+    }
+    let clusters = !matches!(name, "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" | "rustc" | "go" | "find" | "openssl");
+    let valued = [write_flags, skip_flags, other_flags].concat();
+    let own = |w: &&str| (*w).to_owned();
+    let (reads, writes) = (&mut f.reads, &mut f.writes);
+    let mut pos: Vec<&str> = Vec::new();
     let mut i = 0;
     while let Some(&a) = args.get(i) {
         i += 1;
@@ -2828,74 +3341,457 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
             pos.push(a);
             continue;
         }
-        if let Some((flag, value)) = a.split_once('=') {
-            if write_flags.contains(&flag) {
-                writes.push(value);
-            } else if !skip_flags.contains(&flag) {
-                reads.push(value);
+        if skip_flags.contains(&a) {
+            i += 1;
+            continue;
+        }
+        let hit = option(a, &valued, clusters);
+        match hit {
+            Some((o, value)) if write_flags.contains(&o) => match value {
+                Some(v) => writes.push(v.strip_prefix('=').unwrap_or(v).to_owned()),
+                None => {
+                    writes.extend(args.get(i).map(own));
+                    i += 1;
+                }
+            },
+            // `commit -am 'a b'`: text. Without a space it is still read as a name.
+            Some((o, None)) if skip_flags.contains(&o) => {
+                if let Some(v) = args.get(i).filter(|v| v.contains(char::is_whitespace)) {
+                    f.named.push(own(v));
+                    i += 1;
+                }
             }
-        } else if write_flags.contains(&a) {
-            writes.extend(args.get(i));
-            i += 1;
-        } else if skip_flags.contains(&a) {
-            i += 1;
+            Some((o, _)) if skip_flags.contains(&o) => {}
+            Some((_, value)) => f.named.extend(value.map(str::to_owned)),
+            None if !a.starts_with("--") && clusters => {
+                f.named.extend(a.get(2..).filter(|v| !v.is_empty()).map(str::to_owned));
+                let odd = a[1..].find(|c: char| !c.is_ascii_alphanumeric()).map(|k| &a[k + 1..]);
+                f.named.extend(odd.filter(|v| a.get(2..) != Some(v)).map(str::to_owned));
+            }
+            None => {}
+        }
+        if let Some((flag, value)) = a.split_once('=')
+            && !write_flags.contains(&flag)
+            && !skip_flags.contains(&flag)
+        {
+            reads.push(value.to_owned());
         }
     }
+    f.text = match name {
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            let (programs, text) = awk_programs(args);
+            programs.iter().chain(&text).map(own).collect()
+        }
+        "jq" | "yq" => jq_text(args).iter().map(own).collect(),
+        _ => Vec::new(),
+    };
     let has = |w: &str| args.contains(&w);
     match name {
-        "rm" | "unlink" | "rmdir" | "shred" | "mv" | "touch" | "mkdir" | "truncate" | "tee" => writes.extend(pos),
-        "ln" if args.iter().any(|a| *a == "--symbolic" || short(a, 's')) => writes.extend(pos.last()),
+        "rm" | "unlink" | "rmdir" | "shred" | "mv" | "touch" | "mkdir" | "truncate" | "tee" => writes.extend(pos.iter().map(own)),
+        "ln" if args.iter().any(|a| *a == "--symbolic" || short(a, 's')) => writes.extend(pos.last().map(own)),
         "cp" | "ln" | "install" | "rsync" => {
             if let Some((last, rest)) = pos.split_last() {
-                writes.push(last);
-                reads.extend(rest);
+                writes.push(own(last));
+                reads.extend(rest.iter().map(own));
             }
         }
-        "chmod" | "chown" | "chgrp" => writes.extend(pos.iter().skip(1)),
-        "sed" | "perl" => {
+        "chmod" | "chown" | "chgrp" => writes.extend(pos.iter().skip(1).map(own)),
+        "perl" => {
             let in_place = args.iter().any(|a| a.starts_with("--in-place") || short(a, 'i'));
-            let given = has("-e") || has("--expression") || has("-f") || (name == "perl" && args.iter().any(|a| short(a, 'e') || short(a, 'E')));
-            let files = pos.get(usize::from(!given)..).unwrap_or_default();
+            let given = has("-f") || args.iter().any(|a| short(a, 'e') || short(a, 'E'));
+            let files = pos.get(usize::from(!given)..).unwrap_or_default().iter().map(own);
             if in_place { writes.extend(files) } else { reads.extend(files) }
         }
         "dd" => {
             for a in args {
                 if let Some(v) = a.strip_prefix("of=") {
-                    writes.push(v);
+                    writes.push(v.to_owned());
                 } else if let Some(v) = a.strip_prefix("if=") {
-                    reads.push(v);
+                    reads.push(v.to_owned());
                 }
             }
         }
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => {
             let given = has("-e") || has("--regexp") || has("-f") || has("--file") || has("--files");
-            reads.extend(pos.iter().skip(usize::from(!given)));
+            reads.extend(pos.iter().skip(usize::from(!given)).map(own));
         }
         "git" => {
             let mut i = 0;
             while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
                 if *a == "-C" {
-                    reads.extend(args.get(i + 1));
+                    reads.extend(args.get(i + 1).map(own));
                 }
                 i += if matches!(*a, "-C" | "-c") { 2 } else { 1 };
             }
             let skip = 1 + usize::from(pos.first() == Some(&"grep"));
-            reads.extend(pos.iter().skip(skip));
+            reads.extend(pos.iter().skip(skip).map(own));
             // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
             // `git mv` and `git rm` change the files they name.
             match pos.as_slice() {
-                ["clone", _, dir, ..] | ["worktree", "add", dir, ..] => writes.push(dir),
-                ["mv" | "rm", files @ ..] => writes.extend(files),
+                ["clone", _, dir, ..] | ["worktree", "add", dir, ..] => writes.push(own(dir)),
+                ["mv" | "rm", files @ ..] => writes.extend(files.iter().map(own)),
                 _ => {}
             }
         }
-        _ => reads.extend(pos),
+        _ => reads.extend(pos.iter().map(own)),
     }
 }
 
-/// A word that can name a local file: no spaces, no URL, no `host:path`, no `NAME=value`.
-fn pathish(word: &str) -> bool {
-    !word.is_empty() && !word.contains(char::is_whitespace) && !word.contains("://") && !remote_spec(word) && !assignment(word)
+/// The words of `jq` and `yq` that are text: the program (the first word that is no option, unless a
+/// file holds it), and the names and values of `--arg` and its kind.
+fn jq_text<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let (mut out, mut given, mut i) = (Vec::new(), false, 0);
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        match a {
+            "--arg" | "--argjson" => {
+                out.extend(args.iter().skip(i).take(2));
+                i += 2;
+            }
+            "--slurpfile" | "--rawfile" => {
+                out.extend(args.get(i));
+                i += 2;
+            }
+            "--indent" | "-L" => i += 1,
+            "-f" | "--from-file" => {
+                given = true;
+                i += 1;
+            }
+            "eval" | "e" | "eval-all" | "ea" => {}
+            a if a.starts_with('-') && a.len() > 1 => {}
+            a if !given => {
+                given = true;
+                out.push(a);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---- sed --------------------------------------------------------------------------------------
+
+/// What a `sed` command does past printing: the files it reads and writes, the commands its script
+/// runs (`None`: the text it edits), and whether its scripts only edit text.
+#[derive(Default)]
+struct SedEdit {
+    reads: Vec<String>,
+    writes: Vec<String>,
+    runs: Vec<Option<String>>,
+    text_only: bool,
+}
+
+/// Reads the arguments of `sed` as both the BSD (macOS) and the GNU one do. BSD's `-i` takes the
+/// next word as the backup suffix (`sed -i '' script file`); GNU's never does (`sed -i script file`),
+/// so there `sed -i '' file` edits `file` with an empty script. Where the two differ, a word is a
+/// file `sed` writes unless it is plainly a script.
+fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
+    const VALUED: &[&str] = &["-e", "--expression", "-f", "--file", "-i", "-I", "--in-place", "-l", "--line-length"];
+    let mut out = SedEdit::default();
+    // Each word that is no option, with whether BSD's `-i` takes it as a suffix.
+    let mut words: Vec<(&str, bool)> = Vec::new();
+    let (mut scripts, mut script_files): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    let (mut in_place, mut given, mut suffix) = (false, false, false);
+    let mut i = 0;
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            words.extend(args[i..].iter().map(|w| (*w, false)));
+            break;
+        }
+        if !a.starts_with('-') || a.len() == 1 {
+            words.push((a, std::mem::take(&mut suffix)));
+            continue;
+        }
+        suffix = false;
+        in_place |= short(a, 'i');
+        let Some((name, value)) = option(a, VALUED, true) else { continue };
+        let mut next = || {
+            value.or_else(|| {
+                i += 1;
+                args.get(i - 1).copied()
+            })
+        };
+        match name {
+            "-e" | "--expression" => {
+                given = true;
+                scripts.extend(next());
+            }
+            "-f" | "--file" => {
+                given = true;
+                script_files.extend(next());
+            }
+            "-i" | "-I" | "--in-place" => {
+                in_place = true;
+                suffix = value.is_none() && !a.starts_with("--");
+                // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
+                out.writes.extend(value.filter(|v| v.contains('/')).map(|v| v.replace('*', "x")));
+            }
+            _ => i += usize::from(value.is_none() && args.get(i).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))),
+        }
+    }
+    let first = words.first().map_or("", |w| w.0);
+    let mut files = 0;
+    if !given && !words.is_empty() {
+        files = 1;
+        let suffix = words[0].1 && !plain_script(first);
+        if !suffix || sed_script(first).whole {
+            scripts.push(first);
+        }
+        if let Some((second, _)) = words.get(1).filter(|_| suffix) {
+            if sed_script(second).whole {
+                scripts.push(second);
+            }
+            files += usize::from(plain_script(second));
+        }
+    }
+    let script = scripts.join("\n");
+    budget.spend(script.len());
+    let read = sed_script(&script);
+    let edits = read.whole && read.reads.is_empty() && read.writes.is_empty() && read.runs.is_empty();
+    out.text_only = script_files.is_empty() && looks_text_only(first) && (edits || (!read.whole && scripts.iter().all(|s| looks_text_only(s))));
+    let files = words[files..].iter().map(|w| w.0).chain(script_files).map(str::to_owned);
+    if in_place { out.writes.extend(files) } else { out.reads.extend(files) }
+    out.reads.extend(read.reads);
+    out.writes.extend(read.writes);
+    out.runs = read.runs;
+    out
+}
+
+/// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.
+pub(crate) fn sed_edits_text(args: &[String]) -> bool {
+    sed_edit(&args.iter().map(String::as_str).collect::<Vec<_>>(), &Budget::new(None)).text_only
+}
+
+/// `script` shows no `e` (run a command), `w` (write a file) or `r` (read one) command or flag: a
+/// quick look that also stops where [`sed_script`] cannot read on.
+fn looks_text_only(script: &str) -> bool {
+    script.split([';', '\n', '}']).all(|cmd| {
+        let cmd = cmd.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | ',' | '$' | '!' | '{'));
+        match cmd.chars().next() {
+            Some('e' | 'w' | 'W' | 'r' | 'R') => false,
+            Some('s') => cmd.chars().nth(1).is_none_or(|d| cmd.split(d).nth(3).is_none_or(|flags| !flags.contains(['e', 'w']))),
+            _ => true,
+        }
+    })
+}
+
+/// `word` is a `sed` script and no file's name: it reads as one to its end, and starts with an
+/// address (`/x/d`, `1,5p`), an `s` or `y`, or is one short command (`p`). A path in a home or system
+/// folder (`/etc/d`) or through `..` is taken for a file.
+fn plain_script(word: &str) -> bool {
+    let read = sed_script(word);
+    let path = word.starts_with('/') && (word.contains("/../") || home_rest(word).is_some() || sensitive_write(word).is_some());
+    read.whole && !path && (read.addressed || matches!(read.lead, b's' | b'y') || (read.lead == b'{' && word != "{}") || (word.len() == 1 && read.lead != 0))
+}
+
+/// What a `sed` script reads, writes and runs. `whole`: it reads as a script to its end.
+/// `addressed`, `lead`: whether its first command has an address, and its letter.
+#[derive(Default)]
+struct SedScript {
+    reads: Vec<String>,
+    writes: Vec<String>,
+    runs: Vec<Option<String>>,
+    whole: bool,
+    addressed: bool,
+    lead: u8,
+}
+
+/// Reads `script`. A delimiter inside `[…]` is a letter to some versions of `sed` and ends the
+/// pattern for others, so a script with a bracket is read both ways.
+fn sed_script(script: &str) -> SedScript {
+    let mut read = SedReader { t: script, b: script.as_bytes(), i: 0, brackets: true, out: SedScript::default() };
+    read.out.whole = read.commands().is_some();
+    let mut out = read.out;
+    if script.contains('[') {
+        let mut read = SedReader { t: script, b: script.as_bytes(), i: 0, brackets: false, out: SedScript::default() };
+        read.out.whole = read.commands().is_some();
+        out.reads.extend(read.out.reads);
+        out.writes.extend(read.out.writes);
+        out.runs.extend(read.out.runs);
+        out.whole |= read.out.whole;
+        out.addressed |= read.out.addressed;
+    }
+    out
+}
+
+struct SedReader<'a> {
+    t: &'a str,
+    b: &'a [u8],
+    i: usize,
+    brackets: bool,
+    out: SedScript,
+}
+
+impl SedReader<'_> {
+    fn peek(&self) -> u8 {
+        self.b.get(self.i).copied().unwrap_or(0)
+    }
+
+    fn skip(&mut self, marks: &[u8]) {
+        while self.i < self.b.len() && marks.contains(&self.b[self.i]) {
+            self.i += 1;
+        }
+    }
+
+    /// Every command up to the end; `None` where the script stops reading as one.
+    fn commands(&mut self) -> Option<()> {
+        loop {
+            self.skip(b" \t\r\n;}");
+            if self.i >= self.b.len() {
+                return Some(());
+            }
+            let addressed = self.address()?;
+            if addressed {
+                self.skip(b" \t");
+                if self.peek() == b',' {
+                    self.i += 1;
+                    self.skip(b" \t+~");
+                    if !self.address()? {
+                        return None;
+                    }
+                }
+            }
+            self.skip(b" \t!");
+            let command = self.peek();
+            if self.out.lead == 0 {
+                (self.out.lead, self.out.addressed) = (command, addressed);
+            }
+            self.i += 1;
+            match command {
+                b'{' => {}
+                b'=' | b'd' | b'D' | b'g' | b'G' | b'h' | b'H' | b'n' | b'N' | b'p' | b'P' | b'x' | b'z' | b'F' => self.ends()?,
+                b'l' | b'L' | b'q' | b'Q' => {
+                    self.skip(b" \t0123456789");
+                    self.ends()?;
+                }
+                b'a' | b'i' | b'c' => {
+                    while self.i < self.b.len() && self.b[self.i] != b'\n' {
+                        self.i += if self.b[self.i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b':' | b'b' | b't' | b'T' | b'v' => {
+                    while self.i < self.b.len() && !b"\n;}".contains(&self.b[self.i]) {
+                        self.i += 1;
+                    }
+                }
+                b'#' => {
+                    self.line();
+                }
+                b'r' | b'R' => {
+                    let name = self.line();
+                    self.out.reads.push(name);
+                }
+                b'w' | b'W' => {
+                    let name = self.line();
+                    self.out.writes.push(name);
+                }
+                b'e' => {
+                    let command = self.line();
+                    self.out.runs.push(Some(command).filter(|c| !c.is_empty()));
+                }
+                b's' => {
+                    let mark = self.mark()?;
+                    self.part(mark, self.brackets)?;
+                    self.part(mark, false)?;
+                    self.flags()?;
+                }
+                b'y' => {
+                    let mark = self.mark()?;
+                    self.part(mark, false)?;
+                    self.part(mark, false)?;
+                    self.ends()?;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The flags of an `s`, among them `e` (run the text) and `w file`.
+    fn flags(&mut self) -> Option<()> {
+        loop {
+            match self.peek() {
+                b'g' | b'p' | b'i' | b'I' | b'm' | b'M' | b'0'..=b'9' => self.i += 1,
+                b'e' => {
+                    self.i += 1;
+                    self.out.runs.push(None);
+                }
+                b'w' => {
+                    self.i += 1;
+                    let name = self.line();
+                    self.out.writes.push(name);
+                    return Some(());
+                }
+                _ => return self.ends(),
+            }
+        }
+    }
+
+    /// The command ends here.
+    fn ends(&mut self) -> Option<()> {
+        self.skip(b" \t\r");
+        (self.i >= self.b.len() || b";\n}#".contains(&self.b[self.i])).then_some(())
+    }
+
+    /// Reads an address when one is here: a line number, `$`, `/x/` or `\cxc`.
+    fn address(&mut self) -> Option<bool> {
+        match self.peek() {
+            b'0'..=b'9' => self.skip(b"0123456789~"),
+            b'$' => self.i += 1,
+            b'/' => {
+                self.i += 1;
+                self.part(b'/', self.brackets)?;
+                self.skip(b"IM");
+            }
+            b'\\' => {
+                self.i += 1;
+                let mark = self.mark()?;
+                self.part(mark, self.brackets)?;
+                self.skip(b"IM");
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+
+    fn mark(&mut self) -> Option<u8> {
+        let mark = self.peek();
+        self.i += 1;
+        (mark != 0 && mark < 128 && mark != b'\n' && mark != b'\\').then_some(mark)
+    }
+
+    /// Reads past the text up to the next `mark`; `brackets`: one in `[…]` is a letter.
+    fn part(&mut self, mark: u8, brackets: bool) -> Option<()> {
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == mark {
+                return Some(());
+            }
+            if c == b'\\' {
+                self.i += 1;
+            } else if c == b'[' && brackets {
+                // A `]` first in the class is a letter of it.
+                self.skip(b"^");
+                self.i += usize::from(self.peek() == b']');
+                while self.i < self.b.len() && self.b[self.i] != b']' {
+                    self.i += 1;
+                }
+                self.i += 1;
+            }
+        }
+        None
+    }
+
+    /// The rest of the line, without the spaces before it: a file's name or a command.
+    fn line(&mut self) -> String {
+        self.skip(b" \t");
+        let from = self.i.min(self.b.len());
+        while self.i < self.b.len() && self.b[self.i] != b'\n' {
+            self.i += 1;
+        }
+        self.t.get(from..self.i.max(from)).unwrap_or_default().to_owned()
+    }
 }
 
 /// `host:path` or `user@host:path`, as `scp` and `rsync` name another machine.
@@ -2946,10 +3842,15 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
     if w.contains(['$', '`']) {
         return None;
     }
+    resolve_literal(&w, cwd, home)
+}
+
+/// [`resolve`] for a word whose `$` and backticks are letters of its name.
+fn resolve_literal(w: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
     if w == "~" || w.starts_with("~/") {
         return Some(match home {
             Some(h) => normalize(&format!("{h}/{}", &w[1..])),
-            None => normalize(&w),
+            None => normalize(w),
         });
     }
     // `~+` is the working folder, `~name` the home of user `name`, beside the user's own.
@@ -2958,12 +3859,14 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
         let base = match user {
             "+" => cwd?.to_owned(),
             "-" | "" => return None,
+            // No user has such a name: the shell left a quoted `~$x` as it is.
+            user if user.contains(['$', '`']) => return cwd.map(|c| normalize(&format!("{c}/{w}"))),
             user => format!("{}/{user}", parent_dir(home?)),
         };
         return Some(normalize(&format!("{base}/{rest}")));
     }
     if w.starts_with('/') {
-        return Some(normalize(&w));
+        return Some(normalize(w));
     }
     cwd.map(|c| normalize(&format!("{c}/{w}")))
 }
@@ -3018,11 +3921,15 @@ pub(crate) fn env_example(name: &str) -> bool {
 /// `@file` (curl) and `name=value` name their file too. Names compare ASCII case-insensitively
 /// (`.ENV` is `.env` on macOS). A brace (`.{env,x}`) counts as each word it expands to, and a part
 /// with `*`, `?` or `[…]` counts as every name the shell could expand it to (`.env*`, `.[e]nv`).
-pub(crate) fn secret(word: &str) -> Option<&'static str> {
-    braces(&word.to_ascii_lowercase()).iter().find_map(|w| secret_word(w))
+pub(crate) fn secret(word: &str, budget: &Budget) -> Option<&'static str> {
+    braces(&word.to_ascii_lowercase(), budget).iter().find_map(|w| secret_word(w, budget))
 }
 
-fn secret_word(word: &str) -> Option<&'static str> {
+fn secret_word(word: &str, budget: &Budget) -> Option<&'static str> {
+    // Each glob is held against every name below.
+    if !budget.spend(if wild(word) { 16 * word.len() } else { word.len() }) {
+        return None;
+    }
     let w = word.trim_start_matches('@');
     let w = match w.split_once('=') {
         Some((_, v)) if assignment(w) => v.trim_start_matches('@'),
@@ -3072,7 +3979,7 @@ fn wild(part: &str) -> bool {
 /// starts with `.` (`.*` and `.???` do reach `.env`).
 fn could_be(part: &str, name: &str) -> bool {
     if !wild(part) {
-        return if wild(name) { glob(name, part) } else { part == name };
+        return if wild(name) { glob_steps(name, part, &mut |_| true) } else { part == name };
     }
     let own: String = part.split('[').enumerate().map(|(i, s)| if i == 0 { s } else { s.split_once(']').map_or("", |(_, rest)| rest) }).collect();
     if (name.starts_with('.') && !part.starts_with('.')) || (!part.starts_with('.') && !own.chars().any(|c| c.is_ascii_alphanumeric())) {
@@ -3140,7 +4047,7 @@ fn toks(pattern: &str) -> Vec<Tok> {
 /// Some text matches both globs `a` and `b` (`*`, `?`, `[…]`).
 fn overlap(a: &str, b: &str) -> bool {
     let (a, b) = (toks(a), toks(b));
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut stack = vec![(0, 0)];
     while let Some((i, j)) = stack.pop() {
         if !seen.insert((i, j)) {
@@ -3168,13 +4075,20 @@ fn overlap(a: &str, b: &str) -> bool {
 /// The words `word`'s braces expand to (`.{env,x}` gives `.env` and `.x`; a `{a..z}` range reads
 /// as `*`), expanded without recursion. A word too long or with too many braces to expand, or one
 /// that expands past 64 words, also counts as [`flat`].
-fn braces(word: &str) -> Vec<String> {
+fn braces(word: &str, budget: &Budget) -> Vec<String> {
+    if !word.contains('{') {
+        return vec![word.to_owned()];
+    }
     const MAX: usize = 64;
     if word.len() > 4096 || word.matches('{').count() > MAX {
         return vec![flat(word)];
     }
     let (mut out, mut todo) = (Vec::new(), vec![word.to_owned()]);
     while let Some(w) = todo.pop() {
+        // Each brace may look to the word's end for the one that closes it.
+        if !budget.spend(w.len() * (1 + w.matches('{').count())) {
+            return out;
+        }
         match first_brace(&w, MAX) {
             Some(alts) => todo.extend(alts.into_iter().rev()),
             None => out.push(w),
@@ -3261,43 +4175,15 @@ fn flat(word: &str) -> String {
     out
 }
 
-/// `path` (absolute) with the symlinks in the part of it that exists resolved, so a link in the
-/// repo (`h -> ~`) cannot make a write outside it (`h/.zshrc`) look inside. `None` when the path
-/// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
-/// stay as they are on Windows and for relative paths.
-pub(crate) fn real(path: &str) -> Option<String> {
-    real_with(path, &mut || true)
-}
-
-/// [`real`], asking `take` before each filesystem call; once it says no, the path stays as it is.
-fn real_with(path: &str, take: &mut dyn FnMut() -> bool) -> Option<String> {
-    if cfg!(windows) || !path.starts_with('/') {
-        return Some(path.to_owned());
-    }
-    let mut head = std::path::PathBuf::from(path);
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if !take() {
-            return Some(path.to_owned());
-        }
-        if let Ok(mut resolved) = std::fs::canonicalize(&head) {
-            resolved.extend(rest.iter().rev());
-            return Some(resolved.to_str().map_or_else(|| path.to_owned(), normalize));
-        }
-        if !take() {
-            return Some(path.to_owned());
-        }
-        if std::fs::symlink_metadata(&head).is_ok() {
-            return None; // a dangling link, or one that cannot be followed
-        }
-        match (head.file_name().map(ToOwned::to_owned), head.parent()) {
-            (Some(name), Some(up)) => {
-                rest.push(name);
-                head = up.to_path_buf();
-            }
-            _ => return Some(path.to_owned()),
-        }
-    }
+/// `path` is in a folder where macOS asks its automounter about each new name, which takes a third
+/// of a second or more, so a command that names many would hold the hook past its limit. Ward does
+/// not look there, unless `root` (the repo) is there too.
+fn on_demand(path: &str, root: Option<&str>) -> bool {
+    cfg!(target_os = "macos")
+        && ["/home", "/net", "/Network/Servers", "/System/Volumes/Data/home"].iter().any(|m| {
+            let under = |p: &str| p.get(..m.len()).is_some_and(|h| h.eq_ignore_ascii_case(m)) && matches!(p.as_bytes().get(m.len()), None | Some(b'/'));
+            under(path) && !root.is_some_and(under)
+        })
 }
 
 /// The kind of place a write to `path` must never reach unseen: shell startup files, agent and
@@ -3349,10 +4235,27 @@ pub(crate) fn sensitive_write(path: &str) -> Option<&'static str> {
 }
 
 /// `text` matches `pattern`, where `*` is any run of characters and `?` one.
-pub(crate) fn glob(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob(pattern: &str, text: &str, budget: &Budget) -> bool {
+    glob_steps(pattern, text, &mut |n| budget.spend(n))
+}
+
+/// [`glob`], asking `spend` before each run of steps; it matches nothing once that says no.
+fn glob_steps(pattern: &str, text: &str, spend: &mut dyn FnMut(usize) -> bool) -> bool {
+    const RUN: usize = 1024;
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
+    if !spend(pattern.len() + text.len()) {
+        return false;
+    }
+    let mut steps = 0;
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
     while ti < t.len() {
+        steps += 1;
+        if steps % RUN == 0 && !spend(RUN) {
+            return false;
+        }
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
@@ -3375,34 +4278,47 @@ pub(crate) fn glob(pattern: &str, text: &str) -> bool {
 /// `.env*` never matches an example). `~/…` matches under any home folder; `/…` the absolute path;
 /// other rules match under `root` when `anchored`, else at any depth (`.git/hooks/*`). `**` spans
 /// folders; a trailing `/*` covers everything under the folder.
-pub(crate) fn path_rule(pattern: &str, path: &str, root: Option<&str>, anchored: bool) -> bool {
+pub(crate) fn path_rule(pattern: &str, path: &str, root: Option<&str>, anchored: bool, budget: &Budget) -> bool {
     let pat = pattern.trim_end_matches('/');
     let comps = |s: &str| s.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_owned).collect::<Vec<_>>();
     if !pat.contains('/') {
         let name = path.rsplit('/').next().unwrap_or(path);
-        return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name);
+        return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name, budget);
     }
     if let Some(rest) = pat.strip_prefix("~/") {
-        return home_rest(path).is_some_and(|r| comps_match(&comps(rest), &comps(r)));
+        return home_rest(path).is_some_and(|r| comps_match(&comps(rest), &comps(r), budget)[0]);
     }
     if pat.starts_with('/') {
-        return path.starts_with('/') && comps_match(&comps(pat), &comps(path));
+        return path.starts_with('/') && comps_match(&comps(pat), &comps(path), budget)[0];
     }
     if anchored {
         let rel = root.and_then(|r| path.strip_prefix(r)).filter(|r| r.is_empty() || r.starts_with('/'));
-        return rel.is_some_and(|r| comps_match(&comps(pat), &comps(r)));
+        return rel.is_some_and(|r| comps_match(&comps(pat), &comps(r), budget)[0]);
     }
     let parts = comps(path);
-    (0..parts.len()).any(|k| comps_match(&comps(pat), &parts[k..]))
+    comps_match(&comps(pat), &parts, budget)[..parts.len()].contains(&true)
 }
 
-fn comps_match(pat: &[String], path: &[String]) -> bool {
-    match pat.split_first() {
-        None => path.is_empty(),
-        Some((p, rest)) if p == "**" => (0..=path.len()).any(|k| comps_match(rest, &path[k..])),
-        Some((p, rest)) if p == "*" && rest.is_empty() => !path.is_empty(),
-        Some((p, rest)) => path.split_first().is_some_and(|(h, t)| glob(p, h) && comps_match(rest, t)),
+/// For each `k`, whether `pat` matches `path[k..]`: a table filled from the last component back, so
+/// a rule with many `**` costs its length times the path's.
+fn comps_match(pat: &[String], path: &[String], budget: &Budget) -> Vec<bool> {
+    let n = path.len();
+    if !budget.spend(pat.len() * (n + 1)) {
+        return vec![false; n + 1];
     }
+    let mut ends: Vec<bool> = (0..=n).map(|k| k == n).collect();
+    for (i, p) in pat.iter().enumerate().rev() {
+        if p == "**" {
+            for k in (0..n).rev() {
+                ends[k] |= ends[k + 1];
+            }
+        } else if p == "*" && i + 1 == pat.len() {
+            ends = (0..=n).map(|k| k < n).collect();
+        } else {
+            ends = (0..=n).map(|k| k < n && ends[k + 1] && glob(p, &path[k], budget)).collect();
+        }
+    }
+    ends
 }
 
 /// What fetching `url` (or sending `text`) risks: a token in it, a cloud metadata address, or a

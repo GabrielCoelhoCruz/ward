@@ -73,7 +73,9 @@ This file is the engineering contract for ward. `README.md` describes what users
   whose `PreToolUse` hook cannot ask) with the HUD closed, a
   `RedZone` call is denied so it never runs unseen; in `Strict`, so is every escalated call
   (`ward run` without `--strict` never loosens a strict policy file). `PreToolUse` input
-  the hook cannot read is denied there too, unless it names Claude's `default` or `plan` mode. A `ward run` session in a terminal (not
+  the hook cannot read is denied there too, unless it names Claude's `default` or `plan` mode, and so
+  is a call whose judgement or checkpoint crashes or stalls: both run in a child of the hook
+  (`ward-cli/src/supervise.rs`), under limits of their own (5 s and 300 s). A `ward run` session in a terminal (not
   `dontAsk`, `claude -p` or CI) asks on `/dev/tty`; Enter, end of input or 50 s without an answer
   deny.
 - **Menu bar HUD by default, edge rail opt-in.** `LayoutMode::Hud` is a menu bar counter and a

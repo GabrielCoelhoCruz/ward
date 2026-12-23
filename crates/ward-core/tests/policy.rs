@@ -5,6 +5,8 @@
 //! inside quotes, a routine build or test, an in-repo edit in Guard mode. Broken input: TOML the
 //! parser cannot read, a rule added twice.
 
+mod support;
+
 use serde_json::{Value, json};
 use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, Verdict, add_repo_allow_command, add_repo_allow_path};
 use ward_core::risk::{RiskCategory, RiskLevel, analyze_shell, destructive, kinds, routine};
@@ -865,4 +867,57 @@ fn a_deny_rule_with_a_redirection_denies_that_command() {
     deny("rm -rf build > /dev/null", &["rm -rf build > /dev/null"], "rm -rf build > /dev/null");
     deny("echo x > /etc/ward-out.txt", &[], "echo x > /etc/ward-out.txt");
     deny("cargo build > *", &[], "cargo build > out.log");
+}
+
+#[test]
+fn no_rule_waives_turning_ward_off() {
+    for command in ["ward claude-hook uninstall", "ward-cli policy allow x", "/usr/local/bin/ward codex-hook uninstall"] {
+        let config = PolicyConfig { allow_commands: vec![command.to_owned(), "ward *".to_owned(), "* *".to_owned()], ..guard() };
+        let v = bash(&config, command);
+        escalated(&v, RiskLevel::RedZone, RiskCategory::ScopeEscape);
+        assert!(matches!(v, Verdict::Escalate { rule_suggestion: None, .. }), "{command}: {v:?}");
+    }
+}
+
+#[test]
+fn a_policy_file_nested_without_end_is_an_error_and_not_a_crash() {
+    // The hook reads a repo's file. A crash there lets the call run.
+    let deep = "[".repeat(200_000);
+    for text in [format!("allow_paths = {deep}"), format!("x = {}{}", "[".repeat(100_000), "]".repeat(100_000))] {
+        let err = PolicyConfig::parse_toml(&text).unwrap_err();
+        assert!(err.contains("nested too deep"), "{err}");
+    }
+    assert_eq!(ward_core::policy::add_repo_allow_command(&format!("x = {deep}"), "a"), format!("x = {deep}"));
+}
+
+#[test]
+fn a_path_rule_with_many_double_stars_is_judged_at_once() {
+    // A repo's file can hold one. A hook that runs past its limit lets the call run.
+    let rule = format!("{}zz", "**/".repeat(30));
+    let path = format!("{ROOT}/{}f.rs", "a/".repeat(40));
+    let config = PolicyConfig { deny_paths: vec![rule], ..guard() };
+    let start = support::Work::start();
+    allowed(&verdict(&config, "Edit", json!({ "file_path": path })));
+    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_unicode_escape_takes_only_hex_digits() {
+    let err = PolicyConfig::parse_toml(r#"deny_commands = ["\u+041"]"#).unwrap_err();
+    assert!(err.contains("bad unicode escape"), "{err}");
+}
+
+#[test]
+fn a_call_built_to_cost_time_is_judged_at_once_and_stopped() {
+    let start = support::Work::start();
+    let many: String = (0..60_000).map(|i| format!("+++ b/f{i}\n")).collect();
+    // A deny rule may match in what a limit left unread, so it is refused and never asked about.
+    assert!(matches!(verdict(&guard(), "apply_patch", json!({ "command": many })), Verdict::Deny { .. }));
+    let some: String = (0..2_000).map(|i| format!("+++ b/f{i}\n")).collect();
+    allowed(&verdict(&guard(), "apply_patch", json!({ "command": some })));
+    allowed(&verdict(&guard(), "Edit", json!({ "file_path": "a/".repeat(500_000) })));
+    let rules = PolicyConfig { deny_commands: (0..20_000).map(|i| format!("a{i} *")).collect(), ..guard() };
+    assert!(matches!(bash(&rules, &"ls; ".repeat(20_000)), Verdict::Deny { .. }));
+    allowed(&bash(&rules, "ls; pwd"));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
