@@ -1,0 +1,54 @@
+/// A message typed into the terminal that runs a Claude Code session, as the user's own prompt. Only
+/// an idle session takes one: a dialog that opened meanwhile would take Enter as its first option.
+namespace ward.live
+
+pub const BUSY: str = "Claude is busy; send when it is idle"
+priv const WOKE: str = "Claude started working before the rail pressed Enter; nothing was sent, so check its input box"
+
+/// Types `text` into the terminal that runs `to`'s session and presses Enter. The session's own file
+/// says it is idle before ward looks for its terminal, before the paste, and again just before Enter.
+/// A draft in the input box is stashed, not joined to the text.
+pub fn type_prompt(p: Places, to: ward.feeds.PromptTo, text: str) needs { Shell } fails { Failed } {
+    let .Claude { session, pid, config } = to else { fail Failed { why: "not a Claude Code session" } }
+    let line = one_line(text)
+    if line.is_empty() { fail Failed { why: "nothing to send" } }
+    let n = pid ?? fail Failed { why: "the rail does not know this session's process" }
+    let dir = config ?? std.path.join(p.home, ".claude")
+    let file = std.path.join(dir, "sessions/$n.json")
+    if !idle(file, session)? { fail Failed { why: BUSY } }
+    if vim_mode(p, config) { fail Failed { why: "Claude Code is in vim mode, where typed text can run as commands; type it in the terminal" } }
+    let terminal = terminal_of(p, n)?
+    // Finding the terminal can take a second.
+    if !idle(file, session)? { fail Failed { why: BUSY } }
+    terminal.stash_and_paste(p, line)?
+    if !idle(file, session)? { fail Failed { why: WOKE } }
+    terminal.enter(p)?
+}
+
+/// `text` on one line, since Enter in the middle would send the first line alone, and with no control
+/// character, which could end the bracketed paste early.
+fn one_line(text: str) -> str {
+    let kept: Vec<str> = []
+    for l in ward.feeds.lines(text) { if !ward.feeds.is_blank(l) { kept.push(ward.feeds.trim(l)) } }
+    let out = ""
+    for c in std.text.join(kept, " ").chars() { if !ward.feeds.is_control(c) { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+priv fn idle(file: str, session: str) -> bool needs { std.sys.Fs } fails { Failed } {
+    if text_of(file) is .Some(t) && ward.feeds.claude_session_file(t) is .Some(f) && f.session_id == session { return f.status == .Some("idle") }
+    fail Failed { why: "Claude Code no longer runs this session" }
+}
+
+/// Claude Code's `editorMode` is `vim`: in the config dir's `settings.json`, or in its older global
+/// config.
+priv fn vim_mode(p: Places, config: Option<str>) -> bool needs { std.sys.Fs } {
+    let files: Vec<str> = match config {
+        .Some(dir) => [std.path.join(dir, "settings.json"), std.path.join(dir, ".claude.json")]
+        .None => [std.path.join(p.home, ".claude/settings.json"), std.path.join(p.home, ".claude.json"), std.path.join(p.home, ".claude/.claude.json")]
+    }
+    for f in files {
+        if text_of(f) is .Some(t) && ward.feeds.json_of(t) is .Some(v) && ward.feeds.str_at(v, "editorMode") == .Some("vim") { return true }
+    }
+    false
+}

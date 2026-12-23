@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 tag=v0.0.19
 # What the tag names. A tag can move; the commit can't.
 blood=2d107f137191b2c89b36998034017627a48fbf34
-packages=(abi regex time toml ui verify)
+packages=(abi http regex schedule time tls toml ui verify)
 # anomalyco/psychoscript, a commit whose `rt_*` sessions are public.
 engine=02a954549d25e0fe9feaaa66fe1cdd1566300155
 
@@ -47,6 +47,8 @@ find "$staged" -name package.blood | while read -r manifest; do
     [[ -n "$(find "$(dirname "$manifest")" -name '*.blood' ! -name package.blood -print -quit)" ]] || rm "$manifest"
 done
 rm -rf "$staged"/ui/{android,web,terminal,examples,inbox}
+# HTTP/3 needs QUIC, and `refusals` holds code that must not compile.
+rm -rf "$staged"/http/{h3,refusals}
 for patch in patches/*.patch; do patch --quiet --directory "$staged" --strip 1 < "$patch"; done
 find "$staged" -name '*.orig' -delete
 echo "$stamp" > "$staged/.tag"

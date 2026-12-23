@@ -1,0 +1,72 @@
+/// The one way ward runs another program: no stdin, a deadline, and a cap on what it may print.
+namespace ward.live
+
+/// The most a program may print on stdout or stderr before ward stops it.
+pub const OUTPUT_CAP: u64 = 8_388_608
+
+pub struct Done { pub code: Option<u8>, pub out: str, pub err: str }
+
+pub fn Done.ok(d: Done) -> bool { d.code is .Some(0) }
+
+/// How it ended, in words: `exit status: 3`.
+pub fn Done.status(d: Done) -> str { if d.code is .Some(c) { "exit status: $c" } else { "a signal" } }
+
+/// Why something didn't work, for a person.
+@derive(Eq, Show)
+pub struct Failed { pub why: str }
+
+pub const SECOND: u64 = 1_000_000_000
+
+/// Seconds as a person writes them: `10`, `0.3`.
+fn seconds(ns: u64) -> str {
+    let tenths = ns / (SECOND / 10)
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// Runs `cmd` to its end. Kills it, and fails, when it runs past `deadline` (nanoseconds) or prints
+/// more than `cap` bytes.
+pub fn run_within(cmd: std.sys.Command, deadline: u64, cap: u64) -> Done needs { std.sys.Process } fails { Failed } {
+    let timed = cmd.clone()
+    timed.timeout_ns = deadline
+    let done = try { std.sys.run_bytes(timed, cap)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail Failed { why: "no answer in ${seconds(deadline)} s" } }
+            fail Failed { why: io_words(kind) }
+        }
+    }
+    if done.timed_out { fail Failed { why: "no answer in ${seconds(deadline)} s" } }
+    if done.truncated { fail Failed { why: "printed more than $cap bytes" } }
+    let out = (try std.bytes.to_str(done.stdout)).ok() ?? fail Failed { why: "printed non-UTF-8" }
+    Done { code: if done.status is .Code(c) { .Some(c) } else { .None }, out, err: std.text.from_utf8_lossy(done.stderr) }
+}
+
+fn io_words(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory"
+        .Denied => "Permission denied"
+        .TimedOut => "timed out"
+        .BrokenPipe => "the other side went away"
+        .WouldBlock => "timed out"
+        .Other(code) => if code == std.os.ECONNREFUSED { "connection refused" } else { "error $code" }
+        other => "$other"
+    }
+}
+
+/// `program args…`.
+pub fn program(name: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(name)
+    c.args = args.clone()
+    c
+}
+
+/// This process's environment with `name` set to `value`, or left out.
+fn env_with(name: str, value: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() ?? ""
+        if key.is_empty() || key == name { continue }
+        if (try e.value.to_str()).ok() is .Some(v) { out.push("$key=$v") }
+    }
+    if value is .Some(v) { out.push("$name=$v") }
+    out
+}

@@ -1,0 +1,346 @@
+/// The socket that Claude Code's and Codex's hooks ask through. One loop owns every connection: it
+/// reads each hook's ask, holds it until ward answers or passes, and closes it. Judges, on other
+/// threads, parse each ask and look up the policy for its folder. A hook whose connection ends with
+/// no answer prints nothing, so quitting ward leaves every ask to its tool.
+namespace ward.live
+
+/// A hook that connects must send its ask within this.
+priv const ASK_WITHIN: u64 = 5 * SECOND
+/// A hook that stops reading must not hold up an answer.
+priv const WRITE_WITHIN: u64 = 2 * SECOND
+/// Connections held at once: an app from the Dock may open only 256 files.
+priv const MOST: u64 = 160
+/// With no room, how long until the next look at the listener.
+priv const PAUSE: u64 = SECOND / 5
+
+/// What the other threads ask of the loop.
+pub enum HookJob {
+    /// A judge read connection `conn`'s line. `.None`: it is no ask.
+    Judged { conn: u64, line: Line }
+    /// Send `reply` to the hook that holds `ask`, and tell `ticket` how it went.
+    Answer { ticket: u64, ask: str, reply: ward.feeds.HookReply, rejected: bool }
+    /// ward won't answer `ask`: its hook exits and prints nothing.
+    Pass { ask: str }
+    /// Close every connection and end.
+    Stop
+}
+
+pub enum Line {
+    Ask(ward.feeds.HookRequest)
+    Demo
+    Unreadable
+}
+
+/// A line for the judges.
+pub struct ToJudge { conn: u64, text: std.bytes.Bytes }
+
+priv enum Phase {
+    Reading
+    Judging
+    /// The hook waits; `ask` is on the board or on its way there.
+    Held { ask: str }
+    /// `tx` is going out; `then` is what to tell once it has.
+    Writing { then: Then }
+}
+
+priv enum Then { Nothing, Answered { ticket: u64, ask: str, rejected: bool } }
+
+priv struct Conn {
+    /// Its token in the poller.
+    n: u64
+    fd: i32
+    phase: Phase = .Reading
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    until: Option<u64>
+}
+
+/// The listening socket and what the loop needs. `open` makes it, `serve` runs and closes it.
+pub struct HookServer {
+    priv listener: i32
+    priv uid: u32
+    priv poller: std.sys.Poller
+    priv conns: Vec<Conn> = []
+    priv next: u64 = FIRST_CONN
+    priv asks: u64 = 0
+    /// Until when the listener is left alone.
+    priv paused: Option<u64> = .None
+    priv stopped: bool = false
+}
+
+priv const EMFILE: i32 = 24
+priv const ENFILE: i32 = 23
+
+priv const LISTENER: u64 = 0
+priv const WAKER: u64 = 1
+priv const FIRST_CONN: u64 = 2
+
+/// Opens the socket at `path`, private to the user. `uid`: the only user whose hooks are heard; this
+/// one's unless a test says otherwise. A socket another ward listens on is left alone, and one a ward
+/// that quit left behind is replaced.
+pub fn HookServer.open(path: str, uid: Option<u32>) -> HookServer needs { Sock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Failed } {
+    try {
+        let dir = std.path.parent(path) ?? "/"
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        }
+        if std.sys.Fs.exists(path)? {
+            if listening(path) { fail Failed { why: "$path: another ward is listening" } }
+            std.sys.Fs.remove(path)?
+        }
+        let me = match uid { .Some(u) => u, .None => Sock.own_uid()? }
+        let fd = Sock.listen(path)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        Sock.set_mode(path, 0o600)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        HookServer { listener: std.os.into_raw(move fd), uid: me, poller }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "$path: ${io_words(kind)}" }
+        _ => ?
+    }
+}
+
+/// A ward answers at `path`. A connection that sends nothing is harmless.
+pub fn listening(path: str) -> bool needs { Sock, std.sys.Net } {
+    try {
+        let fd = Sock.connect(path)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Wakes the loop after a job is queued.
+pub fn HookServer.waker(mut s: HookServer) -> std.sys.Waker fails { Failed } {
+    try { s.poller.waker(std.sys.Token { raw: WAKER })? } catch { std.sys.IoError { kind, .. } => fail Failed { why: io_words(kind) } }
+}
+
+/// What the loop may use.
+pub bundle HookHost = { Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, Wake }
+
+/// Serves until `Stop`, then closes every connection.
+pub fn HookServer.serve(mut s: HookServer, jobs: std.sync.Channel<HookJob>, judge: std.sync.Channel<ToJudge>, out: std.sync.Sink<Event>) needs { HookHost } {
+    let events: Vec<std.sys.PollEvent> = []
+    let todo: Vec<HookJob> = []
+    while !s.stopped {
+        // A poller that fails would spin the loop.
+        if (try std.sys.Poll.wait(mut s.poller, mut events, s.wait_for(std.sys.Clock.now()))).is_err() { std.sys.Clock.sleep(std.time.millis(50)) }
+        let _ = jobs.drain(mut todo)
+        for job in move std.mem.take(mut todo) { s.do_job(move job, out) }
+        for e in events {
+            if e.token.raw == LISTENER { s.accept() }
+            else if e.token.raw >= FIRST_CONN { s.step(e.token.raw, judge, out) }
+        }
+        s.expire(std.sys.Clock.now(), out)
+    }
+    for c in s.conns { close_raw(c.fd) }
+    s.conns.clear()
+    close_raw(s.listener)
+    let _ = try std.sys.Poll.close(mut s.poller)
+}
+
+/// How long the loop may sleep.
+priv fn HookServer.wait_for(s: HookServer, now: u64) -> Option<u64> {
+    let first = s.paused
+    for c in s.conns {
+        let .Some(t) = c.until else { continue }
+        if first is .Some(f) && f <= t { continue }
+        first = .Some(t)
+    }
+    if first is .Some(t) { .Some(ward.feeds.since(t, now)) } else { .None }
+}
+
+priv fn HookServer.find(s: HookServer, n: u64) -> Option<u64> { s.conns.find_index({ c => c.n == n }) }
+
+/// Takes the hooks that wait to connect. Another user's is closed unheard.
+priv fn HookServer.accept(mut s: HookServer) needs { HookHost } {
+    loop {
+        if s.conns.len() >= MOST { return s.pause() }
+        let listener = std.os.from_raw(s.listener)
+        let got = try Sock.accept(listener)
+        let _ = std.os.into_raw(move listener)
+        match move got {
+            .Ok(fd) => {
+                let mine = try { Sock.peer_uid(fd)? == s.uid } catch { std.sys.IoError { .. } => false }
+                let n = s.next
+                s.next += 1
+                let watched = mine && try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if watched {
+                    s.conns.push(Conn { n, fd: std.os.into_raw(move fd), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), until: .Some(std.sys.Clock.now() + ASK_WITHIN) })
+                } else { std.sys.Net.close_quiet(move fd) }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                // Out of descriptors, the listener would stay ready and spin the loop.
+                if e.kind is .Other(code) && (code == EMFILE || code == ENFILE) { return s.pause() }
+                // A hook that hung up before it was taken: on to the next.
+            }
+        }
+    }
+}
+
+priv fn HookServer.pause(mut s: HookServer) needs { HookHost } {
+    s.paused = .Some(std.sys.Clock.now() + PAUSE)
+    let _ = try std.sys.Poll.deregister(mut s.poller, s.listener)
+}
+
+/// Moves connection `n` on, now that it can be read or written.
+priv fn HookServer.step(mut s: HookServer, n: u64, judge: std.sync.Channel<ToJudge>, out: std.sync.Sink<Event>) needs { HookHost } {
+    let .Some(i) = s.find(n) else { return }
+    if s.conns[i].phase is .Writing(_) { return s.write(i, out) }
+    let from = s.conns[i].rx.len()
+    let fd = std.os.from_raw(s.conns[i].fd)
+    let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut s.conns[i].rx, 65_536)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { .Some(0) }
+    }
+    let _ = std.os.into_raw(move fd)
+    let .Some(read) = got else { return }
+    if read == 0 { return s.gone(i, out) }
+    if !(s.conns[i].phase is .Reading) {
+        // The hook has nothing more to say.
+        s.conns[i].rx.clear()
+        return
+    }
+    if newline_from(s.conns[i].rx, from) is .Some(end) {
+        let text = std.mem.replace(mut s.conns[i].rx, std.bytes.Bytes.new())
+        text.truncate(end)
+        s.conns[i].phase = .Judging
+        s.conns[i].until = .None
+        let _ = judge.send(ToJudge { conn: n, text })
+    } else if s.conns[i].rx.len() > LINE_CAP { s.say(i, ward.feeds.HookReply.Pass.to_json(), .Nothing, out) }
+}
+
+/// The other end of connection `i` went away.
+priv fn HookServer.gone(mut s: HookServer, i: u64, out: std.sync.Sink<Event>) needs { HookHost } {
+    match s.conns[i].phase {
+        .Held(ask) => tell(out, .HookGone(ask.clone()))
+        .Writing(.Answered { ticket, ask, .. }) => {
+            tell(out, .HookGone(ask.clone()))
+            tell(out, .Sent { ticket, failed: .Some(.AlreadyAnswered) })
+        }
+        .Writing(.Nothing) | .Reading | .Judging => {}
+    }
+    s.drop_conn(i)
+}
+
+priv fn HookServer.drop_conn(mut s: HookServer, i: u64) needs { HookHost } {
+    let _ = try std.sys.Poll.deregister(mut s.poller, s.conns[i].fd)
+    close_raw(s.conns[i].fd)
+    let _ = s.conns.try_remove(i)
+}
+
+fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Sends `line` on connection `i`, then does `then` and closes it.
+priv fn HookServer.say(mut s: HookServer, i: u64, line: str, move then: Then, out: std.sync.Sink<Event>) needs { HookHost } {
+    s.conns[i].tx.push_str(line)
+    s.conns[i].tx.push_byte('\n')
+    s.conns[i].phase = .Writing(then)
+    s.conns[i].until = .Some(std.sys.Clock.now() + WRITE_WITHIN)
+    s.write(i, out)
+}
+
+priv fn HookServer.write(mut s: HookServer, i: u64, out: std.sync.Sink<Event>) needs { HookHost } {
+    let fd = std.os.from_raw(s.conns[i].fd)
+    let wrote: Option<u64> = try { .Some(std.sys.Net.send_from(fd, s.conns[i].tx, s.conns[i].sent)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Some(0) } else { .None }
+    }
+    let _ = std.os.into_raw(move fd)
+    let .Some(n) = wrote else { return s.gone(i, out) }
+    s.conns[i].sent += n
+    if s.conns[i].sent < s.conns[i].tx.len() {
+        let _ = try std.sys.Poll.modify(mut s.poller, s.conns[i].fd, std.sys.Token { raw: s.conns[i].n }, std.sys.Interest.of(.Writable))
+        return
+    }
+    if s.conns[i].phase is .Writing(.Answered { ticket, ask, rejected }) {
+        tell(out, .HookAnswered { id: ask.clone(), rejected })
+        tell(out, .Sent { ticket, failed: .None })
+    }
+    s.drop_conn(i)
+}
+
+priv fn HookServer.holder(s: HookServer, ask: str) -> Option<u64> { s.conns.find_index({ c => c.phase is .Held(a) && a == ask }) }
+
+priv fn HookServer.do_job(mut s: HookServer, move job: HookJob, out: std.sync.Sink<Event>) needs { HookHost } {
+    match move job {
+        .Judged { conn, line } => {
+            // The hook can go while its ask is judged.
+            let .Some(i) = s.find(conn) else { return }
+            match move line {
+                .Ask(req) => {
+                    s.asks += 1
+                    let id = "${if req.agent is .Codex { "cx" } else { "cc" }}-${s.asks}"
+                    s.conns[i].phase = .Held(id.clone())
+                    tell(out, .Asked { req, id })
+                }
+                .Demo => {
+                    tell(out, .Demo)
+                    s.say(i, ward.feeds.Control.Shown.to_json(), .Nothing, out)
+                }
+                .Unreadable => s.say(i, ward.feeds.HookReply.Pass.to_json(), .Nothing, out)
+            }
+        }
+        // One answer per ask: a second, or one after the hook went, finds no holder.
+        .Answer { ticket, ask, reply, rejected } => if s.holder(ask) is .Some(i) {
+            s.say(i, reply.to_json(), .Answered { ticket, ask, rejected }, out)
+        } else { tell(out, .Sent { ticket, failed: .Some(.AlreadyAnswered) }) }
+        .Pass(ask) => if s.holder(ask) is .Some(i) { s.say(i, ward.feeds.HookReply.Pass.to_json(), .Nothing, out) }
+        .Stop => s.stopped = true
+    }
+}
+
+/// Ends what took too long, and looks at the listener again after a pause.
+priv fn HookServer.expire(mut s: HookServer, now: u64, out: std.sync.Sink<Event>) needs { HookHost } {
+    let i = s.conns.len()
+    while i > 0 {
+        i -= 1
+        let .Some(t) = s.conns[i].until else { continue }
+        if now < t { continue }
+        if s.conns[i].phase is .Reading { s.say(i, ward.feeds.HookReply.Pass.to_json(), .Nothing, out) } else { s.gone(i, out) }
+    }
+    if s.paused is .Some(t) && now >= t {
+        s.paused = .None
+        let _ = try std.sys.Poll.register(mut s.poller, s.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
+    }
+}
+
+/// What the policy look-up may use.
+pub bundle Judging = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, ward.guard.Rules }
+
+/// Reads hooks' lines until the channel closes: parses each and asks the policy about its call.
+pub fn judge_lines(lines: std.sync.Channel<ToJudge>, jobs: std.sync.Channel<HookJob>, waker: std.sys.Waker, policy: str) needs { Judging } {
+    loop {
+        let next = try { lines.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let _ = jobs.send(.Judged { conn: next.conn, line: read_line(next.text, policy) })
+        waker.wake()
+    }
+}
+
+priv fn read_line(text: std.bytes.Bytes, policy: str) -> Line needs { Judging } {
+    let line = ward.feeds.trim((try text.to_str()).ok() ?? return .Unreadable)
+    if ward.feeds.Control.from_json(line) is .Some(.Demo) { return .Demo }
+    let req = (try ward.feeds.HookRequest.from_json(line)).ok() ?? return .Unreadable
+    // A hook's own value can only add a confirm, so ward keeps it.
+    if req.red_zone.is_none() { req.red_zone = red_zone(req, policy) }
+    .Ask(req)
+}
+
+/// What the policy calls `req` in its own folder, when it is Red Zone: `scope escape` for a write
+/// outside the repo. A deny rule counts.
+pub fn red_zone(req: ward.feeds.HookRequest, policy: str) -> Option<str> needs { Judging } {
+    if req.cwd.is_empty() { return .None }
+    // Loading a policy never asks the rail.
+    let e = provide { ward.guard.Rail.Absent } { ward.guard.load_policy(policy, req.cwd, .None, .None) }
+    match ward.guard.Rules.judge(e.policy, ward.guard.ToolCall { tool: req.tool_name.clone(), input: req.tool_input.clone(), cwd: req.cwd.clone(), root: e.root.clone() }) {
+        .Escalate { level: .RedZone, category, .. } => .Some(category.label.clone())
+        .Deny { category, .. } => .Some(category.label.clone())
+        .Escalate { .. } | .Allow(_) => .None
+    }
+}

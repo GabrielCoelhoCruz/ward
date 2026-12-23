@@ -1,0 +1,24 @@
+/// The little of HTTP that every feed shares.
+namespace ward.live
+
+/// `text` as one piece of a URL: everything but letters, digits and `-._~` percent-encoded.
+pub fn url_piece(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if ward.feeds.is_ascii_alnum(b.to_u32()) || ward.feeds.char_in(b.to_u32(), "-._~") { out.push(std.text.from_scalar(b.to_u32())) }
+        else {
+            out.push("%")
+            std.enc.push_hex_in(mut out, [b], 1, .Upper)
+        }
+    }
+    out
+}
+
+/// `url` is plain HTTP to this Mac, the only place ward sends a tool's password or token.
+pub fn on_this_mac(url: str) -> bool {
+    let .Some(rest) = ward.feeds.past(url, "http://") else { return false }
+    let host = rest.split("/")[0].clone()
+    if ward.feeds.rsplit_once(host, ":") is .Some(p) && ward.feeds.skip_chars(p.1, 0, { c => ward.feeds.is_ascii_digit(c) }) == p.1.len() { host = p.0.clone() }
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}

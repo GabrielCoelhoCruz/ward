@@ -1,0 +1,95 @@
+/// Where everything this package reads or writes is. Tests point it at their own folders.
+namespace ward.live
+
+pub struct Places {
+    pub home: str
+    /// Where the hooks reach ward: never the shipped app's socket.
+    pub socket: str
+    /// ward's own folder.
+    pub data: str
+    /// Where programs are: `PATH`, then the usual install places, since an app doesn't get the login
+    /// shell's `PATH`.
+    pub path: str
+    /// Where Mac apps are.
+    pub apps: str
+    /// This process's `CLAUDE_CONFIG_DIR`.
+    pub claude_config: Option<str> = .None
+    pub codex_home: str
+    /// T3 Code's data folder.
+    pub t3_home: str
+    /// The user's policy file.
+    pub policy: str
+    /// This process's environment, for the workers and the programs they run.
+    pub env: std.sys.EnvMap
+}
+
+/// Overrides the socket, for tests and for a second ward.
+pub const SOCKET_ENV: str = "WARD_CLAUDE_SOCKET"
+
+priv fn set(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { .Some(v.clone()) } else { .None }
+}
+
+pub fn Places.from_env() -> Places needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = std.path.join(home, "Library/Application Support/ward-blood")
+    Places {
+        socket: set(SOCKET_ENV) ?? std.path.join(data, "claude.sock")
+        path: "${std.sys.Env.var("PATH") ?? ""}:$home/.local/bin:$home/.claude/local:/opt/homebrew/bin:/usr/local/bin"
+        apps: "/Applications"
+        claude_config: set("CLAUDE_CONFIG_DIR")
+        codex_home: set("CODEX_HOME") ?? std.path.join(home, ".codex")
+        t3_home: set("T3CODE_HOME") ?? std.path.join(home, ".t3")
+        policy: ward.guard.global_policy_path()
+        env: environment()
+        data, home
+    }
+}
+
+priv fn environment() -> std.sys.EnvMap needs { std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        if (try e.key.to_str()).ok() is .Some(k) && (try e.value.to_str()).ok() is .Some(v) { all.push((k.clone(), v.clone())) }
+    }
+    std.sys.EnvMap.from(all) ?? std.sys.EnvMap.empty()
+}
+
+/// Everything under `top`, for a test or a throwaway run.
+pub fn Places.under(top: str) -> Places {
+    Places {
+        home: top.clone(), data: std.path.join(top, "data"), socket: std.path.join(top, "w.sock"), path: "/usr/bin:/bin", apps: std.path.join(top, "Applications")
+        codex_home: std.path.join(top, ".codex"), t3_home: std.path.join(top, ".t3"), policy: std.path.join(top, "policy.toml")
+        env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("HOME", top.clone())]) ?? std.sys.EnvMap.empty()
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The file's text; `.None` when it can't be read as text.
+pub fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// The names in `dir`, sorted; none when it can't be read.
+pub fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// `name` on `path`.
+pub fn Places.find(p: Places, name: str) -> Option<str> needs { std.sys.Fs } {
+    for d in p.path.split(":") {
+        if d.is_empty() { continue }
+        let at = std.path.join(d, name)
+        if is_file(at) { return .Some(at) }
+    }
+    .None
+}

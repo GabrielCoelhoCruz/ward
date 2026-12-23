@@ -1,0 +1,212 @@
+/// `ward claude-hook install|uninstall` and `ward codex-hook install|uninstall`: ward's two entries in
+/// a tool's own settings, and nothing else in them.
+namespace ward.live
+
+/// How long Claude lets a hook wait for ward, in seconds.
+pub const CLAUDE_TIMEOUT_S: u64 = 3600
+/// How long Codex lets one run: a little past `HOLD`.
+pub const CODEX_TIMEOUT_S: u64 = 660
+priv const CODEX_STATUS: str = "Waiting for your answer in ward"
+/// The tools Codex asks about that ward can show.
+priv const CODEX_MATCHER: str = "^(Bash|apply_patch)$"
+
+/// `<binary> hook claude`, the binary quoted when it needs it.
+pub fn hook_command(binary: str, agent: ward.feeds.Agent) -> str { "${shell_path(binary)} hook ${agent_word(agent)}" }
+
+fn agent_word(agent: ward.feeds.Agent) -> str { if agent is .Codex { "codex" } else { "claude" } }
+
+priv fn shell_path(path: str) -> str {
+    let plain = ward.feeds.skip_chars(path, 0, { c => ward.feeds.is_ascii_alnum(c) || ward.feeds.char_in(c, "/-_.") }) == path.len()
+    if plain { path.clone() } else { "'${path.replace("'", "'\\''")}'" }
+}
+
+/// A tool's settings file, and what ward keeps beside it.
+priv struct HookFile {
+    path: str
+    /// The file as it was before ward first changed it.
+    backup: str
+    /// There while the file is one ward made, so uninstall removes it when nothing else is in it.
+    made: str
+}
+
+priv fn hook_file(dir: str, agent: ward.feeds.Agent) -> HookFile {
+    let path = std.path.join(dir, if agent is .Codex { "hooks.json" } else { "settings.json" })
+    HookFile { backup: "$path.ward-blood-backup", made: "$path.ward-blood-made", path }
+}
+
+/// The program in a hook's command that ends in `suffix`, without its folder: `ward-blood`.
+fn hook_program(command: str, suffix: str) -> Option<str> {
+    let c = ward.feeds.trim_end(command)
+    if !c.ends_with(suffix) { return .None }
+    let program = ward.feeds.trim_set(ward.feeds.trim(c[..c.len() - suffix.len()].clone()), "'")
+    if ward.feeds.rsplit_once(program, "/") is .Some(p) { .Some(p.1.clone()) } else { .Some(program) }
+}
+
+/// `hook` is the one `command` would install, from any folder. The shipped app's `ward` is another
+/// program, so its hook stays.
+priv fn same_hook(hook: std.json.Value, command: str, suffix: str) -> bool {
+    let .Some(theirs) = ward.feeds.str_at(hook, "command") else { return false }
+    let .Some(name) = hook_program(theirs, suffix) else { return false }
+    hook_program(command, suffix) is .Some(mine) && mine == name
+}
+
+priv fn list_of(v: Option<view std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .Some(.List { items }) { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+/// `v` with `key` set, in its place when it is there; `.None` takes it out.
+priv fn put(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let o = ward.feeds.JsonObject.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != key || value.is_some() { o.set(keys.get(i), values.get(i).clone()) } }
+    }
+    if value is .Some(x) { o.set(key, x.clone()) }
+    o.done()
+}
+
+/// `settings` without the hooks on `event` that are `command`'s, and each group and list that leaves
+/// empty. `.None` when there were none.
+priv fn without_ours(settings: std.json.Value, event: str, command: str, suffix: str) -> Option<std.json.Value> {
+    let hooks = settings.get_view("hooks")?.to_owned()
+    let groups: Vec<std.json.Value> = []
+    let removed = false
+    for g in list_of(hooks.get_view(event)) {
+        let before = list_of(g.get_view("hooks"))
+        let after: Vec<std.json.Value> = [h.clone() for h in before if !same_hook(h, command, suffix)]
+        if after.len() == before.len() {
+            groups.push(g.clone())
+            continue
+        }
+        removed = true
+        if !after.is_empty() { groups.push(put(g, "hooks", .Some(ward.feeds.json_list(after)))) }
+    }
+    if !removed { return .None }
+    let left = put(hooks, event, if groups.is_empty() { .None } else { .Some(ward.feeds.json_list(groups)) })
+    .Some(put(settings, "hooks", if left.len() == 0 { .None } else { .Some(left) }))
+}
+
+/// What ward adds on `event`.
+priv struct Entry { event: str, group: std.json.Value, command: str, suffix: str }
+
+priv fn entries(command: str, agent: ward.feeds.Agent) -> Vec<Entry> {
+    let codex = agent is .Codex
+    let timeout = if codex { CODEX_TIMEOUT_S } else { CLAUDE_TIMEOUT_S }
+    let word = agent_word(agent)
+    let out: Vec<Entry> = []
+    for pre in [false, true] {
+        let line = if pre { "$command --pre-tool" } else { command.clone() }
+        let hook = ward.feeds.json_obj([("type", ward.feeds.json_str("command")), ("command", ward.feeds.json_str(line)), ("timeout", ward.feeds.json_num(timeout))])
+        if codex { hook = put(hook, "statusMessage", .Some(ward.feeds.json_str(if pre { "Checking with ward" } else { CODEX_STATUS }))) }
+        let group = ward.feeds.json_obj([("matcher", ward.feeds.json_str(if codex && !pre { CODEX_MATCHER } else { "*" })), ("hooks", ward.feeds.json_list([hook]))])
+        out.push(Entry { event: if pre { "PreToolUse" } else { "PermissionRequest" }, group, command: line, suffix: if pre { " hook $word --pre-tool" } else { " hook $word" } })
+    }
+    out
+}
+
+/// Adds ward's `PreToolUse` and `PermissionRequest` hooks for `agent` to the settings in `dir`, or
+/// updates their command. What changed, a line each.
+pub fn install_hooks(dir: str, agent: ward.feeds.Agent, command: str) -> Vec<str> needs { std.sys.Fs, Sock } fails { Failed } {
+    let file = hook_file(dir, agent)
+    let read = read_settings(file.path)?
+    let settings = read ?? .Object { keys: std.buf.new(), values: std.buf.new() }
+    if settings.get_view("hooks") is .Some(h) && !h.is_object() { fail Failed { why: "${file.path}: `hooks` is not an object; left unchanged" } }
+    let (changed, replaced) = (false, false)
+    for e in entries(command, agent) {
+        let there = ward.feeds.at_path(settings, "/hooks/${e.event}")
+        if there is .Some(l) && !l.is_array() { fail Failed { why: "${file.path}: `hooks.${e.event}` is not a list; left unchanged" } }
+        let mine: Vec<std.json.Value> = [g.clone() for g in list_of(there) if list_of(g.get_view("hooks")).any({ h => same_hook(h, e.command, e.suffix) })]
+        if mine.len() == 1 && mine[0].encode() == e.group.encode() { continue }
+        changed = true
+        if without_ours(settings, e.event, e.command, e.suffix) is .Some(rest) {
+            settings = rest
+            replaced = true
+        }
+        let hooks: std.json.Value = if settings.get_view("hooks") is .Some(h) { h.to_owned() } else { .Object { keys: std.buf.new(), values: std.buf.new() } }
+        let groups = list_of(hooks.get_view(e.event))
+        groups.push(e.group.clone())
+        settings = put(settings, "hooks", .Some(put(hooks, e.event, .Some(ward.feeds.json_list(groups)))))
+    }
+    if !changed { return ["${file.path}: the ward hook is already installed"] }
+    let said: Vec<str> = []
+    try {
+        if read.is_some() && !std.sys.Fs.exists(file.backup)? {
+            let mode = mode_of(file.path)?
+            let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve(file.path)?, file.backup)?
+            Sock.set_mode(file.backup, mode)?
+            said.push("${file.backup}: saved a copy of the file before the first change")
+        }
+        write_settings(file.path, settings, read.is_some())?
+        if read.is_none() { std.sys.Fs.write(file.made, [])? }
+    } catch { std.sys.IoError { kind, path } => fail Failed { why: "$path: ${io_words(kind)}" } }
+    said.push(if replaced { "${file.path}: updated the ward hooks to `$command` (and `--pre-tool`)" } else { "${file.path}: added PreToolUse and PermissionRequest hooks for `$command`" })
+    if agent is .Codex { said.push("Codex skips a new or changed hook until you trust it: start codex and choose \"Review hooks\", or run /hooks") }
+    said
+}
+
+/// Removes ward's hooks from the settings in `dir`, and nothing else. A file ward made goes too when
+/// its hooks were all it held. It saves no backup: the file now holds ward's own hook.
+pub fn uninstall_hooks(dir: str, agent: ward.feeds.Agent, command: str) -> Vec<str> needs { std.sys.Fs, Sock } fails { Failed } {
+    let file = hook_file(dir, agent)
+    let none: Vec<str> = ["${file.path}: no ward hook to remove"]
+    let .Some(settings) = read_settings(file.path)? else { return none }
+    let removed = false
+    for e in entries(command, agent) {
+        if without_ours(settings, e.event, e.command, e.suffix) is .Some(rest) {
+            settings = rest
+            removed = true
+        }
+    }
+    if !removed { return none }
+    try {
+        let made = std.sys.Fs.exists(file.made)?
+        let gone = made && settings.len() == 0
+        if gone { std.sys.Fs.remove(file.path)? } else { write_settings(file.path, settings, true)? }
+        // Anything left in the file is the user's now.
+        if made { std.sys.Fs.remove(file.made)? }
+        [if gone { "${file.path}: removed the file, which ward made" } else { "${file.path}: removed the ward hooks (PreToolUse and PermissionRequest)" }]
+    } catch { std.sys.IoError { kind, path } => fail Failed { why: "$path: ${io_words(kind)}" } }
+}
+
+/// The settings at `path`; `.None` when there is no file.
+priv fn read_settings(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Failed } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail Failed { why: "$path: ${io_words(kind)}" }
+        }
+        std.Malformed { .. } => fail Failed { why: "$path: not valid JSON (not UTF-8); left unchanged" }
+    }
+    let v = try { ward.feeds.parse_json(text)? } catch { ward.feeds.JsonError { why } => fail Failed { why: "$path: not valid JSON ($why); left unchanged" } }
+    if !v.is_object() { fail Failed { why: "$path: not a JSON object; left unchanged" } }
+    .Some(v)
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 0o7777).to_u32() }
+
+/// Writes `settings` through a temp file beside the real one (a symlink's target), with the old
+/// file's mode, synced before it takes its place: a crash leaves the old settings or the new.
+priv fn write_settings(path: str, settings: std.json.Value, existed: bool) needs { std.sys.Fs, Sock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let target = if existed { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let mode: u32 = if existed { mode_of(target)? } else { 0o600 }
+    let text = settings.encode()
+    replace_file(target, "${std.json.format_pretty(text) ?? text}\n", mode)?
+}
+
+/// Replaces the file at `path` whole.
+fn replace_file(path: str, text: str, mode: u32) needs { std.sys.Fs, Sock } fails { std.sys.IoError } {
+    let tmp = "$path.ward-tmp"
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+    errdefer { let _ = try std.sys.Fs.remove(tmp) }
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // The mode at `open` is masked by the umask.
+        Sock.set_mode(tmp, mode)?
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(tmp, path)?
+}

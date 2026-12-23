@@ -1,0 +1,340 @@
+/// Opens the session behind a row: the Rex block or terminal tab (Ghostty, iTerm2 or Terminal.app)
+/// that runs it, else its app, else the tool's resume command in a new Rex session, Ghostty window or
+/// Terminal.app window. This takes window focus, which is what the click asked for.
+///
+/// Rex maps a process to a block through each block's `process` method. The others show each tab's
+/// `tty` through AppleScript, so the first use of each asks for the Automation permission once.
+namespace ward.live
+
+/// `ps` and `lsof` answer at once.
+priv const LOOKUP_WITHIN: u64 = 5 * SECOND
+priv const OPEN_WITHIN: u64 = 10 * SECOND
+/// The first call to an app shows macOS's Automation prompt and waits for the user.
+priv const SCRIPT_WITHIN: u64 = 60 * SECOND
+
+pub bundle Shell = { std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+/// Does `jump` for the row titled `title`. It can take a minute: call it off the app's thread.
+pub fn open_session(p: Places, jump: ward.feeds.Jump, title: str) needs { Shell } fails { Failed } {
+    match jump {
+        .None => {}
+        .Rex { session, block } => focus_rex(p, session, block)?
+        .Capy { .. } => open_with(p, [ward.feeds.CAPY_LINK])?
+        .T3 { thread } => {
+            let env = text_of(std.path.join(p.t3_home, "userdata/environment-id")) ?? fail Failed { why: "T3 Code's environment id can't be read" }
+            open_with(p, [ward.feeds.t3_link(env, thread)])?
+        }
+        .OpenCode { session, dir } => {
+            if opencode_process(p, session, dir) is .Some(pid) && focus_running(p, pid)? { return }
+            resume(p, dir, title, ["opencode", "-s", session.clone()])?
+        }
+        .ClaudeSession { session, cwd, pid, config } => {
+            if pid is .Some(n) && alive(p, n) {
+                if focus_running(p, n)? { return }
+                // Alive in no terminal ward knows (an IDE): bring that app forward, not a second copy.
+                if owning_app(p, n) is .Some(app) { return open_with(p, [app.clone()])? }
+            }
+            resume(p, cwd, title, claude_argv(config, ["--resume", session.clone()]))?
+        }
+        .Codex { pid } => {
+            let .Some(n) = pid else { fail Failed { why: "Codex no longer runs this session" } }
+            if !alive(p, n) { fail Failed { why: "Codex no longer runs this session" } }
+            if focus_running(p, n)? { return }
+            let app = owning_app(p, n) ?? fail Failed { why: "no terminal found for this Codex session" }
+            open_with(p, [app])?
+        }
+        .ClaudeAttach { id, config } => resume(p, p.home, title, claude_argv(config, ["attach", id.clone()]))?
+    }
+}
+
+/// `claude args…`, under `env CLAUDE_CONFIG_DIR=…` when the session lives in another config dir.
+fn claude_argv(config: Option<str>, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = if config is .Some(dir) { ["env", "CLAUDE_CONFIG_DIR=$dir", "claude"] } else { ["claude"] }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+/// Focuses the Rex block or the terminal tab that runs `pid`. False when neither does.
+priv fn focus_running(p: Places, pid: u32) -> bool needs { Shell } fails { Failed } {
+    if rex_block_of(p, pid) is .Some(.Rex { session, block }) {
+        focus_rex(p, session, block)?
+        return true
+    }
+    let .Some(tty) = tty_of(p, pid) else { return false }
+    let app = app_of(p, pid)
+    on_tty(p, app, tty, app.focus())?
+}
+
+/// The Rex block that runs `pid` or its nearest ancestor. Rex is optional: a failed look-up is none.
+priv fn rex_block_of(p: Places, pid: u32) -> Option<ward.feeds.Jump> needs { Shell } {
+    if !(rex_status(p) is .Up) { return .None }
+    ward.feeds.rex_block_for_chain(ancestors(p, pid), (try rex_block_pids(p)).ok()?)
+}
+
+priv fn focus_rex(p: Places, session: str, block: str) needs { Shell } fails { Failed } {
+    let _ = rex_output(p, ["focus", block.clone(), "-s", session.clone()])?
+    show_rex_session(p, session)?
+}
+
+/// Brings the Rex app forward on `session`: it opens on one of its own choosing otherwise.
+priv fn show_rex_session(p: Places, session: str) needs { Shell } fails { Failed } {
+    open_with(p, ["-a", "Rex"])?
+    let script = "tell application \"Rex\" to show (first session whose id ends with \"/${applescript(session)}\")"
+    // An app that just launched may not list its sessions yet.
+    for turn in 1..=10u64 {
+        try {
+            let _ = osascript(p, script)?
+            return
+        } catch { Failed { why } => if turn == 10 { fail Failed { why: "Rex show: $why" } } }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+}
+
+/// Starts `argv` in `dir`: in a new Rex session named after the row when its server runs, else in a
+/// new terminal window.
+priv fn resume(p: Places, dir: str, title: str, argv: Vec<str>) needs { Shell } fails { Failed } {
+    if rex_status(p) is .Up {
+        let args: Vec<str> = ["new", ward.feeds.rex_session_label(title, dir), "-c", dir.clone(), "--interactive", "--"]
+        for a in argv { args.push(a.clone()) }
+        if (try rex_output(p, args)).ok() is .Some(out) {
+            // It prints the new session's id.
+            for w in ward.feeds.words(out) { if w.starts_with("session:") { return show_rex_session(p, ward.feeds.trim_set(w, "\","))? } }
+            return open_with(p, ["-a", "Rex"])?
+        }
+    }
+    let line = std.text.join([shell_quote(a) for a in argv], " ")
+    if is_dir(std.path.join(p.apps, "Ghostty.app")) || is_dir(std.path.join(p.home, "Applications/Ghostty.app")) {
+        let _ = osascript(p, """
+            tell application "Ghostty"
+              set cfg to new surface configuration
+              set initial working directory of cfg to "${applescript(dir)}"
+              set initial input of cfg to "${applescript(line)}" & linefeed
+              new window with configuration cfg
+              activate
+            end tell
+            """)?
+    } else {
+        let _ = osascript(p, "tell application \"Terminal\"\n  do script \"${applescript("cd ${shell_quote(dir)} && $line")}\"\n  activate\nend tell")?
+    }
+}
+
+/// `pid`, its parent, and so on up to (not including) launchd.
+fn ancestors(p: Places, pid: u32) -> Vec<u32> needs { std.sys.Fs, std.sys.Process } {
+    let chain: Vec<u32> = [pid]
+    while chain.len() < 64 {
+        let .Some(out) = capture(p, "ps", ["-o", "ppid=", "-p", "${chain[chain.len() - 1]}"]) else { break }
+        let up = pid_in(out) ?? break
+        if up <= 1 || chain.contains(up) { break }
+        chain.push(up)
+    }
+    chain
+}
+
+fn pid_in(text: str) -> Option<u32> {
+    let n = (try std.num.parse_u64(ward.feeds.trim(text))).ok()?
+    if n > 0xFFFF_FFFF { .None } else { .Some(n.to_u32()) }
+}
+
+/// A terminal app ward drives by tty through AppleScript.
+@derive(Copy, Eq, Show)
+pub enum TermApp { Ghostty, ITerm, Terminal }
+
+fn TermApp.of_bundle(bundle: str) -> Option<TermApp> {
+    let parts = bundle.split("/")
+    match parts[parts.len() - 1] {
+        "Ghostty.app" => .Some(.Ghostty)
+        "iTerm.app" | "iTerm2.app" => .Some(.ITerm)
+        "Terminal.app" => .Some(.Terminal)
+        _ => .None
+    }
+}
+
+/// AppleScript that runs `body` on the tab whose tty is `tty` (Ghostty's terminal `t`; iTerm2's
+/// session `s` in tab `tb` of window `w`; Terminal.app's tab `t` of window `w`). It returns `ok`, or
+/// `miss` when the app isn't running or no tab has that tty.
+priv fn TermApp.script(a: TermApp, tty: str, body: str) -> str {
+    let at = applescript(tty)
+    let (name, find) = match a {
+        .Ghostty => ("Ghostty", "repeat with t in terminals\n    if tty of t is \"$at\" then\n      $body\n      return \"ok\"\n    end if\n  end repeat")
+        .ITerm => ("iTerm", "repeat with w in windows\n    repeat with tb in tabs of w\n      repeat with s in sessions of tb\n        if tty of s is \"$at\" then\n          $body\n          return \"ok\"\n        end if\n      end repeat\n    end repeat\n  end repeat")
+        .Terminal => ("Terminal", "repeat with w in windows\n    repeat with t in tabs of w\n      if tty of t is \"$at\" then\n        $body\n        return \"ok\"\n      end if\n    end repeat\n  end repeat")
+    }
+    "if application \"$name\" is not running then return \"miss\"\ntell application \"$name\"\n  $find\nend tell\nreturn \"miss\""
+}
+
+priv fn TermApp.focus(a: TermApp) -> str {
+    match a {
+        .Ghostty => "focus t\n      activate"
+        .ITerm => "select w\n          select tb\n          select s\n          activate"
+        .Terminal => "set selected of t to true\n        set index of w to 1\n        activate"
+    }
+}
+
+priv fn TermApp.name(a: TermApp) -> str { match a { .Ghostty => "Ghostty", .ITerm => "iTerm2", .Terminal => "Terminal.app" } }
+
+priv fn on_tty(p: Places, app: TermApp, tty: str, body: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    ward.feeds.trim(osascript(p, app.script(tty, body))?) == "ok"
+}
+
+/// The terminal app among `pid`'s ancestors. A tty in no app ward knows (tmux, ssh, an IDE) is tried
+/// as Ghostty.
+priv fn app_of(p: Places, pid: u32) -> TermApp needs { std.sys.Fs, std.sys.Process } {
+    if owning_app(p, pid) is .Some(app) { TermApp.of_bundle(app) ?? .Ghostty } else { .Ghostty }
+}
+
+/// The terminal that runs a process.
+@derive(Eq, Show)
+pub enum Terminal {
+    Rex { session: str, block: str }
+    App { app: TermApp, tty: str }
+}
+
+/// The Rex block or the terminal tab that runs `pid`. Finding it can take a second.
+fn terminal_of(p: Places, pid: u32) -> Terminal needs { Shell } fails { Failed } {
+    if rex_block_of(p, pid) is .Some(.Rex { session, block }) { return .Rex { session: session.clone(), block: block.clone() } }
+    let tty = tty_of(p, pid) ?? fail Failed { why: "no terminal runs this session" }
+    .App { app: app_of(p, pid), tty }
+}
+
+/// `text` as an AppleScript expression for iTerm2's `write text`, each control character as
+/// `character id N`.
+fn iterm_input(text: str) -> str {
+    let parts: Vec<str> = []
+    let plain = ""
+    for c in text.chars() {
+        if !ward.feeds.is_control(c) {
+            plain.push(std.text.from_scalar(c))
+            continue
+        }
+        if !plain.is_empty() { parts.push("\"${applescript(plain)}\"") }
+        plain = ""
+        parts.push("(character id ${c.to_u64()})")
+    }
+    if !plain.is_empty() { parts.push("\"${applescript(plain)}\"") }
+    std.text.join(parts, " & ")
+}
+
+/// Terminal.app's only input command, `do script`, presses Enter after its text, so ward couldn't
+/// check that Claude Code is idle before Enter.
+priv const TERMINAL_APP_TYPING: str = "Terminal.app cannot type without pressing Enter at once; open the session to type there"
+
+/// Ctrl-S, then `text` as one bracketed paste.
+fn rex_paste(text: str) -> str { "\u{13}\u{1b}[200~$text\u{1b}[201~" }
+
+/// Presses Ctrl-S, which stashes an unsent draft in Claude Code's input box (it comes back after the
+/// next submit), then pastes `text`. A permission dialog ignores both. `text` has no control
+/// characters.
+fn Terminal.stash_and_paste(t: Terminal, p: Places, text: str) needs { Shell } fails { Failed } {
+    match t {
+        .Rex { session, block } => { let _ = rex_output(p, ["send", "-s", session.clone(), "-b", block.clone(), "--", rex_paste(text)])? }
+        // Ghostty's `input text` is a paste.
+        .App { app: .Ghostty, tty } => in_tab(p, .Ghostty, tty, "send key \"s\" modifiers \"control\" to t\n      input text \"${applescript(text)}\" to t")?
+        .App { app: .ITerm, tty } => in_tab(p, .ITerm, tty, "tell s to write text ${iterm_input(rex_paste(text))} newline no")?
+        .App { app: .Terminal, .. } => fail Failed { why: TERMINAL_APP_TYPING }
+    }
+}
+
+fn Terminal.enter(t: Terminal, p: Places) needs { Shell } fails { Failed } {
+    match t {
+        .Rex { session, block } => { let _ = rex_output(p, ["send-key", "-s", session.clone(), "-b", block.clone(), "enter"])? }
+        .App { app: .Ghostty, tty } => in_tab(p, .Ghostty, tty, "send key \"enter\" to t")?
+        .App { app: .ITerm, tty } => in_tab(p, .ITerm, tty, "tell s to write text ${iterm_input("\r")} newline no")?
+        .App { app: .Terminal, .. } => fail Failed { why: TERMINAL_APP_TYPING }
+    }
+}
+
+priv fn in_tab(p: Places, app: TermApp, tty: str, body: str) needs { Shell } fails { Failed } {
+    if !on_tty(p, app, tty, body)? { fail Failed { why: "no ${app.name()} tab runs this session" } }
+}
+
+/// `/dev/ttys012` for a process with a terminal.
+priv fn tty_of(p: Places, pid: u32) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let tty = ward.feeds.trim(capture(p, "ps", ["-o", "tty=", "-p", "$pid"])?)
+    if tty.is_empty() || tty == "??" || tty == "?" { .None } else { .Some("/dev/$tty") }
+}
+
+priv fn alive(p: Places, pid: u32) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if capture(p, "ps", ["-o", "pid=", "-p", "$pid"]) is .Some(out) { !ward.feeds.is_blank(out) } else { false }
+}
+
+/// The `opencode` process that runs `session` in `dir`, when ward can tell which one.
+priv fn opencode_process(p: Places, session: str, dir: str) -> Option<u32> needs { std.sys.Fs, std.sys.Process } {
+    let procs: Vec<(u32, str)> = []
+    for l in ward.feeds.lines(capture(p, "ps", ["-axo", "pid=,tty=,comm="])?) {
+        let w = ward.feeds.words(l)
+        if w.len() < 3 || w[1] == "??" { continue }
+        let comm = std.text.join(w.slice(2, w.len()), " ").split("/")
+        if comm[comm.len() - 1] != "opencode" { continue }
+        let .Some(pid) = pid_in(w[0]) else { continue }
+        if cwd_of(p, pid) is .Some(at) && same_dir(at, dir) { procs.push((pid, ward.feeds.trim(capture(p, "ps", ["-o", "command=", "-p", "$pid"]) ?? ""))) }
+    }
+    pick_process(procs, session)
+}
+
+/// The process for `session` among those in its folder. A lone one is the session. Of several, only
+/// one whose command line names the session: ward doesn't guess.
+fn pick_process(procs: Vec<(u32, str)>, session: str) -> Option<u32> {
+    if procs.len() == 1 { return .Some(procs[0].0) }
+    let found: Option<u32> = .None
+    for x in procs {
+        // A whole word, so `ses_a` never matches `ses_ab`; `--session=ses_a` counts too.
+        if !ward.feeds.words(x.1.replace("=", " ")).contains(session) { continue }
+        if found.is_some() { return .None }
+        found = .Some(x.0)
+    }
+    found
+}
+
+priv fn cwd_of(p: Places, pid: u32) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for l in ward.feeds.lines(capture(p, "lsof", ["-a", "-d", "cwd", "-p", "$pid", "-Fn"])?) { if ward.feeds.past(l, "n") is .Some(at) { return .Some(at.clone()) } }
+    .None
+}
+
+/// macOS reports `/tmp/x` as `/private/tmp/x` in some places.
+fn same_dir(a: str, b: str) -> bool { plain_dir(a) == plain_dir(b) }
+priv fn plain_dir(path: str) -> str {
+    let d = ward.feeds.trim_end_set(path, "/")
+    ward.feeds.past(d, "/private") ?? d
+}
+
+/// The `.app` of the first ancestor that lives in one.
+priv fn owning_app(p: Places, pid: u32) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let at = pid
+    for _ in 0..32u64 {
+        let line = ward.feeds.trim(capture(p, "ps", ["-o", "ppid=,comm=", "-p", "$at"])?)
+        let cut = ward.feeds.split_once(line, " ")?
+        if ward.feeds.split_once(cut.1, ".app/") is .Some(app) { return .Some("${ward.feeds.trim(app.0)}.app") }
+        at = pid_in(cut.0)?
+        if at <= 1 { return .None }
+    }
+    .None
+}
+
+/// Runs the system program `name`.
+priv fn tool(p: Places, name: str, args: Vec<str>, within: u64) -> Done needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    try { run_within(program(p.find(name) ?? name.clone(), args), within, OUTPUT_CAP)? } catch { Failed { why } => fail Failed { why: "$name: $why" } }
+}
+
+priv fn osascript(p: Places, script: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let done = tool(p, "osascript", ["-e", script.clone()], SCRIPT_WITHIN)?
+    if !done.ok() { fail Failed { why: ward.feeds.trim(done.err) } }
+    done.out
+}
+
+priv fn capture(p: Places, name: str, args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let done = (try tool(p, name, args, LOOKUP_WITHIN)).ok()?
+    if done.ok() { .Some(done.out.clone()) } else { .None }
+}
+
+priv fn open_with(p: Places, args: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let done = tool(p, "open", args, OPEN_WITHIN)?
+    if !done.ok() { fail Failed { why: "open exited with ${done.status()}" } }
+}
+
+fn applescript(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+/// `s` as one word for the shell.
+fn shell_quote(s: str) -> str {
+    let plain = ward.feeds.skip_chars(s, 0, { c => ward.feeds.is_ascii_alnum(c) || ward.feeds.char_in(c, "-_.") }) == s.len()
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}

@@ -1,0 +1,65 @@
+/// What the user chose, in `settings.json` in ward's own folder. The shipped app's file is another.
+namespace ward.live
+
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// A panel under the menu bar. Nothing is on screen at rest.
+    Hud
+    /// The strip on a screen edge.
+    EdgeRail
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Right, Left }
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub layout: Layout = .Hud
+    /// Kept while the panel shows.
+    pub edge: Edge = .Right
+    /// Alert when an ask arrives while the panel is closed.
+    pub alert: bool = true
+}
+
+/// `kept` with these choices. Its other keys (the app's plugin grants) stay.
+pub fn Settings.to_json(s: Settings, kept: str) -> str {
+    let o = ward.feeds.JsonObject.new()
+    if ward.feeds.json_of(kept) is .Some(.Object { keys, values }) { for i in 0..keys.len() { o.set(keys.get(i), values.get(i).clone()) } }
+    o.set("layout", ward.feeds.json_str(if s.layout is .Hud { "hud" } else { "edge" }))
+    o.set("edge", ward.feeds.json_str(if s.edge is .Left { "left" } else { "right" }))
+    o.set("alert", .Bool(s.alert))
+    o.done().encode()
+}
+
+/// The settings in `text`. A missing, broken or unknown value keeps its default.
+pub fn Settings.from_json(text: str) -> Settings {
+    let v = ward.feeds.json_of(text) ?? .Null
+    Settings {
+        layout: if ward.feeds.str_at(v, "layout") == .Some("edge") { .EdgeRail } else { .Hud }
+        edge: if ward.feeds.str_at(v, "edge") == .Some("left") { .Left } else { .Right }
+        alert: !(v.get_view("alert") is .Some(.Bool(false)))
+    }
+}
+
+pub fn Settings.load(p: Places) -> Settings needs { std.sys.Fs } { Settings.from_json(text_of(settings_path(p)) ?? "") }
+
+pub fn settings_path(p: Places) -> str { std.path.join(p.data, "settings.json") }
+
+pub fn Settings.save(s: Settings, p: Places) needs { std.sys.Fs } fails { Failed } {
+    let path = settings_path(p)
+    try {
+        std.sys.Fs.make_dir_all(p.data)?
+        std.sys.Fs.write_atomic(path, s.to_json(text_of(path) ?? ""))?
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: "$path: ${io_words(kind)}" } }
+}
+
+/// The settings for this run: `--edge left` or `--edge right` puts the strip there for this run only.
+pub fn Settings.for_run(s: Settings, args: Vec<str>) -> Settings {
+    for i in 1..args.len() {
+        if args[i - 1] != "--edge" { continue }
+        if args[i] == "left" { return Settings { layout: .EdgeRail, edge: .Left, ..s } }
+        if args[i] == "right" { return Settings { layout: .EdgeRail, edge: .Right, ..s } }
+        return s
+    }
+    s
+}

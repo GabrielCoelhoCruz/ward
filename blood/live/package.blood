@@ -1,0 +1,13 @@
+/// `ward.live`: ward's live connections, ported from `crates/ward-app/src`: the hook server Claude
+/// Code and Codex ask through, the feeds for each tool, and what goes back to them. Start at
+/// `link.blood`: it is all the app uses.
+Package {
+    name: "ward.live"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: .Some { value: Ffi { symbols: ["chmod", "geteuid"] } }
+    deps: [
+        Dep { name: "ward.feeds", caps: [.Fs] }
+        Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

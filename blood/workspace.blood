@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "oracle", "guard", "guard/cli", "guard/parity", "feeds", "feeds/oracle", "os", "plugins", "app", "pkg/**"]
-    default: ["core", "oracle", "guard", "guard/cli", "guard/parity", "feeds", "feeds/oracle", "os", "plugins", "app"]
+    members: ["core", "oracle", "guard", "guard/cli", "guard/parity", "feeds", "feeds/oracle", "live", "os", "plugins", "app", "pkg/**"]
+    default: ["core", "oracle", "guard", "guard/cli", "guard/parity", "feeds", "feeds/oracle", "live", "os", "plugins", "app"]
 }
