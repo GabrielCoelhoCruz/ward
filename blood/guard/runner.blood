@@ -196,7 +196,7 @@ pub fn materialize(plan: RunPlan) needs { std.sys.Fs } fails { RunFailed } {
             fail RunFailed { why: "ward run: $at: ${io_text(std.sys.io(kind, path))}" }
         }
     }
-    errdefer remove_scratch(at)
+    errdefer remove_scratch(plan.scratch)
     try {
         for f in plan.files {
             at = f.path.clone()
