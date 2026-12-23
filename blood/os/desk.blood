@@ -22,6 +22,8 @@ pub enum Event {
     AnswerKey
     /// Whether the user lets ward post notifications.
     Notices(bool)
+    /// The user clicked the notification `notify` posted with this number.
+    NoticeClick(u32)
 }
 
 /// Where the icon is and the screen it is on, in points from the bottom left of the main display.
@@ -65,7 +67,8 @@ pub service Desk {
     /// Asks the user, once, to allow notifications; the answer comes as `Event.Notices`.
     fn ask_notices(port: Port)
     /// Posts a notification with its sound. False when this process can't: play the sound instead.
-    fn notify(port: Port, id: str, title: str, body: str) -> bool
+    /// `id` comes back in `Event.NoticeClick`, even after a restart: never use one again.
+    fn notify(port: Port, id: u32, title: str, body: str) -> bool
     /// The system's "Glass" sound.
     fn sound()
     /// Whether the system draws dark.
@@ -95,8 +98,8 @@ pub layer Desk.Native: Desk needs { Cf, TraySys, HotkeySys, NoticeSys, std.os.Li
     fn menu(port: Port, lines: Vec<MenuLine>) { tray_menu(port.object, lines) }
     fn anchor(port: Port) -> Option<Anchor> { tray_anchor(port.object) }
     fn events(port: Port) -> Vec<Event> { events_of(pipe_drain(port.pipe)) }
-    fn ask_notices(port: Port) { if port.bundled { notices_ask(port.pipe) } }
-    fn notify(port: Port, id: str, title: str, body: str) -> bool {
+    fn ask_notices(port: Port) { if port.bundled { notices_hear(port.pipe); notices_ask(port.pipe) } }
+    fn notify(port: Port, id: u32, title: str, body: str) -> bool {
         if port.bundled { notice_post(id, title, body) }
         port.bundled
     }
@@ -111,6 +114,7 @@ const ICON: u32 = 1
 const MENU: u32 = 2
 const HOTKEY: u32 = 3
 const NOTICES: u32 = 4
+const NOTICE_CLICK: u32 = 5
 /// Which shortcut a `HOTKEY` was.
 const SHOW_KEY: u32 = 1
 const ANSWER_KEY: u32 = 2
@@ -123,6 +127,7 @@ fn events_of(sent: [(u32, u32)]) -> Vec<Event> {
             MENU => out.push(.Menu(m.1))
             HOTKEY => out.push(if m.1 == ANSWER_KEY { .AnswerKey } else { .Hotkey })
             NOTICES => out.push(.Notices(m.1 != 0))
+            NOTICE_CLICK => out.push(.NoticeClick(m.1))
             _ => {}
         }
     }

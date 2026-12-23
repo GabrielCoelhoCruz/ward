@@ -21,7 +21,8 @@ Package {
             "setAutoenablesItems:", "initWithContentsOfFile:", "setSize:", "setTemplate:", "soundNamed:", "play"
             "mainBundle", "bundlePath", "currentNotificationCenter", "requestAuthorizationWithOptions:completionHandler:"
             "addNotificationRequest:withCompletionHandler:", "setBody:", "setSound:", "defaultSound"
-            "requestWithIdentifier:content:trigger:"
+            "requestWithIdentifier:content:trigger:", "setDelegate:", "notification", "request", "identifier"
+            "dispatch_get_global_queue", "dispatch_async"
         ]
         macos: Link { frameworks: ["AppKit", "Carbon", "UserNotifications"] }
     } }

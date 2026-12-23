@@ -95,7 +95,7 @@ priv fn send_now(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { So
 fn do_jumps(h: Hub) needs { Shell, Wake } {
     loop {
         let job = try { h.jumps.recv()? } catch { std.sync.ChannelClosed {} => return }
-        if (try open_session(h.places, job.jump, job.title)).err() is .Some(e) { h.tell(.JumpFailed(e.why.clone())) }
+        if (try open_session(h.places, job.jump, job.title)).err() is .Some(e) { h.tell(.JumpFailed { jump: job.jump.clone(), why: e.why.clone() }) }
         h.jumping.store(false, .Release)
     }
 }

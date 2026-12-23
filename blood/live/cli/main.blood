@@ -165,7 +165,7 @@ priv fn follow(link: ward.live.Link, typed: std.sync.Channel<str>) needs { App }
         for n in link.take(mut board, now, { _ => true }) {
             match n {
                 .Sent { ticket, failed } => say("sent $ticket: ${if failed is .Some(f) { f.text() } else { "ok" }}\n")
-                .JumpFailed(why) => say("jump: $why\n")
+                .JumpFailed { why, .. } => say("jump: $why\n")
                 .Demo => say("demo\n")
                 .Why { .. } => {}
             }

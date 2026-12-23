@@ -1,6 +1,6 @@
 /// Starts ward: the menu bar app, or one picture of a scene.
 ///
-///   ward-blood [--edge left|right]                            the menu bar app; --edge for this run only
+///   ward-blood [--edge left|right] [--feeds LIST]             the menu bar app; --edge for this run only
 ///   ward-blood --scene NAME --snap FILE [--light] [--at S]    draws a scene without a window
 ///   ward-blood --list-scenes
 namespace ward.app
@@ -236,12 +236,17 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
     let port = try { ward.os.Desk.open("$res/MenuTemplate@2x.png")? } catch { ward.os.Refused { why } => { std.sys.Stdio.eprintln("ward: $why"); return 1 } }
     ward.os.Desk.ask_notices(port)
     let notices = false
+    // Which session each finished-run notification is about. The numbers start at the time, so a click on one
+    // from an earlier run finds nothing.
+    let posted: Map<u32, ward.feeds.Key> = Map.new()
+    let last_notice = (time_now().now % 4_294_967_296).to_u32()
 
     let jobs = std.sync.Channel.new<ward.plugins.Job>(64)
     let done = std.sync.Channel.new<Msg>(256)
     let tell = done.sink()
-    scope(max_concurrency = 1) {
+    scope {
         let worker = fork { work(jobs, tell, port) }
+        let tools = fork { Link.serve(port) }
         let (counted, lines, looks, caret): (Option<u64>, Vec<ward.os.MenuLine>, Option<(bool, bool)>, Option<(Win, str)>) = (.None, [], .None, .None)
         // The windows that have their faces and marks, so may show.
         let ready: Vec<Win> = []
@@ -262,18 +267,23 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
                     .AnswerKey => heard.push(.Answer)
                     .Menu(id) => if chosen(id) is .Some(m) { heard.push(m) }
                     .Notices(yes) => notices = yes
+                    .NoticeClick(n) => if posted.lookup(n) is .Some(key) { heard.push(.OpenSession(key)) }
                 }
             }
             let _ = done.drain(mut heard)
             for h in move Link.drain(mut s.rail.board, at.now) { heard.push(.Heard(move h)) }
+            s.rail.judge_asks(at.clock)
             for m in move heard { update(mut s, move m, at) }
+            s.rail.judge_asks(at.clock)
             s.board_changed(at)
 
             // What is left to do outside.
             for order in move std.mem.replace(mut s.rail.orders, []) { Link.perform(order) }
             for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
             for a in move std.mem.replace(mut s.alerts, []) {
-                if !(notices && ward.os.Desk.notify(port, "ward-blood-${std.sys.Clock.now()}", a.title, a.body)) { ward.os.Desk.sound() }
+                last_notice = last_notice.wrapping_add(1)
+                if a.session is .Some(key) { posted.insert(last_notice, key.clone()) }
+                if !(notices && ward.os.Desk.notify(port, last_notice, a.title, a.body)) { ward.os.Desk.sound() }
             }
             if s.is_unsaved && !is_scene { save(dir, "settings.json", s.saved().text()) }
             if s.rail.is_waits_new && !is_scene { save(dir, "waits.json", s.rail.waits.to_json()) }
@@ -319,7 +329,9 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
             }
         }
         jobs.close()
+        Link.stop()
         let _ = worker.join()
+        let _ = tools.join()
     }
     ward.os.Desk.close(port)
     tell.release()
@@ -352,12 +364,27 @@ priv fn snap(name: str, path: str, dark: bool, ms: u64) -> u8 needs { ui.WindowH
     if saved { 0 } else { 1 }
 }
 
-priv const USAGE: str = "usage: ward-blood [--edge left|right] [--scene NAME [--snap FILE [--light] [--at SECONDS]]] [--list-scenes]"
+priv const USAGE: str = "usage: ward-blood [--edge left|right] [--feeds opencode,claude,rex,t3,capy] [--scene NAME [--snap FILE [--light] [--at SECONDS]]] [--list-scenes]"
+
+/// The app on the real tools.
+priv fn live_on(tools: Tools, once: Option<bool>) -> u8 needs { Outside, ui.WindowHost, ward.os.Desk, std.sys.Env } {
+    provide { Link.Live(tools) } { live(.None, Judge.policy(), once) }
+}
+
+/// The feeds in a list such as `opencode,claude`. The hooks are always heard.
+fn feeds_named(list: str) -> Option<ward.live.Feeds> {
+    let tools: Vec<ward.feeds.Tool> = []
+    for name in list.split(",") {
+        tools.push(match name { "opencode" => .OpenCode, "claude" => .Claude, "rex" => .Rex, "t3" => .T3, "capy" => .Capy, _ => return .None })
+    }
+    .Some(ward.live.Feeds { tools })
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, ward.os.Native } {
         let (name, path, dark, ms): (str, str, bool, u64) = ("", "", true, 1_200)
         let once: Option<bool> = .None
+        let feeds = ward.live.Feeds.all()
         let args = std.os.args()
         let i: u64 = 0
         while i < args.len() {
@@ -368,6 +395,10 @@ pub fn main() -> u8 {
                 "--snap" => path = next.clone()
                 "--at" => ms = try { (std.num.parse_f64(next)? * 1_000.0).to_u64() } catch { std.Malformed { .. } => { std.sys.Stdio.eprintln(USAGE); return 2 } }
                 "--edge" if next == "left" || next == "right" => once = .Some(next == "left")
+                "--feeds" => {
+                    let .Some(named) = feeds_named(next) else { std.sys.Stdio.eprintln("ward: --feeds needs a list: opencode,claude,rex,t3,capy"); return 2 }
+                    feeds = named
+                }
                 "--light" => { dark = false; took = false }
                 "--list-scenes" => { try { std.sys.Stdio.write_out("${std.text.join(scene_names(), "\n")}\n")? } catch { std.sys.IoError { .. } => return 1 }; return 0 }
                 other => { std.sys.Stdio.eprintln("ward: unknown option `$other`\n$USAGE"); return 2 }
@@ -378,16 +409,18 @@ pub fn main() -> u8 {
             if name.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
             return snap(name, path, dark, ms)
         }
-        // `blood/live` brings the real tools. Until then no tool is connected, and a scene's board is played.
-        let judge = Judge.Demo
-        let start: Option<State> = .None
         if !name.is_empty() {
             let .Some(s) = scene(name, 0) else { std.sys.Stdio.eprintln("ward: no scene `$name`"); return 2 }
-            start = .Some(s)
+            let orders = std.sync.Shared.new(std.sync.Mutex.new<Vec<Order>>([]))
+            let code = provide { Link.Demo(orders) } { live(.Some(move s), .Demo, once) }
+            orders.release_mutex()
+            return code
         }
-        let orders = std.sync.Shared.new(std.sync.Mutex.new<Vec<Order>>([]))
-        let code = provide { Link.Demo(orders) } { live(move start, judge, once) }
-        orders.release_mutex()
-        code
+        provide { ward.live.OnMac, ward.live.KeyStore.Login(ward.live.KEY_SERVICE), ward.guard.Rules.Core } {
+            let tools = Tools.new(ward.live.Places.from_env(), feeds)
+            let code = live_on(tools, once)
+            tools.close()
+            code
+        }
     }
 }

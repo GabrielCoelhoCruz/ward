@@ -35,7 +35,7 @@ pub enum Event {
     T3Card { thread: str, request: str, value: std.json.Value }
     /// One read of Capy. `live`: not the feed's first.
     Capy { threads: Vec<ward.feeds.Fetched>, projects: Map<str, str>, answered: Set<str>, live: bool }
-    JumpFailed { why: str }
+    JumpFailed { jump: ward.feeds.Jump, why: str }
     Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
 }
 

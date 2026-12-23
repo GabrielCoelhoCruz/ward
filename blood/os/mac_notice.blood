@@ -22,6 +22,14 @@ pub extern service NoticeSys {
     @objc_class("NSSound") fn system_sound_class() -> Ref
     @objc("soundNamed:") fn sound_named(class: Ref, name: Ref) -> Option<Ref>
     @objc("play") fn play(sound: Ref) -> u8
+    @objc("setDelegate:") fn set_delegate(center: Ref, delegate: Ref)
+    fn add_click_method(class: Ref, selector: Ref, work: std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    @c_symbol("ward_os_notice_clicked") fn click_work() -> std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>, Option<Ref>) -> ()>
+    @objc("notification") fn notification(response: Ref) -> Ref
+    @objc("request") fn request_of(notification: Ref) -> Ref
+    @objc("identifier") fn identifier(request: Ref) -> Option<Ref>
+    fn queue(priority: i64, flags: u64) -> Ref = "dispatch_get_global_queue"
+    fn run_block(queue: Ref, block: Ref) = "dispatch_async"
     @c_symbol("_NSConcreteGlobalBlock") fn block_class() -> std.ffi.Ptr<u8>
     @c_symbol("ward_os_notices") fn answer_work() -> std.ffi.CFn<fn(Option<Ref>, u8, Option<Ref>) -> ()>
 }
@@ -56,14 +64,52 @@ pub fn on_notices(block: Option<Ref>, granted: u8, _error: Option<Ref>) {
     provide { Cf, std.os.Libc } { pipe_send(peek(me, 32).to_i32(), NOTICES, if granted != 0 { 1 } else { 0 }) }
 }
 
-fn notice_post(id: str, title: str, body: str) needs { Cf, NoticeSys } {
+/// Hears clicks on ward's notifications, through one object that lives as long as the app: the center
+/// doesn't keep its delegate.
+fn notices_hear(pipe: Pipe) needs { Cf, TraySys, NoticeSys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let known = TraySys.find_class(c"WardNoticeClicks")
+    if known.is_some() { return }
+    let .Some(class) = TraySys.new_class(TraySys.object_class(), c"WardNoticeClicks", 0) else { return }
+    let _ = NoticeSys.add_click_method(class, TraySys.selector(c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"), NoticeSys.click_work(), c"v@:@@@?")
+    TraySys.register(class)
+    let .Some(object) = TraySys.create(class, 8) else { return }
+    poke(TraySys.memory(object), 0, pipe.write.to_u64())
+    NoticeSys.set_delegate(NoticeSys.center(NoticeSys.center_class()), object)
+}
+
+/// macOS calls this for a click on a notification, and waits for `done`, a block that takes nothing.
+@c_fn("ward_os_notice_clicked")
+pub fn on_notice_clicked(object: Option<Ref>, _selector: Option<Ref>, _center: Option<Ref>, response: Option<Ref>, done: Option<Ref>) {
+    provide { Cf, TraySys, NoticeSys, std.os.Libc } {
+        if object is .Some(me) && response is .Some(r) {
+            let id = text_of(NoticeSys.identifier(NoticeSys.request_of(NoticeSys.notification(r)))) ?? ""
+            if notice_number(id) is .Some(n) { pipe_send(peek(TraySys.memory(me), 0).to_i32(), NOTICE_CLICK, n) }
+        }
+        if done is .Some(block) { NoticeSys.run_block(NoticeSys.queue(0, 0), block) }
+    }
+}
+
+priv const NOTICE_ID: str = "ward-blood-"
+
+fn notice_id(n: u32) -> str { "$NOTICE_ID$n" }
+
+/// The number in a notification's id, or `.None` when ward didn't make it.
+fn notice_number(id: str) -> Option<u32> {
+    if !id.starts_with(NOTICE_ID) { return .None }
+    let n = (try std.num.parse_u64(id[NOTICE_ID.len()..])).ok()?
+    if n <= 4_294_967_295 { .Some(n.to_u32()) } else { .None }
+}
+
+fn notice_post(id: u32, title: str, body: str) needs { Cf, NoticeSys } {
     let pool = Cf.pool_push()
     defer Cf.pool_pop(pool)
     let content = NoticeSys.new(NoticeSys.content_class())
     NoticeSys.set_title(content, ns(title))
     NoticeSys.set_body(content, ns(body))
     NoticeSys.set_sound(content, NoticeSys.default_sound(NoticeSys.sound_class()))
-    NoticeSys.add(NoticeSys.center(NoticeSys.center_class()), NoticeSys.request(NoticeSys.request_class(), ns(id), content, .None), .None)
+    NoticeSys.add(NoticeSys.center(NoticeSys.center_class()), NoticeSys.request(NoticeSys.request_class(), ns(notice_id(id)), content, .None), .None)
     Cf.release(content)
 }
 

@@ -1,0 +1,160 @@
+/// The window's side on the real tools: a hook over a real socket, the real policy, presses on the drawn
+/// buttons, and real repositories. Failure modes: a press never reaches the tool; a destructive command
+/// goes on one press; a command the policy has not looked at passes for a routine one; an answer that
+/// failed is told to the wrong row; undo or Allow repo touches the wrong folder.
+namespace ward.app
+
+layer ward.os.Bell.Silent: ward.os.Bell { fn ring(_port: ward.os.Port) {} }
+
+/// What these tests may use: the real machine, with nothing of the user's.
+priv bundle Real = { ward.os.Bell.Silent, ward.live.OnMac, ward.live.KeyStore.Empty, ward.guard.Rules.Core }
+
+/// A folder with a short name, since a socket's path must fit in 104 bytes. The caller removes it.
+priv fn short_dir() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "/private/tmp/wa-${std.sys.Process.pid()}-${std.sys.Fs.temp_seed("wa").1 % 1_000_000_000}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+/// The app's loop without its windows, until `ok` or for 10 s.
+priv fn Rig.until(mut g: Rig, ok: Rig -> bool) -> bool needs { Link, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        for order in move std.mem.replace(mut g.s.rail.orders, []) { Link.perform(order) }
+        let at = g.at()
+        for h in move Link.drain(mut g.s.rail.board, at.now) { update(mut g.s, .Heard(move h), at) }
+        g.s.rail.judge_asks(g.clock)
+        g.s.board_changed(at)
+        if ok(g) { return true }
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+}
+
+priv fn call(session: str, command: str) -> str {
+    let input = std.json.encode<str>(command)
+    "{\"session_id\":\"$session\",\"transcript_path\":\"/t.jsonl\",\"cwd\":\"/work/app\",\"permission_mode\":\"default\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$input},\"permission_suggestions\":[]}"
+}
+
+priv fn hook(session: str, command: str, socket: str) -> str needs { ward.live.Wire } {
+    let env = ward.guard.HookEnv { entrypoint: .Some("cli"), pid: .Some(4242), global_policy: "" }
+    ward.live.hook_claude(call(session, command), env, socket) ?? "nothing"
+}
+
+/// A panel on the real policy, open and empty.
+priv fn real_rig() -> Rig { rig(Rail.new(Judge.policy())) }
+
+/// Presses Allow on a routine command and on a destructive one, each held by a hook, and says what came of it.
+priv fn pressed(tools: Tools) -> Vec<str> needs { Outside } {
+    provide { ward.live.Wake.Never, Link.Live(tools) } {
+        scope {
+            let running = fork { (try ward.live.run(tools.link, tools.places, tools.feeds)).is_ok() }
+            let log: Vec<str> = []
+            let g = real_rig()
+            while !(std.sys.Fs.exists(tools.places.socket) ?? false) { std.sys.Clock.sleep(std.time.millis(3)) }
+
+            let easy = fork { hook("s1", "ls -la", tools.places.socket) }
+            log.push("ask ${g.until({ g => g.has("allow-s1") })}")
+            g.wait(1_000)
+            g.click("allow-s1")
+            log.push("gone ${g.until({ g => !g.has("allow-s1") })}")
+
+            // The list holds the row under the pointer, which would keep a new ask above it out of view.
+            g.move_to("header-words")
+            let hard = fork { hook("s2", "git reset --hard", tools.places.socket) }
+            log.push("ask ${g.until({ g => g.has("allow-s2") })}")
+            g.wait(1_500)
+            log.push("${g.s.rail.judge.kinds("git reset --hard")}")
+            g.click("allow-s2")
+            log.push("${g.text("allow-s2")} ${g.sent().is_empty()}")
+            g.click("allow-s2")
+            log.push("gone ${g.until({ g => !g.has("allow-s2") })}")
+            // A hook still held ends with nothing.
+            Link.stop()
+            log.push("hooks said ${easy.join_ok().contains("\"allow\"")} ${hard.join_ok().contains("\"allow\"")}")
+            log.push("ward ended ${running.join_ok()}")
+            log
+        }
+    }
+}
+
+test "a routine command goes on one press and a destructive one takes two, over a real hook" {
+    provide { Real } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        let tools = Tools.new(ward.live.Places.under(top), ward.live.Feeds.none())
+        let log = pressed(tools)
+        tools.close()
+        assert log == ["ask true", "gone true", "ask true", "[git reset --hard]", "Yes, allow true", "gone true", "hooks said true true", "ward ended true"]
+    }
+}
+
+test "a command the policy has not looked at takes two presses and offers no rule" {
+    let j = Judge.policy()
+    assert j.kinds("ls") == [UNJUDGED] && j.repo_rule("ls").is_none()
+}
+
+priv fn judge_at(mut r: Rail, tools: Tools, clock: u64) needs { Outside } { provide { Link.Live(tools) } { r.judge_asks(clock) } }
+
+test "the policy judges each command again, since the link it writes through can move" {
+    provide { Real } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        let link = "$top/out"
+        std.sys.Fs.symlink("$top/plain.txt", link)?
+        put("$top/plain.txt", "")?
+        let r = one_ask("shell: echo hi > $link")
+        r.judge = Judge.policy()
+        let tools = Tools.new(ward.live.Places.under(top), ward.live.Feeds.none())
+        judge_at(mut r, tools, 1_000)
+        let before = r.judge.kinds("echo hi > $link")
+        let is_moved = (try std.sys.Fs.remove(link)).is_ok() && (try std.sys.Fs.symlink("/etc/hosts", link)).is_ok()
+        judge_at(mut r, tools, 1_000 + JUDGED_MS - 1)
+        let soon = r.judge.kinds("echo hi > $link")
+        judge_at(mut r, tools, 1_000 + JUDGED_MS)
+        let after = r.judge.kinds("echo hi > $link")
+        tools.close()
+        assert is_moved && before.is_empty() && soon.is_empty() && !after.is_empty()
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { let bytes: [u8] = text; std.sys.Fs.write_atomic(path, bytes)? }
+
+priv fn git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "a finished run offers what it changed, Undo puts it back, and Allow repo saves in its own repo" {
+    provide { Real } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        provide { std.sys.Env.Fixed(ward.live.Places.under(top).env.clone()) } {
+            let repo = "$top/repo"
+            std.sys.Fs.make_dir_all(repo)?
+            git(repo, ["init", "-q"])?
+            put("$repo/a.txt", "one\n")?
+            git(repo, ["add", "-A"])?
+            git(repo, ["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", "c"])?
+            let _ = ward.guard.create(repo, "s1", "Bash", "x", 5_000)?
+            put("$repo/a.txt", "two\n")?
+            let key = ward.feeds.Key.new(.Claude, "s1")
+
+            let heard = repo_work(.Changes { key: key.clone(), dir: repo.clone(), started: 4_000 }, 9_000)
+            let .Some(.Changed { changes: .Some(c), .. }) = heard else { assert false; return }
+            assert c.stat == "+1 -1 · 1f"
+            assert repo_work(.Changes { key: key.clone(), dir: repo.clone(), started: 6_000 }, 9_000) is .Some(.Changed { changes: .None, .. })
+
+            let undone = repo_work(.Undo { key: key.clone(), dir: repo.clone(), checkpoint: c.checkpoint.clone() }, 9_000)
+            assert undone is .Some(.Undone { result: .Ok(.Some(_)), .. })
+            assert std.sys.Fs.read_text("$repo/a.txt")? == "one\n"
+
+            assert repo_work(.AllowRepo { key: key.clone(), dir: repo.clone(), command: "cargo test" }, 9_000) is .Some(.RepoSaved { result: .Ok("cargo test"), .. })
+            assert std.sys.Fs.read_text("$repo/.ward.toml")?.contains("cargo test")
+            assert repo_work(.AllowRepo { key: key.clone(), dir: repo.clone(), command: "rm -rf x" }, 9_000) is .Some(.RepoSaved { result: .Err(_), .. })
+            assert repo_work(.Undo { key, dir: "", checkpoint: "1" }, 9_000) is .Some(.Undone { result: .Err(why), .. }) && why == NO_FOLDER
+        }
+    }
+}

@@ -193,7 +193,7 @@ pub struct Rail {
 
 pub fn Rail.new(judge: Judge) -> Rail {
     Rail {
-        board: ward.feeds.Board.new(), judge, orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
+        board: ward.feeds.Board.new(), judge: judge.clone(), orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
         contexts: [], unfolded: Set.new(), jump_errors: [], changes: [], undo_armed: [], undone: [], repo_lines: [], seen: [], reviewed: Set.new()
         rests: [], coming: [], drawn: [], dissolves: [], burning: [], coolings: [], running: [], asks_known: Set.new(), feeds_known: Set.new(), feeds_down: Set.new()
     }

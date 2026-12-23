@@ -44,8 +44,8 @@ pub enum News {
     Sent { ticket: u64, failed: Option<NotSent> }
     /// `ward try` put the demo ask on the board: show the panel.
     Demo
-    /// `open` didn't bring the session forward.
-    JumpFailed { why: str }
+    /// `open` didn't bring the session of `jump` forward.
+    JumpFailed { jump: ward.feeds.Jump, why: str }
     /// Why the session `key` asks `ask`; `.None` when its tool keeps nothing ward can read.
     Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
 }
@@ -157,7 +157,7 @@ pub fn Link.take(l: Link, mut board: ward.feeds.Board, now: u64, shows: ward.fee
                 ward.feeds.capy_apply(mut board, threads, projects, answered, live, now)
                 set_health(mut board, .Capy, .None, now)
             }
-            .JumpFailed(why) => news.push(.JumpFailed(why))
+            .JumpFailed { jump, why } => news.push(.JumpFailed { jump, why })
             .Why { key, ask, context } => news.push(.Why { key, ask, context })
         }
     }
@@ -268,7 +268,7 @@ priv fn route_orders(link: Link, hub: Hub, jobs: std.sync.Channel<HookJob>, wake
                 waker.wake()
             }
             .Open { jump, title } => {
-                if hub.jumping.swap(true, .AcqRel) { hub.tell(.JumpFailed("another session is still opening")) }
+                if hub.jumping.swap(true, .AcqRel) { hub.tell(.JumpFailed { jump: jump.clone(), why: "another session is still opening" }) }
                 else { let _ = hub.jumps.send(ToOpen { jump: jump.clone(), title: title.clone() }) }
             }
             .Explain(session) => { let _ = hub.chores.send(.Explain(session.clone())) }
