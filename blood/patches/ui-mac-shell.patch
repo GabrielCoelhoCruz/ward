@@ -1,0 +1,125 @@
+diff --git a/ui/app/runner.blood b/ui/app/runner.blood
+index 8b74234..55ab8ec 100644
+--- a/ui/app/runner.blood
++++ b/ui/app/runner.blood
+@@ -1963,6 +1963,17 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
+             .None => continue
+         }
+         if ev.kind == ui.engine.EV_QUIT {
++            // Quit from the Dock or the menu bar means the whole app. `.Explicit` has no question to ask
++            // first; only a window's own close leaves the app running.
++            if (ev.mods & ui.QUIT_APP) != 0u32 && (r.quit_policy is .Explicit) {
++                commit_all_carried_wakes(mut r)
++                clear_pending_shell(mut r)
++                r.quit_queued = false
++                clear_carried_on_quit(mut r)
++                r.quit_flag = true
++                r.phase = .Idle
++                return .Done
++            }
+             let wid = r.live[ix].id
+             let slot_seq = r.live[ix].seq
+             let close_idx = live_close_msg_idx(r, ix)
+diff --git a/ui/mac/shell_mac.m b/ui/mac/shell_mac.m
+index dc06230..f4cf395 100644
+--- a/ui/mac/shell_mac.m
++++ b/ui/mac/shell_mac.m
+@@ -1868,6 +1868,10 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
+ @implementation UiAppDelegate
+ - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+     (void)sender;
++    // Logging out, restarting and shutting down stop at an app that answers cancel, and they alone
++    // say why they ask (the event's 'why?', Carbon's kAEQuitReason). `atexit` work still runs.
++    NSAppleEventDescriptor *asked = [NSAppleEventManager sharedAppleEventManager].currentAppleEvent;
++    if ([asked attributeDescriptorForKeyword:'why?'] != nil) return NSTerminateNow;
+     // shell_mac.m pumps AppKit with nextEventMatchingMask: rather than [NSApp run], so returning
+     // NSTerminateLater would block inside AppKit's nested NSModalPanelRunLoopMode loop; returning
+     // NSTerminateCancel returns immediately so Blood receives EV_QUIT(UI_QUIT_APP).
+@@ -2190,6 +2194,8 @@ static bool event_is_close_key(NSEvent *e) {
+ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
+     NSMenu *bar = [NSApp mainMenu];
+     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
++    // An app without a Dock icon shows no menu bar: Cmd+Q, Cmd+W, Cmd+H and Cmd+M are the app's own.
++    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) return false;
+     NSMenu *skip_menu = (skip_close_key && g_close_menu_item && event_is_close_key(e))
+         ? g_close_menu_item.menu : nil;
+     for (NSMenuItem *top in bar.itemArray) {
+@@ -2204,7 +2210,9 @@ static void ensure_app_initialized(NSString *title) {
+     if (g_app_inited) return;
+     [NSApplication sharedApplication];
+     NSWindow.allowsAutomaticWindowTabbing = NO;
+-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
++    // A bundle that asks for no Dock icon starts without one, instead of flashing it.
++    bool agent = [[[NSBundle mainBundle] objectForInfoDictionaryKey:@"LSUIElement"] boolValue];
++    [NSApp setActivationPolicy:agent ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+     g_app_delegate = [[UiAppDelegate alloc] init];
+     [NSApp setDelegate:g_app_delegate];
+     build_native_menus(g_app_delegate, title);
+@@ -2496,6 +2504,30 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
+     return handle;
+ }
+ 
++// An app without a Dock icon that is in front (opened from Finder, or after an open dialog or its
++// last window) stays there with nothing to type into once its windows go. The app whose menu bar
++// shows is the one the user came from, so it gets the keyboard back. Runs after this turn, when a
++// window opening in the same turn is there to be seen.
++static void give_back_focus_soon(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (!NSApp.isActive || NSApp.activationPolicy == NSApplicationActivationPolicyRegular) return;
++        if (NSApp.keyWindow || NSApp.modalWindow) return;
++        for (NSWindow *w in NSApp.windows) {
++            if ((w.isVisible || w.isMiniaturized) && (w.styleMask & NSWindowStyleMaskTitled) != 0) return;
++        }
++        NSRunningApplication *to = NSWorkspace.sharedWorkspace.menuBarOwningApplication;
++        if (!to || to.terminated || to.processIdentifier == getpid()) {
++            // Hiding hands over to whichever app is next; a panel unhides as it shows.
++            [NSApp hide:nil];
++            return;
++        }
++        if (@available(macOS 14.0, *)) {
++            if ([NSApp respondsToSelector:@selector(yieldActivationToApplication:)]) [NSApp yieldActivationToApplication:to];
++        }
++        (void)[to activateWithOptions:0];
++    });
++}
++
+ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
+     BORROW_SHELL(s, host);
+     if (!s) return 0;
+@@ -2511,10 +2543,22 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
+     if (wake && !s->headless && !tl_live_poll.in_appkit_send) post_wakeup_event();
+     if (s->headless || !s->window) return 1;
+     @autoreleasepool {
++        if (visible && s->is_panel) {
++            if (NSApp.isHidden) [NSApp unhideWithoutActivation];
++            // Showing or hiding the Dock icon can leave a panel tied to one Space while AppKit still
++            // reports the old behavior, and setting the same one again does nothing (Rune's
++            // `rejoin_spaces`).
++            if (!s->window.isVisible) {
++                NSWindowCollectionBehavior spaces = s->window.collectionBehavior;
++                s->window.collectionBehavior = NSWindowCollectionBehaviorDefault;
++                s->window.collectionBehavior = spaces;
++            }
++        }
+         if (!visible) {
+             shell_clear_pointer_latch(s);
+             set_display_link_active(s, false);
+             [s->window orderOut:nil];
++            if (!s->is_overlay) give_back_focus_soon();
+         } else if (s->no_key) {
+             [s->window orderFrontRegardless];
+         } else if (s->is_panel && !s->activating) {
+@@ -4829,7 +4873,13 @@ uint64_t blood_ui_close(uint64_t host) {
+         // keep headless shells closeable from any thread without dispatch_sync.
+         return UI_CLOSE_WRONG_THREAD;
+     }
++    bool gives_back = false;
++    {
++        BORROW_SHELL(s, host);
++        gives_back = s && !s->headless && s->window && !s->is_overlay;
++    }
+     (void)ui_host_table_close(&g_shells, host, wake_shell_for_close, finish_close_shell_cb);
++    if (gives_back) give_back_focus_soon();
+     return 0uLL;
+ }
+ 

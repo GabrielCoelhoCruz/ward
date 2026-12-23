@@ -1,0 +1,49 @@
+--- a/ui/mac/shell_mac.m
++++ b/ui/mac/shell_mac.m
+@@ -781,6 +781,19 @@
+     return v;
+ }
+ 
++// A round square that stretches between its corners, for NSVisualEffectView.maskImage.
++static NSImage *round_mask(CGFloat radius) {
++    CGFloat side = 2.0 * radius + 1.0;
++    NSImage *mask = [NSImage imageWithSize:NSMakeSize(side, side) flipped:NO drawingHandler:^BOOL(NSRect rect) {
++        [NSColor.blackColor set];
++        [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
++        return YES;
++    }];
++    mask.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
++    mask.resizingMode = NSImageResizingModeStretch;
++    return mask;
++}
++
+ static void set_content_bg_color(NSView *cbg, bool light) {
+     if (!cbg) return;
+     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+@@ -827,7 +840,8 @@
+     NSRect full = root.bounds;
+     if (!s->frost_view && want_frost) {
+         NSVisualEffectView *fv = [[NSVisualEffectView alloc] initWithFrame:full];
+-        fv.material = NSVisualEffectMaterialHUDWindow;
++        // A panel shows what lies behind it as a menu does.
++        fv.material = s->is_panel ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
+         fv.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+         fv.state = NSVisualEffectStateActive;
+         fv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+@@ -852,12 +866,15 @@
+     CGFloat radius = (isfinite(k->corner_radius) && k->corner_radius > 0.0f) ? (CGFloat)(k->corner_radius * ui_sc) : 0.0;
+     root.wantsLayer = YES;
+     root.layer.cornerRadius = radius;
+-    root.layer.cornerCurve = kCACornerCurveContinuous;
++    // A panel draws its own round corners and hairline, on circles: cut the material on the same.
++    root.layer.cornerCurve = s->is_panel ? kCACornerCurveCircular : kCACornerCurveContinuous;
+     root.layer.masksToBounds = radius > 0.0;
+ 
+     if (s->frost_view) {
+         s->frost_view.alphaValue = fop;
+         s->frost_view.hidden = !want_frost;
++        // The window server blurs behind the view's own mask, not its layer's corners.
++        s->frost_view.maskImage = s->is_panel && radius > 0.0 ? round_mask(radius) : nil;
+     }
+     NSView *gv = s->glass_view;
+     if (gv) {

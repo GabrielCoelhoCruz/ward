@@ -1,1 +1,4 @@
-Workspace { members: ["core", "oracle"] }
+Workspace {
+    members: ["core", "oracle", "os", "pkg/**"]
+    default: ["core", "oracle", "os"]
+}

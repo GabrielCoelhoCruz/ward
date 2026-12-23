@@ -1,0 +1,75 @@
+/// Alerts: Notification Center for an app bundle, and the system's "Glass" sound.
+/// `UNUserNotificationCenter` stops a program that isn't in a bundle, so that is checked first.
+namespace ward.os
+
+pub extern service NoticeSys {
+    @objc_class("NSBundle") fn bundle_class() -> Ref
+    @objc("mainBundle") fn main_bundle(class: Ref) -> Ref
+    @objc("bundlePath") fn bundle_path(bundle: Ref) -> Option<Ref>
+    @objc_class("UNUserNotificationCenter") fn center_class() -> Ref
+    @objc("currentNotificationCenter") fn center(class: Ref) -> Ref
+    @objc("requestAuthorizationWithOptions:completionHandler:") fn ask(center: Ref, options: u64, block: Ref)
+    @objc("addNotificationRequest:withCompletionHandler:") fn add(center: Ref, request: Ref, block: Option<Ref>)
+    @objc_class("UNMutableNotificationContent") fn content_class() -> Ref
+    @objc("new") fn new(class: Ref) -> Ref
+    @objc("setTitle:") fn set_title(content: Ref, title: Ref)
+    @objc("setBody:") fn set_body(content: Ref, body: Ref)
+    @objc("setSound:") fn set_sound(content: Ref, sound: Ref)
+    @objc_class("UNNotificationSound") fn sound_class() -> Ref
+    @objc("defaultSound") fn default_sound(class: Ref) -> Ref
+    @objc_class("UNNotificationRequest") fn request_class() -> Ref
+    @objc("requestWithIdentifier:content:trigger:") fn request(class: Ref, id: Ref, content: Ref, trigger: Option<Ref>) -> Ref
+    @objc_class("NSSound") fn system_sound_class() -> Ref
+    @objc("soundNamed:") fn sound_named(class: Ref, name: Ref) -> Option<Ref>
+    @objc("play") fn play(sound: Ref) -> u8
+    @c_symbol("_NSConcreteGlobalBlock") fn block_class() -> std.ffi.Ptr<u8>
+    @c_symbol("ward_os_notices") fn answer_work() -> std.ffi.CFn<fn(Option<Ref>, u8, Option<Ref>) -> ()>
+}
+
+/// `UNAuthorizationOptionSound | UNAuthorizationOptionAlert`.
+priv const SOUND_AND_ALERT: u64 = 6
+
+fn in_bundle() -> bool needs { Cf, NoticeSys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    (text_of(NoticeSys.bundle_path(NoticeSys.main_bundle(NoticeSys.bundle_class()))) ?? "").ends_with(".app")
+}
+
+/// A block laid out by hand as a global one (`BLOCK_IS_GLOBAL`), which nobody copies or frees: its
+/// class, flags, function and descriptor, then the pipe to answer on, then the descriptor.
+fn notices_ask(pipe: Pipe) needs { Cf, NoticeSys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let block = Cf.calloc(56, 1)
+    poke(block, 0, NoticeSys.block_class().raw())
+    poke(block, 8, 0x1000_0000)
+    poke(block, 16, NoticeSys.answer_work().raw())
+    poke(block, 24, block.raw + 40)
+    poke(block, 32, pipe.write.to_u64())
+    poke(block, 48, 40)
+    NoticeSys.ask(NoticeSys.center(NoticeSys.center_class()), SOUND_AND_ALERT, block)
+}
+
+@c_fn("ward_os_notices")
+pub fn on_notices(block: Option<Ref>, granted: u8, _error: Option<Ref>) {
+    let .Some(me) = block else { return }
+    provide { Cf, std.os.Libc } { pipe_send(peek(me, 32).to_i32(), NOTICES, if granted != 0 { 1 } else { 0 }) }
+}
+
+fn notice_post(id: str, title: str, body: str) needs { Cf, NoticeSys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let content = NoticeSys.new(NoticeSys.content_class())
+    NoticeSys.set_title(content, ns(title))
+    NoticeSys.set_body(content, ns(body))
+    NoticeSys.set_sound(content, NoticeSys.default_sound(NoticeSys.sound_class()))
+    NoticeSys.add(NoticeSys.center(NoticeSys.center_class()), NoticeSys.request(NoticeSys.request_class(), ns(id), content, .None), .None)
+    Cf.release(content)
+}
+
+fn glass() needs { Cf, NoticeSys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    // AppKit keeps a named sound, so it plays on after this.
+    if NoticeSys.sound_named(NoticeSys.system_sound_class(), ns("Glass")) is .Some(sound) { let _ = NoticeSys.play(sound) }
+}

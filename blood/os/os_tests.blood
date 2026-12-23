@@ -1,0 +1,7 @@
+/// Failure modes: a message kind nobody knows is taken for a click; a menu line's id is lost.
+namespace ward.os
+
+test "messages become events, and an unknown one or a bare wake is nothing" {
+    let sent: Vec<(u32, u32)> = [(1, 0), (2, 7), (3, 0), (4, 1), (4, 0), (0, 0), (99, 1)]
+    assert events_of(sent) == [Event.Icon, .Menu(7), .Hotkey, .Notices(true), .Notices(false)]
+}

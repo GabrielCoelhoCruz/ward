@@ -1,0 +1,51 @@
+/// The floor of the macOS code: strings, C memory and the autorelease pool. An Objective-C method
+/// whose name isn't `new`, `alloc` or `copy` answers an object the pool frees.
+namespace ward.os
+
+/// An Objective-C object or a C pointer. Blood stops the program when C hands back a null `Ref`, so
+/// anything that may be null is an `Option<Ref>`.
+@derive(Copy, Eq) @repr(transparent)
+pub struct Ref { priv raw: u64 }
+
+@derive(Copy) @repr(C) pub struct CgSize { w: f64, h: f64 }
+@derive(Copy) @repr(C) pub struct CgRect { x: f64, y: f64, w: f64, h: f64 }
+
+pub shareable extern service Cf {
+    fn string(alloc: Option<Ref>, text: [u8], encoding: u32, external: u8) -> Option<Ref> = "CFStringCreateWithBytes"
+    fn autorelease(o: Ref) -> Ref = "CFAutorelease"
+    fn release(o: Ref) = "CFRelease"
+    fn retain(o: Ref) -> Ref = "CFRetain"
+    fn pool_push() -> Ref = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: Ref) = "objc_autoreleasePoolPop"
+    fn calloc(n: u64, size: u64) -> Ref = "calloc"
+    fn put(to: Ref, from: [u8]) -> Ref = "memcpy"
+    fn get(@ptr mut to: [u8], from: Ref, n: u64) -> Ref = "memcpy"
+    @objc("UTF8String") fn utf8(s: Ref) -> Option<str>
+}
+
+/// `text` as an `NSString` for the rest of this pool. A `str` is always UTF-8, so it converts.
+priv fn ns(text: str) -> Ref needs { Cf } {
+    let .Some(made) = Cf.string(.None, text, 0x0800_0100, 0) else { assert false; return ns(text) }
+    Cf.autorelease(made)
+}
+
+priv fn text_of(s: Option<Ref>) -> Option<str> needs { Cf } { if s is .Some(o) { Cf.utf8(o) } else { .None } }
+
+priv fn poke(memory: Ref, at: u64, n: u64) needs { Cf } {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(n)
+    let _ = Cf.put(Ref { raw: memory.raw + at }, out.view_of())
+}
+
+priv fn peek(memory: Ref, at: u64) -> u64 needs { Cf } {
+    let out: [u8; 8] = [0u8; 8]
+    let _ = Cf.get(mut out[0..8], Ref { raw: memory.raw + at }, 8)
+    number_le(out)
+}
+
+priv fn number_le(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    let i = bytes.len()
+    while i > 0 { i -= 1; n = n << 8 | bytes[i].to_u64() }
+    n
+}

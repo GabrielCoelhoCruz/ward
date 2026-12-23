@@ -1,0 +1,47 @@
+/// Option-Shift-Space through Carbon, the one way to a global shortcut that needs neither
+/// Accessibility nor Input Monitoring.
+namespace ward.os
+
+pub extern service HotkeySys {
+    fn target() -> Ref = "GetApplicationEventTarget"
+    fn install(target: Ref, handler: std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>) -> i32>, count: u64, @ptr types: [u8], data: Ref, out: Option<Ref>) -> i32 = "InstallEventHandler"
+    /// `EventHotKeyID` is two 32-bit numbers handed over in one register: the signature, then the id.
+    fn register(code: u32, mods: u32, id: u64, target: Ref, options: u32, mut out: Option<Ref>) -> i32 = "RegisterEventHotKey"
+    fn unregister(key: Ref) -> i32 = "UnregisterEventHotKey"
+    @c_symbol("ward_os_hotkey") fn hotkey_work() -> std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>) -> i32>
+}
+
+/// `kEventClassKeyboard`, `kEventHotKeyPressed`; then the key and `optionKey | shiftKey`.
+priv const KEYBOARD: u32 = 0x6B65_7962
+priv const PRESSED: u32 = 5
+priv const SPACE: u32 = 49
+priv const OPTION_SHIFT: u32 = 0x0A00
+/// `Ward`.
+priv const SIGNATURE: u64 = 0x5761_7264
+/// Without it Carbon lets two apps take one shortcut, and both answer it.
+priv const EXCLUSIVE: u32 = 1
+
+/// The shortcut, or nothing when another app holds it.
+fn hotkey_open(pipe: Pipe) -> Option<Ref> needs { Cf, HotkeySys } {
+    let key: Option<Ref> = .None
+    if HotkeySys.register(SPACE, OPTION_SHIFT, SIGNATURE | 1 << 32, HotkeySys.target(), EXCLUSIVE, mut key) != 0 { return .None }
+    let types = std.bytes.Bytes.new()
+    types.push_u32_le(KEYBOARD)
+    types.push_u32_le(PRESSED)
+    // Kept for as long as the app runs: the handler reads it.
+    let context = Cf.calloc(1, 8)
+    poke(context, 0, pipe.write.to_u64())
+    if HotkeySys.install(HotkeySys.target(), HotkeySys.hotkey_work(), 1, types.view_of(), context, .None) != 0 {
+        if key is .Some(k) { let _ = HotkeySys.unregister(k) }
+        return .None
+    }
+    key
+}
+
+/// Carbon calls this on the main thread. This process has one shortcut, so it needn't ask which.
+@c_fn("ward_os_hotkey")
+pub fn on_hotkey(_next: Option<Ref>, _event: Option<Ref>, context: Option<Ref>) -> i32 {
+    let .Some(memory) = context else { return -9874 }
+    provide { Cf, std.os.Libc } { pipe_send(peek(memory, 0).to_i32(), HOTKEY, 0) }
+    0
+}

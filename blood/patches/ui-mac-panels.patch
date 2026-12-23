@@ -1,0 +1,31 @@
+--- a/ui/mac/shell_mac.m
++++ b/ui/mac/shell_mac.m
+@@ -2429,9 +2429,10 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
+         [root addSubview:vev];
+ 
+         // Strictly opaque backing behind non-overlay content panes, so the desktop cannot bleed
+-        // through; OverlayHud windows stay transparent so rounded Metal pills clip cleanly.
++        // through; panels and OverlayHud windows stay transparent: they are all their own drawing,
++        // and a square backing would show past its round corners.
+         NSView *cbg = nil;
+-        if (!s->is_overlay) {
++        if (!s->is_panel) {
+             cbg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)s->w_pt, (CGFloat)s->h_pt)];
+             cbg.wantsLayer = YES;
+             cbg.layer.opaque = YES;
+@@ -2524,6 +2525,15 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
+             [NSApp activateIgnoringOtherApps:YES];
+         }
+         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
++        if (visible && s->is_panel && !s->is_overlay) {
++            // The window server shapes a transparent window's shadow from its pixels as it orders
++            // in, often before this frame has landed. Sample again after the next frame, and once
++            // more shortly after, as that frame may land a vsync later.
++            s->sync_next_present = true;
++            s->shadow_dirty = true;
++            __weak NSWindow *shown = s->window;
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [shown invalidateShadow]; });
++        }
+     }
+     return 1;
+ }

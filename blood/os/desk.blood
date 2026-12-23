@@ -1,0 +1,121 @@
+/// The parts of the desktop ward lives in. The app's main thread makes every call here.
+namespace ward.os
+
+pub struct Refused { pub why: str }
+
+/// One line of the menu bar menu.
+@derive(Eq, Show)
+pub enum MenuLine {
+    /// Comes back as `Event.Menu(id)`. Ids start at 1.
+    Item { id: u32, title: str, checked: bool = false }
+    Separator
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The icon was clicked. A right or Control click opens the menu instead, and sends nothing.
+    Icon
+    Menu(u32)
+    /// Option-Shift-Space, in any app.
+    Hotkey
+    /// Whether the user lets ward post notifications.
+    Notices(bool)
+}
+
+/// Where the icon is and the screen it is on, in points from the bottom left of the main display.
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    /// The icon's middle, and its lower edge.
+    pub x: f32
+    pub y: f32
+    pub left: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+@derive(Copy, Eq)
+pub struct Port {
+    pub wake: i32
+    priv pipe: Pipe
+    /// The callbacks' memory (`mac_tray.blood`).
+    priv object: Ref
+    priv hotkey: Option<Ref>
+    /// macOS lets this process post notifications: it is an app bundle.
+    priv bundled: bool
+}
+
+/// Whether Option-Shift-Space is ward's. Another app that holds it keeps it.
+pub fn Port.has_hotkey(p: Port) -> bool { p.hotkey is .Some(_) }
+
+pub service Desk {
+    /// Puts the icon in the menu bar. `icon`: a PNG drawn as a template, 18 points square.
+    fn open(icon: str) -> Port fails { Refused }
+    fn close(port: Port)
+    /// The number beside the icon; none for 0.
+    fn count(port: Port, n: u64)
+    fn menu(port: Port, lines: Vec<MenuLine>)
+    fn anchor(port: Port) -> Option<Anchor>
+    /// What happened since the last call, without waiting: call it when `port.wake` can be read.
+    fn events(port: Port) -> Vec<Event>
+    /// Asks the user, once, to allow notifications; the answer comes as `Event.Notices`.
+    fn ask_notices(port: Port)
+    /// Posts a notification with its sound. False when this process can't: play the sound instead.
+    fn notify(port: Port, id: str, title: str, body: str) -> bool
+    /// The system's "Glass" sound.
+    fn sound()
+    /// Whether the system draws dark.
+    fn dark() -> bool
+}
+
+/// Wakes the app's loop from a worker.
+pub shareable service Bell { fn ring(port: Port) }
+
+pub layer Bell.Native: Bell needs { std.os.Libc } { fn ring(port: Port) { pipe_send(port.pipe.write, RING, 0) } }
+
+pub layer Desk.Native: Desk needs { Cf, TraySys, HotkeySys, NoticeSys, std.os.Libc, std.sys.Net } {
+    fn open(icon: str) -> Port fails { Refused } {
+        let pipe = pipe_open()?
+        let object = tray_open(pipe, icon)?
+        Port { wake: pipe.read, pipe, object, hotkey: hotkey_open(pipe), bundled: in_bundle() }
+    }
+    fn close(port: Port) {
+        if port.hotkey is .Some(key) { let _ = HotkeySys.unregister(key) }
+        tray_close(port.object)
+        pipe_close(port.pipe)
+    }
+    fn count(port: Port, n: u64) { tray_count(port.object, n) }
+    fn menu(port: Port, lines: Vec<MenuLine>) { tray_menu(port.object, lines) }
+    fn anchor(port: Port) -> Option<Anchor> { tray_anchor(port.object) }
+    fn events(port: Port) -> Vec<Event> { events_of(pipe_drain(port.pipe)) }
+    fn ask_notices(port: Port) { if port.bundled { notices_ask(port.pipe) } }
+    fn notify(port: Port, id: str, title: str, body: str) -> bool {
+        if port.bundled { notice_post(id, title, body) }
+        port.bundled
+    }
+    fn sound() { glass() }
+    fn dark() -> bool { tray_dark() }
+}
+
+/// What a callback writes on the pipe.
+const RING: u32 = 0
+const ICON: u32 = 1
+const MENU: u32 = 2
+const HOTKEY: u32 = 3
+const NOTICES: u32 = 4
+
+fn events_of(sent: [(u32, u32)]) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for m in sent {
+        match m.0 {
+            ICON => out.push(.Icon)
+            MENU => out.push(.Menu(m.1))
+            HOTKEY => out.push(.Hotkey)
+            NOTICES => out.push(.Notices(m.1 != 0))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The machine itself, for `main` to provide next to `std.sys.Host`.
+pub bundle Native = { Desk.Native, Bell.Native, Cf, TraySys, HotkeySys, NoticeSys, std.os.Libc }

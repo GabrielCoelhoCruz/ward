@@ -1,0 +1,25 @@
+--- a/ui/mac/metal_mac.m
++++ b/ui/mac/metal_mac.m
+@@ -2590,7 +2590,10 @@
+     CGContextSaveGState(ctx);
+     CGContextSetAllowsAntialiasing(ctx, true);
+     CGContextSetShouldAntialias(ctx, true);
+-    CGContextSetAllowsFontSmoothing(ctx, false);
++    // macOS's own text weight: CoreGraphics grows the outlines a little unless the user turned
++    // font smoothing off (AppleFontSmoothing 0). In a gray context it stays grayscale.
++    CGContextSetAllowsFontSmoothing(ctx, true);
++    CGContextSetShouldSmoothFonts(ctx, true);
+     CGContextSetShouldSubpixelPositionFonts(ctx, true);
+     CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+     CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+--- a/ui/mac/shell_mac.m
++++ b/ui/mac/shell_mac.m
+@@ -2368,6 +2368,8 @@
+             panel.allowsKey = !s->no_key;
+             panel.level = NSFloatingWindowLevel;
+             panel.hidesOnDeactivate = NO;
++            // Shows and goes at once: the default fades a panel out as it orders out.
++            panel.animationBehavior = NSWindowAnimationBehaviorNone;
+             panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                        NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                        NSWindowCollectionBehaviorStationary;

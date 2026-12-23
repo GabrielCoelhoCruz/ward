@@ -4,3 +4,6 @@ target/
 .DS_Store
 .tear-failures/
 .blood/
+# Fetched by blood/scripts/deps.sh, and what the Blood app builds.
+/blood/pkg/
+/blood/build/
