@@ -64,6 +64,15 @@ fn file_deletions_in_any_spelling_are_red_zone() {
     }
 }
 
+/// A wrapper with its value or command missing once read past the end of the line and crashed the
+/// hook, so the whole line ran unjudged.
+#[test]
+fn a_wrapper_cut_short_does_not_hide_the_command_before_it() {
+    for end in ["timeout", "timeout -k", "function", "sudo -u", "env -u", "env -S", "nice -n", "xargs -n", "stdbuf -o"] {
+        red(&format!("git reset --hard; {end}"), RiskCategory::DestructiveGit);
+    }
+}
+
 #[test]
 fn git_commands_that_lose_work_are_red_zone() {
     for c in [
