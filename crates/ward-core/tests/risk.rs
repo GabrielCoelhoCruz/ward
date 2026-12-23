@@ -739,3 +739,33 @@ fn a_limit_on_work_never_hides_what_a_command_does() {
     // Many plain calls are no reason to stop.
     not_red(&format!("python3 -c \"{}\"", "open('a.txt').read();".repeat(5_000)));
 }
+
+/// Everyday commands whose text only looks like a path, or whose name only holds `ward`.
+#[test]
+fn text_that_looks_like_a_path_or_like_ward_is_not_a_risk() {
+    for c in [
+        "sed -i '' '/TODO fix/d' README.md",
+        "sed -i '' '/DEBUG/d' README.md",
+        "sed -E -i '' '/a b/d' README.md",
+        "sed -Ei '' '/a b/d' README.md",
+        "printf 'a/b c\\n' | tr '/ ' '__'",
+        "printf 'a/b\\n' | tr -d '/'",
+        "touch '~$Budget.xlsx'",
+    ] {
+        assert_eq!(level(c), RiskLevel::Safe, "{c}: {:?}", findings(c));
+    }
+    not_red("cargo run --example forward_args -- policy allow");
+    not_red("cargo run -p steward -- init --force");
+    // The same shapes still stop where they do reach out.
+    for c in [
+        "sed -i '' '/a b/d' /etc/hosts",
+        "sed -i '' -e '/a b/d' '/Users/x/a b/f'",
+        "sed -i '/a b/d' /etc/hosts",
+        "tr a b < in > /etc/hosts",
+    ] {
+        red_cat(c, RiskCategory::ScopeEscape);
+    }
+    for c in ["cargo run -pward-cli -- policy allow x", "cargo run --package=ward-cli -- policy allow x", "cargo run --bin ward -- policy allow x", "cargo run --manifest-path ~/code/ward/Cargo.toml -- policy allow x", "cargo run -p ward-cli@0.3.0 -- policy allow x", "open -naWard --args policy allow x", "open /Applications/Ward.app --args policy allow x"] {
+        red_kind(c, "ward policy allow");
+    }
+}

@@ -1213,7 +1213,7 @@ const DOWNLOADERS: &[&str] = &["curl", "wget", "http", "https", "xh", "fetch"];
 const NETWORK: &[&str] = &["curl", "wget", "http", "https", "xh", "nc", "netcat", "ncat", "socat", "telnet", "ssh", "scp", "sftp", "rsync"];
 const SQL: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "duckdb", "pgcli", "mycli"];
 /// Programs whose arguments are text, never paths.
-const TEXT: &[&str] = &["echo", "printf", "true", "false", ":", "cd", "pushd", "popd", "export", "ssh"];
+const TEXT: &[&str] = &["echo", "printf", "true", "false", ":", "cd", "pushd", "popd", "export", "ssh", "tr"];
 
 /// Where the program starts in `words`, after `NAME=value`, shell keywords and wrappers that run
 /// the rest (`sudo`, `env`, `timeout 5`, `xargs -n 1`), with their options; whether `sudo` runs
@@ -1715,7 +1715,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "open" | "cargo" => {
             let sep = if name == "open" { "--args" } else { "--" };
             let at_sep = args.iter().position(|a| *a == sep);
-            if (name == "open" || pos.first() == Some(&"run")) && args[..at_sep.unwrap_or(0)].iter().any(|a| a.to_ascii_lowercase().contains("ward")) {
+            if (name == "open" || pos.first() == Some(&"run")) && args[..at_sep.unwrap_or(0)].iter().any(|a| names_ward(a)) {
                 ward(&args[at_sep.map_or(args.len(), |i| i + 1)..], out);
             }
             infra(name, &args, &pos, ctx, at, depth, out);
@@ -1746,6 +1746,15 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
 /// Ward's own programs, in any case, as macOS names files.
 fn ward_program(name: &str) -> bool {
     name.eq_ignore_ascii_case("ward") || name.eq_ignore_ascii_case("ward-cli")
+}
+
+/// An argument of `open` or `cargo run` that names ward's app or a package or path of it: `ward`,
+/// `ward-cli` or `ward-app` as a whole name (`dev.ward`, `--package=ward-cli`), or anywhere in a
+/// short option, whose value may be joined to it (`-pward-cli`).
+fn names_ward(arg: &str) -> bool {
+    let arg = arg.to_ascii_lowercase();
+    let joined = arg.starts_with('-') && !arg.starts_with("--") && arg.contains("ward");
+    joined || arg.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').any(|n| matches!(n, "ward" | "ward-cli" | "ward-app"))
 }
 
 /// The ward commands that turn it off or loosen it. An agent that runs one unseen is no longer
@@ -2934,6 +2943,11 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
         "sed" | "perl" => {
             let in_place = args.iter().any(|a| a.starts_with("--in-place") || short(a, 'i'));
             let given = has("-e") || has("--expression") || has("-f") || (name == "perl" && args.iter().any(|a| short(a, 'e') || short(a, 'E')));
+            // `sed -i '' …` on macOS: the empty word is the backup suffix, not the program.
+            let suffix = args.windows(2).any(|w| w[1].is_empty() && w[0].starts_with('-') && !w[0].starts_with("--") && w[0].ends_with('i'));
+            if suffix && pos.first() == Some(&"") {
+                pos.remove(0);
+            }
             let files = pos.get(usize::from(!given)..).unwrap_or_default();
             if in_place { writes.extend(files) } else { reads.extend(files) }
         }
@@ -3043,6 +3057,8 @@ fn resolve_literal(w: &str, cwd: Option<&str>, home: Option<&str>) -> Option<Str
         let base = match user {
             "+" => cwd?.to_owned(),
             "-" | "" => return None,
+            // No user has such a name: the shell left a quoted `~$x` as it is.
+            user if user.contains(['$', '`']) => return cwd.map(|c| normalize(&format!("{c}/{w}"))),
             user => format!("{}/{user}", parent_dir(home?)),
         };
         return Some(normalize(&format!("{base}/{rest}")));
