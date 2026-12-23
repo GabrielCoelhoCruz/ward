@@ -804,3 +804,46 @@ fn a_missing_or_unknown_permission_mode_treats_a_red_zone_call_like_bypass() {
         assert_eq!(decision(out).as_deref(), Some("ask"), "{mode}: Claude's own dialog asks");
     }
 }
+
+/// Hook input ward could not read printed nothing, so a session that asks nothing ran the call.
+#[test]
+fn a_call_with_a_broken_unicode_escape_is_still_judged() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    for escape in [r"\ud83d", r"\udc00", r"\ud83dx", r"\ud83d\ud83d", r"\\\ud83d"] {
+        let input = bash(repo.path(), "bypassPermissions", "rm -rf src").replace(r#""command":"#, &format!(r#""description":"{escape}","command":"#));
+        let claude = evaluate_claude_pre_tool(&input, &env(&home), NO_RAIL).expect("a decision");
+        assert!(claude.contains("deny") && claude.contains("deletes a folder"), "{escape}: {claude}");
+        let codex = evaluate_codex_pre_tool(&input, &env(&home), NO_RAIL).expect("a decision");
+        assert!(codex.contains("block") && codex.contains("deletes a folder"), "{escape}: {codex}");
+        let safe = input.replace("rm -rf src", "git status");
+        assert_eq!(decision(evaluate_claude_pre_tool(&safe, &env(&home), NO_RAIL)).as_deref(), Some("allow"), "{escape}");
+    }
+}
+
+#[test]
+fn a_call_ward_cannot_read_is_denied_where_it_could_run_unseen() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    let input = |mode: Value| {
+        let mut v: Value = serde_json::from_str(&bash(repo.path(), "default", "rm -rf src")).unwrap();
+        v["permission_mode"] = mode;
+        v
+    };
+    let with = |mut v: Value, key: &str, to: Value| {
+        v[key] = to;
+        v.to_string()
+    };
+    let deep = with(input(json!("bypassPermissions")), "tool_input", json!("DEEP")).replace(r#""DEEP""#, &format!("{}{}", "[".repeat(200), "]".repeat(200)));
+    let whole = input(json!("bypassPermissions")).to_string();
+    let unseen = [input(json!(7)).to_string(), with(input(json!("bypassPermissions")), "cwd", json!(7)), with(input(json!("auto")), "session_id", json!("")), deep, whole[..whole.len() - 1].to_owned(), "not json".into(), "[]".into(), String::new()];
+    for text in &unseen {
+        assert_eq!(decision(evaluate_claude_pre_tool(text, &env(&home), NO_RAIL)).as_deref(), Some("deny"), "{text}");
+        assert!(evaluate_codex_pre_tool(text, &env(&home), NO_RAIL).is_some_and(|o| o.contains("block")), "{text}");
+    }
+    // Claude asks on its own in these modes, and another event is no tool call.
+    for mode in ["default", "plan"] {
+        assert_eq!(evaluate_claude_pre_tool(&with(input(json!(mode)), "cwd", json!(7)), &env(&home), NO_RAIL), None, "{mode}");
+    }
+    let other = with(input(json!("bypassPermissions")), "hook_event_name", json!("PostToolUse"));
+    assert_eq!(evaluate_claude_pre_tool(&other, &env(&home), NO_RAIL), None);
+    assert_eq!(evaluate_codex_pre_tool(&other, &env(&home), NO_RAIL), None);
+}
