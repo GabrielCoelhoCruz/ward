@@ -33,10 +33,10 @@ pub fn codex_home() -> PathBuf {
 /// ([`policy_eval::evaluate_claude_pre_tool`]). `escalate` reaches the rail; `ward-cli` has none.
 /// Always exits 0.
 pub fn hook_pre_tool(agent: PreToolAgent, escalate: Option<Escalate>) {
-    let mut stdin = String::new();
-    if std::io::stdin().read_to_string(&mut stdin).is_err() {
-        return;
-    }
+    // Input cut short or not UTF-8 is judged as it reads: silence would let the call run unseen.
+    let mut bytes = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut bytes);
+    let stdin = String::from_utf8_lossy(&bytes);
     let mut env = HookEnv::from_env();
     let out = match agent {
         PreToolAgent::Claude => policy_eval::evaluate_claude_pre_tool(&stdin, &env, escalate),

@@ -72,7 +72,8 @@ This file is the engineering contract for ward. `README.md` describes what users
   bypass mode (`bypassPermissions`, `auto`, `acceptEdits`, `dontAsk`, and every Codex session,
   whose `PreToolUse` hook cannot ask) with the HUD closed, a
   `RedZone` call is denied so it never runs unseen; in `Strict`, so is every escalated call
-  (`ward run` without `--strict` never loosens a strict policy file). A `ward run` session in a terminal (not
+  (`ward run` without `--strict` never loosens a strict policy file). `PreToolUse` input
+  the hook cannot read is denied there too, unless it names Claude's `default` or `plan` mode. A `ward run` session in a terminal (not
   `dontAsk`, `claude -p` or CI) asks on `/dev/tty`; Enter, end of input or 50 s without an answer
   deny.
 - **Menu bar HUD by default, edge rail opt-in.** `LayoutMode::Hud` is a menu bar counter and a

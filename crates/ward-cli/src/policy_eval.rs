@@ -196,16 +196,29 @@ pub fn should_checkpoint_tool(tool_name: &str, tool_input: &Value) -> bool {
 
 /// `ward hook claude --pre-tool`: what to print for Claude Code's hook input, `None` for nothing.
 pub fn evaluate_claude_pre_tool(stdin: &str, env: &HookEnv, escalate: Option<Escalate>) -> Option<String> {
-    let mut req = pre_tool::parse_claude(stdin)?;
+    let Some(mut req) = pre_tool::parse_claude(stdin) else {
+        return pre_tool::claude_output(&unread(stdin, PreToolAgent::Claude));
+    };
     (req.config, req.pid) = (env.config.clone(), env.pid);
     pre_tool::claude_output(&evaluate(&req, env, escalate))
 }
 
 /// `ward hook codex --pre-tool`: what to print for Codex's hook input, `None` for nothing.
 pub fn evaluate_codex_pre_tool(stdin: &str, env: &HookEnv, escalate: Option<Escalate>) -> Option<String> {
-    let mut req = pre_tool::parse_codex(stdin)?;
+    let Some(mut req) = pre_tool::parse_codex(stdin) else {
+        return pre_tool::codex_pre_tool_output(&unread(stdin, PreToolAgent::Codex));
+    };
     req.pid = env.pid;
     pre_tool::codex_pre_tool_output(&evaluate(&req, env, escalate))
+}
+
+/// The reply to hook input that reads as no tool call.
+fn unread(stdin: &str, agent: PreToolAgent) -> PreToolReply {
+    if pre_tool::unreadable_may_run_unseen(stdin, agent) {
+        PreToolReply::Deny { reason: "ward blocked: it could not read this call, and the call could run unseen.".to_owned() }
+    } else {
+        PreToolReply::Pass
+    }
 }
 
 fn evaluate(req: &PreToolRequest, env: &HookEnv, escalate: Option<Escalate>) -> PreToolReply {
