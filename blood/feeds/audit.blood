@@ -408,16 +408,16 @@ priv fn CodexScanner.shell(x: CodexScanner, mut tally: AuditTally, input: std.js
 
 priv fn paths_input(paths: Vec<str>) -> std.json.Value { json_obj([("paths", json_strs(paths))]) }
 
+priv fn field_or_null(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
 /// Records what one item did. False for an item the audit does not read.
 priv fn CodexScanner.item(mut x: CodexScanner, p: std.json.Value, mut tally: AuditTally) -> bool {
     let name = str_at(p, "name") ?? ""
     match str_at(p, "type") ?? "" {
         "function_call" => {
-            let args: std.json.Value = match p.get_view("arguments") {
-                .Some(.Str(a)) => json_of(a.clone()) ?? .Null
-                .Some(other) => other.to_owned()
-                .None => .Null
-            }
+            let args = field_or_null(p, "arguments")
+            // Codex writes them as JSON in a string.
+            if str_at(p, "arguments") is .Some(text) { args = json_of(text) ?? .Null }
             match name {
                 "shell" | "shell_command" | "exec_command" | "local_shell" | "container.exec" => x.shell(mut tally, args, "workdir")
                 "apply_patch" => {

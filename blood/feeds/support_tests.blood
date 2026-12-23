@@ -1,0 +1,53 @@
+/// What the tests share: JSON written with single quotes, the repo's fixtures and rows by id.
+namespace ward.feeds
+
+/// The JSON `text`, written with `'` for `"`. Traps when it is not JSON.
+fn q(text: str) -> std.json.Value {
+    let read = json_of(text.replace("'", "\""))
+    let all: Vec<std.json.Value> = if read is .Some(v) { [v.clone()] } else { [] }
+    all[0].clone()
+}
+
+fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("../crates/ward-core/tests/fixtures/$name")? }
+
+/// The row `id` of `tool`. Traps when there is none.
+fn row(b: Board, tool: Tool, id: str) -> Session { b.sessions[b.find(Key.new(tool, id)) ?? std.u64.MAX].clone() }
+
+fn has_row(b: Board, tool: Tool, id: str) -> bool { b.find(Key.new(tool, id)).is_some() }
+
+fn state_of(b: Board, tool: Tool, id: str) -> Option<State> { if b.find(Key.new(tool, id)) is .Some(i) { .Some(b.sessions[i].state()) } else { .None } }
+
+/// The ask of the row `id` that shows first. Traps when it has none.
+fn top(b: Board, tool: Tool, id: str) -> Ask {
+    let s = row(b, tool, id)
+    s.top_ask() ?? s.asks[0].clone()
+}
+
+fn row_ids(b: Board, now: u64) -> Vec<str> { [s.key.id.clone() for s in b.rows(now)] }
+
+/// A stand-in for the risk rules of `ward.core`.
+fn risky(command: str) -> Vec<str> { if command.contains("rm -rf") || command.contains("git reset --hard") { ["recursive delete"] } else { [] } }
+
+/// Any text a tool may send, often one the parsers treat specially.
+fn odd_text(mut t: std.Tape) -> str {
+    let known = ["", " ", "s1", "ses_1", "per_1", "r1", "t1", "ls", "rm -rf target", "a\nb", "a\rb", "a\u{202E}b", "a\u{200B}", "\t", "é", "#", "## h", "1. x", "[a](b)", "*** End Patch", "2026-12-04T17:45:00.814922-03:00", "9999-99-99T99:99:99+99:99", "blocked", "working", "permission"]
+    if t.bool() { t.utf8(20) } else { known[t.pick(known.len())].clone() }
+}
+
+/// Any JSON, with keys the parsers read so that nested shapes get hit.
+fn odd_json(mut t: std.Tape, depth: u64) -> std.json.Value {
+    let keys = ["type", "data", "id", "sessionID", "sessionId", "requestID", "form", "fields", "options", "action", "resources", "save", "message", "status", "state", "kind", "pid", "startedAt", "cwd", "name", "location", "directory", "title", "slug", "record", "records", "payload", "event", "session_id", "block_id", "ids", "owner", "updated_at", "msg", "item", "questions", "question", "prompt", "requestKind", "turnItems", "requestId", "ordinal", "text", "parentItemId", "fileName", "oldStr", "newStr", "content", "finish", "hidden", "key", "value", "label", "command", "file_path", "old_string", "new_string", "edits", "multiSelect"]
+    let kind = if depth == 0 { t.pick(4) } else { t.pick(8) }
+    if kind == 0 { return .Null }
+    if kind == 1 { return .Bool(t.bool()) }
+    if kind == 2 { return json_num(t.draw<u64>()) }
+    if kind == 3 { return json_str(odd_text(mut t)) }
+    if kind < 6 {
+        let items: Vec<std.json.Value> = []
+        for _ in 0..t.pick(5) { items.push(odd_json(mut t, depth - 1)) }
+        return json_list(move items)
+    }
+    let o = JsonObject.new()
+    for _ in 0..t.pick(6) { o.set(keys[t.pick(keys.len())], odd_json(mut t, depth - 1)) }
+    o.done()
+}

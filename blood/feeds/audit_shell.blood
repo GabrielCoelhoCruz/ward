@@ -130,7 +130,8 @@ priv fn after_char(s: str, i: u64) -> u64 { if i < s.len() { i + std.text.decode
 priv fn segments(line: str) -> Vec<Segment> { nested_segments(line, 0) }
 
 priv fn nested_segments(line: str, depth: u64) -> Vec<Segment> {
-    if depth > NEST_DEPTH { return [] }
+    // One command nobody read: it is no known risk, and never harmless.
+    if depth > NEST_DEPTH { return [Segment { words: ["…"] }] }
     let x = Splitter {}
     let quote: u8 = 0
     let heredocs: Vec<str> = []

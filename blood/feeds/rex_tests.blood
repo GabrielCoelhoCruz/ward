@@ -1,0 +1,241 @@
+/// The Rex feed's failure modes, on real captures from Rex 1.0.1-preview.1: a report shows the wrong
+/// state, a removed record stays, a resync keeps rows that are gone or resets a wait's start, a
+/// Claude Code session shows twice, a pid maps to the wrong block.
+namespace ward.feeds
+
+priv const RX_SESSION: str = "session:01a242cc-59ed-7dcf-bc0e-3cb0ce92681f"
+priv const RX_BLOCK: str = "block:01a242cd-940b-757a-9991-5b73ff63c07b"
+
+priv fn rx_event(event: str) -> str { q("{'type':'session_event','payload':{'session_id':'$RX_SESSION','event':$event}}").encode() }
+priv fn rx_block(block: str, name: str, payload: str) -> str { rx_event("{'type':'block_event','payload':{'block_id':'$block','name':'$name','payload':$payload}}") }
+priv fn rx_report(block: str, id: str, record: str) -> str { rx_block(block, "program_status_changed", "{'id':'$id','record':{$record},'reason':'report'}") }
+priv fn rx_apply(mut b: Board, all: Vec<str>, now: u64) { for l in all { rex_line(mut b, l, now) } }
+priv fn rx_row(b: Board, id: str) -> Session { row(b, .Rex, rex_record_key(RX_BLOCK, id)) }
+priv fn rx_state(b: Board, block: str, id: str) -> Option<State> { state_of(b, .Rex, rex_record_key(block, id)) }
+priv fn rx_summary(b: Board, id: str) -> str { if rx_row(b, id).top_ask() is .Some(a) { a.summary.clone() } else { "" } }
+
+priv fn rx_events() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { lines(fixture("rex-events.jsonl")?) }
+
+test "the real event capture ends as a waiting permission with the block's folder" {
+    provide { std.sys.Host } {
+        let b = Board.new()
+        rx_apply(mut b, rx_events()?, 1000)
+        assert b.rows(2000).len() == 1
+        let s = rx_row(b, "")
+        assert s.state() == .NeedsApproval
+        assert rx_summary(b, "") == "shell: pnpm build"
+        // The blocked report has no title, so the row falls back to the app.
+        assert s.title == "probe"
+        assert s.app == .Some("probe")
+        assert s.dir == "/private/tmp/rail-rex-test"
+        assert s.pid == .Some(8256)
+        assert s.jump == .Rex { session: RX_SESSION, block: RX_BLOCK }
+    }
+}
+
+test "Rex states and kinds map to rail states" {
+    let cases: Vec<(str, State, str)> = [
+        ("'state':'blocked','kind':'permission','msg':'rm -rf build'", .NeedsApproval, "rm -rf build"), ("'state':'blocked','kind':'question','msg':'Which branch?'", .NeedsInput, "Which branch?"), ("'state':'blocked','kind':'auth','msg':'GitHub token'", .NeedsInput, "GitHub token"),
+        ("'state':'blocked'", .NeedsInput, "needs you"), ("'state':'blocked','kind':'permission'", .NeedsApproval, "permission"), ("'state':'working'", .Running, ""), ("'state':'done','msg':'built'", .Done, ""), ("'state':'error','msg':'exit 2'", .Error, ""), ("'state':'idle'", .Idle, ""), ("'state':'sleeping'", .Idle, ""),
+    ]
+    for c in cases {
+        let b = Board.new()
+        rx_apply(mut b, [rx_report(RX_BLOCK, "", "${c.0},'app':'cargo'")], 1)
+        assert rx_state(b, RX_BLOCK, "") == .Some(c.1)
+        assert rx_summary(b, "") == c.2
+        // The protocol is one-way: no reply target.
+        if rx_row(b, "").top_ask() is .Some(a) { assert a.reply.is_none() }
+        if c.1 is .Error { assert rx_row(b, "").detail == .Some("exit 2") }
+    }
+}
+
+test "the title falls back from title to app to owner" {
+    let b = Board.new()
+    let owner = "'owner':{'pid':7,'name':'make'}"
+    rx_apply(mut b, [rx_report(RX_BLOCK, "a", "'state':'working','app':'cargo','title':'build api',$owner"), rx_report(RX_BLOCK, "b", "'state':'working','app':'cargo',$owner"), rx_report(RX_BLOCK, "c", "'state':'working',$owner")], 1)
+    assert [rx_row(b, "a").title.clone(), rx_row(b, "b").title.clone(), rx_row(b, "c").title.clone()] == ["build api", "cargo", "make"]
+}
+
+test "root and child records are separate rows and a removed one leaves" {
+    let b = Board.new()
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", "'state':'idle','app':'agent'"), rx_report(RX_BLOCK, "worker/1", "'state':'blocked','kind':'question','app':'agent','msg':'which db?'")], 1)
+    assert rx_state(b, RX_BLOCK, "") == .Some(.Idle)
+    assert rx_state(b, RX_BLOCK, "worker/1") == .Some(.NeedsInput)
+    rx_apply(mut b, [rx_block(RX_BLOCK, "program_status_removed", "{'ids':[''],'reason':'clear'}")], 2)
+    assert rx_state(b, RX_BLOCK, "").is_none()
+    assert rx_state(b, RX_BLOCK, "worker/1").is_some()
+}
+
+test "an exited program drops working and blocked but keeps done and error" {
+    let b = Board.new()
+    rx_apply(mut b, [
+        rx_report(RX_BLOCK, "w", "'state':'working'"), rx_report(RX_BLOCK, "b", "'state':'blocked','kind':'permission'"), rx_report(RX_BLOCK, "d", "'state':'done'"), rx_report(RX_BLOCK, "e", "'state':'error'"),
+        rx_report("block:other", "w", "'state':'working'"), rx_block(RX_BLOCK, "child_exited", "{'exit_code':0}"),
+    ], 1)
+    assert rx_state(b, RX_BLOCK, "w").is_none()
+    assert rx_state(b, RX_BLOCK, "b").is_none()
+    assert rx_state(b, RX_BLOCK, "d") == .Some(.Done)
+    assert rx_state(b, RX_BLOCK, "e") == .Some(.Error)
+    assert rx_state(b, "block:other", "w") == .Some(.Running)
+}
+
+test "a closed block and a destroyed session take their rows away" {
+    let b = Board.new()
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", "'state':'done'"), rx_report("block:b2", "", "'state':'error'"), rx_event("{'type':'block_closed','payload':{'block_id':'$RX_BLOCK'}}")], 1)
+    assert rx_state(b, RX_BLOCK, "").is_none()
+    assert rx_state(b, "block:b2", "") == .Some(.Error)
+    rx_apply(mut b, [q("{'type':'session_destroyed','payload':{'session_id':'$RX_SESSION'}}").encode()], 2)
+    assert b.keys(.Rex).is_empty()
+}
+
+test "the folder follows the block's process even when it arrives first" {
+    let b = Board.new()
+    rx_apply(mut b, [rx_block(RX_BLOCK, "process_changed", "{'generation':2,'foreground':{'pid':9,'user_id':501,'name':'zsh','cwd':'/code/api'}}"), rx_report(RX_BLOCK, "", "'state':'working'")], 1)
+    assert rx_row(b, "").dir == "/code/api"
+    // The foreground process left: keep the last known folder.
+    rx_apply(mut b, [rx_block(RX_BLOCK, "process_changed", "{'generation':3,'foreground':{'pid':9,'cwd':'/code/web'}}"), rx_block(RX_BLOCK, "process_changed", "{'generation':4,'foreground':null}")], 3)
+    assert rx_row(b, "").dir == "/code/web"
+}
+
+test "a repeated report keeps the wait's start and a new ask restarts it" {
+    let b = Board.new()
+    let ask = "'state':'blocked','kind':'permission','msg':'rm a'"
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", ask)], 100)
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", ask)], 200)
+    assert rx_row(b, "").waiting_since() == .Some(100)
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", ask.replace("rm a", "rm b"))], 300)
+    assert rx_row(b, "").waiting_since() == .Some(300)
+}
+
+test "broken and unrelated Rex lines change nothing" {
+    let b = Board.new()
+    rx_apply(mut b, ["Error: interrupted", "", "{", r#"{"type":"client_left","payload":{"client_id":"c"}}"#], 1)
+    assert b.keys(.Rex).is_empty()
+}
+
+/// Resyncs from the recorded process of the block and this status.
+priv fn rx_resync(mut b: Board, status: str, now: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    rex_reconcile(mut b, [BlockSnapshot { session: RX_SESSION, block: RX_BLOCK, process: json_of(fixture("rex-process.json")?) ?? .Null, status: json_of(status) ?? .Null }], now)
+}
+
+test "a resync matches the event stream, drops what is gone and keeps a known wait's start" {
+    provide { std.sys.Host } {
+        let status = fixture("rex-program-status.json")?
+        let b = Board.new()
+        rx_apply(mut b, [rx_report("block:gone", "", "'state':'working'")], 1)
+        rx_resync(mut b, status, 5)?
+        rx_resync(mut b, status, 9)?
+        assert rx_state(b, "block:gone", "").is_none()
+        let s = rx_row(b, "")
+        assert s.state() == .NeedsApproval
+        assert rx_summary(b, "") == "shell: pnpm build"
+        assert s.dir == "/private/tmp/rail-rex-test"
+        assert s.pid == .Some(8256)
+        assert s.jump == .Rex { session: RX_SESSION, block: RX_BLOCK }
+        assert s.waiting_since() == .Some(5)
+        rx_resync(mut b, "{\"records\":[]}", 10)?
+        assert b.keys(.Rex).is_empty()
+        // First seen in a resync, it keeps the time Rex got it: 17:45:00.814922-03:00.
+        let at: u64 = 1_796_417_100_814
+        rx_resync(mut b, status, at + 600_000)?
+        assert rx_row(b, "").waiting_since() == .Some(at)
+    }
+}
+
+test "a report's time from the future or a bad one falls back to now" {
+    let b = Board.new()
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", "'state':'blocked','updated_at':'2099-01-01T00:00:00Z'"), rx_report(RX_BLOCK, "x", "'state':'blocked','updated_at':'yesterday'")], 50)
+    assert rx_row(b, "").waiting_since() == .Some(50)
+    assert rx_row(b, "x").waiting_since() == .Some(50)
+}
+
+priv fn rx_claude(pid: u32) -> Session { Session { key: Key.new(.Claude, "cc"), title: "auth refactor", dir: "/code", base: .Running, since: 1, pid: .Some(pid), jump: .ClaudeSession { session: "cc", cwd: "/code", pid: .Some(pid), config: .None } } }
+
+test "a record from a Claude Code process hides behind the native row and lends it the block" {
+    provide { std.sys.Host } {
+        let b = Board.new()
+        b.upsert(rx_claude(8256))
+        rx_apply(mut b, rx_events()?, 1)
+        assert row_ids(b, 2) == ["cc"]
+        assert b.attention() == 0
+        assert b.next_decision().is_none()
+        assert b.jump(b.rows(2)[0]) == .Rex { session: RX_SESSION, block: RX_BLOCK }
+        let c = Board.new()
+        c.upsert(rx_claude(42))
+        rx_apply(mut c, rx_events()?, 1)
+        assert c.rows(2).len() == 2
+        assert c.jump(row(c, .Claude, "cc")) == rx_claude(42).jump
+    }
+}
+
+test "a down Rex feed marks its rows stale and off removes them" {
+    let b = Board.new()
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", "'state':'blocked'")], 1)
+    b.set_health(.Rex, .Down { since: 2, reason: Problem.plain("event stream closed") })
+    assert rx_row(b, "").stale
+    b.set_health(.Rex, .Off(Problem.plain("Rex server is not running")))
+    assert b.rows(3).is_empty()
+    assert b.attention() + b.stale_waits() == 0
+}
+
+test "a dismissed record stays hidden through repeated reports until it works again" {
+    let b = Board.new()
+    let done = rx_report(RX_BLOCK, "", "'state':'done','app':'cargo'")
+    rx_apply(mut b, [done.clone()], 1000)
+    b.dismiss(Key.new(.Rex, rex_record_key(RX_BLOCK, "")))
+    rx_apply(mut b, [done.clone()], 2000)
+    rex_reconcile(mut b, [BlockSnapshot { session: RX_SESSION, block: RX_BLOCK, process: .Null, status: q("{'records':[{'id':'','state':'done','app':'cargo'}]}") }], 3000)
+    assert b.rows(3000).is_empty()
+    rx_apply(mut b, [rx_report(RX_BLOCK, "", "'state':'working','app':'cargo'")], 4000)
+    assert b.rows(4000)[0].state() == .Running
+    rx_apply(mut b, [done], 5000)
+    assert b.rows(5000).len() == 1
+}
+
+test "CLI listings parse into sessions, blocks and pids" {
+    assert rex_sessions(q("{'sessions':[{'session_id':'session:a','label':'work'},{'session_id':'session:b','label':''}]}")) == [("session:a", "work"), ("session:b", "")]
+    assert rex_blocks(q("{'blocks':[{'block_id':'block:1','label':'shell'},{'block_id':'block:2'}]}")) == ["block:1", "block:2"]
+    assert rex_process_pids(q("{'child':{'pid':10,'name':'zsh'},'foreground':{'pid':11,'name':'claude'}}")) == [11, 10]
+    assert rex_process_pids(q("{'child':null,'foreground':null}")).is_empty()
+}
+
+test "a pid maps to the block that runs it or its nearest ancestor" {
+    let blocks: Vec<BlockPids> = [BlockPids { session: "session:a", block: "block:shell", pids: [500] }, BlockPids { session: "session:b", block: "block:agent", pids: [700, 600] }]
+    assert rex_block_for_chain([700, 600, 1], blocks) == .Some(.Rex { session: "session:b", block: "block:agent" })
+    assert rex_block_for_chain([900, 500, 1], blocks) == .Some(.Rex { session: "session:a", block: "block:shell" })
+    assert rex_block_for_chain([900, 1], blocks).is_none()
+}
+
+test "a new session label is one short line" {
+    assert rex_session_label("auth refactor", "/code/api") == "auth refactor"
+    assert rex_session_label("  ", "/code/api/") == "api"
+    assert rex_session_label("a\nb", "/x") == "ab"
+    assert rex_session_label(std.text.repeat("x", 80), "/x").len() == 40
+}
+
+priv fn is_leap(y: u64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "an RFC 3339 time reads as the instant it names" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let y = t.uint_span(1971, 2400)
+        let month = t.pick(12)
+        let lengths: Vec<u64> = [31, if is_leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        let day = t.pick(lengths[month])
+        let h = t.pick(24)
+        let m = t.pick(60)
+        let s = t.pick(60)
+        let ms = 100 + t.pick(900)
+        let ahead = t.pick(24 * 60)
+        let days = day
+        for year in 1970..y { days += if is_leap(year) { 366 } else { 365 } }
+        for k in 0..month { days += lengths[k] }
+        let local = (days * 86_400 + h * 3600 + m * 60 + s) * 1000 + ms
+        let head = "$y-${two_digits(month + 1)}-${two_digits(day + 1)}T${two_digits(h)}:${two_digits(m)}:${two_digits(s)}.$ms"
+        assert parse_time("${head}Z") == .Some(local)
+        assert parse_time("$head+${two_digits(ahead / 60)}:${two_digits(ahead % 60)}") == .Some(local - ahead * 60_000)
+        assert parse_time("$head-${two_digits(ahead / 60)}:${two_digits(ahead % 60)}") == .Some(local + ahead * 60_000)
+        let _ = parse_time(odd_text(mut t))
+    }
+}

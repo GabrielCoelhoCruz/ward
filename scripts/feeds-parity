@@ -6,9 +6,12 @@ Cases: the recorded fixtures and hand-written sessions of every tool, then seede
 (missing fields, wrong types, cut JSON, unknown events, huge and odd strings). Only repo fixtures and
 generated data are used.
 
-Two differences are expected and left out. The words after `the rail cannot read: ` in a T3 Code or
+Two differences are expected and allowed. The words after `the rail cannot read: ` in a T3 Code or
 Capy error: both sides refuse the same text, but Rust names its own types there. The last digit of
 some floats (`5e-32`): serde_json rounds them a step off, Blood reads the nearest float.
+
+One difference is not run here. Past 100 commands nested in quoted substitutions the Blood audit
+stops reading and calls the command neither harmless nor risky; Rust reads on until its stack ends.
 
 usage: scripts/feeds-parity [--random N] [--seed S] [--show N] [--only WORD]
 """

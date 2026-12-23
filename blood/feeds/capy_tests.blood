@@ -1,0 +1,202 @@
+/// The Capy feed's rows and replies. How it fails: a field name differs and every thread is dropped;
+/// idle threads flood the rail; a teammate's run shows as yours; a reply interrupts the agent; the
+/// row comes back right after a reply; the API key shows in a print or an error.
+namespace ward.feeds
+
+/// 2026-12-14T10:10:00Z, a few minutes after the fixtures' last activity.
+priv const CAPY_NOW: u64 = 1_797_243_000_000
+
+/// Both pages as the feed reads them, the idle unread thread with its last reply.
+priv fn capy_read() -> Vec<Fetched> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JsonError } {
+    let first = capy_threads(fixture("capy-threads-page1.json")?)?
+    let second = capy_threads(fixture("capy-threads-page2.json")?)?
+    assert_page_ends(first.cursor, second.cursor)
+    let messages = capy_messages(fixture("capy-messages.json")?)?
+    let out: Vec<Fetched> = []
+    for page in [first.items.clone(), second.items.clone()] { for t in page { out.push(Fetched { thread: t.clone(), reply: if t.id == "jam_01idleunread" { capy_last_reply(messages.items) } else { .None } }) } }
+    out
+}
+
+priv fn assert_page_ends(first: Option<str>, second: Option<str>) {
+    assert first == .Some("1765706400000:jam_05archived")
+    assert second.is_none()
+}
+
+priv fn capy_board(threads: Vec<Fetched>) -> Board needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JsonError } {
+    let b = Board.new()
+    capy_apply(mut b, threads, capy_projects(fixture("capy-projects.json")?)?, Set.new(), false, CAPY_NOW)
+    b
+}
+
+/// Where the thread `id` is in `all`.
+priv fn capy_at(all: Vec<Fetched>, id: str) -> u64 { all.find_index({ f => f.thread.id == id }) ?? std.u64.MAX }
+
+test "every documented thread parses with its status" {
+    provide { std.sys.Host } {
+        let page = capy_threads(fixture("capy-threads-page1.json")?)?
+        let read = ["${t.id} ${t.status}" for t in page.items]
+        assert read == ["jam_01idleunread CapyStatus.Idle", "jam_02idleread CapyStatus.Idle", "jam_03failed CapyStatus.Failed", "jam_04working CapyStatus.Working", "jam_05archived CapyStatus.Archived"]
+        assert page.items[0].has_unreads && !page.items[1].has_unreads
+        assert page.items[0].title == .Some("Fix the flaky retry test")
+    }
+}
+
+test "one odd thread does not drop the page" {
+    let page = capy_threads(r#"{"items":[{"id":"jam_x","status":"idle"},{"id":"jam_y","projectId":null,"title":null,"status":"some-new-status","archived":false,"hasUnreads":true,"member":true,"lastActivityAt":null}],"cursor":null}"#)?
+    assert page.items.len() == 2
+    assert page.items[1].status == .Other
+    let html = try capy_threads("<html>")
+    assert html.is_err()
+}
+
+test "the last reply is the newest assistant message" {
+    provide { std.sys.Host } {
+        let page = capy_messages(fixture("capy-messages.json")?)?
+        assert page.cursor == .Some("evt_0000000000004")
+        assert capy_last_reply(page.items) is .Some(m) && m.id == "evt_0000000000003" && m.text.ends_with("Should I also bump the timeout to 5 s?")
+    }
+}
+
+test "a thread Capy says needs you shows its ask and takes a typed reply" {
+    provide { std.sys.Host } {
+        let b = capy_board(capy_read()?)?
+        let s = row(b, .Capy, "jam_01idleunread")
+        assert s.state() == .NeedsInput
+        assert s.title == "Fix the flaky retry test"
+        assert s.dir == "ward"
+        assert s.jump == .Capy("jam_01idleunread")
+        let ask = top(b, .Capy, "jam_01idleunread")
+        assert ask.kind == .Input
+        // Capy's own ask says what the thread waits on; the reply is only its fallback.
+        assert ask.summary == "Should I also bump the timeout?"
+        assert !ask.live
+        assert ask.reply is .Some(r) && r.route == .Capy { thread: "jam_01idleunread", ask: "ask_1" } && r.shape is .Question { choices, custom, .. } && choices.is_empty() && custom
+    }
+}
+
+test "failed and running threads show and the rest stay quiet" {
+    provide { std.sys.Host } {
+        let b = capy_board(capy_read()?)?
+        assert state_of(b, .Capy, "jam_03failed") == .Some(.Error)
+        assert row(b, .Capy, "jam_03failed").asks.is_empty()
+        assert row(b, .Capy, "jam_03failed").detail.is_some()
+        assert row(b, .Capy, "jam_04working").base == .Running
+        assert row(b, .Capy, "jam_06waiting").base == .Running
+        for quiet in ["jam_02idleread", "jam_05archived", "jam_07teammate", "jam_08failedread"] { assert !has_row(b, .Capy, quiet) }
+        assert b.attention() == 2
+    }
+}
+
+test "a thread that is read, archived or gone loses its row" {
+    provide { std.sys.Host } {
+        let all = capy_read()?
+        let b = capy_board(all)?
+        let next = all.filter({ f => f.thread.id != "jam_04working" })
+        let i = capy_at(next, "jam_01idleunread")
+        next[i].thread.needs_you = false
+        let k = capy_at(next, "jam_03failed")
+        next[k].thread.status = .Archived
+        capy_apply(mut b, next, Map.new(), Set.new(), true, CAPY_NOW)
+        for gone in ["jam_01idleunread", "jam_03failed", "jam_04working"] { assert !has_row(b, .Capy, gone) }
+    }
+}
+
+test "a thread that goes idle while the rail runs is a live ask" {
+    provide { std.sys.Host } {
+        let all = capy_read()?
+        let b = capy_board(all)?
+        let i = capy_at(all, "jam_04working")
+        all[i].thread.status = .Idle
+        all[i].thread.needs_you = true
+        capy_apply(mut b, all, Map.new(), Set.new(), true, CAPY_NOW)
+        assert top(b, .Capy, "jam_04working").live
+        assert top(b, .Capy, "jam_04working").summary == "Waiting for your reply"
+    }
+}
+
+test "a replied ask stays gone while the thread still reads idle" {
+    provide { std.sys.Host } {
+        let all = capy_read()?
+        let b = capy_board(all)?
+        let answered: Set<str> = Set.new()
+        let _ = answered.insert("ask_1")
+        capy_apply(mut b, all, Map.new(), answered, true, CAPY_NOW)
+        assert !has_row(b, .Capy, "jam_01idleunread")
+    }
+}
+
+test "an unread thread Capy does not flag, or an ask older than a week, stays quiet" {
+    provide { std.sys.Host } {
+        let quiet = capy_read()?
+        let i = capy_at(quiet, "jam_01idleunread")
+        quiet[i].thread.needs_you = false
+        quiet[i].thread.has_unreads = true
+        assert !has_row(capy_board(quiet)?, .Capy, "jam_01idleunread")
+        let old = capy_read()?
+        old[i].thread.last_activity_at = .Some("2026-12-06T10:00:00.000Z")
+        assert !has_row(capy_board(old)?, .Capy, "jam_01idleunread")
+        assert capy_older_than_window("2026-12-06T10:00:00.000Z", CAPY_NOW)
+        assert !capy_older_than_window("2026-12-13T10:00:00.000Z", CAPY_NOW)
+    }
+}
+
+// `environment`: Capy waits for a secret or a setting in its own UI.
+test "an ask a typed reply cannot settle opens Capy" {
+    provide { std.sys.Host } {
+        let all = capy_read()?
+        let i = capy_at(all, "jam_01idleunread")
+        all[i].thread.ask = .Some(CapyAsk { key: .Some("ask_1"), kind: .Some("environment"), text: .Some("Add POSTHOG_API_KEY") })
+        let ask = top(capy_board(all)?, .Capy, "jam_01idleunread")
+        assert ask.summary == "Add POSTHOG_API_KEY"
+        assert ask.reply.is_none()
+    }
+}
+
+/// The call for `a` to an ask of `thread`, or why it stays.
+priv fn capy_sent(thread: str, a: Answer) -> str {
+    let shape: Shape = .Question { question: "", field: "", choices: [], custom: true }
+    let said = try capy_message(.Answer { to: Reply { route: .Capy { thread: thread.clone(), ask: "evt_3" }, shape }, answer: a.clone() }, "ward-1")
+    match said {
+        .Ok(r) => "${r.path} ${r.body.encode()}"
+        .Err(e) => e.text()
+    }
+}
+
+test "a typed reply is queued on its thread and one that does not fit never leaves" {
+    assert capy_sent("jam_01", .Text("  Yes, bump it.  ")) == "/threads/jam_01/message {\"text\":\"Yes, bump it.\",\"delivery\":\"queue\",\"clientKey\":\"ward-1\"}"
+    assert capy_sent("jam_1", .Allow) == Refused.DoesNotFit.text()
+    assert capy_sent("jam_1", .Text("   ")) == Refused.Empty.text()
+    assert capy_sent("../projects", .Text("hi")) == Refused.BadId.text()
+    let other = try capy_message(.Answer { to: opencode_permission("ses_1", "per_1", []), answer: .Allow }, "k")
+    assert other is .Err(e) && e == .OtherTool
+}
+
+test "Capy's errors read as the feed acts on them" {
+    assert capy_error("{\"_tag\":\"capy/Unauthorized\"}") == .Unauthorized
+    assert capy_error("{\"_tag\":\"capy/RateLimited\",\"retryAfterSeconds\":30}") == .RateLimited(.Some(30))
+    assert capy_error("{\"_tag\":\"capy/ThreadNotFound\",\"threadId\":\"jam_gone\"}") == .Other("capy/ThreadNotFound")
+    assert capy_error("not json") == .Other("an answer the rail cannot read")
+}
+
+test "the key never prints" {
+    let key = ApiKey.parse("  capy_s3cr3tv4lue0123456789\n")?
+    assert key.expose() == "capy_s3cr3tv4lue0123456789"
+    assert "$key" == "ApiKey(…)"
+    assert std.text.show(key) == "ApiKey(…)"
+}
+
+/// Why `text` is refused as a key.
+priv fn capy_refuses(text: str) -> str {
+    let read = try ApiKey.parse(text)
+    if read is .Err(e) { e.text() } else { "taken" }
+}
+
+test "only a Capy key is taken and the refusal names no part of it" {
+    assert capy_refuses("") == KeyError.Empty.text()
+    assert capy_refuses("sk-ant-123") == KeyError.NotCapy.text()
+    // A line break would add a header to every request.
+    assert capy_refuses("capy_abc\r\nX-Evil: 1") == KeyError.BadCharacter.text()
+    assert capy_refuses("capy_a b") == KeyError.BadCharacter.text()
+    assert !KeyError.NotCapy.text().contains("sk-ant")
+    assert CAPY_LINK.starts_with("https://capy.ai/")
+}

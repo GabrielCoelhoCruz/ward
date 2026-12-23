@@ -1,0 +1,143 @@
+/// The last words before an ask, and the diff of the edit it asks for.
+namespace ward.feeds
+
+priv fn cc_user(text: str) -> str { json_obj([("type", json_str("user")), ("message", json_obj([("role", json_str("user")), ("content", json_str(text))]))]).encode() }
+priv fn cc_says(parts: str) -> str { q("{'type':'assistant','message':{'role':'assistant','content':[$parts]}}").encode() }
+
+priv fn last_words(all: Vec<str>) -> Context { context_from_claude(std.text.join(all, "\n")) ?? Context { asked: .None, said: .None, change: .None } }
+
+test "a Claude ask shows the prompt and the words before the call but never a transcript's diff" {
+    let c = last_words([cc_user("old prompt"), cc_says("{'type':'text','text':'old words'}"), cc_user("Rename the flag to --hard-reset"), cc_says("{'type':'text','text':'The flag lives in cli.rs.'}"), cc_says("{'type':'tool_use','name':'Edit','input':{'file_path':'/w/cli.rs','old_string':'a','new_string':'b'}}")])
+    assert c == Context { asked: .Some("Rename the flag to --hard-reset"), said: .Some("The flag lives in cli.rs."), change: .None }
+}
+
+test "a tool result or a command's output is not a prompt" {
+    let c = last_words([
+        cc_user("Run the tests"), cc_says("{'type':'text','text':'Running them.'},{'type':'tool_use','name':'Bash','input':{'command':'cargo test'}}"), q("{'type':'user','message':{'content':[{'type':'tool_result','content':'ok'}]}}").encode(),
+        cc_user("<local-command-stdout>x</local-command-stdout>"), cc_says("{'type':'text','text':'Two failed; cleaning first.'}"),
+    ])
+    assert c == Context { asked: .Some("Run the tests"), said: .Some("Running them.\n\nTwo failed; cleaning first."), change: .None }
+}
+
+test "broken lines, meta lines and an empty transcript are skipped" {
+    assert context_from_claude("").is_none()
+    assert context_from_claude("not json\n{\"type\":\"summary\"}").is_none()
+    assert last_words([r#"{"type":"user","isMeta":true,"message":{"content":"meta"}}"#, "{broken", cc_user("real")]).asked == .Some("real")
+}
+
+test "long words keep their end and a long prompt keeps its start" {
+    let c = last_words([cc_user(std.text.repeat("p ", 300)), cc_says("{'type':'text','text':'${std.text.repeat("word ", 200)} the last words before the call'}")])
+    let said = text_or(c.said, "")
+    assert said.starts_with("…") && said.ends_with("before the call") && char_count(said) <= SAID_CHARS + 1
+    let asked = text_or(c.asked, "")
+    assert asked.ends_with("…") && char_count(asked) <= ASKED_CHARS + 1
+}
+
+priv fn rollout_item(kind: str, part: str, text: str) -> str { "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"$kind\",\"content\":[{\"type\":\"$part\",\"text\":\"$text\"}]}}}" }
+
+test "Codex's last words come from the turn, not from its injected context" {
+    let rollout: Vec<str> = [
+        r#"{"type":"session_meta","payload":{"originator":"codex-tui"}}"#, r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>…"}]}}"#,
+        rollout_item("UserMessage", "text", "old prompt"), rollout_item("AgentMessage", "Text", "Old answer."), rollout_item("UserMessage", "text", "Clean the build"), rollout_item("AgentMessage", "Text", "I'll remove target first."), "not json", rollout_item("AgentMessage", "Text", "Then rebuild."),
+    ]
+    assert context_from_codex(std.text.join(rollout, "\n")) == .Some(Context { asked: .Some("Clean the build"), said: .Some("I'll remove target first.\n\nThen rebuild."), change: .None })
+    assert context_from_codex(r#"{"type":"session_meta"}"#).is_none()
+}
+
+test "a far apart edit folds the unchanged middle into a gap and a huge one keeps true counts" {
+    let old = ["l$i" for i in 0..30]
+    let new = old.clone()
+    new[1] = "first"
+    new[28] = "last"
+    let d = diff(std.text.join(old, "\n"), std.text.join(new, "\n"))
+    assert d.filter({ l => l is .Gap }).len() == 1
+    assert d.len() < 16
+    assert diff("same\nlines", "same\nlines").is_empty()
+    let big = ""
+    for i in 0..500 { big.push("line $i\n") }
+    let c = change_of("/w/big", [("", big)])
+    assert c.lines.len() == DIFF_LINES
+    assert c.added == 500
+}
+
+test "a change of any text has a changed line and no change has none" (seed: u64, mut t: std.Tape) {
+    let bits = ["a", "b", " ", "\n", "\r", "\r\n", "\t"]
+    for _ in 0..200 {
+        let old = ""
+        let new = ""
+        for _ in 0..t.pick(9) { old.push(bits[t.pick(7)]) }
+        for _ in 0..t.pick(9) { new.push(bits[t.pick(7)]) }
+        let d = diff(old, new)
+        assert (old == new) == d.is_empty()
+        assert old == new || d.find_index({ l => l is .Add(_) | .Del(_) }).is_some()
+    }
+}
+
+// ---------------------------------------------------------------- Claude Code's file tools
+//
+// How a write's diff fails: an overwrite hides what it deletes; a relative path is read from the
+// rail's folder instead of the session's; a file the rail cannot read whole still gets a diff, so
+// Allow arms on a guess.
+
+test "a write is all added lines and a multi edit keeps each hunk" {
+    provide { std.sys.MemFs } {
+        assert claude_change("Write", q("{'file_path':'/w/new.rs','content':'fn a() {}\\nfn b() {}'}"), "/w") == .Some(Change { path: "/w/new.rs", lines: [.Add("fn a() {}"), .Add("fn b() {}")], added: 2, removed: 0 })
+        let m = claude_change("MultiEdit", q("{'file_path':'/w/x','edits':[{'old_string':'a','new_string':'b'},{'old_string':'c','new_string':'d'}]}"), "/w")
+        assert m == .Some(Change { path: "/w/x", lines: [.Del("a"), .Add("b"), .Gap, .Del("c"), .Add("d")], added: 2, removed: 2 })
+        assert claude_change("Bash", q("{'command':'ls'}"), "/w").is_none()
+    }
+}
+
+test "a write over an existing file shows the lines it deletes, read in the session's folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/notes.txt", "keep\nsecret one\nsecret two\n")?
+        for path in ["/work/notes.txt", "notes.txt"] {
+            let c = claude_change("Write", json_obj([("file_path", json_str(path)), ("content", json_str("keep\n"))]), "/work")
+            assert c is .Some(w) && w.added == 0 && w.removed == 2 && w.lines.contains(.Del("secret one")) && w.lines.contains(.Del("secret two"))
+        }
+        let messages = q("{'data':[{'id':'m1','type':'assistant','content':[{'type':'tool','id':'p1','name':'write','state':{'status':'running','input':{'path':'notes.txt','content':'keep\\n'}}}]},{'id':'m0','type':'user','text':'rewrite it'}]}")
+        let c = context_from_opencode(messages, .Some(q("{'messageID':'m1','id':'p1'}")), "/work")
+        assert c is .Some(x) && x.change is .Some(w) && w.removed == 2
+    }
+}
+
+test "a write whose old text the rail cannot read has no diff" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.write_text("/work/big.txt", std.text.repeat("x\n", BEFORE_BYTES))?
+        std.sys.write_text("/work/bin.dat", "abc\u{0}def")?
+        std.sys.Fs.write("/work/latin1.txt", [0x63, 0x61, 0x66, 0xe9, 0x0a])?
+        let cases = [("/work/big.txt", "/"), ("/work/bin.dat", "/"), ("/work/latin1.txt", "/"), ("/work/sub", "/"), ("~/notes.txt", "/"), ("notes.txt", ""), ("notes.txt", "relative/dir"), ("", "/")]
+        for c in cases { assert claude_change("Write", json_obj([("file_path", json_str(c.0)), ("content", json_str("short\n"))]), c.1).is_none() }
+    }
+}
+
+// ---------------------------------------------------------------- OpenCode's messages
+
+/// Two parallel edits to one file in one message, as OpenCode v2.4.4 stored them: the input names the
+/// file `path`, and each part's id is the one its permission request's `source` names.
+priv fn two_edits() -> std.json.Value {
+    q("{'data':[{'id':'msg_2','type':'assistant','content':[{'type':'text','text':'Both lines now.'},{'type':'tool','id':'call_c309','name':'edit','state':{'status':'running','input':{'path':'a.txt','oldString':'line 3','newString':'LINE THREE'}}},{'type':'tool','id':'call_a6a2','name':'edit','state':{'status':'running','input':{'path':'a.txt','oldString':'line 27','newString':'LINE TWENTY-SEVEN'}}}]},{'id':'msg_1','type':'user','text':'fix both lines'}]}")
+}
+
+test "an OpenCode ask shows the diff of the call its request names and never a sibling's" {
+    provide { std.sys.MemFs } {
+        for c in [("call_c309", "line 3", "LINE THREE"), ("call_a6a2", "line 27", "LINE TWENTY-SEVEN")] {
+            let got = context_from_opencode(two_edits(), .Some(q("{'type':'tool','messageID':'msg_2','id':'${c.0}'}")), "/w")
+            assert got == .Some(Context { asked: .Some("fix both lines"), said: .Some("Both lines now."), change: .Some(Change { path: "a.txt", lines: [.Del(c.1.clone()), .Add(c.2.clone())], added: 1, removed: 1 }) })
+        }
+        // No source, a part that is not there, a part of another message: the words, and no diff.
+        let sources: Vec<Option<std.json.Value>> = [.None, .Some(q("{'messageID':'msg_2','id':'call_gone'}")), .Some(q("{'messageID':'msg_9','id':'call_c309'}"))]
+        for s in sources { assert context_from_opencode(two_edits(), s, "/w") == .Some(Context { asked: .Some("fix both lines"), said: .Some("Both lines now."), change: .None }) }
+    }
+}
+
+test "an OpenCode ask reads the newest turn, and nothing reads as none" {
+    provide { std.sys.MemFs } {
+        let messages = q("{'data':[{'type':'assistant','content':[{'type':'text','text':'Now the README.'}]},{'type':'assistant','content':[{'type':'text','text':'Renaming the crate.'}]},{'type':'user','text':'rename it everywhere'},{'type':'assistant','content':[{'type':'text','text':'older turn'}]}]}")
+        assert context_from_opencode(messages, .None, "/w") == .Some(Context { asked: .Some("rename it everywhere"), said: .Some("Renaming the crate.\n\nNow the README."), change: .None })
+        assert context_from_opencode(q("{'data':[]}"), .None, "/w").is_none()
+        assert context_from_opencode(q("{'error':'x'}"), .None, "/w").is_none()
+    }
+}
