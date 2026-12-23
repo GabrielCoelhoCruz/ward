@@ -1212,8 +1212,11 @@ pub(crate) fn commands_in(line: &str, budget: &Budget) -> Vec<(Vec<String>, usiz
 /// it runs cannot be told.
 const DEPTH: usize = 8;
 
+/// The kind of the finding for a command nested deeper than [`DEPTH`].
+pub(crate) const TOO_DEEP: &str = "nested too deep";
+
 fn too_deep(out: &mut Vec<RiskFinding>) {
-    red(out, RiskCategory::Unclassified, "nested too deep", "runs a command nested too deep to read");
+    red(out, RiskCategory::Unclassified, TOO_DEEP, "runs a command nested too deep to read");
 }
 
 fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth: usize) {
@@ -1417,7 +1420,8 @@ const fn after(operands: usize, w: Wrapper) -> Wrapper {
     Wrapper { operands, ..w }
 }
 
-/// The wrappers, in one table.
+/// The wrappers, in one table: the options of their macOS, BSD and GNU (util-linux) man pages. One
+/// whose value may only stand in the same word (`xargs --eof[=x]`) is not among them.
 const WRAPPERS: &[Wrapper] = &[
     w(
         "sudo",
@@ -1426,7 +1430,7 @@ const WRAPPERS: &[Wrapper] = &[
             "--other-user",
         ],
     ),
-    w("doas", &["-u", "-C"]),
+    w("doas", &["-u", "-C", "-a"]),
     w("env", ENV_VALUED),
     w("nohup", &[]),
     w("time", &["-o", "-f", "--output", "--format"]),
@@ -1437,7 +1441,7 @@ const WRAPPERS: &[Wrapper] = &[
     w("coproc", &[]),
     w(
         "xargs",
-        &["-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E", "-J", "-R", "-S", "--max-args", "--max-lines", "--max-procs", "--delimiter", "--arg-file", "--max-chars", "--eof"],
+        &["-I", "-n", "-P", "-L", "-d", "-a", "-s", "-E", "-J", "-R", "-S", "--max-args", "--max-procs", "--delimiter", "--arg-file", "--max-chars", "--process-slot-var"],
     ),
     after(1, w("timeout", &["-s", "-k", "--signal", "--kill-after"])),
     w("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"]),
@@ -1447,17 +1451,23 @@ const WRAPPERS: &[Wrapper] = &[
     w("ionice", &["-n", "-c", "-p", "--class", "--classdata", "--pid"]),
     w("setsid", &[]),
     w("busybox", &[]),
-    Wrapper { clusters: false, ..w("arch", &["-arch", "-e"]) },
+    Wrapper { clusters: false, ..w("arch", &["-arch", "-e", "-d"]) },
     w("sandbox-exec", &["-f", "-n", "-p", "-D"]),
-    w("taskpolicy", &["-c", "-d", "-g", "-t", "-l", "-m", "-p", "-j"]),
+    w("taskpolicy", &["-c", "-d", "-g", "-t", "-l", "-m", "-p", "-j", "-S"]),
     Wrapper { clusters: false, ..w("xcrun", &["-sdk", "--sdk", "-toolchain", "--toolchain"]) },
-    after(1, w("chroot", &["-u", "-g", "-G"])),
+    after(1, w("chroot", &["-u", "-g", "-G", "--userspec", "--groups"])),
     after(1, w("taskset", &["-p"])),
-    after(1, w("chrt", &["-T", "-P", "-D"])),
-    w("strace", &["-e", "-o", "-p", "-s", "-u", "-E", "-a", "-O", "-S", "-P", "-I", "-b", "-X"]),
+    after(1, w("chrt", &["-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline"])),
+    w(
+        "strace",
+        &[
+            "-e", "-o", "-p", "-s", "-u", "-E", "-a", "-O", "-S", "-P", "-I", "-b", "-X", "-U", "--trace", "--abbrev", "--verbose", "--raw", "--signal", "--status", "--read", "--write", "--fault", "--inject", "--attach",
+            "--env", "--user", "--output", "--string-limit", "--columns", "--trace-path", "--interruptible", "--detach-on", "--summary-sort-by", "--summary-columns", "--argv0",
+        ],
+    ),
     w("dtruss", &["-n", "-p", "-t", "-b"]),
 ];
-const ENV_VALUED: &[&str] = &["-u", "-C", "-S", "-P", "--unset", "--chdir", "--split-string"];
+const ENV_VALUED: &[&str] = &["-u", "-C", "-S", "-P", "-a", "-L", "-U", "--unset", "--chdir", "--split-string", "--argv0"];
 
 /// The wrappers `words` hold one, or a cluster of options (`sudo -nu root`), that ward once took for
 /// the program itself, so it asked about the command and read each of its words as a file. It still
@@ -1528,10 +1538,96 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
     (i.min(words.len()), sudo, many)
 }
 
-/// The command line an `env -S '…'` (`--split-string`) among the wrappers `words` splits and runs.
-fn split_string(words: &[&str]) -> Option<String> {
-    let env = words.iter().position(|w| program_name(w) == "env")?;
-    values_of(&words[env + 1..], &["-S", "--split-string"], ENV_VALUED).first().map(|v| (*v).to_owned())
+/// An `env -S text` (`--split-string`) among the wrappers of a command: its words from `at` up to
+/// `next` stand for the options before the `-S` in the same word (`-iS`) and what `text` splits into.
+struct Split<'a> {
+    at: usize,
+    next: usize,
+    options: Option<&'a str>,
+    text: &'a str,
+}
+
+fn split_string<'a>(words: &[&'a str]) -> Option<Split<'a>> {
+    let (mut now, mut i) = (None::<&Wrapper>, 0);
+    while let Some(&word) = words.get(i) {
+        let at = i;
+        i += 1;
+        if let Some((w, (flag, value))) = now.and_then(|w| Some((w, option(word, w.valued, w.clusters)?))) {
+            let text = value.or_else(|| words.get(i).copied());
+            i += usize::from(value.is_none());
+            if w.name == "env" && matches!(flag, "-S" | "--split-string") {
+                let letters = word.len() - value.map_or(0, str::len) - 1;
+                return Some(Split { at, next: i, options: Some(&word[..letters]).filter(|o| o.len() > 1 && !o.starts_with("--")), text: text? });
+            }
+        } else if let Some(w) = WRAPPERS.iter().find(|w| w.name == program_name(word)) {
+            now = Some(w);
+        }
+    }
+    None
+}
+
+/// The words `env -S` splits `text` into: at spaces and `\_`, with quotes and backslashes, and no
+/// other character a shell would act on.
+fn env_words(text: &str) -> Vec<Word> {
+    let (mut out, mut word, mut quoted) = (Vec::new(), None::<String>, None::<char>);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let space = c.is_ascii_whitespace() && quoted.is_none();
+        let add = match c {
+            _ if space => None,
+            '\'' | '"' if quoted.is_none() => {
+                quoted = Some(c);
+                word.get_or_insert_default();
+                continue;
+            }
+            _ if quoted == Some(c) => {
+                quoted = None;
+                continue;
+            }
+            '\\' => match chars.next() {
+                Some('_') if quoted.is_none() => None,
+                Some('_') if quoted == Some('"') => Some(' '),
+                Some(e) if quoted == Some('\'') && !matches!(e, '\'' | '\\') => {
+                    word.get_or_insert_default().push('\\');
+                    Some(e)
+                }
+                Some('t' | 'n' | 'r' | 'f' | 'v') => Some('\t'),
+                Some(e) => Some(e),
+                None => Some('\\'),
+            },
+            c => Some(c),
+        };
+        match add {
+            Some(c) => word.get_or_insert_default().push(c),
+            None => out.extend(word.take()),
+        }
+    }
+    out.extend(word);
+    out.into_iter().map(|w| Word { vars: var_names(&w), ..Word::plain(&w) }).collect()
+}
+
+/// `s` as `env -S` runs it, the text split in its place, so options of `env` that lead the text and
+/// the words after it are read like any others. None when it has no `env -S`.
+fn split_form(s: &Simple) -> Option<Simple> {
+    let texts = s.texts();
+    let words: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let split = split_string(&words[..program_start(&words).0])?;
+    let mut inner = env_words(split.text);
+    // What the shell expands in the text, and what it runs to make it.
+    if let Some(first) = inner.first_mut() {
+        for w in &s.words[split.at..split.next] {
+            first.vars.extend(w.vars.iter().cloned());
+            first.subs.extend(w.subs.iter().cloned());
+        }
+    }
+    let mut out = s.clone();
+    out.words.splice(split.at..split.next, split.options.map(Word::plain).into_iter().chain(inner));
+    Some(out)
+}
+
+/// `words` hold an `env -S`, and the command line it runs.
+pub(crate) fn split_line(words: &[String]) -> Option<String> {
+    split_form(&Simple { words: words.iter().map(|w| Word::plain(w)).collect(), ..Simple::default() }).map(|s| s.texts().iter().map(|w| quote(w)).collect::<Vec<_>>().join(" "))
 }
 
 /// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the
@@ -1638,7 +1734,7 @@ fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
     };
     match name {
         "watch" => {
-            let rest = after(&["-n", "--interval", "-q", "--equexit"]);
+            let rest = after(&["-n", "--interval", "-q", "--equexit", "-s", "--shotsdir"]);
             if args.iter().any(|a| matches!(*a, "-x" | "--exec")) {
                 nested_words(rest, false, ctx, at, depth, out);
             } else if !rest.is_empty() {
@@ -1646,7 +1742,7 @@ fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
             }
         }
         "parallel" => {
-            let rest = after(&["-j", "-J", "-S", "-a", "-N", "-n", "-L", "-d", "-I", "-E", "--jobs", "--sshlogin", "--arg-file", "--delay", "--timeout", "--joblog", "--results", "--colsep", "--delimiter", "--tagstring", "--workdir", "--env", "--halt"]);
+            let rest = after(&["-j", "-J", "-S", "-a", "-N", "-n", "-L", "-d", "-I", "-E", "--jobs", "--sshlogin", "--arg-file", "--delay", "--timeout", "--joblog", "--results", "--colsep", "--delimiter", "--tagstring", "--workdir", "--env", "--halt", "-P", "-C", "-s", "--max-procs", "--max-args", "--max-chars", "--retries", "--memfree", "--memsuspend", "--load", "--nice", "--tmpdir", "--wd", "--arg-sep", "--arg-file-sep", "--basefile", "--bf", "--block", "--compress-program", "--group-by", "--header", "--limit", "--profile", "-J", "--recstart", "--recend", "--return", "--rpl", "--sshdelay", "--ssh", "--sshloginfile", "--slf", "--termseq", "--transferfile", "--tf", "--trc"]);
             let end = rest.iter().position(|a| a.starts_with(":::")).unwrap_or(rest.len());
             if end > 0 {
                 joined(&rest[..end], out);
@@ -1668,7 +1764,7 @@ fn payload(name: &str, args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
             for c in command_flags() {
                 nested(c, ctx, at, depth, out);
             }
-            let valued: &[&'static str] = if name == "script" { &["-t", "-T", "-I", "-O", "-B", "--timing", "-E", "--echo", "-m", "--logging-format"] } else { &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"] };
+            let valued: &[&'static str] = if name == "script" { &["-t", "-T", "-I", "-O", "-B", "--timing", "-E", "--echo", "-m", "--logging-format", "-o", "--output-limit", "--log-timing", "--log-in", "--log-out", "--log-io"] } else { &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"] };
             if let Some(cmd) = after(valued).get(1..).filter(|c| !c.is_empty()) {
                 nested_words(cmd, false, ctx, at, depth, out);
             }
@@ -1809,17 +1905,34 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         too_deep(&mut found.mine);
         return start;
     }
-    let out = &mut found.mine;
-    if let Some(split) = split_string(&words[..start]) {
-        let rest: Vec<String> = words[start..].iter().map(|w| quote(w)).collect();
-        nested(&format!("{split} {}", rest.join(" ")), ctx, at, depth, out);
+    // The command before the pipe as `env -S` runs it; each step takes one `-S` away.
+    let mut before = None;
+    for _ in 0..DEPTH {
+        let Some(split) = before.as_ref().or(prev).and_then(split_form) else { break };
+        before = Some(split);
     }
+    let prev = before.as_ref().or(prev);
+    if let Some(run) = split_form(s) {
+        let split = split_string(&words[..start]).expect("split above");
+        if !ctx.budget.spend(split.text.len()) {
+            return start;
+        }
+        // `env` gives a `;` or a `*` to the program as it is. Ward reads the text as a shell line too.
+        if split.text.contains(|c: char| !c.is_ascii_alphanumeric() && !" -_./:=,+@%'\"".contains(c)) {
+            let part = |some: &[&str]| some.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+            nested(&format!("{} {} {} {}", part(&words[..split.at]), split.options.unwrap_or_default(), split.text, part(&words[split.next..])), ctx, at, depth, &mut found.mine);
+        }
+        judge(&run, prev, ctx, &mut at.clone(), many, depth + 1, found);
+        // The text may be empty or hold only options (`env -S "$X" touch f`), so what follows it is read
+        // as a command too.
+    }
+    let out = &mut found.mine;
     if s.words.get(start).is_some_and(|w| fetches(&w.subs)) {
         red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
     }
     let name = match words.get(start) {
         Some(w) => program_name(w),
-        // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
+        // `env` with no command prints the environment.
         None if bare_env(&words) => "env",
         None => {
             paths("", &[], s, ctx, at, out);
@@ -1849,7 +1962,10 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     let stdin = stdin_text(s, prev);
     match name {
         "cd" | "pushd" => {
-            at.enter(pos.first().copied().unwrap_or("~"), ctx);
+            // zsh reads `cd old new` as the working folder with `old` replaced, and `+1` is a folder
+            // of its stack.
+            let stack = |w: &str| w.len() > 1 && w.starts_with('+') && w[1..].bytes().all(|b| b.is_ascii_digit());
+            at.enter(pos.first().filter(|w| pos.len() == 1 && !stack(w)).copied().unwrap_or(if pos.is_empty() { "~" } else { "-" }), ctx);
         }
         "popd" => at.enter("-", ctx),
         "rm" | "unlink" => {
@@ -2172,17 +2288,10 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
                 red(out, C::InfraProd, "npm publish", "publishes a package for everyone");
             } else if matches!(first, "dlx" | "exec" | "x") {
                 let i = args.iter().position(|a| *a == first).map_or(0, |i| i + 1);
-                let rest: Vec<&str> = args[i..].iter().skip_while(|a| a.starts_with('-')).copied().collect();
-                nested_words(&rest, false, ctx, at, depth, out);
+                package_runner(&args[i..], ctx, at, depth, out);
             }
         }
-        "npx" | "bunx" => {
-            let mut i = 0;
-            while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-                i += if matches!(option(a, &["-p", "--package"], true), Some((_, None))) { 2 } else { 1 };
-            }
-            nested_words(&args[i.min(args.len())..], false, ctx, at, depth, out);
-        }
+        "npx" | "bunx" => package_runner(args, ctx, at, depth, out),
         "twine" | "gem" | "poetry" | "uv" if matches!(first, "upload" | "push" | "publish") => red(out, C::InfraProd, "package publish", "publishes a package for everyone"),
         "docker" | "podman" => {
             let sub = if first == "compose" { pos.get(1).copied().unwrap_or_default() } else { first };
@@ -2192,7 +2301,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
                 let i = args.iter().position(|a| *a == "exec").map_or(args.len(), |i| i + 1);
                 let mut j = i;
                 while let Some(a) = args.get(j).filter(|a| a.starts_with('-')) {
-                    j += if matches!(option(a, &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index"], true), Some((_, None))) { 2 } else { 1 };
+                    j += if matches!(option(a, &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index", "--detach-keys"], true), Some((_, None))) { 2 } else { 1 };
                 }
                 if let Some(cmd) = args.get(j + 1..) {
                     remote(&cmd.join(" "), ctx, depth, out);
@@ -2216,6 +2325,29 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
         "gpg" if args.iter().any(|a| a.starts_with("--export-secret")) => red(out, C::SecretAccess, "gpg secret keys", "exports private keys"),
         _ => {}
     }
+}
+
+/// What `npx`, `bunx`, `npm exec` and `pnpm dlx` run: the words after their options, or the line `-c`
+/// gives a shell.
+fn package_runner(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    const VALUED: &[&str] = &["-p", "--package", "-c", "--call", "-w", "--workspace", "--registry", "--cache", "--userconfig", "--prefix"];
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        let given = option(a, VALUED, true);
+        if let Some((name, value)) = given {
+            let value = value.or_else(|| args.get(i + 1).copied());
+            if let Some(line) = value.filter(|_| matches!(name, "-c" | "--call")) {
+                nested(line, ctx, at, depth, out);
+            }
+        }
+        // Not each of them gives these a value (`pnpm dlx -c`, `pnpm exec -w`): the next word may be
+        // the program.
+        if matches!(given, Some((_, None))) {
+            nested_words(&args[i + 1..], false, ctx, at, depth, out);
+        }
+        i += if matches!(given, Some((_, None))) { 2 } else { 1 };
+    }
+    nested_words(&args[i.min(args.len())..], false, ctx, at, depth, out);
 }
 
 /// The options of `curl` whose value is text, and the ones whose value may name a file it reads.
@@ -2264,7 +2396,7 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out
             while let Some(&a) = args.get(i) {
                 i += 1;
                 if a.starts_with('-') {
-                    const VALUED: &[&str] = &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-E", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-W", "-w", "-B", "-I"];
+                    const VALUED: &[&str] = &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-E", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-W", "-w", "-B", "-I", "-P"];
                     i += usize::from(matches!(option(a, VALUED, true), Some((_, None))));
                 } else if host.is_none() {
                     host = Some(a);
@@ -3285,6 +3417,14 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |(p, _)| if p.is_empty() { "/" } else { p })
 }
 
+/// The options of `rsync` that take a value and name no file it writes here.
+const RSYNC_VALUED: &[&str] = &[
+    "-f", "-T", "-B", "-M", "--exclude", "--include", "--filter", "--exclude-from", "--include-from", "--files-from", "--temp-dir", "--block-size", "--remote-option", "--backup-dir", "--bwlimit", "--chmod", "--chown", "--suffix", "--timeout",
+    "--contimeout", "--port", "--log-file", "--log-file-format", "--out-format", "--max-size", "--min-size", "--max-delete", "--max-alloc", "--partial-dir", "--compare-dest", "--copy-dest", "--link-dest", "--rsync-path", "--password-file",
+    "--compress-level", "--compress-choice", "--checksum-choice", "--checksum-seed", "--modify-window", "--skip-compress", "--info", "--debug", "--iconv", "--address", "--sockopts", "--groupmap", "--usermap", "--protocol", "--read-batch",
+    "--write-batch", "--only-write-batch", "--stop-after", "--stop-at", "--early-input", "--copy-as",
+];
+
 /// Sorts the arguments of `name` into the files it reads and the files it writes. Flag values
 /// that are patterns, messages, code or headers are neither.
 fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
@@ -3303,7 +3443,8 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
         "curl" => CURL_TEXT,
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => &["-e", "--regexp", "-g", "--glob", "-t", "--type", "-T", "-A", "-B", "-C", "-m", "--include", "--exclude", "--exclude-dir"],
         "find" => &["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname"],
-        "scp" | "sftp" | "rsync" => &["-i", "-o", "-P", "-e", "-F", "-J"],
+        "scp" | "sftp" => &["-i", "-o", "-P", "-e", "-F", "-J"],
+        "rsync" => &["-e", "--rsh"],
         n if lang(n).is_some() => &["-c", "-e", "-E", "--eval", "-p", "--print", "-m", "-W", "-X"],
         n if SQL.contains(&n) => &["-c", "--command", "-e", "--execute", "-Q", "-q", "-U", "-h", "-H", "-u", "--user", "--host"],
         _ => &[],
@@ -3315,7 +3456,13 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
         "grep" | "egrep" | "fgrep" | "rg" => &["-f", "--file"],
         "sort" => &["-k", "-S", "-t", "-T"],
         "tar" => &["-f", "-T", "-X", "-b", "-g", "-I", "-K", "-L", "-N", "-V", "-F", "-H"],
-        "cp" | "mv" | "ln" | "install" => &["-S", "-m", "-o", "-g"],
+        "cp" | "mv" | "ln" => &["-S", "--suffix"],
+        "install" => &["-S", "-m", "-o", "-g", "-B", "-D", "-f", "-h", "-l", "-M", "-T", "--suffix", "--mode", "--owner", "--group", "--strip-program"],
+        "rsync" => RSYNC_VALUED,
+        "git" => &[
+            "-C", "-j", "-o", "-u", "--git-dir", "--work-tree", "--namespace", "--depth", "--branch", "--origin", "--config", "--jobs", "--filter", "--shallow-since", "--shallow-exclude", "--reference",
+            "--reference-if-able", "--separate-git-dir", "--template", "--upload-pack", "--server-option", "--bundle-uri", "--revision", "--reason",
+        ],
         "unzip" => &["-x", "-P"],
         _ => &[],
     };
@@ -3329,23 +3476,35 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
     let valued = [write_flags, skip_flags, other_flags].concat();
     let own = |w: &&str| (*w).to_owned();
     let (reads, writes) = (&mut f.reads, &mut f.writes);
-    let mut pos: Vec<&str> = Vec::new();
+    // Each operand; `sure` leaves out a word that may be the value of the option before it. BSD and GNU
+    // give some letters (`cp -S`) a value and some none, so where an operand's place decides what it is,
+    // both lists count.
+    let (mut pos, mut sure): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    let mut value_at = usize::MAX;
     let mut i = 0;
     while let Some(&a) = args.get(i) {
         i += 1;
         if a == "--" {
             pos.extend(&args[i..]);
+            sure.extend(&args[i..]);
             break;
         }
         if !a.starts_with('-') || a.len() == 1 {
             pos.push(a);
+            if value_at != i - 1 {
+                sure.push(a);
+            }
             continue;
         }
         if skip_flags.contains(&a) {
             i += 1;
             continue;
         }
-        let hit = option(a, &valued, clusters);
+        // `rsync` takes no long option cut short: its `--partial` is not `--partial-dir`.
+        let hit = option(a, &valued, clusters).filter(|_| name != "rsync" || !a.starts_with("--") || valued.contains(&a.split('=').next().unwrap_or(a)));
+        if matches!(hit, Some((_, None))) {
+            value_at = i;
+        }
         match hit {
             Some((o, value)) if write_flags.contains(&o) => match value {
                 Some(v) => writes.push(v.strip_prefix('=').unwrap_or(v).to_owned()),
@@ -3388,14 +3547,19 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
     let has = |w: &str| args.contains(&w);
     match name {
         "rm" | "unlink" | "rmdir" | "shred" | "mv" | "touch" | "mkdir" | "truncate" | "tee" => writes.extend(pos.iter().map(own)),
-        "ln" if args.iter().any(|a| *a == "--symbolic" || short(a, 's')) => writes.extend(pos.last().map(own)),
         "cp" | "ln" | "install" | "rsync" => {
-            if let Some((last, rest)) = pos.split_last() {
-                writes.push(own(last));
+            writes.extend([pos.last(), sure.last()].into_iter().flatten().map(own));
+            let symbolic = name == "ln" && args.iter().any(|a| *a == "--symbolic" || short(a, 's'));
+            if let Some((_, rest)) = pos.split_last().filter(|_| !symbolic) {
                 reads.extend(rest.iter().map(own));
             }
         }
-        "chmod" | "chown" | "chgrp" => writes.extend(pos.iter().skip(1).map(own)),
+        "chmod" | "chown" | "chgrp" => {
+            // The mode or owner is the first operand, unless an option gives it (`chmod -x f`) or none is
+            // needed (`chmod -N f`).
+            let given = args.iter().any(|a| a.starts_with("--ref") && a.contains('=')) || (name == "chmod" && args.iter().any(|a| "rwxXstugoENCIi".chars().any(|c| short(a, c))));
+            writes.extend(pos.iter().skip(usize::from(!given)).map(own));
+        }
         "perl" => {
             let in_place = args.iter().any(|a| a.starts_with("--in-place") || short(a, 'i'));
             let given = has("-f") || args.iter().any(|a| short(a, 'e') || short(a, 'E'));
@@ -3427,10 +3591,12 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
             reads.extend(pos.iter().skip(skip).map(own));
             // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
             // `git mv` and `git rm` change the files they name.
-            match pos.as_slice() {
-                ["clone", _, dir, ..] | ["worktree", "add", dir, ..] => writes.push(own(dir)),
-                ["mv" | "rm", files @ ..] => writes.extend(files.iter().map(own)),
-                _ => {}
+            for words in [&pos, &sure] {
+                match words.as_slice() {
+                    ["clone", _, dir, ..] | ["worktree", "add", dir, ..] => writes.push(own(dir)),
+                    ["mv" | "rm", files @ ..] => writes.extend(files.iter().map(own)),
+                    _ => {}
+                }
             }
         }
         _ => reads.extend(pos.iter().map(own)),
@@ -3481,80 +3647,104 @@ struct SedEdit {
     text_only: bool,
 }
 
-/// Reads the arguments of `sed` as both the BSD (macOS) and the GNU one do. BSD's `-i` takes the
-/// next word as the backup suffix (`sed -i '' script file`); GNU's never does (`sed -i script file`),
-/// so there `sed -i '' file` edits `file` with an empty script. Where the two differ, a word is a
-/// file `sed` writes unless it is plainly a script.
-fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
+/// The arguments of `sed` as one of its versions reads them.
+#[derive(Default)]
+struct SedArgs<'a> {
+    scripts: Vec<&'a str>,
+    script_files: Vec<&'a str>,
+    files: Vec<&'a str>,
+    /// Backup suffixes in the same word as `-i`.
+    suffixes: Vec<&'a str>,
+    in_place: bool,
+    /// An `-i` whose word holds no suffix.
+    bare: bool,
+    /// An option gives the script, so the first operand is a file.
+    given: bool,
+    /// An option follows an operand.
+    late: bool,
+}
+
+/// `bsd`: a bare `-i` takes the next word, whatever it is, as the backup suffix, and the first operand
+/// ends the options. GNU's never does, and takes options anywhere.
+fn sed_args<'a>(args: &[&'a str], bsd: bool) -> SedArgs<'a> {
     const VALUED: &[&str] = &["-e", "--expression", "-f", "--file", "-i", "-I", "--in-place", "-l", "--line-length"];
-    let mut out = SedEdit::default();
-    // Each word that is no option, with whether BSD's `-i` takes it as a suffix.
-    let mut words: Vec<(&str, bool)> = Vec::new();
-    let (mut scripts, mut script_files): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
-    let (mut in_place, mut given, mut suffix) = (false, false, false);
+    let mut out = SedArgs::default();
     let mut i = 0;
     while let Some(&a) = args.get(i) {
         i += 1;
         if a == "--" {
-            words.extend(args[i..].iter().map(|w| (*w, false)));
+            out.files.extend(&args[i..]);
             break;
         }
         if !a.starts_with('-') || a.len() == 1 {
-            words.push((a, std::mem::take(&mut suffix)));
+            out.files.push(a);
+            if bsd {
+                out.files.extend(&args[i..]);
+                break;
+            }
             continue;
         }
-        suffix = false;
-        in_place |= short(a, 'i');
+        out.late |= !out.files.is_empty();
+        out.in_place |= short(a, 'i');
         let Some((name, value)) = option(a, VALUED, true) else { continue };
-        let mut next = || {
-            value.or_else(|| {
-                i += 1;
-                args.get(i - 1).copied()
-            })
-        };
+        let next = args.get(i).copied();
         match name {
-            "-e" | "--expression" => {
-                given = true;
-                scripts.extend(next());
-            }
-            "-f" | "--file" => {
-                given = true;
-                script_files.extend(next());
-            }
             "-i" | "-I" | "--in-place" => {
-                in_place = true;
-                suffix = value.is_none() && !a.starts_with("--");
-                // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
-                out.writes.extend(value.filter(|v| v.contains('/')).map(|v| v.replace('*', "x")));
+                out.in_place = true;
+                out.suffixes.extend(value);
+                let bare = value.is_none() && !a.starts_with("--");
+                out.bare |= bare;
+                i += usize::from(bare && bsd);
             }
-            _ => i += usize::from(value.is_none() && args.get(i).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))),
+            "-l" | "--line-length" => i += usize::from(value.is_none() && next.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))),
+            _ => {
+                out.given = true;
+                i += usize::from(value.is_none());
+                let list = if matches!(name, "-e" | "--expression") { &mut out.scripts } else { &mut out.script_files };
+                list.extend(value.or(next));
+            }
         }
     }
-    let first = words.first().map_or("", |w| w.0);
-    let mut files = 0;
-    if !given && !words.is_empty() {
-        files = 1;
-        let suffix = words[0].1 && !plain_script(first);
-        if !suffix || sed_script(first).whole {
-            scripts.push(first);
-        }
-        if let Some((second, _)) = words.get(1).filter(|_| suffix) {
-            if sed_script(second).whole {
-                scripts.push(second);
-            }
-            files += usize::from(plain_script(second));
-        }
+    if !out.given && !out.files.is_empty() {
+        out.scripts.push(out.files.remove(0));
     }
-    let script = scripts.join("\n");
-    budget.spend(script.len());
-    let read = sed_script(&script);
-    let edits = read.whole && read.reads.is_empty() && read.writes.is_empty() && read.runs.is_empty();
-    out.text_only = script_files.is_empty() && looks_text_only(first) && (edits || (!read.whole && scripts.iter().all(|s| looks_text_only(s))));
-    let files = words[files..].iter().map(|w| w.0).chain(script_files).map(str::to_owned);
-    if in_place { out.writes.extend(files) } else { out.reads.extend(files) }
-    out.reads.extend(read.reads);
-    out.writes.extend(read.writes);
-    out.runs = read.runs;
+    out
+}
+
+/// Reads the arguments of `sed` as both the BSD (macOS) and the GNU one do, since a bare `-i` takes the
+/// next word for one (`sed -i '' script file`) and not for the other (`sed -i script file`), and an
+/// option after an operand is one only for GNU's (`sed script file -e more`). What either reads, writes or runs counts, and a word is a file `sed` writes unless it is plainly a script.
+fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
+    let gnu = sed_args(args, false);
+    let two = gnu.bare || gnu.late;
+    let bsd = if two { sed_args(args, true) } else { SedArgs::default() };
+    let first = if gnu.given { "" } else { gnu.scripts.first().copied().unwrap_or_default() };
+    let known = gnu.given || plain_script(first);
+    let second = bsd.scripts.first().copied().filter(|s| gnu.files.contains(s));
+    // With its script known, GNU's `sed` takes BSD's script for a file: `sed -i 's/a/b/' README.md`.
+    let a_file = gnu.bare && known && second.is_some_and(|s| !s.contains(char::is_whitespace) || bsd.files.is_empty());
+    let mut out = SedEdit::default();
+    let mut edits = |scripts: &[&str], runs: bool| {
+        let script = scripts.join("\n");
+        budget.spend(script.len());
+        let read = sed_script(&script);
+        let edits = read.whole && read.reads.is_empty() && read.writes.is_empty() && read.runs.is_empty();
+        out.reads.extend(read.reads);
+        out.writes.extend(read.writes);
+        if runs {
+            out.runs.extend(read.runs);
+        }
+        edits || (!read.whole && scripts.iter().all(|s| looks_text_only(s)))
+    };
+    let (one, other) = (edits(&gnu.scripts, true), !two || edits(&bsd.scripts, !a_file) || a_file);
+    out.text_only = one && other && gnu.script_files.is_empty() && looks_text_only(first);
+    // `sed -i '' '/x/d' f`: the script, no file.
+    let script_first = second.filter(|s| !known && gnu.files.first() == Some(s) && plain_script(s)).is_some();
+    let files = gnu.files.iter().skip(usize::from(script_first)).chain(&gnu.script_files).chain(bsd.files.iter().filter(|w| !plain_script(w)));
+    let files = files.map(|w| (*w).to_owned());
+    if gnu.in_place { out.writes.extend(files) } else { out.reads.extend(files) }
+    // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
+    out.writes.extend(gnu.suffixes.iter().filter(|v| v.contains('/')).map(|v| v.replace('*', "x")));
     out
 }
 
