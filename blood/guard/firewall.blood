@@ -186,7 +186,11 @@ pub fn should_checkpoint_tool(tool: str, input: std.json.Value) -> bool needs { 
 
 /// `ward hook claude|codex --pre-tool`: what to print for the hook's input, `None` for nothing.
 pub fn evaluate_pre_tool(agent: Agent, stdin: str, env: HookEnv) -> Option<str> needs { Firewall } {
-    let req = parse_request(stdin, agent)?
+    let .Some(req) = parse_request(stdin, agent) else {
+        if !unreadable_may_run_unseen(stdin, agent) { return .None }
+        let reply = Reply.Deny { reason: "ward blocked: it could not read this call, and the call could run unseen." }
+        return if agent is .Codex { codex_output(reply) } else { claude_output(reply) }
+    }
     req.pid = env.pid
     if agent is .Codex { return codex_output(evaluate(req, env)) }
     req.config = env.config.clone()

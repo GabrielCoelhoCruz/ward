@@ -390,7 +390,13 @@ def hooks(s):
     for text in ["", "null", "[]", "{", "{}", '"x"', f"{{{ok}", f"{{{ok}}} x", f"{{{ok}}}", f"\ufeff{{{ok}}}", f'{{{ok},"cwd":null}}', f'{{{ok},"cwd":1}}', f'{{{ok},"hook_event_name":"Stop"}}', f'{{{ok},"hook_event_name":null}}', f'{{{ok},"title":3}}',
                  f'{{{ok},"extra":{{"deep":[1,2]}}}}', '{"session_id":"","tool_name":"Bash"}', '{"session_id":"s","tool_name":7}', '{"session_id":"s","tool_name":"Bash"}', " \n{" + ok + "}\n"]:
         yield f"input {text[:40]!r}…{text[-20:]!r}", s.ward("hook", "claude", "--pre-tool", stdin=text.encode())
-    yield "not UTF-8", s.ward("hook", "claude", "--pre-tool", stdin=b'{"session_id":"\xff"}')
+    # What the hook cannot read whole: half a surrogate pair, a wrong type, too deep, not UTF-8.
+    broken = [f'{{{ok},"x":"{e}"}}'.encode() for e in [r"\ud83d", r"\udc00", r"\ud83d\ud83d", r"\\\ud83d", r"\ud83d\ude00", r"\ud83dx"]]
+    broken += [f'{{{ok},"cwd":7}}'.replace("bypassPermissions", m).encode() for m in ["default", "plan", "auto", "yolo"]]
+    broken += [f'{{{ok}}}'.replace('"bypassPermissions"', "7").encode(), f'{{{ok},"x":{"[" * 200}{"]" * 200}}}'.encode(), f'{{{ok},"x":"'.encode() + b'\xff"}', b'{"session_id":"\xff"}']
+    for agent in ["claude", "codex"]:
+        for i, text in enumerate(broken):
+            yield f"broken {i} {agent}", s.ward("hook", agent, "--pre-tool", stdin=text)
     config = s.home / ".config/ward"
     config.mkdir(parents=True)
     for toml in ['mode = "strict"\n', "checkpoint = false\n", 'mode = "yolo"\n', 'deny_commands = ["touch *"]\n', 'allow_commands = ["git reset --hard"]\n']:

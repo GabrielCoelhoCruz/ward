@@ -92,7 +92,15 @@ test "a Red Zone call asks where the tool can ask and is denied where it would r
             let codex = evaluate_pre_tool(.Codex, call_in(r, "default", "Bash", "{\"command\":\"rm x\"}"), env)
             assert shown(codex).starts_with("block ward blocked (")
             assert evaluate_pre_tool(.Codex, call_in(r, "default", "Bash", "{\"command\":\"docker up\"}"), env).is_none()
-            assert evaluate_pre_tool(.Claude, "not json", env).is_none()
+            // Input the hook cannot read is refused wherever the call could run unseen.
+            for text in ["", "not json", "[]", "{", "{\"session_id\":\"s\",\"tool_name\":\"Bash\",\"permission_mode\":7}", "{\"session_id\":\"\",\"tool_name\":\"Bash\",\"permission_mode\":\"auto\"}"] {
+                assert (evaluate_pre_tool(.Claude, text, env) ?? "").contains("\"deny\"")
+                assert (evaluate_pre_tool(.Codex, text, env) ?? "").contains("\"block\"")
+            }
+            for text in ["{\"cwd\":7,\"permission_mode\":\"default\"}", "{\"cwd\":7,\"permission_mode\":\"plan\"}", "{\"hook_event_name\":\"PostToolUse\"}"] {
+                assert evaluate_pre_tool(.Claude, text, env).is_none()
+            }
+            assert evaluate_pre_tool(.Codex, "{\"hook_event_name\":\"PostToolUse\"}", env).is_none()
         }?
     }
 }

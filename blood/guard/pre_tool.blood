@@ -115,6 +115,17 @@ pub fn parse_request(stdin: str, agent: Agent) -> Option<Request> {
     })
 }
 
+/// Hook input that `parse_request` could not read may be a tool call its session runs without asking,
+/// so the hook must refuse it. False for a hook on another event, and for a Claude session whose mode
+/// asks on its own.
+pub fn unreadable_may_run_unseen(stdin: str, agent: Agent) -> bool {
+    let v = known(stdin)
+    if field(v, "hook_event_name") is .Some(event) && event != "PreToolUse" && event != "PermissionRequest" { return false }
+    if agent is .Codex { return true }
+    let .Some(mode) = field(v, "permission_mode") else { return true }
+    !(PermissionMode.parse(mode) is .Default | .Plan)
+}
+
 /// What ward decides about a tool call before it runs.
 @derive(Eq, Show)
 pub enum Reply {
