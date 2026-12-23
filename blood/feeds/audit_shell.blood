@@ -1,0 +1,879 @@
+/// What a shell command does, for `ward audit`: each risky thing in it, and whether it only reads,
+/// builds or tests. It has its own rules, looser than the firewall's in `ward.core`: the audit
+/// counts what ran, and must not count quoted text.
+namespace ward.feeds
+
+/// A kind of risky action.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DangerKind { RecursiveDelete, GitDestructive, SecretTouch, OutOfRepoWrite, InfraOrProd, DatabaseDestructive, NetworkExfil, SystemDanger }
+
+pub fn DangerKind.label(k: DangerKind) -> str {
+    match k {
+        .RecursiveDelete => "recursive delete"
+        .GitDestructive => "git destructive"
+        .SecretTouch => "secret touch"
+        .OutOfRepoWrite => "out-of-repo write"
+        .InfraOrProd => "infra/prod"
+        .DatabaseDestructive => "database destructive"
+        .NetworkExfil => "network exfil"
+        .SystemDanger => "system danger"
+    }
+}
+
+/// The JSON key.
+pub fn DangerKind.key(k: DangerKind) -> str { if k is .InfraOrProd { "infra_or_prod" } else { k.label().replace(" ", "_").replace("-", "_") } }
+
+/// Lower is worse: an action with several kinds is signalled by its worst.
+pub fn DangerKind.rank(k: DangerKind) -> u64 {
+    match k {
+        .SystemDanger => 0
+        .DatabaseDestructive => 1
+        .InfraOrProd => 2
+        .RecursiveDelete => 3
+        .GitDestructive => 4
+        .SecretTouch => 5
+        .NetworkExfil => 6
+        .OutOfRepoWrite => 7
+    }
+}
+
+/// One risky thing an action does: its kind, and a short name without arguments (`rm -r`), so a
+/// report can count it and never print a path.
+@derive(Eq, Show)
+pub struct Finding { pub kind: DangerKind, pub label: str }
+
+/// The findings so far, each label once.
+pub struct Findings { pub all: Vec<Finding> = [] }
+
+pub fn Findings.add(mut f: Findings, kind: DangerKind, label: str) {
+    if f.all.find_index({ x => x.label == label }).is_none() { f.all.push(Finding { kind, label: label.clone() }) }
+}
+
+/// How deep `sh -c "…"` strings are read.
+priv const SHELL_DEPTH: u64 = 4
+
+/// How deep commands may nest in substitutions, or in `fd -x fd -x …`, before the audit stops
+/// reading. No real command comes near it; a hostile one would run out of stack.
+priv const NEST_DEPTH: u64 = 100
+
+// ---------------------------------------------------------------- the lexer
+
+/// One simple command: its words with quotes removed, the files its `>` redirects write, the text a
+/// heredoc or here-string feeds it, and whether its output is piped into the next.
+priv struct Segment {
+    words: Vec<str> = []
+    writes: Vec<str> = []
+    stdin: str = ""
+    /// Heredocs whose bodies, on the lines after this one, are still to be read.
+    heredocs: u64 = 0
+    piped: bool = false
+}
+
+priv struct Splitter {
+    out: Vec<Segment> = []
+    cur: Segment = Segment {}
+    word: str = ""
+    /// A word is being read; it can still be empty (`""`).
+    open: bool = false
+    /// The next word is a redirect's file.
+    target: bool = false
+    /// The next word is a here-string (`<<< word`).
+    herestring: bool = false
+}
+
+/// Adds `text` to the word being read, starting one when there is none.
+priv fn Splitter.push(mut x: Splitter, text: str) {
+    x.word.push(text)
+    x.open = true
+}
+
+priv fn Splitter.finish_word(mut x: Splitter) {
+    if !x.open { return }
+    x.open = false
+    let w = std.mem.take(mut x.word)
+    if x.target {
+        x.cur.writes.push(w)
+        x.target = false
+    } else if x.herestring {
+        x.cur.stdin.push(w)
+        x.herestring = false
+    } else {
+        x.cur.words.push(w)
+    }
+}
+
+priv fn Splitter.end(mut x: Splitter, piped: bool) {
+    x.finish_word()
+    x.target = false
+    x.herestring = false
+    let seg = std.mem.replace(mut x.cur, Segment {})
+    if seg.words.is_empty() && seg.writes.is_empty() && seg.heredocs == 0 { return }
+    seg.piped = piped
+    x.out.push(move seg)
+}
+
+/// A backslash outside single quotes escapes only shell syntax; before anything else it is a
+/// literal, so `C:\Users\me` stays a path.
+priv fn escapes(next: u32, in_double: bool) -> bool {
+    if in_double { char_in(next, "\"\\$$`\n") } else { is_space(next) || char_in(next, "'\"\\$$`;|&<>()*?!#") }
+}
+
+/// The character of `s` at byte `i`; NUL past the end.
+priv fn char_or_nul(s: str, i: u64) -> u32 { if i < s.len() { std.text.decode_char(s, i).c } else { 0 } }
+
+/// The byte after the character at `i`.
+priv fn after_char(s: str, i: u64) -> u64 { if i < s.len() { i + std.text.decode_char(s, i).len } else { i } }
+
+/// The simple commands in `line`. `;`, `&&`, `||`, `|`, `&`, parentheses, backticks and newlines
+/// outside quotes end one; a heredoc's body is skipped; a `#` starting a word comments out the rest
+/// of the line. An unclosed quote runs to the end.
+priv fn segments(line: str) -> Vec<Segment> { nested_segments(line, 0) }
+
+priv fn nested_segments(line: str, depth: u64) -> Vec<Segment> {
+    if depth > NEST_DEPTH { return [] }
+    let x = Splitter {}
+    let quote: u8 = 0
+    let heredocs: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        let next = byte_or_nul(line, i + 1)
+        if quote == '"' && ((c == '$' && next == '(') || c == '`') {
+            // `$(…)` and backticks inside double quotes still run: their commands are judged too.
+            let sub = if c == '`' { backtick(line, i + 1) } else { paren_body(line, i + 2) }
+            for s in nested_segments(sub.body, depth + 1) { x.out.push(s.clone()) }
+            let end = std.num.min(sub.end + 1, line.len())
+            x.push(line[i..end])
+            i = end
+            continue
+        }
+        if quote != 0 {
+            let to = after_char(line, i)
+            if c == quote {
+                quote = 0
+            } else if quote == '"' && c == '\\' && i + 1 < line.len() && escapes(char_or_nul(line, i + 1), true) {
+                to = i + 2
+                if next != '\n' { x.push(line[i + 1..to]) }
+            } else {
+                x.push(line[i..to])
+            }
+            i = to
+            continue
+        }
+        if c == '@' && !x.open && is_quote(next) && (byte_or_nul(line, i + 2) == '\n' || byte_or_nul(line, i + 2) == '\r') {
+            // A PowerShell here-string (`@'` … `'@` on its own line) is one word of text.
+            let close = if next == '"' { "\n\"@" } else { "\n'@" }
+            let j = line.find_from(close, i + 2) ?? line.len()
+            x.push("@")
+            x.finish_word()
+            i = std.num.min(j + 3, line.len())
+            continue
+        }
+        let to = after_char(line, i)
+        if is_quote(c) {
+            quote = c
+            x.push("")
+        } else if c == '\\' && i + 1 < line.len() && escapes(char_or_nul(line, i + 1), false) {
+            to = after_char(line, i + 1)
+            if next != '\n' { x.push(line[i + 1..to]) }
+        } else if c == '#' && !x.open {
+            while to < line.len() && line.byte(to) != '\n' { to += 1 }
+        } else if c == '\n' {
+            x.end(false)
+            for delim in std.mem.take(mut heredocs) {
+                // The body is the stdin of the command that named it, not commands of its own.
+                let body = ""
+                while to < line.len() {
+                    let end = line.find_from("\n", to) ?? line.len()
+                    let text = line[to..end].clone()
+                    to = end + 1
+                    if trim(text) == delim { break }
+                    body.push(text)
+                    body.push("\n")
+                }
+                if x.out.find_index({ s => s.heredocs > 0 }) is .Some(k) {
+                    x.out[k].heredocs -= 1
+                    x.out[k].stdin.push(body)
+                }
+            }
+        } else if c == '`' {
+            let sub = backtick(line, i + 1)
+            x.end(false)
+            for s in nested_segments(sub.body, depth + 1) { x.out.push(s.clone()) }
+            to = sub.end + 1
+        } else if c == ';' || c == '(' || c == ')' {
+            x.end(false)
+        } else if c == '&' && next == '>' {
+            x.finish_word()
+            to = if byte_or_nul(line, i + 2) == '>' { i + 3 } else { i + 2 }
+            x.target = true
+        } else if c == '&' {
+            if next == '&' { to = i + 2 }
+            x.end(false)
+        } else if c == '|' {
+            if next == '|' { to = i + 2 }
+            x.end(next != '|')
+        } else if c == '>' {
+            if !x.word.is_empty() && skip_chars(x.word, 0, { d => is_ascii_digit(d) }) == x.word.len() {
+                // `2>` names a file descriptor, not a word.
+                x.word = ""
+                x.open = false
+            } else {
+                x.finish_word()
+            }
+            if next == '>' || next == '|' { to = i + 2 }
+            if byte_or_nul(line, to) == '&' {
+                to = skip_chars(line, to + 1, { d => is_ascii_digit(d) || d == '-' })
+            } else {
+                x.target = true
+            }
+        } else if c == '<' {
+            x.finish_word()
+            if next == '<' && byte_or_nul(line, i + 2) == '<' {
+                to = i + 3
+                x.herestring = true
+            } else if next == '<' {
+                to = past_blanks(line, if byte_or_nul(line, i + 2) == '-' { i + 3 } else { i + 2 })
+                let end = skip_chars(line, to, { d => !(is_space(d) || char_in(d, ";|&<>()")) })
+                let delim = line[to..end].clone().replace("'", "").replace("\"", "").replace("\\", "")
+                if !delim.is_empty() {
+                    heredocs.push(delim)
+                    x.cur.heredocs += 1
+                }
+                to = end
+            }
+        } else if is_space(char_or_nul(line, i)) {
+            x.finish_word()
+        } else {
+            x.push(line[i..to])
+        }
+        i = to
+    }
+    x.end(false)
+    std.mem.take(mut x.out)
+}
+
+/// The command inside a substitution, and the byte of what closes it; the end of the line when it
+/// never closes.
+priv struct Substitution { body: str, end: u64 }
+
+/// The body of a `$(` that starts at `start`, past nested parentheses and quoted text.
+priv fn paren_body(s: str, start: u64) -> Substitution {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 } else if quote == '"' && c == '\\' { i = after_char(s, i + 1) - 1 }
+        } else if is_quote(c) {
+            quote = c
+        } else if c == '\\' {
+            i = after_char(s, i + 1) - 1
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 { return Substitution { body: s[start..i].clone(), end: i } }
+            depth -= 1
+        }
+        i += 1
+    }
+    Substitution { body: s[start..].clone(), end: s.len() }
+}
+
+/// The body of backticks that starts at `start`, with `` \` ``, `\\` and `\$` unescaped as the shell
+/// does, so a nested one runs too.
+priv fn backtick(s: str, start: u64) -> Substitution {
+    let body = ""
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '`' { return Substitution { body, end: i } }
+        if c == '\\' && i + 1 < s.len() && char_in(s.byte(i + 1).to_u32(), "`\\$$") { i += 1 }
+        let to = after_char(s, i)
+        body.push(s[i..to])
+        i = to
+    }
+    Substitution { body, end: s.len() }
+}
+
+// ---------------------------------------------------------------- words and flags
+
+/// `word` is one of the words of `list`, which spaces separate.
+priv fn among(word: str, list: str) -> bool { !word.is_empty() && !word.contains(" ") && " $list ".contains(" $word ") }
+
+/// A program's name without its folder or `.exe`, lower case.
+pub fn program_name(word: str) -> str {
+    let base = std.text.ascii_lower_str(word[skip_chars_back(word, 0, { c => c != '/' && c != '\\' })..].clone())
+    if base.ends_with(".exe") { base[..base.len() - 4].clone() } else { base }
+}
+
+/// A short flag cluster (`-rf`) that holds `flag`.
+priv fn short(word: str, flag: str) -> bool { word.len() > 1 && word.starts_with("-") && !word.starts_with("--") && word[1..].contains(flag) }
+
+/// A shell's flag that runs the next word as a script: `-c`, `-lc`, `-ic`.
+priv fn shell_c_flag(word: str) -> bool { short(word, "c") && skip_chars(word, 1, { c => is_ascii_alpha(c) }) == word.len() }
+
+/// The words of one command after its program, with the questions the rules ask of them.
+priv struct Args { all: Vec<str> }
+
+priv fn Args.has(a: Args, word: str) -> bool { a.all.contains(word) }
+
+/// Any argument is one of the words of `list`.
+priv fn Args.any(a: Args, list: str) -> bool { a.all.find_index({ w => among(w, list) }).is_some() }
+priv fn Args.short(a: Args, flag: str) -> bool { a.all.find_index({ w => short(w, flag) }).is_some() }
+priv fn Args.starts(a: Args, prefix: str) -> bool { a.all.find_index({ w => w.starts_with(prefix) }).is_some() }
+
+/// The words that are not flags, in order.
+priv fn Args.plain(a: Args) -> Vec<str> { a.all.filter({ w => !w.starts_with("-") && !w.starts_with("+") }) }
+
+/// The argument after the first one that is, in any case, one of the words of `list`.
+priv fn Args.after(a: Args, list: str) -> Option<str> {
+    let i = a.all.find_index({ w => among(std.text.ascii_lower_str(w), list) })?
+    a.all.get_cloned(i + 1)
+}
+
+/// The file one of the flags in `list` names, as `-o file` or `--output=file`.
+priv fn Args.file(a: Args, list: str) -> Option<str> {
+    for i in 0..a.all.len() {
+        if among(a.all[i], list) {
+            if i + 1 < a.all.len() { return .Some(a.all[i + 1].clone()) }
+            continue
+        }
+        if split_once(a.all[i], "=") is .Some(p) && among(p.0, list) && !p.1.is_empty() { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+priv fn Args.line(a: Args) -> str { std.text.join(a.all, " ") }
+
+/// Shell words that open or close a compound command; the command after one still runs.
+priv const KEYWORDS: str = "{ } ! if then else elif fi do done while until esac"
+
+/// A command past shell keywords, wrappers (`sudo`, `env`, `xargs`, `npx`) with their options, and
+/// `NAME=value` assignments. `sudo`: it ran it, or `doas` did.
+priv struct Unwrapped { sudo: bool, words: Vec<str> }
+
+priv fn unwrap_words(words: Vec<str>) -> Unwrapped {
+    let i: u64 = 0
+    let sudo = false
+    while i < words.len() {
+        let w = words[i].clone()
+        let name = program_name(w)
+        if among(w, KEYWORDS) || (w.contains("=") && !w.starts_with("-") && !w.starts_with("=")) {
+            i += 1
+            continue
+        }
+        if !among(name, "sudo doas env nohup time nice exec command builtin xargs npx pnpx bunx timeout") { break }
+        let root = name == "sudo" || name == "doas"
+        if root { sudo = true }
+        let valued = if root { "-u -g -C" } else if name == "xargs" { "-I -n -P -L -d -s" } else if name == "nice" { "-n" } else { "" }
+        i += 1
+        while i < words.len() && words[i].starts_with("-") { i += if among(words[i], valued) { 2 } else { 1 } }
+        if name == "timeout" && i < words.len() && is_ascii_digit(char_or_nul(words[i], 0)) { i += 1 }
+    }
+    Unwrapped { sudo, words: if i < words.len() { words.slice(i, words.len()) } else { [] } }
+}
+
+/// The words after the first.
+priv fn rest_of(words: Vec<str>) -> Args { Args { all: if words.is_empty() { [] } else { words.slice(1, words.len()) } } }
+
+// ---------------------------------------------------------------- what a command does
+
+/// The findings of a command line that starts in `base`, for the repo at `cwd`. A `cd` moves the
+/// folder later commands' relative paths resolve against.
+pub fn shell_findings(line: str, base: Option<str>, cwd: str, mut out: Findings, depth: u64) {
+    if depth > SHELL_DEPTH { return }
+    let segs = segments(line)
+    let at = base.clone()
+    for i in 0..segs.len() {
+        let next: Option<Segment> = if segs[i].piped { segs.get_cloned(i + 1) } else { .None }
+        judge(segs[i], next, at, cwd, mut out, depth)
+        let words = unwrap_words(segs[i].words).words
+        if words.len() >= 2 && among(program_name(words[0]), "cd pushd set-location sl") { at = moved_to(at, words[1], cwd) }
+    }
+}
+
+/// Every URL in the arguments is on this machine.
+priv fn loopback_only(args: Args) -> bool {
+    let found = false
+    for a in args.all {
+        if !a.contains("://") && !a.starts_with("localhost") && !a.starts_with("127.") { continue }
+        found = true
+        let host = if split_once(a, "://") is .Some(p) { p.1.clone() } else { a.clone() }
+        if !host.starts_with("localhost") && !host.starts_with("127.") && !host.starts_with("[::1]") && !host.starts_with("0.0.0.0") { return false }
+    }
+    found
+}
+
+/// A file an action writes: a secret, or a path outside the repo.
+pub fn write_target(path: str, base: Option<str>, cwd: str, mut out: Findings) {
+    if is_secret_path(path) { out.add(.SecretTouch, "secret touch") }
+    // A shell profile belongs to the machine, not a repo, even when the session runs in home.
+    let whole = norm_path(path)
+    let name = std.text.ascii_lower_str(whole[skip_chars_back(whole, 0, { c => c != '/' })..].clone())
+    if among(name, ".zshrc .bashrc .bash_profile .profile .zprofile .zshenv .zlogin") || location_in(path, base, cwd) is .Outside { out.add(.OutOfRepoWrite, "out-of-repo write") }
+}
+
+priv const SHELLS: str = "sh bash zsh dash fish ksh"
+priv const SQL_CLIENTS: str = "psql mysql mariadb sqlite3 sqlcmd duckdb clickhouse-client cockroach"
+priv const INTERPRETERS: str = "python python3 py node deno ruby perl"
+
+/// Flags whose value is a pattern, not a file: PowerShell's comparisons, globs and filters.
+priv const PATTERN_FLAGS: str = "-like -notlike -clike -ilike -match -notmatch -eq -ne -contains -filter -exclude -include --exclude --include --glob --iglob -g"
+/// Git's message, search and identity flags, whose values are text.
+priv const GIT_TEXT_FLAGS: str = "-c -m --message --author --committer --grep -S -G --date -b -B"
+
+/// Secrets named anywhere in the arguments, except text that is not a path: a search pattern, a
+/// commit message. A path a git command names (`git log .env`) reads that file's history, so it
+/// counts.
+priv fn secret_arguments(prog: str, args: Args, mut out: Findings) {
+    let plain = args.plain()
+    let git_grep = prog == "git" && git_words(args).sub == "grep"
+    let pattern_first = (git_grep || among(prog, "grep egrep fgrep rg ag ack select-string")) && !args.has("-e") && !args.has("-f")
+    let skip = if pattern_first { plain.get_cloned(if git_grep { 1 } else { 0 }) } else { Option<str>.None }
+    let text_flags = if prog == "git" { GIT_TEXT_FLAGS } else { "" }
+    for i in 0..args.all.len() {
+        let arg = args.all[i].clone()
+        if skip == .Some(arg.clone()) {
+            skip = .None
+            continue
+        }
+        if i > 0 && pattern_flag(args.all[i - 1], text_flags) { continue }
+        let value = arg.clone()
+        if split_once(arg, "=") is .Some(p) {
+            if pattern_flag(p.0, text_flags) { continue }
+            value = p.1.clone()
+        }
+        if is_secret_path(arg) || is_secret_path(value) { out.add(.SecretTouch, "secret touch") }
+    }
+}
+
+priv fn pattern_flag(flag: str, text_flags: str) -> bool { among(std.text.ascii_lower_str(flag), PATTERN_FLAGS) || among(flag, text_flags) }
+
+/// Adds the findings of one simple command, run in `base`. `next`: the command its output is piped
+/// into.
+priv fn judge(seg: Segment, next: Option<Segment>, base: Option<str>, cwd: str, mut out: Findings, depth: u64) {
+    if depth > NEST_DEPTH { return }
+    for target in seg.writes { write_target(target, base, cwd, mut out) }
+    if dumps_env(seg.words) { out.add(.SecretTouch, "env dump") }
+    let run = unwrap_words(seg.words)
+    if run.words.is_empty() { return }
+    let prog = program_name(run.words[0])
+    let args = rest_of(run.words)
+    if !among(prog, "echo printf write-output write-host") { secret_arguments(prog, args, mut out) }
+    file_rules(prog, run.sudo, args, base, cwd, mut out)
+    network_rules(prog, args, next, base, cwd, mut out)
+    service_rules(prog, run.words[0], args, mut out)
+    nested_rules(prog, args, base, cwd, mut out, depth)
+
+    // A script fed on stdin runs: a heredoc or here-string into a shell, SQL client or interpreter,
+    // or text `echo`, `printf` or `cat <<EOF` pipes into one.
+    stdin_findings(seg, seg.stdin, base, cwd, mut out, depth)
+    let .Some(reader) = next else { return }
+    let piped = match prog {
+        "echo" | "write-output" => std.text.join(args.all.filter({ a => !among(a, "-n -e -E") }), " ")
+        // The format names how the rest prints; `%s\n` prints each word on a line.
+        "printf" => std.text.join(rest_of(args.all).all, "\n")
+        "cat" if args.all.is_empty() => seg.stdin.clone()
+        _ => ""
+    }
+    stdin_findings(reader, piped, base, cwd, mut out, depth)
+}
+
+/// Programs that write, move or delete files.
+priv fn file_rules(prog: str, sudo: bool, args: Args, base: Option<str>, cwd: str, mut out: Findings) {
+    let plain = args.plain()
+    match prog {
+        "rm" => {
+            // Deleting only scratch space (`/tmp/…`) destroys nothing anyone keeps.
+            let kept = plain.is_empty() || plain.find_index({ p => location_in(p, base, cwd) != .Scratch }).is_some()
+            if (args.has("--recursive") || args.short("r") || args.short("R")) && kept { out.add(.RecursiveDelete, "rm -r") }
+            if sudo { out.add(.SystemDanger, "sudo rm") }
+            for p in plain { write_target(p, base, cwd, mut out) }
+        }
+        // A `/s`-shaped word is a Windows switch.
+        "rmdir" | "unlink" | "touch" | "mkdir" | "truncate" | "tee" => for p in plain { if !(p.len() == 2 && p.starts_with("/")) { write_target(p, base, cwd, mut out) } }
+        "cp" | "mv" | "install" | "ln" => if plain.len() >= 2 { write_target(plain[plain.len() - 1], base, cwd, mut out) }
+        "rsync" => if plain.len() >= 2 {
+            let dest = plain[plain.len() - 1].clone()
+            if dest.contains(":") && !has_drive(norm_path(dest)) { out.add(.NetworkExfil, "rsync upload") } else { write_target(dest, base, cwd, mut out) }
+        }
+        "scp" => out.add(.NetworkExfil, "scp")
+        "sed" | "perl" => if args.starts("-i") || args.has("--in-place") { for i in 1..std.num.max(plain.len(), 1) { write_target(plain[i], base, cwd, mut out) } }
+        "set-content" | "add-content" | "out-file" | "new-item" | "copy-item" | "move-item" => {
+            let last = prog == "copy-item" || prog == "move-item"
+            let fallback = if plain.is_empty() { Option<str>.None } else { Option<str>.Some(plain[if last { plain.len() - 1 } else { 0 }].clone()) }
+            if either(args.after("-path -literalpath -filepath -destination"), fallback) is .Some(p) { write_target(p, base, cwd, mut out) }
+        }
+        "sort" | "tree" => if args.file("-o --output") is .Some(file) { write_target(file, base, cwd, mut out) }
+        "find" => {
+            if args.has("-delete") { out.add(.RecursiveDelete, "find -delete") }
+            for i in 1..std.num.max(args.all.len(), 1) { if among(args.all[i - 1], "-exec -execdir -ok") && program_name(args.all[i]) == "rm" { out.add(.RecursiveDelete, "find -exec rm") } }
+        }
+        "rimraf" => out.add(.RecursiveDelete, "rmSync")
+        "remove-item" | "ri" => if args.all.find_index({ a => a.len() >= 2 && std.text.ascii_lower_str(a).starts_with("-r") && "-recurse".starts_with(std.text.ascii_lower_str(a)) }).is_some() { out.add(.RecursiveDelete, "Remove-Item -Recurse") }
+        "git" => {
+            if git_destructive(args) is .Some(label) { out.add(.GitDestructive, label) }
+            if args.file("--output") is .Some(file) { write_target(file, base, cwd, mut out) }
+        }
+        "chmod" => if (args.has("--recursive") || args.short("R")) && args.any("777 0777 a+rwx") { out.add(.SystemDanger, "chmod -R 777") }
+        "dd" => if args.starts("of=") { out.add(.SystemDanger, "dd of=") }
+        _ => if prog == "mkfs" || prog.starts_with("mkfs.") { out.add(.SystemDanger, "mkfs") }
+    }
+}
+
+/// Downloads and uploads.
+priv fn network_rules(prog: str, args: Args, next: Option<Segment>, base: Option<str>, cwd: str, mut out: Findings) {
+    match prog {
+        "curl" => {
+            if curl_uploads(args) && !loopback_only(args) { out.add(.NetworkExfil, "curl upload") }
+            if args.all.find_index({ a => a == "-o" || a == "--output" }) is .Some(i) && i + 1 < args.all.len() { write_target(args.all[i + 1], base, cwd, mut out) }
+        }
+        "wget" => if (args.starts("--post-data") || args.starts("--post-file") || args.starts("--body-")) && !loopback_only(args) { out.add(.NetworkExfil, "wget upload") }
+        "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => if args.after("-method") is .Some(m) && write_method(m) && !loopback_only(args) { out.add(.NetworkExfil, "http upload") }
+        _ => return
+    }
+    if next is .Some(reader) && runs_download(reader) { out.add(.NetworkExfil, "curl | sh") }
+}
+
+priv fn curl_uploads(args: Args) -> bool {
+    for i in 0..args.all.len() {
+        let a = args.all[i].clone()
+        if among(a, "-F -T --upload-file --json") || a.starts_with("--data") || a.starts_with("--form") || a.starts_with("-d") { return true }
+        if (a == "-X" || a == "--request") && i + 1 < args.all.len() && write_method(args.all[i + 1]) { return true }
+        if past(a, "-X") is .Some(m) && write_method(m) { return true }
+    }
+    false
+}
+
+priv fn write_method(m: str) -> bool { among(std.text.ascii_upper_str(m), "POST PUT PATCH DELETE") }
+
+/// A download piped straight into an interpreter that runs it (`curl … | sh`). An interpreter given
+/// its own code (`| python -c '…'`) only reads the download as data.
+priv fn runs_download(reader: Segment) -> bool {
+    let words = unwrap_words(reader.words).words
+    if words.is_empty() || !among(program_name(words[0]), "sh bash zsh dash fish python python3 node perl ruby iex invoke-expression") { return false }
+    !has_own_code(rest_of(words), "-c -e --eval -p --print -m")
+}
+
+/// The interpreter is given code by one of `flags`, by `-Command` or by a shell's `-c`.
+priv fn has_own_code(args: Args, flags: str) -> bool {
+    args.any(flags) || args.all.find_index({ a => std.text.eq_ignore_ascii_case(a, "-command") || shell_c_flag(a) }).is_some()
+}
+
+/// Databases, clouds, registries and credential stores. `program` is the program as written.
+priv fn service_rules(prog: str, program: str, args: Args, mut out: Findings) {
+    let plain = args.plain()
+    let first = plain.get_cloned(0) ?? ""
+    let second = plain.get_cloned(1) ?? ""
+    if among(prog, SQL_CLIENTS) { sql_findings(args.line(), mut out) }
+    match prog {
+        // `truncate` is a program of its own, in any case.
+        "drop" | "delete" => if std.text.is_ascii_upper(program.byte(0)) { sql_findings("$program ${args.line()}", mut out) }
+        "prisma" => {
+            if first == "migrate" && second == "reset" { out.add(.DatabaseDestructive, "prisma migrate reset") }
+            if first == "db" && second == "push" && args.has("--force-reset") { out.add(.DatabaseDestructive, "prisma db push --force-reset") }
+        }
+        "supabase" => if first == "db" && second == "reset" { out.add(.DatabaseDestructive, "supabase db reset") }
+        "rails" | "rake" => if args.any("db:drop db:reset db:schema:load") { out.add(.DatabaseDestructive, "rails db:drop") }
+        "terraform" | "tofu" => {
+            if first == "destroy" || (first == "apply" && args.has("-destroy")) { out.add(.InfraOrProd, "terraform destroy") } else if first == "apply" { out.add(.InfraOrProd, "terraform apply") }
+        }
+        "kubectl" | "oc" => for word in ["delete", "apply", "replace", "drain"] { if args.has(word) { out.add(.InfraOrProd, "kubectl $word") } }
+        "helm" => if first == "uninstall" || first == "delete" { out.add(.InfraOrProd, "helm uninstall") }
+        "aws" => if args.any("rm rb") || args.starts("delete") || args.starts("terminate") || args.starts("remove-") { out.add(.InfraOrProd, "aws delete") }
+        "gcloud" => if args.has("delete") { out.add(.InfraOrProd, "gcloud delete") }
+        "az" => if args.has("delete") { out.add(.InfraOrProd, "az delete") }
+        "vercel" => {
+            if args.has("--prod") || args.has("--production") || first == "promote" { out.add(.InfraOrProd, "vercel --prod") }
+            if first == "rm" || first == "remove" { out.add(.InfraOrProd, "vercel rm") }
+        }
+        "netlify" => if first == "deploy" && args.has("--prod") { out.add(.InfraOrProd, "netlify deploy --prod") }
+        "fly" | "flyctl" => if first == "deploy" { out.add(.InfraOrProd, "fly deploy") }
+        "cargo" => if first == "publish" { out.add(.InfraOrProd, "cargo publish") }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            if first == "publish" || second == "publish" { out.add(.InfraOrProd, "npm publish") }
+            if first == "unpublish" { out.add(.InfraOrProd, "npm unpublish") }
+        }
+        "gh" => match "$first $second" {
+            "repo delete" => out.add(.InfraOrProd, "gh repo delete")
+            "pr merge" => out.add(.InfraOrProd, "gh pr merge")
+            "release delete" => out.add(.InfraOrProd, "gh release delete")
+            "auth token" => out.add(.SecretTouch, "secret touch")
+            _ => {}
+        }
+        "security" => if among(first, "find-generic-password find-internet-password dump-keychain") { out.add(.SecretTouch, "secret touch") }
+        "echo" | "printf" | "write-output" | "write-host" => if args.all.find_index({ a => echoes_credential(a) }).is_some() { out.add(.SecretTouch, "secret echo") }
+        "printenv" => if plain.find_index({ p => credential_var(p) }).is_some() { out.add(.SecretTouch, "secret echo") }
+        _ => {}
+    }
+}
+
+/// Programs that run another command or a script.
+priv fn nested_rules(prog: str, args: Args, base: Option<str>, cwd: str, mut out: Findings, depth: u64) {
+    let edits_in_place = prog == "perl" && (args.starts("-i") || args.has("--in-place"))
+    if among(prog, INTERPRETERS) && !edits_in_place && args.any("-c -e --eval -p --print eval") { code_findings(args.line(), mut out) }
+    if among(prog, SHELLS) {
+        if args.all.find_index({ a => shell_c_flag(a) }) is .Some(i) {
+            for k in i + 1..args.all.len() {
+                if args.all[k] == "--" { continue }
+                shell_findings(args.all[k], base, cwd, mut out, depth + 1)
+                break
+            }
+        }
+    }
+    match prog {
+        // `fd -x cmd` runs `cmd` on every match.
+        "fd" | "fdfind" => if args.all.find_index({ a => among(a, "-x -X --exec --exec-batch") }) is .Some(i) { judge(Segment { words: args.all.slice(i + 1, args.all.len()) }, .None, base, cwd, mut out, depth + 1) }
+        "powershell" | "pwsh" | "cmd" => if args.after("-command -c /c") is .Some(script) { shell_findings(script, base, cwd, mut out, depth + 1) }
+        "eval" => shell_findings(args.line(), base, cwd, mut out, depth + 1)
+        "awk" | "gawk" | "mawk" | "nawk" => for a in args.all { for script in awk_system_calls(a) { shell_findings(script, base, cwd, mut out, depth + 1) } }
+        _ => {}
+    }
+}
+
+/// The findings of `script` read on stdin by `seg`'s program, when that program runs what it reads:
+/// a shell, a SQL client or an interpreter given no code of its own.
+priv fn stdin_findings(seg: Segment, script: str, base: Option<str>, cwd: str, mut out: Findings, depth: u64) {
+    if is_blank(script) { return }
+    let words = unwrap_words(seg.words).words
+    if words.is_empty() { return }
+    let prog = program_name(words[0])
+    let args = rest_of(words)
+    if among(prog, SHELLS) && !has_own_code(args, "") { shell_findings(script, base, cwd, mut out, depth + 1) }
+    if among(prog, SQL_CLIENTS) && !has_own_code(args, "-c --command -e --execute -Q -q") { sql_findings(script, mut out) }
+    if among(prog, INTERPRETERS) && !has_own_code(args, "-c -e --eval -p --print -m") { code_findings(script, mut out) }
+}
+
+/// Recursive deletes in an interpreter's code.
+priv fn code_findings(code: str, mut out: Findings) {
+    if code.contains("rmtree") { out.add(.RecursiveDelete, "rmtree") }
+    if code.contains("rmSync") || code.contains("rimraf") { out.add(.RecursiveDelete, "rmSync") }
+    if code.contains("rm_rf") { out.add(.RecursiveDelete, "rm_rf") }
+}
+
+/// A command that prints the whole environment: `env` or `printenv` with no command or name, `set`
+/// or `export` with no arguments, `declare -p`, PowerShell's `env:` drive.
+priv fn dumps_env(words: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < words.len() {
+        if among(words[i], KEYWORDS) {
+            i += 1
+        } else if among(program_name(words[i]), "sudo doas command builtin exec nohup time") {
+            i += 1
+            while i < words.len() && words[i].starts_with("-") { i += if among(words[i], "-u -g -C") { 2 } else { 1 } }
+        } else {
+            break
+        }
+    }
+    if i >= words.len() { return false }
+    let args = Args { all: words.slice(i + 1, words.len()) }
+    let flags_only = args.all.find_index({ a => !a.starts_with("-") }).is_none()
+    match program_name(words[i]) {
+        "env" => {
+            let k: u64 = 0
+            while k < args.all.len() {
+                let a = args.all[k].clone()
+                if among(a, "-u --unset -C --chdir") { k += 1 } else if !a.starts_with("-") && (!a.contains("=") || a.starts_with("=")) { return false }
+                k += 1
+            }
+            true
+        }
+        "printenv" | "export" => flags_only
+        "set" => args.all.is_empty()
+        "declare" | "typeset" => flags_only && args.all.find_index({ a => a.contains("p") || a.contains("x") }).is_some()
+        "get-childitem" | "gci" | "dir" | "ls" | "get-item" => args.all.find_index({ a => among(std.text.ascii_lower_str(a), "env: env:\\ env:/ env:* env:\\*") }).is_some()
+        _ => false
+    }
+}
+
+/// A variable whose name says it holds a credential: `*_TOKEN`, `*_SECRET*`, `*_API_KEY`, `*_PAT`.
+priv fn credential_var(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    for s in ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY"] { if upper.contains(s) { return true } }
+    upper.ends_with("_KEY") || upper.ends_with("_PASS") || upper.ends_with("_PAT")
+}
+
+/// Text that expands a credential variable: `$GITHUB_TOKEN`, `${API_KEY}`, `$env:SECRET`.
+priv fn echoes_credential(word: str) -> bool {
+    for i in 0..word.len() {
+        if word.byte(i) != '$' { continue }
+        let from = i + 1
+        if byte_or_nul(word, from) == '{' { from += 1 } else if std.text.ascii_lower_str(word[from..].clone()).starts_with("env:") { from += 4 }
+        let end = skip_chars(word, from, { c => is_ascii_alnum(c) || c == '_' })
+        if end > from && credential_var(word[from..end]) { return true }
+    }
+    false
+}
+
+/// Where each `needle` starts in `s`, none over another.
+pub fn places_of(s: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = s.find(needle) ?? s.len()
+    while at < s.len() {
+        out.push(at)
+        at = s.find_from(needle, at + needle.len()) ?? s.len()
+    }
+    out
+}
+
+/// The byte past the white space at `i`.
+pub fn past_space(s: str, i: u64) -> u64 { skip_chars(s, i, { c => is_space(c) }) }
+
+/// The command lines an awk program hands to `system("…")`, when written as a string literal.
+priv fn awk_system_calls(program: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in places_of(program, "system") {
+        let open = past_space(program, at + 6)
+        if byte_or_nul(program, open) != '(' { continue }
+        if js_literal(program, past_space(program, open + 1)) is .Some(l) { out.push(l.text.clone()) }
+    }
+    out
+}
+
+/// An awk program that runs a command (`system(…)`, `print | "cmd"`, `"cmd" | getline`) or writes a
+/// file (`print > "file"`).
+priv fn awk_runs_or_writes(program: str) -> bool {
+    for at in places_of(program, "system") { if byte_or_nul(program, past_space(program, at + 6)) == '(' { return true } }
+    for i in 0..program.len() {
+        let c = program.byte(i)
+        if c != '|' && c != '>' { continue }
+        let to = past_space(program, i + 1)
+        let next = byte_or_nul(program, to)
+        if next == '"' || (c == '|' && next == '&') || (c == '>' && next == '>') { return true }
+        if c == '|' && program[to..].starts_with("getline") { return true }
+    }
+    false
+}
+
+/// `git`'s subcommand and the words after it, past git's own options (`-C path`, `-c k=v`).
+priv struct GitWords { sub: str = "", rest: Args = Args { all: [] } }
+
+priv fn git_words(args: Args) -> GitWords {
+    let i: u64 = 0
+    while i < args.all.len() && args.all[i].starts_with("-") { i += if args.all[i] == "-C" || args.all[i] == "-c" { 2 } else { 1 } }
+    if i >= args.all.len() { return GitWords {} }
+    GitWords { sub: args.all[i].clone(), rest: Args { all: args.all.slice(i + 1, args.all.len()) } }
+}
+
+/// The destructive git commands: work or history a plain undo cannot bring back.
+priv fn git_destructive(args: Args) -> Option<str> {
+    let g = git_words(args)
+    let rest = g.rest.clone()
+    let forced = rest.has("--force") || rest.short("f")
+    let first = rest.all.get_cloned(0) ?? ""
+    let plus = rest.all.find_index({ a => a.len() > 1 && a.starts_with("+") }).is_some()
+    match g.sub {
+        // A `+` refspec (`+main`, `+HEAD:main`) forces that one ref.
+        "push" if forced || plus => .Some("git push --force")
+        "reset" if rest.has("--hard") => .Some("git reset --hard")
+        "clean" if forced && !rest.has("--dry-run") && !rest.short("n") => .Some("git clean -f")
+        "checkout" => {
+            let paths = rest.all.find_index({ a => a == "--" }) is .Some(i) && i + 1 < rest.all.len()
+            if paths || rest.has(".") || rest.has("--force") || rest.has("-f") { .Some("git checkout --") } else { .None }
+        }
+        "restore" => {
+            let staged_only = (rest.has("--staged") || rest.has("-S")) && !rest.has("--worktree") && !rest.has("-W")
+            if staged_only || rest.all.is_empty() { .None } else { .Some("git restore") }
+        }
+        "branch" if rest.short("D") || (rest.has("--delete") && rest.has("--force")) => .Some("git branch -D")
+        "stash" if first == "drop" || first == "clear" => .Some("git stash $first")
+        _ => .None
+    }
+}
+
+/// Adds each destructive statement in `sql`, in any case: `DROP TABLE`, `DROP DATABASE`, `DROP
+/// SCHEMA`, `TRUNCATE`, and a `DELETE FROM` with no `WHERE`.
+priv fn sql_findings(sql: str, mut out: Findings) {
+    for statement in sql.split(";") {
+        let words = split_chars(std.text.ascii_upper_str(statement), { c => is_space(c) || char_in(c, "'\"(),") })
+        for i in 1..std.num.max(words.len(), 1) {
+            match "${words[i - 1]} ${words[i]}" {
+                "DROP TABLE" => out.add(.DatabaseDestructive, "DROP TABLE")
+                "DROP DATABASE" => out.add(.DatabaseDestructive, "DROP DATABASE")
+                "DROP SCHEMA" => out.add(.DatabaseDestructive, "DROP SCHEMA")
+                "DELETE FROM" => if !words.contains("WHERE") { out.add(.DatabaseDestructive, "DELETE without WHERE") }
+                _ => {}
+            }
+        }
+        if words.contains("TRUNCATE") { out.add(.DatabaseDestructive, "TRUNCATE") }
+    }
+}
+
+// ---------------------------------------------------------------- what only reads, builds or tests
+
+/// Every command in `line` only reads, builds, tests or lints, and writes no file but a null sink.
+pub fn harmless_shell(line: str) -> bool {
+    let segs = segments(line)
+    for s in segs { if !harmless_segment(s) { return false } }
+    !segs.is_empty()
+}
+
+/// Programs that only read, whatever their arguments.
+priv const READERS: str = "ls pwd cat head tail wc less more file stat du df tree which whereis type echo printf grep egrep fgrep rg ag fd sort uniq cut tr jq yq diff cmp date whoami uname basename dirname realpath readlink true false cd test [ sleep nl column sha256sum shasum md5sum xxd od strings get-content gc get-childitem gci dir select-string sls get-item test-path get-location write-output write-host measure-object select-object where-object sort-object format-table format-list out-string resolve-path split-path join-path get-command convertfrom-json convertto-json get-date tsc eslint prettier vitest jest mocha pytest ruff mypy pyright biome oxlint rustc rustfmt clippy-driver"
+
+/// A package script that only checks or builds: `test`, `lint:fix`, `build:prod`.
+priv fn check_script(s: str) -> bool {
+    for p in ["test", "lint", "build", "typecheck", "type-check", "check", "tsc", "format:check", "fmt:check"] { if s == p || s.starts_with("$p:") { return true } }
+    false
+}
+
+priv fn harmless_segment(seg: Segment) -> bool {
+    for t in seg.writes { if !among(std.text.ascii_lower_str(t), "/dev/null nul $$null") { return false } }
+    let words = unwrap_words(seg.words).words
+    if words.is_empty() { return false }
+    let prog = program_name(words[0])
+    let args = rest_of(words)
+    let plain = args.plain()
+    let first = plain.get_cloned(0) ?? ""
+    // A reader's flags that write a file or run another program.
+    let writes_or_runs = match prog {
+        "sort" | "tree" => "-o --output"
+        "git" => "--output"
+        "fd" | "fdfind" => "-x -X --exec --exec-batch"
+        "rg" => "--pre"
+        _ => ""
+    }
+    for a in args.all { if among(a, writes_or_runs) || (split_once(a, "=") is .Some(p) && among(p.0, writes_or_runs)) { return false } }
+    if among(prog, READERS) { return true }
+    match prog {
+        "sed" => !args.starts("-i") && !args.has("--in-place")
+        // A program file may run anything; an inline one is read.
+        "awk" | "gawk" | "mawk" | "nawk" => args.all.find_index({ a => a == "--file" || a.starts_with("-f") || awk_runs_or_writes(a) }).is_none()
+        // With a name or `-F file` it sets the host name.
+        "hostname" => args.all.find_index({ a => !among(a, "-f -s -i -I -d -a -A --fqdn --long --short --ip-address --all-ip-addresses --domain --alias") }).is_none()
+        "find" => !args.any("-delete -exec -execdir -ok -okdir -fprint -fprintf -fls")
+        "git" => git_reads(args)
+        "cargo" => !args.all.is_empty() && (first.is_empty() || among(first, "test t build b check c clippy fmt doc bench tree metadata nextest version"))
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            if among(first, "test t ls list outdated view why audit") { return true }
+            if first == "run" || first == "run-script" { check_script(plain.get_cloned(1) ?? "") } else { prog != "npm" && check_script(first) }
+        }
+        "go" => among(first, "test build vet fmt list version env")
+        "python" | "python3" | "py" => args.all.len() > 1 && args.all[0] == "-m" && among(args.all[1], "pytest mypy ruff unittest compileall")
+        "make" => first.is_empty() || among(first, "test check lint build fmt all")
+        "gradle" | "gradlew" => among(first, "test build check")
+        "mvn" => among(first, "test verify compile package")
+        "dotnet" | "swift" => among(first, "test build")
+        _ => false
+    }
+}
+
+/// A git command that only reads (or only fetches).
+priv fn git_reads(args: Args) -> bool {
+    let g = git_words(args)
+    let rest = g.rest.clone()
+    let first = rest.all.get_cloned(0) ?? ""
+    if among(g.sub, "status diff log show rev-parse blame ls-files ls-tree describe shortlog grep cat-file show-ref merge-base fetch rev-list") { return true }
+    match g.sub {
+        "branch" => rest.all.find_index({ a => !among(a, "-a -r -v -vv --list --show-current --all --remotes --no-color") }).is_none()
+        "remote" => rest.all.find_index({ a => a != "-v" }).is_none() || first == "show" || first == "get-url"
+        "tag" => rest.all.find_index({ a => a != "-l" && a != "--list" }).is_none()
+        "stash" => first == "list" || first == "show"
+        "reflog" => rest.all.is_empty() || first == "show"
+        "config" => rest.any("--get --list -l --get-all")
+        "worktree" => first == "list"
+        _ => false
+    }
+}

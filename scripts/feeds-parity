@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Runs the same cases through the Rust board and feed parsers and their Blood port, and prints
+every difference.
+
+Cases: the recorded fixtures and hand-written sessions of every tool, then seeded mutations of them
+(missing fields, wrong types, cut JSON, unknown events, huge and odd strings). Only repo fixtures and
+generated data are used.
+
+Two differences are expected and left out. The words after `the rail cannot read: ` in a T3 Code or
+Capy error: both sides refuse the same text, but Rust names its own types there. The last digit of
+some floats (`5e-32`): serde_json rounds them a step off, Blood reads the nearest float.
+
+usage: scripts/feeds-parity [--random N] [--seed S] [--show N] [--only WORD]
+"""
+import argparse, collections, copy, json, os, pathlib, random, re, subprocess, sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FIX = ROOT / "crates/ward-core/tests/fixtures"
+FILES = ROOT / "target/feeds-parity"
+NOW = 1_796_536_800_000 + 12 * 60_000
+DAY = 86_400_000
+
+
+def fixture(name):
+    return (FIX / name).read_text()
+
+
+def ev(kind, data, **more):
+    return {"do": "opencode line", "text": "data: " + json.dumps({"id": "evt", "type": kind, "data": data, **more}, ensure_ascii=False)}
+
+
+def rex(block, name, payload):
+    return {"do": "rex line", "text": json.dumps({"type": "session_event", "payload": {"session_id": "session:1", "event": {"type": "block_event", "payload": {"block_id": block, "name": name, "payload": payload}}}})}
+
+
+def report(block, id, record):
+    return rex(block, "program_status_changed", {"id": id, "record": record, "reason": "report"})
+
+
+def hook(id, tool, tool_input, **more):
+    return {"do": "hook", "id": id, "line": json.dumps({"session_id": "s1", "cwd": "/work/app", "tool_name": tool, "tool_input": tool_input, "pid": 42, "transcript_path": "/t.jsonl", **more}, ensure_ascii=False)}
+
+
+def agents(rows, config=None):
+    return {"config": config, "out": json.dumps(rows)}
+
+
+def opencode_cases():
+    s, at = {"sessionID": "ses_1"}, {"location": {"directory": "/w/my-app"}}
+    shell = {"id": "per_1", **s, "action": "shell", "resources": ["rm -rf target", " ", "git reset --hard"], "save": ["rm *", "", " "], "message": "why"}
+    form = {"id": "frm_1", **s, "title": "Questions", "fields": [{"key": "edge", "type": "string", "title": "Edge", "description": "Which edge?", "custom": True, "options": [{"value": "left", "label": "Left"}, {"value": "right", "label": " "}, {"label": "x"}]}, {"hidden": True, "type": "string"}]}
+    messages = {"data": [
+        {"id": "m2", "type": "assistant", "finish": "tool-calls", "content": [{"type": "text", "text": " Both lines now. "}, {"type": "tool", "id": "c1", "name": "edit", "state": {"input": {"path": "a.txt", "oldString": "line 3\nx", "newString": "LINE\nx"}}}, {"type": "tool", "id": "c2", "name": "write", "state": {"input": {"filePath": "notes.txt", "content": "keep\nnew\n"}}}]},
+        {"id": "m1", "type": "assistant", "finish": "stop", "content": [{"type": "reasoning", "text": "hm"}, {"type": "text", "text": "## Result\n\n- Fixed the **flaky** [test](http://x) in `a.rs`. It waits now."}]},
+        {"id": "m0", "type": "user", "text": "fix  both\nlines"}]}
+    yield [{"do": "opencode line", "text": l} for l in fixture("opencode-run-succeeded.sse").split("\n")]
+    yield [ev("session.created", {**s, "slug": "brave-owl", "location": {"directory": "/w/api/"}}), ev("session.renamed", {**s, "title": "Fix it"}), ev("session.execution.started", s), ev("permission.asked", shell, **at), ev("permission.replied", {**s, "requestID": "per_1", "reply": "reject"}), ev("session.execution.succeeded", s), {"do": "opencode summary", "id": "ses_1", "messages": messages}]
+    yield [ev("permission.asked", shell, **at), ev("form.created", {"form": form}, **at), ev("form.replied", {**s, "id": "frm_1"}), ev("session.status", {**s, "status": {"type": "retry", "attempt": 2, "message": "overloaded"}})]
+    yield [ev("form.created", {"form": form}), ev("form.cancelled", {**s, "id": "frm_1"}), ev("session.execution.failed", {**s, "error": {"message": "no credit"}}), {"do": "dismiss", "tool": "OpenCode", "id": "ses_1"}, ev("session.execution.failed", s), ev("session.archived", s), ev("session.execution.started", s), ev("session.unarchived", s), ev("session.status", {**s, "status": {"type": "busy"}})]
+    detail = {"info": {"data": {"id": "ses_1", "title": "Deploy", "location": {"directory": "/w/api"}}}, "permissions": {"data": [shell, {"id": "per_2", "action": "edit", "resources": ["a.rs", "b.rs"]}, {"id": "per_3"}]}, "forms": {"data": [form]}}
+    yield [ev("permission.asked", shell), ev("session.execution.started", {"sessionID": "ses_2"}), {"do": "opencode reconcile", "active": {"data": {"ses_1": {"type": "running"}}}, "details": [detail]}, ev("permission.replied", {**s, "requestID": "per_1", "decision": "reject"}), {"do": "opencode info", "info": {"id": "ses_9", "title": ""}}]
+    for source in ({"messageID": "m2", "id": "c1"}, {"messageID": "m2", "id": "c2"}, {"messageID": "m9", "id": "c1"}, None):
+        yield [{"do": "opencode context", "messages": messages, "source": source, "dir": str(FILES)}]
+    yield [{"do": "opencode event", "event": {"type": "permission.asked", "data": shell}}]
+
+
+def claude_cases():
+    a = {"kind": "interactive", "cwd": "/work/worktrees/app/x-0123456789ab", "startedAt": 1, "pid": 42, "sessionId": "s1", "name": "auth refactor", "status": "waiting", "waitingFor": "permission prompt"}
+    b = {"kind": "background", "cwd": "/work/api", "startedAt": NOW - 5000, "id": "short", "sessionId": "bg1", "state": "working"}
+    bash = {"command": "cargo test\n  --all", "description": "x"}
+    ask = {"questions": [{"question": "Which db?", "multiSelect": False, "options": [{"label": "pg"}, {"label": " "}, {"label": "lite"}]}]}
+    yield [{"do": "claude", "reads": [agents([a, b])]}, {"do": "claude", "reads": [agents([{**a, "status": "busy"}, {**b, "state": "done"}])]}, {"do": "claude", "reads": [agents([{**a, "status": "idle"}])]}]
+    yield [{"do": "claude", "reads": [agents([a]), agents([b, {**a, "status": "busy"}], "/h/.claude-work")]}, {"do": "claude", "reads": [{"error": "timed out"}, agents([b], "/h/.claude-work")]}, {"do": "claude", "reads": [{"error": "timed out"}, {"config": "/h/.claude-work", "out": "nope"}]}, {"do": "claude", "reads": [agents([])], "hidden": ["bg1"]}]
+    yield [hook("h1", "Bash", bash), {"do": "claude", "reads": [agents([a])]}, hook("h2", "AskUserQuestion", ask, red_zone="scope escape"), {"do": "claude", "reads": [agents([{**a, "status": "busy"}])]}, {"do": "hook answered", "id": "h2"}]
+    yield [hook("h1", "Edit", {"file_path": "a.rs", "old_string": "a\nb\nc\nd\ne", "new_string": "a\nb\nC\nd\ne"}, red_zone="scope escape"), {"do": "hook answered", "id": "h1", "rejected": True, "now": NOW + 3000}, {"do": "claude", "reads": [agents([a])], "now": NOW + 5000}, {"do": "claude", "reads": [agents([a])], "now": NOW + 12000}]
+    yield [hook("h1", "Bash", bash), {"do": "claude", "reads": [agents([])], "now": NOW + 100}, {"do": "claude", "reads": [agents([])], "now": NOW + 9000}, hook("h2", "Bash", bash), {"do": "hook closed", "id": "h2"}]
+    yield [hook("h1", "Bash", bash, agent="codex", title="Nightly"), hook("h2", "apply_patch", {"command": PATCH}, agent="codex"), {"do": "hook closed", "id": "h1"}, {"do": "hook answered", "id": "h2", "rejected": True}]
+    for tool, i in [("Write", {"file_path": str(FILES / "notes.txt"), "content": "keep\nmore"}), ("Write", {"file_path": "fresh.txt", "content": "a\nb\n"}), ("Write", {"file_path": "big.txt", "content": "x"}), ("Write", {"file_path": "bin.dat", "content": "x"}), ("Write", {"file_path": "", "content": "x"}), ("Write", {"file_path": "~/x", "content": "x"}),
+                    ("Edit", {"file_path": "many.rs", "old_string": "let x", "new_string": "let y", "replace_all": True}), ("Edit", {"file_path": "many.rs", "old_string": "keep\n", "new_string": "", "replace_all": False}), ("MultiEdit", {"file_path": "/a", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c\n", "new_string": "c"}, {}]}),
+                    ("Read", {"file_path": " a.rs ", "limit": 3}), ("Grep", {"pattern": "x", "-n": True}), ("WebFetch", {"url": "http://x", "prompt": "p"}), ("mcp__x__y", {"a": 1})]:
+        yield [{"do": "claude change", "tool": tool, "input": i, "cwd": str(FILES)}, hook("h1", tool, i, cwd=str(FILES))]
+    yield [{"do": "claude config dirs", "home": "/h/", "env": "/h/.claude-x/", "found": [".claude-work", "!.claude-old", ".claude", ".claude-x", ".claude-a"]}]
+    yield [{"do": "claude session file", "text": json.dumps({"sessionId": "s1", "entrypoint": "t3-code", "status": "busy", "x": 1})}]
+    t = [{"type": "user", "message": {"content": "old"}}, {"type": "assistant", "message": {"content": [{"type": "text", "text": "old words"}]}}, {"type": "user", "isMeta": True, "message": {"content": "meta"}}, {"type": "user", "message": {"content": [{"type": "tool_result"}, {"type": "text", "text": "Rename  it " + "p " * 200}]}}, {"type": "assistant", "message": {"content": [{"type": "text", "text": "word " * 200 + "last"}, {"type": "tool_use"}]}}, {"type": "user", "message": {"content": "<local-command>"}}]
+    yield [{"do": "claude context", "text": "\n".join(map(json.dumps, t))}]
+    c = [{"payload": {"type": "item_completed", "item": {"type": k, "content": [{"type": "text", "text": x}, {"type": "Text", "text": " y "}]}}} for k, x in [("UserMessage", "do"), ("AgentMessage", "doing"), ("Reasoning", "z")]]
+    yield [{"do": "codex context", "text": "\n".join(map(json.dumps, c))}]
+    yield [{"do": "codex index", "id": "t1", "text": "\n".join(map(json.dumps, [{"id": "t1", "thread_name": "Old"}, {"id": "t1", "thread_name": " New "}, {"id": "t1", "thread_name": " "}, {"id": "t2", "thread_name": "Other"}]))}, {"do": "codex index", "text": json.dumps({"type": "session_meta", "payload": {"originator": "codex-tui"}})}]
+    yield [{"do": "codex patch", "text": PATCH, "cwd": "/w/"}]
+    for r in ({"decision": "allow"}, {"decision": "pass"}, {"decision": "deny", "message": "no"}, {"decision": "answer", "answers": {"q": "a"}}):
+        yield [{"do": "hook reply", "text": json.dumps(r)}]
+    yield [{"do": "control", "text": "{\"ward\":\"demo\"}"}, {"do": "control", "text": "{\"ward\":\"shown\"}"}]
+
+
+PATCH = "*** Begin Patch\n*** Update File: ./src/a.rs\n@@ fn alpha\n same\n-old\n+new\n@@\n\n+more\n*** End of File\n*** End Patch\n"
+
+
+def t3_cases():
+    frames, cards = fixture("t3-shell-stream.jsonl"), json.loads(fixture("t3-cards.json"))
+    yield [{"do": "t3", "text": l} for l in frames.split("\n")]
+    yield [{"do": "t3", "text": frames}]
+    def thread(id="t1", status="running", **more):
+        return {"id": id, "projectId": "p1", "title": " Fix it ", "status": status, "latestRunStartedAt": "2026-12-06T06:00:00.000Z", "updatedAt": "2026-12-06T06:05:00.000Z", "activeRunId": "run-1", **more}
+    def chunk(*items):
+        return {"do": "t3", "text": json.dumps({"_tag": "Chunk", "requestId": "1", "values": list(items)})}
+    def updated(t, n=9):
+        return {"kind": "thread.updated", "sequence": n, "thread": t, "extra": {"a": [1, "x"]}}
+    ask = {"id": "r1", "kind": "command", "createdAt": "2026-12-06T06:04:00Z"}
+    snapshot = {"kind": "snapshot", "snapshot": {"snapshotSequence": 7, "projects": [{"id": "p1", "title": "ward", "workspaceRoot": "/w/ward"}], "threads": [thread(), thread("t2", "completed", latestRunCompletedAt="2026-12-06T06:06:00Z"), thread("t3", "failed", lastError="boom"), thread("t4", "running", lineage={"relationshipToParent": "subagent"}), thread("t5", "idle", pendingRuntimeRequest={"id": "r5", "kind": "user_input"}), {"id": 5}]}}
+    command = {"item": {"type": "approval_request", "requestKind": "command", "prompt": "rm -rf build "}}
+    question = {"item": {"type": "user_input_request", "questions": [{"id": "q1", "question": "Which?", "options": [{"label": "A"}, {"label": " B "}, {}], "allowCustomAnswer": True}]}}
+    yield [chunk(snapshot), chunk(updated(thread(pendingRuntimeRequest=ask))), {"do": "t3 detail", "thread": "t1", "id": "r1", "value": command}, chunk(updated(thread(), 10))]
+    yield [{"do": "t3 detail", "thread": "t5", "id": "r5", "value": question}, chunk(snapshot), chunk({"kind": "thread.removed", "sequence": 11, "threadId": "t2"}, {"kind": "project.updated", "project": {"id": "p2", "workspaceRoot": "/x"}}, {"kind": "project.removed", "projectId": "p1"}), chunk(updated(thread(status="stopped")))]
+    yield [chunk(snapshot), chunk({**snapshot, "resolvedRepositoryIdentityRoots": ["/w"], "snapshot": {"snapshotSequence": 9, "threads": [], "projects": [{"id": "p1", "workspaceRoot": "/moved"}]}}), chunk(updated(thread(worktreePath="/wt/a", archivedAt="x")))]
+    for name, card in (cards.items() if isinstance(cards, dict) else enumerate(cards)):
+        yield [chunk(updated(thread(pendingRuntimeRequest=ask))), {"do": "t3 detail", "thread": "t1", "id": "r1", "value": card}]
+    for exit in ({"_tag": "Success", "value": {"item": 1}}, {"_tag": "Failure", "cause": [{"error": {"message": "Request r1 is resolved."}}]}, {"_tag": "Failure", "cause": [{"error": {"detail": "No orchestration projection exists for thread t1"}}]}, {"_tag": "Failure", "cause": [{"defect": {"b": 1, "a": 2}}]}, {"_tag": "Failure"}):
+        yield [{"do": "t3", "text": json.dumps({"_tag": "Exit", "requestId": "4", "exit": exit})}]
+    for number in ("0.00001", "0.0001", "1e-7", "1e15", "1e16", "1e21", "-0", "-0.0", "1.50", "5e-324", "-9223372036854775809", "9223372036854775808", "0.1", "100.0", "12345.678e2"):
+        yield [{"do": "t3", "text": "{\"_tag\":\"Exit\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"defect\":[%s]}]}}" % number}]
+    yield [{"do": "t3", "text": "{\"_tag\":\"Ping\"}\n\n{\"_tag\":\"Pong\"}\n{\"_tag\":\"Defect\"}"}]
+    p = json.loads(fixture("t3-projection.json"))
+    for request in set(re.findall(r'"requestId": ?"([^"]+)"', fixture("t3-projection.json"))) | {"none"}:
+        yield [{"do": "t3 context", "id": request, "value": p}, {"do": "t3 context", "id": request, "value": p.get("projection", p) if isinstance(p, dict) else p}]
+    items = [{"type": "file_change", "ordinal": 5, "fileName": "a", "oldStr": "x\n", "newStr": "y\n"}, {"type": "user_message", "ordinal": 1, "text": "go"}, {"type": "assistant_message", "ordinal": 2, "text": "ok"}, {"type": "assistant_message", "ordinal": 3, "text": "sub", "parentItemId": "z"}, {"type": "approval", "ordinal": 9, "requestId": "r1"}, {"type": "assistant_message", "ordinal": 10, "text": "late"}]
+    yield [{"do": "t3 context", "id": "r1", "value": {"turnItems": items}}]
+    yield [{"do": "t3 frames", "id": "r/1 é", "text": "t 1"}]
+
+
+def capy_cases():
+    p1, p2 = fixture("capy-threads-page1.json"), fixture("capy-threads-page2.json")
+    poll = {"do": "capy", "pages": [p1, p2], "messages": fixture("capy-messages.json"), "projects": fixture("capy-projects.json"), "answered": [], "live": False, "now": 1_797_243_000_000}
+    yield [poll]
+    yield [poll, {**poll, "live": True, "answered": ["ask_1"], "now": poll["now"] + 60_000}, {**poll, "pages": [p2], "now": poll["now"] + 8 * DAY}]
+    ask = {"id": "jam_1", "projectId": "p", "title": None, "status": "idle", "needsYou": True, "member": True, "lastActivityAt": None, "updatedAt": "2026-12-14T10:00:00Z", "ask": {"key": "", "kind": "environment", "text": " Add KEY "}}
+    yield [{**poll, "pages": [json.dumps({"items": [ask, {**ask, "id": "jam_2", "ask": None}, {**ask, "id": "jam_3", "status": "new", "needsYou": None}], "cursor": "c"})]}]
+    for e in json.loads(fixture("capy-errors.json")).values():
+        yield [{"do": "capy error", "text": json.dumps(e)}]
+    for k in (" capy_abc123\n", "", "sk-1", "capy_a b", "capy_é", "capy_\u0001"):
+        yield [{"do": "capy key", "text": k}]
+
+
+def rex_cases():
+    yield [{"do": "rex line", "text": l} for l in fixture("rex-events.jsonl").split("\n")]
+    process, status = json.loads(fixture("rex-process.json")), json.loads(fixture("rex-program-status.json"))
+    block = {"session": "session:1", "block": "block:1", "process": process, "status": status}
+    yield [report("block:9", "", {"state": "working"}), {"do": "rex reconcile", "blocks": [block]}, {"do": "rex reconcile", "blocks": [block, {**block, "block": "block:2", "process": {"child": {"cwd": "/c"}}}]}, {"do": "rex cli", "value": process}]
+    r = {"state": "blocked", "kind": "permission", "msg": "rm -rf build", "app": "cargo", "title": "build", "owner": {"pid": 42, "name": "make"}, "updated_at": "2026-12-04T17:45:00.814922-03:00"}
+    yield [rex("block:1", "process_changed", {"foreground": {"cwd": "/code/api", "pid": 9}}), report("block:1", "", r), report("block:1", "x", {**r, "kind": "question"}), report("block:1", "y", {"state": "error", "effective_app": "opencode"}), rex("block:1", "child_exited", {}), rex("block:1", "program_status_removed", {"ids": ["y", 3]})]
+    yield [{"do": "report", "tool": "Claude Code", "id": "s1", "base": "running", "pid": 42}, report("block:1", "", r), {"do": "health", "tool": "OpenCode", "health": "live"}, report("block:2", "", {**r, "app": "opencode", "owner": {}}), {"do": "health", "tool": "Rex", "health": "down", "text": "closed"}]
+    yield [report("block:1", "", r), {"do": "rex line", "text": json.dumps({"type": "session_event", "payload": {"session_id": "session:1", "event": {"type": "block_closed", "payload": {"block_id": "block:1"}}}})}, report("block:2", "", r), {"do": "rex line", "text": json.dumps({"type": "session_destroyed", "payload": {"session_id": "session:1"}})}]
+    yield [{"do": "rex cli", "value": {"sessions": [{"session_id": "a", "label": "w"}, {"label": "x"}], "blocks": [{"block_id": "b1"}, {}], "foreground": {"pid": 7}, "child": {"pid": 8256}}}]
+
+
+TEXTS = ["", " ", "/", "a", "héllo wörld", "/w/worktrees/ward/t3-2ac4ebb2-fdfe75e683e492cc", "/w/worktrees", "/x/review-landing-f0a82ae4f9e250dd/", "/x/a-very-long-project-name-that-goes-on", "/日本語のフォルダ日本語のフォルダ日本語のフォルダ-0123456", "a\rb", "a\u202eb", "a\u200bb", "a\nb", "\u00a0x\u3000",
+         "## Result\n\nDone. More", "1. Ran __it__! ok", "> - * quoted? yes", "[a](b) [c](d", "word " * 60, "```\ncode\n```\ntext", "#hash", "# ", "2026-12-04T17:45:00.814922-03:00", "2026-12-04T17:45:00Z", "9999-99-99T99:99:99+99:99", "2026-12-04T17:45:00.Z", "-999-12-04T17:45:00+00:00", "2026-1é-04T17:45:00Z", "+026-02-29T00:00:00.12345678z",
+         "http://u:p@127.0.0.1:4096/x", "https://a@b@c", "x://", "é" * 50, "\u0000\u001b[31m", "line\r\nnext\r", "-", "a/../b"]
+
+
+def plain_cases():
+    for i, t in enumerate(TEXTS):
+        for do in ("brief", "shows", "problem", "capy window", "control", "waits", "t3 frames", "opencode line", "rex line", "claude session file", "t3"):
+            yield [{"do": do, "text": t, "id": t}]
+        yield [{"do": "place", "text": t, "paths": TEXTS[i // 2:i + 6] + ["/other/" + t]}]
+        yield [report("b", "", {"state": "blocked", "updated_at": t, "title": t, "msg": t})]
+        yield [{"do": "claude", "reads": [{"out": t}]}]
+    yield [{"do": "waits", "text": json.dumps({"day": 20261205, "waits": w}), "day": 20261205} for w in ([], [3], [3, 9], [40000, 5000, 12000], [1, 2, 2 ** 40, 7])]
+    yield [{"do": "demo"}, {"do": "demo answer", "id": f"demo-{NOW + 1}", "text": " no "}, {"do": "demo"}, {"do": "demo answer", "id": "old"}]
+
+
+def rust_strings(name):
+    """The string literals of a Rust test file: its commands, paths and secrets."""
+    text = re.sub(r"^\s*//.*$", "", (ROOT / "crates/ward-core/tests" / name).read_text(), flags=re.M)
+    raw = re.findall(r'\br"([^"]*)"', text) + re.findall(r'\br#"(.*?)"#', text, flags=re.S)
+    text = re.sub(r"""\br#".*?"#|\br"[^"]*"|'\\?"'""", " ", text, flags=re.S)
+    known = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\n": " "}
+    plain = [re.sub(r"\\(.)", lambda m: known.get(m[1], m[1]), t, flags=re.S) for t in re.findall(r'"((?:[^"\\]|\\.)*)"', text, flags=re.S)]
+    return list(dict.fromkeys(plain + raw))
+
+
+AT, REPO, WIN = "2026-12-06T10:00:00.000Z", "/Users/me/code/api", "C:\\Users\\me\\code\\api"
+STRINGS = rust_strings("audit_v2.rs") + rust_strings("props_audit.rs")
+RUNS = [s for s in STRINGS if "{}" in s and ":" not in s]
+COMMANDS = [s for s in STRINGS if " " in s and "{}" not in s]
+SHELL_BITS = ["$(", ")", "`", "\"", "'", "\\", "\n", "|", "&&", ";", ">", ">>", "2>&1", "<<EOF\n", "\nEOF\n", "<<<", "<", "&>", "#", " ", "=", "/tmp/x", "~/.zshrc", ".env", "rm -rf", "sudo", "cd ..", "é", "$TOKEN", "@'\n", "\n'@", "--", "-c", "{", "}", "fd -x", "awk 'BEGIN{system(\"rm -r x\")}'"]
+SECRET_BITS = ["token=", "\"password\":", "Bearer ", "sk-live-abc123def", "ghp_abcdef0123456789", "AKIAIOSFODNN7EXAMPLE", "-u me:pw", "https://a:b@c.io/x", "--password ", "-H 'Cookie: a=b'", "Authorization: ", "mysql -psecret", "/Users/me/x", "C:\\Users\\me\\x", "/c/Users/me/x", "/mnt/c/Users/me", "\"", "'", " ", "\\\"", ",", "&", "=", ":", "\n", "é", "api_key: ", "***", "PGPASSWORD=x", "eyJhbGciOi.eyJzdWIi.sig"]
+CWDS = [REPO, WIN, "/Users/me", "", "/", "/c/Users/me/code/api", "relative"]
+HOMES = ["/Users/me", "C:\\Users\\me", "/", "", "/Users/me/", None, "c:/Users/me"]
+
+
+def claude_call(id, tool, input, at=AT, **more):
+    return json.dumps({"type": "assistant", "sessionId": "s", "cwd": REPO, "timestamp": at, "message": {"content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": id, "name": tool, "input": input}]}, **more})
+
+
+def claude_result(id, decision):
+    v = {"type": "user", "timestamp": AT, "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "out"}]}}
+    return json.dumps(v if decision is None else {**v, "permissionDecision": decision})
+
+
+ANSWERS = [None, {"decision": "accept", "source": "config"}, {"decision": "accept", "source": "user_temporary"}, {"decision": "reject", "source": "user_reject"}, {"decision": "reject", "source": "hook", "reasonCode": "hook:PreToolUse"}, {"decision": "accept", "source": "hook", "reasonCode": "hook:PermissionRequest"}, "odd"]
+
+
+def codex_line(kind, payload, at=AT):
+    return json.dumps({"timestamp": at, "type": kind, "payload": payload})
+
+
+def codex_file(commands):
+    out = [codex_line("session_meta", {"id": "x", "cwd": REPO})]
+    policies = ["never", "on-request", "on-failure", {"granular": {"sandbox_approval": False}}, {"granular": {"sandbox_approval": True}}, None]
+    for i, c in enumerate(commands):
+        if i % 3 == 0:
+            out.append(codex_line("turn_context", {"cwd": REPO, "approval_policy": policies[i // 3 % len(policies)]}))
+        args = [{"command": ["bash", "-lc", c], "workdir": REPO}, {"command": c.split(" ")}, {"cmd": c}][i % 3]
+        js = c.replace("\\", "\\\\").replace("`", "\\`")
+        out.append(codex_line("response_item", [
+            {"type": "function_call", "name": ["shell", "shell_command", "exec_command"][i % 3], "arguments": json.dumps(args), "call_id": f"c{i}"},
+            {"type": "local_shell_call", "call_id": f"c{i}", "action": {"command": ["/bin/zsh", "-c", c], "working_directory": REPO}},
+            {"type": "custom_tool_call", "call_id": f"c{i}", "name": "exec", "input": f"const r = await tools.exec_command({{cmd:`{js}`, n: [1,{{a:')'}}], 'workdir': \"/tmp\\u0041\\n\"}});\nawait tools.apply_patch(`*** Begin Patch\n*** Update File: a{i}.rs\n*** Move to: /etc/b{i}\n*** End Patch`); tools.shell_command({{cmd}})"},
+            {"type": "custom_tool_call", "call_id": f"c{i}", "name": "apply_patch", "input": f"*** Begin Patch\n*** Add File: {c}\n+x\n*** Delete File: ../{i}\n*** End Patch"}][i % 4]))
+        out.append(codex_line("event_msg", {"type": "patch_apply_end", "call_id": f"p{i}", "changes": {f"{REPO}/a{i}.rs": {}, f"/etc/b{i}": {}} if i % 2 else {c: {}}}))
+    return "\n".join(out)
+
+
+def audit_file(commands, answers=ANSWERS, eol="\n"):
+    out = []
+    for i, c in enumerate(commands):
+        tool = ["Bash", "Read", "Bash", "Edit", "WebFetch"][i % 5]
+        out.append(claude_call(f"t{i}", tool, {"command": c} if tool == "Bash" else {"file_path": c, "content": "x"}))
+        if i % 7:
+            out.append(claude_result(f"t{i}", answers[i % len(answers)]))
+    return eol.join(out)
+
+
+def audit_case(commands, home="/Users/me", **more):
+    k = max(1, len(commands) // 3)
+    rows = [{"session": f"s{i % 2}", "tool": ["bash", "read", "edit"][i % 3], "input": {"command": c, "filePath": c}, "cwd": REPO, "at": NOW - i * DAY, "decision": ["unknown", "no_ask"][i % 9 == 8]} for i, c in enumerate(commands[:12])]
+    return [{"do": "audit", "claude": [audit_file(commands[:k]), audit_file(commands[k:], eol="\r\n")], "codex": [codex_file(commands)], "opencode": rows, "since": NOW - 6 * DAY, "notes": ["OpenCode: " + commands[0]], "home": home, **more}]
+
+
+def call_case(command, cwd=REPO):
+    return [{"do": "audit call", "tool": "Bash", "input": {"command": command}, "cwd": cwd}] + [{"do": "audit call", "tool": t, "input": {"file_path": command}, "cwd": cwd} for t in ("Read", "Write")]
+
+
+def audit_cases():
+    for c in STRINGS:
+        yield call_case(c)
+        yield call_case(c, WIN)
+        yield [{"do": "redact", "text": c, "home": h} for h in HOMES]
+    for run in RUNS:
+        for c in COMMANDS[::9]:
+            yield call_case(run.replace("{}", c))
+    for i in range(0, len(COMMANDS), 20):
+        yield audit_case(COMMANDS[i:i + 20], HOMES[i // 20 % len(HOMES)])
+    yield audit_case([f"rm -rf build-{i % 1100}" for i in range(2300)])
+    yield audit_case(["ls"], unscanned=1)
+    yield audit_case(["ls"], unscanned=3000, since=NOW)
+    yield audit_case(["ls"], unscanned=0)
+    yield [{"do": "patch paths", "text": t} for t in ["", "*** Add File: a\r\n*** Update File:  b \n*** Delete File: \n*** Move to: c\n +*** Add File: d", *TEXTS]]
+    for tool in ("bash", "LS", "container.exec", "NotebookEdit", "patch", "Task", ""):
+        for input in ({"command": ["bash", "-lc", "rm -r x"]}, {"command": ["rm", "-rf", "a b"]}, {"command": ["cmd", "/c", "ls"]}, {"command": [1, "ls"]}, {"cmd": "git push -f"}, {"path": "/etc/x", "paths": ["a", "../b", 3]}, {"patch": "*** Add File: /etc/a"}, {"notebook_path": "~/.ssh/a"}, None, [], "ls"):
+            yield [{"do": "audit call", "tool": tool, "input": input, "cwd": REPO}]
+
+
+def spliced(rng, bits, text):
+    for _ in range(rng.randint(1, 6)):
+        i = rng.randint(0, len(text))
+        text = text[:i] + rng.choice(bits) + text[i:]
+    return text
+
+
+def shell_case(rng):
+    c = rng.choice(COMMANDS)
+    for _ in range(rng.randint(0, 3)):
+        c = rng.choice([lambda: rng.choice(RUNS).replace("{}", c), lambda: c + rng.choice([" && ", " | ", "; ", "\n"]) + rng.choice(COMMANDS), lambda: spliced(rng, SHELL_BITS, c), lambda: scratch(c, rng)])()
+    return call_case(c, rng.choice(CWDS))
+
+
+def redact_case(rng):
+    t = spliced(rng, SECRET_BITS, rng.choice([rng.choice(COMMANDS), "", rng.choice(STRINGS)]))
+    return [{"do": "redact", "text": t, "home": rng.choice(HOMES)}, {"do": "audit", "claude": [audit_file(["rm -r x; " + t], [ANSWERS[1]])], "since": 0, "home": rng.choice(HOMES)}]
+
+
+def history_case(rng):
+    step = audit_case(rng.sample(COMMANDS, 12), rng.choice(HOMES))[0]
+    for k in ("claude", "codex"):
+        for _ in range(3):
+            i = rng.randrange(len(step[k]))
+            step[k][i] = twist_text(step[k][i], rng)
+    return [step]
+
+
+def board_case(rng):
+    steps = []
+    for _ in range(rng.randint(3, 14)):
+        tool, id = rng.choice(["OpenCode", "Claude Code", "Rex", "T3 Code"]), rng.choice("ab")
+        steps.append(rng.choice([
+            {"do": "report", "tool": tool, "id": id, "base": rng.choice(["idle", "running", "done", "error"]), "pid": rng.choice([None, 1, 2]), "ask": rng.choice(["", "approval", "input"]), "text": rng.choice(["shell: ls", "Edit: a.rs", "edit", "which?"])},
+            {"do": "dismiss", "tool": tool, "id": id}, {"do": rng.choice(["forget", "restore"]), "tool": tool, "id": id}, {"do": "demo"},
+            {"do": "health", "tool": tool, "health": rng.choice(["live", "down", "down", "off"]), "fixable": rng.random() < .5, "text": "down"}]))
+        if rng.random() < .1:
+            steps[-1]["now"] = NOW + 3 * 3600_000
+    return steps
+
+
+def diff_case(rng):
+    bits = ["a", "b", " ", "\n", "\n", "\r\n", "\t", "x\n", "y\n"]
+    make = lambda n: "".join(rng.choice(bits) for _ in range(rng.randint(0, n)))
+    old = make(40)
+    new = make(40) if rng.random() < .3 else "".join(c for c in old if rng.random() > .1) + make(3)
+    return [{"do": "diff", "text": old, "new": new}, {"do": "claude change", "tool": "Edit", "input": {"file_path": "/a", "old_string": old, "new_string": new}}]
+
+
+ODD = ["", " ", "x", "é😀", "a\rb", "a\u202eb", "\u2028", "rm -rf /", "working", "blocked", "2026-12-06T06:00:00Z", "null", "\u00a0", "x" * 5000, "\n\n", "/a/b"]
+ODD_VALUES = [None, True, False, 0, -1, 1.5, 2 ** 32, 2 ** 63, 2 ** 64 - 1, 2 ** 64, 1e300, [], {}, [1], {"a": 1}, {"idle": None}, ["a", "b", "c", "running"]]
+
+
+def places(v, path=()):
+    yield path
+    for k, x in (v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, list) else ()):
+        yield from places(x, path + (k,))
+
+
+def twist(v, rng, keep=()):
+    """`v` with one place changed; the top-level fields in `keep` stay."""
+    v = copy.deepcopy(v)
+    spots = [p for p in places(v) if p and p[0] not in keep]
+    if not spots:
+        return rng.choice(ODD_VALUES)
+    *up, last = rng.choice(spots)
+    at = v
+    for k in up:
+        at = at[k]
+    how = rng.random()
+    if how < .3:
+        del at[last]
+    elif how < .55:
+        at[last] = rng.choice(ODD_VALUES)
+    elif how < .8:
+        at[last] = rng.choice(ODD)
+    elif isinstance(at, list):
+        at.insert(last, copy.deepcopy(at[last]))
+    else:
+        at[rng.choice(["type", "id", "kind", "state", "status", "extra", str(last) + "2"])] = copy.deepcopy(at[last])
+    return v
+
+
+def scratch(text, rng):
+    """`text` with a few characters lost, added or cut off."""
+    for _ in range(rng.randint(1, 2)):
+        i, how = rng.randint(0, len(text)), rng.random()
+        if how < .4:
+            text = text[:i]
+        elif how < .7:
+            text = text[:i] + text[i + rng.randint(1, 3):]
+        else:
+            text = text[:i] + rng.choice(["\"", "{", "}", "[", "]", ",", ":", "\\", "\\u", "\\ud83d", "\\ud83d\\ude00", "1e999", "-", "0", "é", "\n", "\t", "null", " "]) + text[i:]
+    return text
+
+
+def twist_text(text, rng):
+    """`text`, one or more lines of JSON, with one line changed as JSON or as characters."""
+    lines = text.split("\n")
+    k = rng.randrange(len(lines))
+    head, body = ("data: ", lines[k][6:]) if lines[k].startswith("data: ") else ("", lines[k])
+    if rng.random() < .7:
+        try:
+            body = json.dumps(twist(json.loads(body), rng), ensure_ascii=rng.random() < .5)
+        except ValueError:
+            body = scratch(body, rng)
+    else:
+        body = scratch(body, rng)
+    lines[k] = head + body
+    return "\n".join(lines) if rng.random() < .9 or not text else scratch(text, rng)
+
+
+def mutate(steps, rng):
+    steps = copy.deepcopy(steps)
+    if len(steps) > 1 and rng.random() < .15:
+        rng.shuffle(steps)
+    for _ in range(rng.choice([1, 1, 2, 4])):
+        s = rng.choice(steps)
+        k = rng.choice([k for k in s if k not in ("do", "now")] or ["text"])
+        v = s.get(k)
+        if k in ("text", "line", "messages", "projects") and isinstance(v, str):
+            s[k] = twist_text(v, rng)
+        elif k == "pages" and v:
+            i = rng.randrange(len(v))
+            v[i] = twist_text(v[i], rng)
+        elif k == "reads" and v:
+            r = rng.choice(v)
+            r["out"] = twist_text(r["out"], rng) if isinstance(r.get("out"), str) else "[]"
+        elif isinstance(v, (dict, list)) and k not in ("found", "hidden", "answered", "details", "blocks"):
+            s[k] = twist(v, rng)
+        elif k in ("details", "blocks") and v:
+            i = rng.randrange(len(v))
+            v[i] = twist(v[i], rng)
+        elif isinstance(v, str) and k in ("id", "thread", "cwd", "dir", "tool"):
+            s[k] = rng.choice(ODD) if k != "dir" and k != "cwd" else rng.choice([v, "", "relative", "/none"])
+    return steps
+
+
+def whole(v):
+    """`v` with no half of a surrogate pair in its strings: a case is JSON for both sides. One can
+    still stand inside a feed's own text, as the escape a tool would send."""
+    if isinstance(v, str):
+        return v.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(v, dict):
+        return {whole(k): whole(x) for k, x in v.items()}
+    return [whole(x) for x in v] if isinstance(v, list) else v
+
+
+def files():
+    FILES.mkdir(parents=True, exist_ok=True)
+    (FILES / "notes.txt").write_text("keep\nsecret one\nsecret two\n")
+    (FILES / "many.rs").write_text("let x = 1;\nkeep\nlet x = 2;\nkeep\nkeep\nkeep\nkeep\nlet x = 3;\n")
+    (FILES / "big.txt").write_text("x\n" * 262144)
+    (FILES / "bin.dat").write_bytes(b"abc\0def")
+
+
+def cases(n, seed, only):
+    rng = random.Random(seed)
+    seeds = [s for make in (opencode_cases, claude_cases, t3_cases, capy_cases, rex_cases, plain_cases, audit_cases) for s in make()]
+    if only:
+        seeds = [s for s in seeds if any(only in x["do"] for x in s)]
+    for s in seeds:
+        yield s
+    mutable = [s for s in seeds if s[0].get("text") not in TEXTS and not s[0]["do"].startswith(("audit", "redact", "patch"))] or seeds
+    for i in range(n):
+        if not only and i % 8 == 0:
+            yield board_case(rng)
+        elif not only and i % 8 == 1:
+            yield diff_case(rng)
+        elif only in "audit redact" and i % 8 < (8 if only else 5):
+            yield (shell_case, redact_case, history_case)[i % 3](rng)
+        else:
+            yield mutate(rng.choice(mutable), rng)
+
+
+def run(cmd, text):
+    r = subprocess.run(cmd, input=text, capture_output=True, encoding="utf-8", errors="replace", timeout=600)
+    out = [json.loads(line) for line in r.stdout.split("\n") if line]
+    if r.returncode:
+        print(f"{cmd[0]} failed ({r.returncode}) on case {len(out)}:\n{r.stderr[-1500:]}")
+    return out
+
+
+UNREAD = re.compile(r"(the rail cannot read: ).*", re.S)
+
+
+def same_json(a, b):
+    """Two error texts that show a tool's own list or object, equal but for float rounding."""
+    try:
+        a, b = json.loads(a), json.loads(b)
+    except ValueError:
+        return False
+    return isinstance(a, (list, dict)) and same(a, b)
+
+
+def same(a, b):
+    """Rust's answer `a` and Blood's `b` agree. A null Red Zone in Rust is left to the firewall."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all((k == "danger" and a[k] is None) or same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, str) and isinstance(b, str):
+        return a == b or UNREAD.sub(r"\1", a) == UNREAD.sub(r"\1", b) or same_json(a, b)
+    if isinstance(a, float) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return a == b or abs(a - b) <= abs(a) * 1e-15
+    return type(a) is type(b) and a == b
+
+
+def where(a, b, path=""):
+    """The first place two answers differ."""
+    if isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys():
+        for k in a:
+            if not (k == "danger" and a[k] is None) and not same(a[k], b[k]):
+                return where(a[k], b[k], f"{path}.{k}")
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            if not same(x, y):
+                return where(x, y, f"{path}[{i}]")
+    return path, a, b
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--random", type=int, default=20000)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--show", type=int, default=8)
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    # `ward` itself builds serde_json with `preserve_order`, so the reference does too.
+    subprocess.run(["cargo", "build", "-q", "-p", "ward-core", "--example", "feeds_oracle", "--features", "serde_json/preserve_order", "--target-dir", "target/parity"], cwd=ROOT, check=True)
+    (ROOT / "target").mkdir(exist_ok=True)
+    subprocess.run(["blood", "build", "ward.feeds_oracle.main", "-o", str(ROOT / "target/blood-feeds-oracle")], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
+    files()
+    todo = [{"now": NOW, "steps": whole(s)} for s in cases(a.random, a.seed, a.only)]
+    text = "".join(json.dumps(c) + "\n" for c in todo)
+    rust, blood = run([str(ROOT / "target/parity/debug/examples/feeds_oracle")], text), run([str(ROOT / "target/blood-feeds-oracle")], text)
+    if not len(rust) == len(blood) == len(todo):
+        k = min(len(rust), len(blood))
+        sys.exit(f"answers do not line up: {len(todo)} cases, rust {len(rust)}, blood {len(blood)}\ncase {k}: {json.dumps(todo[k])[:3000]}")
+    wrong, shown, steps = collections.Counter(), 0, 0
+    for c, r, b in zip(todo, rust, blood):
+        steps += len(c["steps"])
+        if same(r, b):
+            continue
+        path, x, y = where(r, b)
+        i = int(re.match(r"\[(\d+)\]", path).group(1))
+        do = c["steps"][i]["do"] if i < len(c["steps"]) else "board after " + c["steps"][-1]["do"]
+        wrong[do] += 1
+        if shown < a.show:
+            shown += 1
+            print(f"{do} {path}\n  rust  {json.dumps(x)[:400]}\n  blood {json.dumps(y)[:400]}\n  case  {json.dumps(c)[:1200]}")
+    print(f"{len(todo)} cases, {steps} steps: " + (f"differences {dict(wrong)}" if wrong else "no difference"))
+    return bool(wrong)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

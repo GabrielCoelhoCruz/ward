@@ -109,8 +109,17 @@ priv fn JsonReader.number(mut r: JsonReader, skip: bool) -> str fails { JsonErro
         r.digits()
     }
     let text = r.src[from..r.i].clone()
-    if !skip && (float || text.len() > 300) && !(try std.json.decode<f64>(text)).is_ok() { fail r.here("number out of range") }
-    text
+    if skip || (!float && fits_integer(text)) { return text }
+    // Any other number is a float, written back the way a float is.
+    let x = try std.json.decode<f64>(text)
+    let .Ok(f) = x else { fail r.here("number out of range") }
+    std.json.encode<f64>(f)
+}
+
+/// An integer that an `i64` or a `u64` holds; `-0` is a float.
+priv fn fits_integer(text: str) -> bool {
+    let n: std.json.Value = .Number(std.json.Number { text: text.clone() })
+    text != "-0" && (n.as_u64().is_some() || n.as_i64().is_some())
 }
 
 priv fn JsonReader.hex4(mut r: JsonReader) -> u32 fails { JsonError } {

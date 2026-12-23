@@ -1,0 +1,305 @@
+/// What `ward audit` may print of a command: the home folder as `~`, and every secret value masked.
+namespace ward.feeds
+
+/// `text` with the home folder as `~` (either slash style, any case, and on a drive also Git Bash's
+/// `/c/Users/me` and WSL's `/mnt/c/Users/me`) and secret values masked: the value of any field or
+/// assignment whose name says it holds a secret (`*_TOKEN=`, `--password=`, `"api_key": "…"`,
+/// `Authorization:` and `Cookie:` headers), the word after `Bearer`, `--token` or `--password`, the
+/// password in `-u user:pass` and `user:pass@` in URLs, MySQL's attached `-pSECRET`, and well-known
+/// token shapes (`sk-…`, `ghp_…`, `xox…`, `AKIA…`).
+pub fn redact(text: str, home: Option<str>) -> str { mask_secrets(home_as_tilde(text, home)) }
+
+priv fn names_a_secret(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    for m in ["authorization", "cookie", "bearer", "password", "passwd", "secret", "token", "api_key", "api-key", "apikey", "credential"] { if lower.contains(m) { return true } }
+    false
+}
+
+/// `redact` for an example, or `.None` when it may still hold a secret the masker could not place: a
+/// token shape left inside a word, or a word that names a credential with nothing masked. Such an
+/// example is left out rather than guessed at.
+pub fn redact_example(text: str, home: Option<str>) -> Option<str> {
+    let shown = home_as_tilde(text, home)
+    let masked = mask_secrets(shown)
+    if token_shape_left(masked) || (masked == shown && names_a_secret(shown)) { .None } else { .Some(masked) }
+}
+
+priv fn token_prefixes() -> Vec<str> { ["sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxb-", "xoxp-", "glpat-", "AKIA"] }
+
+priv fn has_token_prefix(s: str) -> bool {
+    for p in token_prefixes() { if s.starts_with(p) { return true } }
+    false
+}
+
+/// A well-known token prefix at the start of a word or after punctuation, with at least eight token
+/// characters after it.
+priv fn token_shape_left(text: str) -> bool {
+    for p in token_prefixes() {
+        let at = text.find(p) ?? text.len()
+        while at < text.len() {
+            let from = at + p.len()
+            let end = skip_chars(text, from, { c => is_ascii_alnum(c) || c == '-' || c == '_' })
+            let inside = at > 0 && is_ascii_alnum(text.byte(at - 1).to_u32())
+            if !inside && end - from >= 8 { return true }
+            at = text.find_from(p, from) ?? text.len()
+        }
+    }
+    false
+}
+
+priv fn home_as_tilde(text: str, home: Option<str>) -> str {
+    let folder = trim_end_set(trim(home ?? ""), "/\\")
+    if folder.is_empty() { return text.clone() }
+    let forms: Vec<str> = []
+    if has_drive(norm_path(folder)) {
+        // The longer `/mnt/c/…` first, so it never turns into `/mnt~`.
+        let drive = std.text.ascii_lower_str(folder[..1].clone())
+        let rest = folder[2..].clone().replace("\\", "/")
+        forms.push("/mnt/$drive$rest")
+        forms.push("/$drive$rest")
+    }
+    forms.push(folder.clone())
+    if !folder.starts_with("/") {
+        forms.push(folder.replace("\\", "/"))
+        forms.push(folder.replace("/", "\\"))
+    }
+    let out = text.clone()
+    for f in forms { out = replace_home(out, f) }
+    out
+}
+
+/// Replaces `home` (in any ASCII case) where a path separator, a quote, a space or the end follows
+/// it, so `/Users/me` never matches inside `/Users/meow`.
+priv fn replace_home(text: str, home: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let needle = std.text.ascii_lower_str(home)
+    let out = ""
+    let last: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = lower.find_from(needle, from) ?? text.len()
+        if at == text.len() { break }
+        let end = at + needle.len()
+        let next: u32 = if end < text.len() { std.text.decode_char(text, end).c } else { ' ' }
+        if char_in(next, "/\\'\",)") || is_space(next) {
+            out.push(text[last..at])
+            out.push("~")
+            last = end
+        }
+        from = end
+    }
+    out.push(text[last..])
+    out
+}
+
+/// A name that says its value is a secret.
+priv fn secret_name(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(trim_start_set(name, "-"))
+    for s in ["KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CREDENTIAL"] { if upper.contains(s) { return true } }
+    false
+}
+
+/// `secret_name`, or a cookie.
+priv fn field_name(name: str) -> bool { secret_name(name) || std.text.ascii_upper_str(name).contains("COOKIE") }
+
+/// What the word after this one is, for the masker.
+@derive(Copy, Eq)
+priv enum NextWord {
+    Plain
+    /// Masked whole (after `Bearer`, `--token`, `Authorization:`).
+    Secret
+    /// `user:pass` after `-u` or `--user`: the part after the colon is masked.
+    UserPass
+}
+
+/// `line` split at every character `cut` takes, empty parts left out.
+pub fn split_chars(line: str, cut: u32 -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = skip_chars(line, 0, cut)
+    while i < line.len() {
+        let end = i
+        while end < line.len() {
+            let d = std.text.decode_char(line, end)
+            if cut(d.c) { break }
+            end += d.len
+        }
+        out.push(line[i..end].clone())
+        i = skip_chars(line, end, cut)
+    }
+    out
+}
+
+priv fn mask_secrets(raw: str) -> str {
+    let text = mask_fields(raw)
+    let mysql = false
+    for w in split_chars(text, { c => is_space(c) || char_in(c, ";|&()") }) {
+        match program_name(w) {
+            "mysql" | "mariadb" | "mysqldump" | "mysqladmin" | "mysqlimport" | "mysqlshow" | "mariadb-dump" => mysql = true
+            _ => {}
+        }
+    }
+    let out = ""
+    let next: NextWord = .Plain
+    let i: u64 = 0
+    while i < text.len() {
+        let end = skip_chars(text, i, { c => !is_space(c) })
+        if end > i { out.push(mask_word(text[i..end].clone(), mut next, mysql)) }
+        i = skip_chars(text, end, { c => is_space(c) })
+        out.push(text[end..i])
+    }
+    out
+}
+
+priv fn is_ident(c: u8) -> bool { is_ascii_alnum(c.to_u32()) || c == '_' || c == '-' || c == '.' }
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' }
+
+/// The byte of `s` at `i`; NUL past the end.
+priv fn byte_or_nul(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+/// Past the blanks at `i`.
+priv fn past_blanks(s: str, i: u64) -> u64 { skip_chars(s, i, { c => c == ' ' || c == '\t' }) }
+
+/// The next `q` in `s` from `from`; the end when there is none.
+priv fn quote_from(s: str, from: u64, q: u8) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != q { i += 1 }
+    std.num.min(i, s.len())
+}
+
+/// Where an unquoted value that starts at `from` ends.
+priv fn value_end(s: str, from: u64) -> u64 {
+    skip_chars(s, from, { c => !(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0xC || char_in(c, "&,;})'\"\\`")) })
+}
+
+/// Masks the value of every field or assignment named for a secret, wherever it sits: `NAME=…`,
+/// `--password=…`, a JSON or dict field (`"token": "…"`, escaped `\"token\":\"…\"` too), a form field
+/// (`password=…&`), and a header in a quoted argument (`'Cookie: a=1; b=2'`, whose whole value up to
+/// the closing quote is masked).
+priv fn mask_fields(text: str) -> str {
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_ident(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while is_ident(byte_or_nul(text, i)) { i += 1 }
+        if !field_name(trim_start_set(text[start..i].clone(), "-")) { continue }
+        let opener: u8 = if start > 0 && is_quote(text.byte(start - 1)) { text.byte(start - 1) } else { 0 }
+        let k = i
+        if byte_or_nul(text, k) == '\\' && is_quote(byte_or_nul(text, k + 1)) { k += 2 } else if is_quote(byte_or_nul(text, k)) { k += 1 }
+        let closed = k > i
+        k = past_blanks(text, k)
+        let sep = byte_or_nul(text, k)
+        if sep != ':' && sep != '=' { continue }
+        if byte_or_nul(text, k + 1) == '=' || (sep == ':' && text[k + 1..].starts_with("//")) { continue }
+        k = past_blanks(text, k + 1)
+        let from = k
+        let to: u64 = 0
+        if byte_or_nul(text, k) == '\\' && is_quote(byte_or_nul(text, k + 1)) {
+            from = k + 2
+            to = quote_from(text, from, text.byte(k + 1))
+            if to < text.len() && text.byte(to - 1) == '\\' { to -= 1 }
+        } else if is_quote(byte_or_nul(text, k)) {
+            from = k + 1
+            to = quote_from(text, from, text.byte(k))
+        } else if opener != 0 && !closed {
+            to = quote_from(text, k, opener)
+        } else {
+            to = value_end(text, k)
+            // An auth scheme (`Bearer x`) masks the credential after it.
+            let scheme = match std.text.ascii_lower_str(text[k..to].clone()) {
+                "bearer" | "basic" | "token" | "digest" => true
+                _ => false
+            }
+            if scheme && past_blanks(text, to) > to {
+                from = past_blanks(text, to)
+                to = value_end(text, from)
+            }
+        }
+        if to <= from { continue }
+        out.push(text[last..from])
+        out.push("***")
+        last = to
+        i = to
+    }
+    out.push(text[last..])
+    out
+}
+
+/// `prefix`, then the user of `user:pass` with its password masked.
+priv fn mask_user_pass(prefix: str, value: str) -> Option<str> {
+    let p = split_once(value, ":")?
+    if p.1.is_empty() || p.1.starts_with("//") { .None } else { .Some("$prefix${p.0}:***") }
+}
+
+/// A value `mask_fields` already masked; it keeps its quotes.
+priv fn is_masked(value: str) -> bool { trim_set(value, "'\"\\") == "***" }
+
+priv fn is_scheme(word: str) -> bool {
+    let w = std.text.ascii_lower_str(word)
+    w == "bearer" || w == "basic"
+}
+
+/// One word, masked as needed; sets `next` when the word announces a secret. `mysql`: the line runs
+/// a MySQL client, whose `-pSECRET` holds the password.
+priv fn mask_word(word: str, mut next: NextWord, mysql: bool) -> str {
+    let lead = skip_chars(word, 0, { c => char_in(c, "'\"(`") })
+    let tail = skip_chars_back(word, 0, { c => char_in(c, "'\");,`") })
+    let end = std.num.max(tail, lead)
+    let core = word[lead..end].clone()
+    let token = std.text.ascii_lower_str(core) == "token"
+    let was = next
+    next = .Plain
+    let inner = match was {
+        .Secret => {
+            if is_scheme(core) || token {
+                next = .Secret
+                return word.clone()
+            }
+            Option.Some("***")
+        }
+        .UserPass => mask_user_pass("", core)
+        .Plain => mask_core(core, mut next, mysql)
+    }
+    // The quotes and brackets around the word stay; one that is all quotes shows them on both sides.
+    if inner is .Some(m) { "${word[..lead]}$m${word[tail..]}" } else { word.clone() }
+}
+
+/// What stands for `core`, or `.None` when it stays as it is.
+priv fn mask_core(core: str, mut next: NextWord, mysql: bool) -> Option<str> {
+    if core == "-u" || core == "--user" || core == "-U" {
+        next = .UserPass
+        return .None
+    }
+    if past(core, "--user=") is .Some(v) { return mask_user_pass("--user=", v) }
+    if past(core, "-u") is .Some(v) && !v.starts_with("-") {
+        if mask_user_pass("-u", v) is .Some(m) { return .Some(m.clone()) }
+    }
+    if mysql && core.len() > 2 && core.starts_with("-p") { return .Some("-p***") }
+    if is_scheme(core) || (core.ends_with(":") && field_name(core[..core.len() - 1])) {
+        next = .Secret
+        return .None
+    }
+    // A header with no space after its colon: `x-api-key:…`, `Authorization:Bearer …`.
+    if split_once(core, ":") is .Some(p) && !p.1.is_empty() && !p.1.starts_with("//") && !is_masked(p.1) && field_name(p.0) {
+        if is_scheme(p.1) || std.text.ascii_lower_str(p.1) == "token" {
+            next = .Secret
+            return .None
+        }
+        return .Some("${p.0}:***")
+    }
+    if core.starts_with("--") && !core.contains("=") && secret_name(core) {
+        next = .Secret
+        return .None
+    }
+    if split_once(core, "=") is .Some(p) && !p.1.is_empty() && !is_masked(p.1) && (secret_name(p.0) || has_token_prefix(trim_start_set(p.1, "'\""))) { return .Some("${p.0}=***") }
+    // `scheme://user:pass@host`: the user info, up to the last `@` before the path.
+    if split_once(core, "://") is .Some(p) {
+        let host = skip_chars(p.1, 0, { c => c != '/' && c != '?' && c != '#' })
+        if rsplit_once(p.1[..host].clone(), "@") is .Some(user) { return .Some("${p.0}://***${p.1[user.0.len()..]}") }
+    }
+    if core.len() >= 12 && has_token_prefix(core) { .Some("***") } else { .None }
+}

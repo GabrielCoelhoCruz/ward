@@ -1,0 +1,799 @@
+/// `ward audit`: two numbers from the agents' local history. **Manual friction**: harmless actions
+/// (reads, builds, tests, in-repo edits) the user approved by hand at a prompt. **Silent risk**:
+/// risky actions (recursive deletes, destructive git, secret reads, out-of-repo writes, infra and
+/// database changes, uploads, system changes) that ran with no prompt at all.
+///
+/// Every scanner takes text the app already read. The report prints counts and kinds only; command
+/// text and paths appear only with examples, redacted. No file content is ever kept.
+namespace ward.feeds
+
+/// Seconds one manual approval costs, in tenths: notice the prompt, read it, press, get back.
+priv const TENTHS_PER_APPROVAL: u64 = 45
+/// Risky actions kept per tool, and examples printed at most.
+priv const EXAMPLES_KEPT: u64 = 1000
+priv const EXAMPLES_SHOWN: u64 = 50
+/// Characters of one example printed at most.
+priv const EXAMPLE_CHARS: u64 = 200
+
+pub const AUDIT_FOOTER: str = "Try ward on one session with zero config edits: ward run claude"
+
+// ---------------------------------------------------------------- the model
+
+/// What happened to one action, as the history records it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Decision {
+    /// Ran with no prompt: bypass or auto mode, an allow rule, Codex's `never` policy.
+    NoAsk
+    /// The user was asked and allowed it.
+    Allowed
+    Denied
+    /// A rule, hook or classifier stopped it before anyone was asked.
+    Blocked
+    /// The history does not say.
+    Unknown
+}
+
+/// Every decision, in the order the counts keep them.
+pub fn all_decisions() -> Vec<Decision> { [.NoAsk, .Allowed, .Denied, .Blocked, .Unknown] }
+
+/// The JSON key.
+pub fn Decision.key(d: Decision) -> str {
+    match d {
+        .NoAsk => "no_ask"
+        .Allowed => "allowed"
+        .Denied => "denied"
+        .Blocked => "blocked"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn Decision.label(d: Decision) -> str { if d is .NoAsk { "no ask" } else { d.key() } }
+
+/// Its place in the counts.
+pub fn Decision.index(d: Decision) -> u64 {
+    match d {
+        .NoAsk => 0
+        .Allowed => 1
+        .Denied => 2
+        .Blocked => 3
+        .Unknown => 4
+    }
+}
+
+/// Claude Code's `permissionDecision` on a tool result. A `user_*` source or a `PermissionRequest`
+/// hook (the prompt, answered elsewhere) means someone was asked.
+pub fn Decision.of_claude(v: std.json.Value) -> Decision {
+    let asked = text_or(str_at(v, "source"), "").starts_with("user") || str_at(v, "reasonCode") == .Some("hook:PermissionRequest")
+    match str_at(v, "decision") ?? "" {
+        "accept" => if asked { .Allowed } else { .NoAsk }
+        "reject" => if asked { .Denied } else { .Blocked }
+        _ => .Unknown
+    }
+}
+
+/// Codex's `approval_policy` for a turn. `never` and `on-failure` run commands without a prompt, as
+/// does a granular policy with sandbox prompts off. Under the others Codex may ask, and its rollout
+/// records no answers.
+pub fn Decision.of_codex_policy(policy: std.json.Value) -> Decision {
+    if policy is .Str(p) && (p == "never" || p == "on-failure") { return .NoAsk }
+    if at_path(policy, "/granular/sandbox_approval") is .Some(.Bool(b)) && !b { .NoAsk } else { .Unknown }
+}
+
+/// What one action is, for the audit.
+@derive(Copy, Eq, Show)
+pub enum AuditSignal {
+    /// In-repo reads, edits and writes; reads, builds, tests, lints and git reads in the shell.
+    Harmless
+    /// The worst kind of risk the action carries.
+    Danger { kind: DangerKind }
+    /// Neither: changes that are not risky (`npm install`, `mv`), reads outside the repo.
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum Family { Shell, Read, Write, None }
+
+priv fn family_of(tool: str) -> Family {
+    match std.text.ascii_lower_str(tool) {
+        "bash" | "shell" | "shell_command" | "exec_command" | "local_shell" | "local_shell_call" | "container.exec" => .Shell
+        "read" | "glob" | "grep" | "ls" | "list" | "notebookread" => .Read
+        "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch" | "patch" => .Write
+        _ => .None
+    }
+}
+
+/// A shell or file tool, the only actions the audit counts. Web fetches, subagents, plans and MCP
+/// tools are skipped so they do not inflate the totals.
+pub fn audit_tracks(tool: str) -> bool { family_of(tool) != .None }
+
+/// Every risky thing in one action, each label once, in the order found. `cwd` is the repo the
+/// session works in; empty when unknown, which leaves only the rules that need no repo.
+pub fn audit_findings(tool: str, input: std.json.Value, cwd: str) -> Vec<Finding> {
+    let out = Findings {}
+    let family = family_of(tool)
+    if family is .Shell {
+        if command_of(input) is .Some(c) { shell_findings(c, .Some(cwd.clone()), cwd, mut out, 0) }
+    } else if family is .Read {
+        for p in paths_of(input) { if is_secret_path(p) { out.add(.SecretTouch, "secret touch") } }
+    } else if family is .Write {
+        for p in paths_of(input) { write_target(p, .Some(cwd.clone()), cwd, mut out) }
+    }
+    out.all
+}
+
+/// What one action is. A risky action is signalled by its worst kind; a file action is harmless
+/// only when every path is inside `cwd`, a shell command only when every command in it only reads,
+/// builds or tests.
+pub fn audit_signal(tool: str, input: std.json.Value, cwd: str) -> AuditSignal { signal_of(tool, input, cwd, audit_findings(tool, input, cwd)) }
+
+priv fn signal_of(tool: str, input: std.json.Value, cwd: str, found: Vec<Finding>) -> AuditSignal {
+    if !found.is_empty() {
+        let worst = found[0].kind
+        for f in found { if f.kind.rank() < worst.rank() { worst = f.kind } }
+        return .Danger(worst)
+    }
+    let harmless = match family_of(tool) {
+        .Shell => if command_of(input) is .Some(c) { harmless_shell(c) } else { false }
+        .Read | .Write => paths_of(input).find_index({ p => location_in(p, .Some(cwd.clone()), cwd) != .Inside }).is_none()
+        .None => false
+    }
+    if harmless { .Harmless } else { .Other }
+}
+
+// ---------------------------------------------------------------- tool inputs
+
+/// The command of a shell tool's input: `command` as text or as argv, or Codex's `cmd`.
+priv fn command_of(input: std.json.Value) -> Option<str> {
+    let key = if input.get_view("command").is_some() { "command" } else { "cmd" }
+    if input.get_view(key) is .Some(.List(_)) { return .Some(argv_line(strs_at(input, key))) }
+    str_at(input, key)
+}
+
+/// An argv as one shell line: a shell's `-c` script itself, else the words, quoted when needed.
+priv fn argv_line(argv: Vec<str>) -> str {
+    if argv.len() >= 3 {
+        let flag = std.text.ascii_lower_str(argv[argv.len() - 2])
+        let shell = match program_name(argv[0]) {
+            "bash" | "sh" | "zsh" | "dash" | "fish" | "powershell" | "pwsh" | "cmd" => true
+            _ => false
+        }
+        if shell && (flag == "-command" || flag == "/c" || shell_c_flag(argv[argv.len() - 2])) { return argv[argv.len() - 1].clone() }
+    }
+    std.text.join([quote_word(w) for w in argv], " ")
+}
+
+priv fn quote_word(w: str) -> str {
+    let plain = !w.is_empty() && skip_chars(w, 0, { c => !is_space(c) && !char_in(c, "'\"$$;&|<>()`\\") }) == w.len()
+    if plain { w.clone() } else { "'${w.replace("'", "'\\''")}'" }
+}
+
+/// The paths a file tool's input names: `file_path` (Claude Code), `filePath` (OpenCode),
+/// `notebook_path`, `path`, a `paths` list, and the file headers of a patch's text.
+priv fn paths_of(input: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in ["file_path", "filePath", "notebook_path", "path"] { if str_at(input, k) is .Some(p) { out.push(p.clone()) } }
+    for p in strs_at(input, "paths") { out.push(p.clone()) }
+    for p in patched_paths(input) { out.push(p.clone()) }
+    out
+}
+
+priv fn patched_paths(input: std.json.Value) -> Vec<str> {
+    let out = patch_paths(str_at(input, "patch") ?? "")
+    for p in patch_paths(str_at(input, "input") ?? "") { out.push(p.clone()) }
+    out
+}
+
+/// The files an `apply_patch` text adds, updates, deletes or moves to.
+pub fn patch_paths(patch: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines(patch) {
+        for h in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "] {
+            if past(l, h) is .Some(p) && !is_blank(p) { out.push(trim(p)) }
+        }
+    }
+    out
+}
+
+/// Only what the audit needs from an input: never a file's content.
+priv fn slim(input: std.json.Value) -> std.json.Value {
+    let out = JsonObject.new()
+    for k in ["command", "cmd", "file_path", "filePath", "notebook_path", "path", "paths"] { if input.get_view(k) is .Some(v) { out.set(k, v.to_owned()) } }
+    let patched = patched_paths(input)
+    if !patched.is_empty() { out.set("paths", json_strs(patched)) }
+    out.done()
+}
+
+// ---------------------------------------------------------------- the tally
+
+/// Where a tally's actions come from.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AuditSource { ClaudeCode, Codex, OpenCode }
+
+pub fn AuditSource.label(s: AuditSource) -> str {
+    match s {
+        .ClaudeCode => "Claude Code"
+        .Codex => "Codex"
+        .OpenCode => "OpenCode"
+    }
+}
+
+/// One risky action, for `--examples` only: the tool's name and the command or paths, never
+/// content. Redacted when printed.
+pub struct Example { pub decision: Decision, pub kind: DangerKind, pub tool: str, pub text: str }
+
+/// The counts for one tool. `harmless`, `risky` and `other` hold one count per decision.
+pub struct AuditTally {
+    pub source: AuditSource
+    pub sessions: Set<str> = Set.new()
+    /// Shell and file actions counted.
+    pub actions: u64 = 0
+    pub harmless: Vec<u64> = [0, 0, 0, 0, 0]
+    pub risky: Vec<u64> = [0, 0, 0, 0, 0]
+    pub other: Vec<u64> = [0, 0, 0, 0, 0]
+    /// Risky actions by kind, whatever their answer; each kind once per action.
+    pub danger_kinds: Map<DangerKind, u64> = Map.new()
+    /// Silent risky actions by `Finding.label`; each label once per action.
+    pub silent_labels: Map<str, u64> = Map.new()
+    pub examples: Vec<Example> = []
+}
+
+pub fn AuditTally.new(source: AuditSource) -> AuditTally { AuditTally { source } }
+
+/// Harmless actions the user allowed at a prompt.
+pub fn AuditTally.friction(t: AuditTally) -> u64 { t.harmless[1] }
+
+/// Risky actions that ran with no prompt.
+pub fn AuditTally.silent(t: AuditTally) -> u64 { t.risky[0] }
+
+/// The history records answers for some of this tool's actions.
+pub fn AuditTally.answers_recorded(t: AuditTally) -> bool { t.harmless[4] + t.risky[4] + t.other[4] < t.actions }
+
+priv fn total(counts: Vec<u64>) -> u64 { counts.fold(0, { a, b => a + b }) }
+
+/// One action of `session`. Tools that are neither shell nor file tools are skipped.
+pub fn AuditTally.record(mut t: AuditTally, session: str, tool: str, input: std.json.Value, cwd: str, decision: Decision) {
+    if !audit_tracks(tool) { return }
+    let _ = t.sessions.insert(session.clone())
+    t.actions += 1
+    let i = decision.index()
+    let found = audit_findings(tool, input, cwd)
+    match signal_of(tool, input, cwd, found) {
+        .Harmless => t.harmless[i] += 1
+        .Other => t.other[i] += 1
+        .Danger(worst) => {
+            t.risky[i] += 1
+            let kinds: Set<DangerKind> = Set.new()
+            for f in found { if kinds.insert(f.kind) { t.danger_kinds.insert(f.kind, (t.danger_kinds.lookup(f.kind) ?? 0) + 1) } }
+            if decision is .NoAsk { for f in found { t.silent_labels.insert(f.label.clone(), (t.silent_labels.lookup(f.label) ?? 0) + 1) } }
+            if t.examples.len() < EXAMPLES_KEPT {
+                let text = command_of(input) ?? std.text.join(paths_of(input), ", ")
+                t.examples.push(Example { decision, kind: worst, tool: tool.clone(), text })
+            }
+        }
+    }
+}
+
+/// Adds `more`'s counts to this tally. Merging per-file tallies in file order gives what scanning
+/// those files in that order into one tally gives, examples cap included, so workers can each scan
+/// a run of files into their own tally.
+pub fn AuditTally.merge(mut t: AuditTally, more: AuditTally) {
+    for s in more.sessions.items_view() { let _ = t.sessions.insert(s.clone()) }
+    t.actions += more.actions
+    for i in 0..5 {
+        t.harmless[i] += more.harmless[i]
+        t.risky[i] += more.risky[i]
+        t.other[i] += more.other[i]
+    }
+    for k in more.danger_kinds.keys_view() { t.danger_kinds.insert(k, (t.danger_kinds.lookup(k) ?? 0) + (more.danger_kinds.lookup(k) ?? 0)) }
+    for k in more.silent_labels.keys_view() { t.silent_labels.insert(k.clone(), (t.silent_labels.lookup(k) ?? 0) + (more.silent_labels.lookup(k) ?? 0)) }
+    for e in more.examples { if t.examples.len() < EXAMPLES_KEPT { t.examples.push(e.clone()) } }
+}
+
+// ---------------------------------------------------------------- scanners
+
+/// A call waiting for its result.
+priv struct PendingCall { order: u64, session: str, tool: str, input: std.json.Value, cwd: str }
+
+/// One Claude Code transcript, fed a line at a time. A call is an assistant line's `tool_use`; its
+/// answer is the `permissionDecision` of the later user line that holds its `tool_result`, and a
+/// call with no result by `finish` has no recorded answer. Calls made before `since_ms` are
+/// skipped; a call repeated by a resumed transcript counts once. `session_id` names the session
+/// when a line does not. A line may keep its line end, and the first a byte order mark.
+pub struct ClaudeScanner { session_id: str, since_ms: u64, pending: Map<str, PendingCall>, seen: Set<str> }
+
+pub fn ClaudeScanner.new(session_id: str, since_ms: u64) -> ClaudeScanner { ClaudeScanner { session_id: session_id.clone(), since_ms, pending: Map.new(), seen: Set.new() } }
+
+/// `line` with no byte order mark.
+priv fn without_bom(line: str) -> str { if past(line, "\u{feff}") is .Some(rest) { rest.clone() } else { line.clone() } }
+
+/// `v`'s `timestamp` is at or after `since_ms`.
+priv fn in_window(v: std.json.Value, since_ms: u64) -> bool { parse_time(str_at(v, "timestamp") ?? "") is .Some(at) && at >= since_ms }
+
+pub fn ClaudeScanner.line(mut c: ClaudeScanner, raw: str, mut tally: AuditTally) {
+    // Most lines are neither; skip them before parsing, since some are megabytes long. A quote
+    // inside a JSON string is escaped, so quoted text never matches a quoted needle.
+    if !raw.contains("\"tool_use\"") && !(c.pending.len() > 0 && raw.contains("\"tool_result\"")) { return }
+    let .Some(v) = json_of(without_bom(raw)) else { return }
+    let .Some(content) = at_path(v, "/message/content") else { return }
+    if is_type(v, "assistant") {
+        if !in_window(v, c.since_ms) { return }
+        let session = filled_at(v, "sessionId") ?? c.session_id.clone()
+        let cwd = str_at(v, "cwd") ?? ""
+        for i in 0..size_of_list(content) {
+            let .Some(p) = content.at_view(i) else { break }
+            if !is_type(p, "tool_use") { continue }
+            let .Some(id) = str_at(p, "id") else { continue }
+            let .Some(tool) = str_at(p, "name") else { continue }
+            if !audit_tracks(tool) || !c.seen.insert(id.clone()) { continue }
+            let input: std.json.Value = if p.get_view("input") is .Some(x) { slim(x) } else { json_obj([]) }
+            c.pending.insert(id, PendingCall { order: c.seen.len(), session: session.clone(), tool, input, cwd: cwd.clone() })
+        }
+    } else if is_type(v, "user") {
+        let decision: Decision = if v.get_view("permissionDecision") is .Some(d) { Decision.of_claude(d) } else { .Unknown }
+        for i in 0..size_of_list(content) {
+            let .Some(p) = content.at_view(i) else { break }
+            let .Some(id) = str_at(p, "tool_use_id") else { continue }
+            if c.pending.remove(id) is .Some(call) { tally.record(call.session, call.tool, call.input, call.cwd, decision) }
+        }
+    }
+}
+
+/// Records the calls that never got a result, in call order.
+pub fn ClaudeScanner.finish(mut c: ClaudeScanner, mut tally: AuditTally) {
+    let left = c.pending.values()
+    left.sort_by { a, b => a.order.cmp(b.order) }
+    for call in left { tally.record(call.session, call.tool, call.input, call.cwd, .Unknown) }
+    c.pending = Map.new()
+}
+
+/// One Claude Code transcript, whole.
+pub fn scan_claude_jsonl(session_id: str, jsonl: str, since_ms: u64, mut tally: AuditTally) {
+    let c = ClaudeScanner.new(session_id, since_ms)
+    for l in lines(jsonl) { c.line(l, mut tally) }
+    c.finish(mut tally)
+}
+
+/// One Codex rollout (`rollout-*.jsonl`), fed a line at a time. The repo comes from `session_meta`
+/// and each `turn_context`; each turn's `approval_policy` gives the answer of its actions. Shell
+/// calls come as function calls, `local_shell_call` items, and calls with literal arguments inside
+/// an `exec` cell (other cells are skipped, never evaluated). Patches come as `apply_patch` calls
+/// and `patch_apply_end` events, once per call id. Nothing is left when the rollout ends.
+pub struct CodexScanner {
+    session_id: str
+    since_ms: u64
+    cwd: str = ""
+    decision: Decision = .Unknown
+    seen: Set<str> = Set.new()
+    /// Patches named inside exec cells, by path, until their `patch_apply_end` arrives.
+    cell_patches: Vec<Vec<str>> = []
+}
+
+pub fn CodexScanner.new(session_id: str, since_ms: u64) -> CodexScanner { CodexScanner { session_id: session_id.clone(), since_ms } }
+
+pub fn CodexScanner.line(mut x: CodexScanner, raw: str, mut tally: AuditTally) {
+    // Most lines are none of these (`function_call_output` included); skip them before parsing,
+    // since some are megabytes long.
+    let wanted = false
+    for kind in ["session_meta", "turn_context", "function_call", "custom_tool_call", "local_shell_call", "patch_apply_end"] { if raw.contains("\"$kind\"") { wanted = true } }
+    if !wanted { return }
+    let .Some(v) = json_of(without_bom(raw)) else { return }
+    let .Some(p) = v.get_view("payload") else { return }
+    match str_at(v, "type") ?? "" {
+        "session_meta" => if str_at(p, "cwd") is .Some(cwd) { x.cwd = cwd.clone() }
+        "turn_context" => {
+            if str_at(p, "cwd") is .Some(cwd) { x.cwd = cwd.clone() }
+            x.decision = if p.get_view("approval_policy") is .Some(a) { Decision.of_codex_policy(a) } else { .Unknown }
+        }
+        "response_item" | "event_msg" => {
+            if !in_window(v, x.since_ms) { return }
+            let id = str_at(p, "call_id") ?? ""
+            if !id.is_empty() && x.seen.contains(id) { return }
+            if x.item(p, mut tally) && !id.is_empty() { let _ = x.seen.insert(id) }
+        }
+        _ => {}
+    }
+}
+
+/// Records one action; it ran in `dir`, or in the turn's folder when that is empty.
+priv fn CodexScanner.record(x: CodexScanner, mut tally: AuditTally, tool: str, input: std.json.Value, dir: str) {
+    tally.record(x.session_id, tool, input, if dir.is_empty() { x.cwd.clone() } else { dir.clone() }, x.decision)
+}
+
+/// Records the shell call `input` holds. False when it holds none.
+priv fn CodexScanner.shell(x: CodexScanner, mut tally: AuditTally, input: std.json.Value, dir_key: str) -> bool {
+    let .Some(c) = command_of(input) else { return false }
+    x.record(mut tally, "shell", json_obj([("command", json_str(c))]), str_at(input, dir_key) ?? "")
+    true
+}
+
+priv fn paths_input(paths: Vec<str>) -> std.json.Value { json_obj([("paths", json_strs(paths))]) }
+
+/// Records what one item did. False for an item the audit does not read.
+priv fn CodexScanner.item(mut x: CodexScanner, p: std.json.Value, mut tally: AuditTally) -> bool {
+    let name = str_at(p, "name") ?? ""
+    match str_at(p, "type") ?? "" {
+        "function_call" => {
+            let args: std.json.Value = match p.get_view("arguments") {
+                .Some(.Str(a)) => json_of(a.clone()) ?? .Null
+                .Some(other) => other.to_owned()
+                .None => .Null
+            }
+            match name {
+                "shell" | "shell_command" | "exec_command" | "local_shell" | "container.exec" => x.shell(mut tally, args, "workdir")
+                "apply_patch" => {
+                    let text = either(str_at(args, "input"), str_at(args, "patch")) ?? ""
+                    x.record(mut tally, "apply_patch", paths_input(patch_paths(text)), str_at(args, "workdir") ?? "")
+                    true
+                }
+                _ => false
+            }
+        }
+        "local_shell_call" => if p.get_view("action") is .Some(action) { x.shell(mut tally, action, "working_directory") } else { false }
+        "custom_tool_call" => {
+            let input = str_at(p, "input") ?? ""
+            if name == "apply_patch" { x.record(mut tally, "apply_patch", paths_input(patch_paths(input)), "") }
+            if name == "exec" { x.cell(input, mut tally) }
+            name == "apply_patch" || name == "exec"
+        }
+        "patch_apply_end" => {
+            let paths: Vec<str> = []
+            if p.get_view("changes") is .Some(.Object { keys, .. }) { for i in 0..keys.len() { paths.push(keys.get(i).clone()) } }
+            let applied = [same_path(q) for q in paths]
+            // A patch an exec cell already named is the same change, applied.
+            if x.cell_patches.find_index({ named => same_patch(named, applied) }) is .Some(i) { let _ = x.cell_patches.try_remove(i) } else if !paths.is_empty() { x.record(mut tally, "apply_patch", paths_input(paths), "") }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Every file `named` is one of the files `applied`, which may be named from the root.
+priv fn same_patch(named: Vec<str>, applied: Vec<str>) -> bool {
+    if named.len() != applied.len() { return false }
+    for n in named { if applied.find_index({ a => a == n || a.ends_with("/$n") }).is_none() { return false } }
+    true
+}
+
+/// Records the shell and patch calls in an `exec` cell's JavaScript, in order. Only literals are
+/// read; a value held in a variable is skipped. The code is never run.
+priv fn CodexScanner.cell(mut x: CodexScanner, code: str, mut tally: AuditTally) {
+    for at in places_of(code, "tools.") {
+        let end = skip_chars(code, at + 6, { c => is_ascii_alnum(c) || c == '_' })
+        let name = code[at + 6..end].clone()
+        let open = past_space(code, end)
+        if byte_or_nul(code, open) != '(' { continue }
+        let args = past_space(code, open + 1)
+        if name == "apply_patch" {
+            let .Some(patch) = js_literal(code, args) else { continue }
+            let paths = patch_paths(patch.text)
+            x.cell_patches.push([same_path(p) for p in paths])
+            x.record(mut tally, "apply_patch", paths_input(paths), "")
+        } else if (name == "exec_command" || name == "shell_command") && byte_or_nul(code, args) == '{' {
+            x.shell(mut tally, js_object(code, args), "workdir")
+        }
+    }
+}
+
+/// One Codex rollout, whole.
+pub fn scan_codex_jsonl(session_id: str, jsonl: str, since_ms: u64, mut tally: AuditTally) {
+    let x = CodexScanner.new(session_id, since_ms)
+    for l in lines(jsonl) { x.line(l, mut tally) }
+}
+
+/// A JavaScript string literal's text, and the byte just past it.
+pub struct JsText { pub text: str, pub end: u64 }
+
+/// The JavaScript string literal at byte `at` (`"…"`, `'…'` or a template), unescaped.
+pub fn js_literal(code: str, at: u64) -> Option<JsText> {
+    let quote = byte_or_nul(code, at)
+    if !is_quote(quote) && quote != '`' { return .None }
+    let out = ""
+    let i = at + 1
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == quote { return .Some(JsText { text: out, end: i + 1 }) }
+        if c != '\\' {
+            let to = skip_chars(code, i, { d => d != '\\' && d != quote })
+            out.push(code[i..to])
+            i = to
+            continue
+        }
+        if i + 1 == code.len() { return .None }
+        let to = after_char(code, i + 1)
+        match code.byte(i + 1) {
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            'u' => {
+                for _ in 0..4 { to = after_char(code, to) }
+                push_hex_char(mut out, code[i + 2..to])
+            }
+            _ => out.push(code[i + 1..to])
+        }
+        i = to
+    }
+    .None
+}
+
+/// Adds the character `hex` numbers; nothing when it numbers none.
+priv fn push_hex_char(mut out: str, hex: str) {
+    let digits = past(hex, "+") ?? hex.clone()
+    if digits.is_empty() { return }
+    let n: u32 = 0
+    for i in 0..digits.len() {
+        let c = std.text.ascii_lower(digits.byte(i))
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return }
+        n = n * 16 + d.to_u32()
+    }
+    if n < 0xD800 || n > 0xDFFF { std.text.push_scalar(mut out, n) }
+}
+
+/// The string-valued fields of the JavaScript object literal at byte `at`, keys bare or quoted.
+/// Other values are skipped; a shorthand (`{cmd}`) is stepped over and a spread ends the read.
+priv fn js_object(code: str, at: u64) -> std.json.Value {
+    let o = JsonObject.new()
+    let i = at + 1
+    loop {
+        i = skip_chars(code, i, { c => is_space(c) || c == ',' })
+        if i >= code.len() || code.byte(i) == '}' { break }
+        let key = ""
+        if js_literal(code, i) is .Some(l) {
+            key = l.text.clone()
+            i = l.end
+        } else {
+            let end = skip_chars(code, i, { c => is_ascii_alnum(c) || c == '_' || c == '$' })
+            if end == i { break }
+            key = code[i..end].clone()
+            i = end
+        }
+        i = past_space(code, i)
+        if byte_or_nul(code, i) != ':' { continue }
+        i = past_space(code, i + 1)
+        if js_literal(code, i) is .Some(l) {
+            o.set(key, json_str(l.text))
+            i = l.end
+        } else {
+            i = js_value_end(code, i)
+        }
+    }
+    o.done()
+}
+
+/// Where the JavaScript value at byte `at` ends: the first `,` or closing bracket outside any
+/// nesting or string.
+priv fn js_value_end(code: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < code.len() {
+        let c = code.byte(i)
+        if is_quote(c) || c == '`' {
+            let .Some(l) = js_literal(code, i) else { return code.len() }
+            i = l.end
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+        if c == ',' && depth == 0 { return i }
+        i += 1
+    }
+    i
+}
+
+/// One OpenCode tool call, as the app reads it from OpenCode's database. OpenCode keeps no record of
+/// what the user answered, so `decision` is `.Unknown` unless the app knows better.
+pub struct OpenCodeRecord { pub session_id: str, pub tool: str, pub input: std.json.Value, pub cwd: str, pub time_ms: u64, pub decision: Decision }
+
+/// OpenCode's calls made at or after `since_ms`.
+pub fn scan_opencode_records(records: Vec<OpenCodeRecord>, since_ms: u64, mut tally: AuditTally) {
+    for r in records { if r.time_ms >= since_ms { tally.record(r.session_id, r.tool, slim(r.input), r.cwd, r.decision) } }
+}
+
+// ---------------------------------------------------------------- the report
+
+/// Files of one tool the audit could not scan. Their actions are missing from every total.
+@derive(Copy)
+pub struct Unscanned { pub source: AuditSource, pub files: u64 }
+
+/// One run of the audit.
+pub struct AuditReport {
+    pub days: u64
+    pub tallies: Vec<AuditTally> = []
+    /// One line for each source the audit skipped, and why. Never a path.
+    pub notes: Vec<str> = []
+    /// Files whose scan failed; when any, the totals are partial.
+    pub incomplete: Vec<Unscanned> = []
+}
+
+/// Every file found was scanned, so the totals are whole.
+pub fn AuditReport.complete(r: AuditReport) -> bool { r.incomplete.find_index({ u => u.files > 0 }).is_none() }
+
+priv fn AuditReport.sum(r: AuditReport, count: AuditTally -> u64) -> u64 {
+    let n: u64 = 0
+    for t in r.tallies { n += count(t) }
+    n
+}
+
+/// A name and how often it came up.
+priv struct Count { name: str, key: str, n: u64 }
+
+/// Most first, then by name.
+priv fn sort_counts(mut counts: Vec<Count>) {
+    counts.sort_by { a, b => if a.n != b.n { b.n.cmp(a.n) } else { std.text.cmp(a.name, b.name) } }
+}
+
+priv fn add_count(mut counts: Vec<Count>, name: str, key: str, n: u64) {
+    if counts.find_index({ c => c.name == name }) is .Some(i) { counts[i].n += n } else { counts.push(Count { name: name.clone(), key: key.clone(), n }) }
+}
+
+/// Silent labels with their counts, high-severity risks first (out-of-repo writes last, so scratch
+/// writes across repos never bury git resets, secret reads or recursive deletes).
+priv fn AuditReport.silent_labels(r: AuditReport) -> Vec<Count> {
+    let all: Vec<Count> = []
+    for t in r.tallies { for l in t.silent_labels.keys_view() { add_count(mut all, l, l, t.silent_labels.lookup(l) ?? 0) } }
+    sort_counts(mut all)
+    let last = all.filter({ c => c.name == "out-of-repo write" })
+    all.retain({ c => c.name != "out-of-repo write" })
+    for c in last { all.push(c.clone()) }
+    all
+}
+
+/// Danger kinds with their counts, most first.
+priv fn AuditReport.kinds(r: AuditReport) -> Vec<Count> {
+    let all: Vec<Count> = []
+    for t in r.tallies { for k in t.danger_kinds.keys_view() { add_count(mut all, k.label(), k.key(), t.danger_kinds.lookup(k) ?? 0) } }
+    sort_counts(mut all)
+    all
+}
+
+@derive(Eq, Hash)
+priv struct ShownExample { source: AuditSource, decision: Decision, kind: DangerKind, action: str }
+
+/// Risky actions, silent ones first, once each, redacted; one that may still hold a secret is left
+/// out.
+priv fn AuditReport.examples(r: AuditReport, home: Option<str>) -> Vec<ShownExample> {
+    let seen: Set<ShownExample> = Set.new()
+    let silent: Vec<ShownExample> = []
+    let rest: Vec<ShownExample> = []
+    for t in r.tallies {
+        for e in t.examples {
+            let .Some(text) = redact_example("${e.tool}: ${e.text}", home) else { continue }
+            let x = ShownExample { source: t.source, decision: e.decision, kind: e.kind, action: clip(text) }
+            if !seen.insert(x.clone()) { continue }
+            if x.decision is .NoAsk { silent.push(x) } else { rest.push(x) }
+        }
+    }
+    for x in rest { silent.push(x.clone()) }
+    silent.truncate(EXAMPLES_SHOWN)
+    silent
+}
+
+/// `text` in `width` columns, against the left or the right edge.
+priv fn left(text: str, width: u64) -> str { "$text${std.text.repeat(" ", since(width, char_count(text)))}" }
+priv fn right(text: str, width: u64) -> str { "${std.text.repeat(" ", since(width, char_count(text)))}$text" }
+
+priv fn table_row(cells: Vec<str>) -> str {
+    let out = left(cells[0], 13)
+    let widths: Vec<u64> = [9, 9, 10, 9, 8, 8]
+    for i in 0..widths.len() { out.push(right(cells[i + 1], widths[i])) }
+    out.push("\n")
+    out
+}
+
+/// `N risky actions`, with the noun in its number.
+priv fn plural(n: u64, one: str) -> str { if n == 1 { one.clone() } else { "${one}s" } }
+
+/// The report for a terminal. With `show_examples`, the risky actions too, with `home` as `~` and
+/// secret values masked.
+pub fn AuditReport.render_text(r: AuditReport, show_examples: bool, home: Option<str>) -> str {
+    let actions = r.sum({ t => t.actions })
+    let partial = if r.complete() { "" } else { " · INCOMPLETE" }
+    let out = "ward audit · last ${r.days} days · ${commas(r.sum({ t => t.sessions.len() }))} sessions · ${commas(actions)} actions$partial\n\n"
+    for u in r.incomplete {
+        if u.files == 0 { continue }
+        out.push("INCOMPLETE: ${u.source.label()}: ${commas(u.files)} ${plural(u.files, "file")} not scanned (the scan failed on them). The totals below are partial.\n")
+    }
+    if !r.complete() { out.push("\n") }
+    if actions == 0 { out.push("no agent actions in the last ${r.days} days.\n") } else { r.render_totals(show_examples, home, mut out) }
+    if !r.notes.is_empty() { out.push("\n") }
+    for note in r.notes { out.push("note: ${redact(note, home)}\n") }
+    out.push("\n$AUDIT_FOOTER\n")
+    out
+}
+
+priv fn AuditReport.render_totals(r: AuditReport, show_examples: bool, home: Option<str>, mut out: str) {
+    let friction = r.sum({ t => t.friction() })
+    let silent = r.sum({ t => t.silent() })
+    out.push("Manual friction  ${commas(friction)} harmless ${plural(friction, "action")} approved by hand")
+    if friction > 0 { out.push(" (~${duration(approval_seconds(friction))} of interruptions)") }
+    out.push("\nSilent risks     ${commas(silent)} risky ${plural(silent, "action")} ran with zero prompts")
+    let labels = r.silent_labels()
+    if !labels.is_empty() {
+        let top: Vec<str> = []
+        for i in 0..std.num.min(labels.len(), 3) { top.push("${labels[i].name} ×${commas(labels[i].n)}") }
+        if labels.len() > 3 { top.push("…") }
+        out.push(" (${std.text.join(top, ", ")})")
+    }
+    out.push("\n\n")
+    out.push(table_row(["tool", "sessions", "actions", "harmless", "by hand", "risky", "no ask"]))
+    for t in r.tallies {
+        let known = t.answers_recorded()
+        let by_hand = if known { commas(t.friction()) } else { "–" }
+        let no_ask = if known { commas(t.silent()) } else { "–" }
+        out.push(table_row([t.source.label(), commas(t.sessions.len()), commas(t.actions), commas(total(t.harmless)), by_hand, commas(total(t.risky)), no_ask]))
+    }
+    let kinds = r.kinds()
+    let top: Vec<str> = []
+    for i in 0..std.num.min(kinds.len(), 5) { top.push("${kinds[i].name} ×${commas(kinds[i].n)}") }
+    if !top.is_empty() { out.push("\ntop danger kinds: ${std.text.join(top, " · ")}\n") }
+    out.push("by hand: harmless actions approved at a prompt. no ask: risky actions that ran with no prompt (bypass, auto mode, allow rules, Codex `never`). –: the tool records no answers.\n")
+    if !show_examples { return }
+    out.push("\nrisky actions:\n")
+    for e in r.examples(home) { out.push("  ${left(e.decision.label(), 8)} ${left(e.source.label(), 12)} ${e.action}\n") }
+}
+
+/// Counts by decision, with their total first.
+priv fn counts_json(counts: Vec<u64>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("total", json_num(total(counts)))]
+    for d in all_decisions() { fields.push((d.key(), json_num(counts[d.index()]))) }
+    json_obj(move fields)
+}
+
+/// The report as JSON; examples only when asked for, redacted as in `render_text`.
+pub fn AuditReport.render_json(r: AuditReport, show_examples: bool, home: Option<str>) -> str {
+    let friction = r.sum({ t => t.friction() })
+    let incomplete: Vec<std.json.Value> = []
+    for u in r.incomplete { if u.files > 0 { incomplete.push(json_obj([("tool", json_str(u.source.label())), ("unscanned_files", json_num(u.files))])) } }
+    let tools: Vec<std.json.Value> = []
+    for t in r.tallies {
+        tools.push(json_obj([
+            ("tool", json_str(t.source.label())), ("sessions", json_num(t.sessions.len())), ("actions", json_num(t.actions)), ("answers_recorded", .Bool(t.answers_recorded())),
+            ("manual_harmless_approvals", json_num(t.friction())), ("silent_dangers", json_num(t.silent())),
+            ("harmless", counts_json(t.harmless)), ("risky", counts_json(t.risky)), ("other", counts_json(t.other)),
+        ]))
+    }
+    let labels = [json_obj([("label", json_str(c.name)), ("count", json_num(c.n))]) for c in r.silent_labels()]
+    let kinds = [json_obj([("kind", json_str(c.key)), ("label", json_str(c.name)), ("count", json_num(c.n))]) for c in r.kinds()]
+    let fields: Vec<(str, std.json.Value)> = [
+        ("complete", .Bool(r.complete())), ("incomplete", json_list(incomplete)), ("days", json_num(r.days)),
+        ("sessions", json_num(r.sum({ t => t.sessions.len() }))), ("actions", json_num(r.sum({ t => t.actions }))),
+        ("manual_friction", json_obj([("count", json_num(friction)), ("seconds", json_num(approval_seconds(friction)))])),
+        ("silent_risks", json_obj([("count", json_num(r.sum({ t => t.silent() }))), ("labels", json_list(labels))])),
+        ("tools", json_list(tools)), ("danger_kinds", json_list(kinds)), ("notes", json_strs([redact(x, home) for x in r.notes])),
+    ]
+    if show_examples {
+        let shown: Vec<std.json.Value> = []
+        for e in r.examples(home) { shown.push(json_obj([("tool", json_str(e.source.label())), ("decision", json_str(e.decision.key())), ("kind", json_str(e.kind.key())), ("action", json_str(e.action))])) }
+        fields.push(("examples", json_list(shown)))
+    }
+    json_obj(move fields).encode()
+}
+
+/// Interruption time for `approvals` manual approvals, in whole seconds, rounded.
+priv fn approval_seconds(approvals: u64) -> u64 { (approvals * TENTHS_PER_APPROVAL + 5) / 10 }
+
+/// `9 s`, `31 min`, `1 h 15 min`.
+priv fn duration(secs: u64) -> str {
+    let minutes = (secs + 30) / 60
+    if secs < 60 { "$secs s" } else if minutes < 60 { "$minutes min" } else if minutes % 60 == 0 { "${minutes / 60} h" } else { "${minutes / 60} h ${minutes % 60} min" }
+}
+
+/// `1234567` as `1,234,567`.
+priv fn commas(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// One line, at most `EXAMPLE_CHARS` characters.
+priv fn clip(text: str) -> str {
+    let line = trim(text).replace("\n", " ⏎ ")
+    let i = char_at(line, EXAMPLE_CHARS)
+    if i == line.len() { line } else { "${line[..i]}…" }
+}
