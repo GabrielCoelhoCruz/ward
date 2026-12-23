@@ -2611,6 +2611,11 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     if !TEXT.contains(&name) && !name.is_empty() {
         roles(name, args, &mut reads, &mut writes);
     }
+    // `rsync` writes to another machine too; every other write names a file here, whatever
+    // characters its name holds.
+    if name == "rsync" {
+        writes.retain(|w| pathish(w));
+    }
     // `ls` arguments are names it lists, not files it reads.
     let named = |w: &&&str| name != "ls" || writes.contains(*w);
     // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
@@ -2638,7 +2643,9 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     for w in &writes {
         check_write(w, !literal_word(w), follows, ctx, at, out);
     }
-    for w in reads.iter().filter(|w| pathish(w)) {
+    // The program text of `awk` and `jq` holds spaces and may start with `/`.
+    let program_text = |w: &str| matches!(name, "awk" | "gawk" | "mawk" | "nawk" | "jq" | "yq") && w.contains(char::is_whitespace);
+    for w in reads.iter().filter(|w| pathish(w) && !program_text(w)) {
         if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
@@ -2653,14 +2660,16 @@ fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: 
     if ctx.remote {
         return;
     }
+    if w.is_empty() {
+        return;
+    }
     let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
     if resolved.is_none() && expands && w.contains(['$', '`']) {
         unknown_write(out, format!("cannot tell where {w} is"));
         return;
     }
-    if !pathish(w) {
-        return;
-    }
+    // A `$` or backtick the shell leaves as a letter is part of the name.
+    let resolved = resolved.or_else(|| resolve_literal(w, at.dir.as_deref(), ctx.home.as_deref()));
     let p = match resolved {
         Some(p) => match ctx.budget.real(&p) {
             Some(r) => Some(r),
@@ -2893,9 +2902,10 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
     }
 }
 
-/// A word that can name a local file: no spaces, no URL, no `host:path`, no `NAME=value`.
+/// A word a command reads that can name a local file: no URL, no `host:path`, no `NAME=value`. A
+/// space says nothing: the shell passes a quoted path with one as a single word.
 fn pathish(word: &str) -> bool {
-    !word.is_empty() && !word.contains(char::is_whitespace) && !word.contains("://") && !remote_spec(word) && !assignment(word)
+    !word.is_empty() && !word.contains("://") && !remote_spec(word) && !assignment(word)
 }
 
 /// `host:path` or `user@host:path`, as `scp` and `rsync` name another machine.
@@ -2946,10 +2956,15 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
     if w.contains(['$', '`']) {
         return None;
     }
+    resolve_literal(&w, cwd, home)
+}
+
+/// [`resolve`] for a word whose `$` and backticks are letters of its name.
+fn resolve_literal(w: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
     if w == "~" || w.starts_with("~/") {
         return Some(match home {
             Some(h) => normalize(&format!("{h}/{}", &w[1..])),
-            None => normalize(&w),
+            None => normalize(w),
         });
     }
     // `~+` is the working folder, `~name` the home of user `name`, beside the user's own.
@@ -2963,7 +2978,7 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
         return Some(normalize(&format!("{base}/{rest}")));
     }
     if w.starts_with('/') {
-        return Some(normalize(&w));
+        return Some(normalize(w));
     }
     cwd.map(|c| normalize(&format!("{c}/{w}")))
 }
