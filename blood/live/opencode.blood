@@ -218,3 +218,6 @@ priv fn opencode_event_line(h: Hub, line: str, mut known: Set<str>) needs { Wake
     // A session first seen here is older than ward, or its first event had only a slug.
     if known.insert(id.clone()) { let _ = h.chores.send(.OpenCodeInfo(id.clone())) }
 }
+
+/// Asks the service for its active sessions, to see that it answers.
+fn OpenCode.ping(s: OpenCode) -> str needs { Web } fails { CallFailed } { call("${s.url}/api/session/active", s.auth, .None, 3_000)? }

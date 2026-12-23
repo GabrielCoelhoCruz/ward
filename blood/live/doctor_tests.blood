@@ -1,0 +1,70 @@
+/// The doctor. Failure modes: it prints a password; it calls a missing optional tool a fault; it takes
+/// the shipped app's hook, or another copy's, for this one's.
+namespace ward.live
+
+priv const BIN: str = "/Applications/Ward Blood.app/Contents/MacOS/ward-blood"
+
+test "the hook check wants both hooks, from this binary, once, and passes over the shipped app's" {
+    let want = hook_command(BIN, .Claude)
+    let pre = "$want --pre-tool"
+    assert hook_line(settings_with([pre.clone()], [want.clone()])) == "Works PreToolUse + PermissionRequest installed in /h/.claude/settings.json, runs this binary -> "
+    assert hook_line(settings_with([], [want.clone()])) == "Gap PermissionRequest installed, PreToolUse firewall missing -> ward-blood claude-hook install"
+    assert hook_line(settings_with([pre.clone()], [])).contains("PermissionRequest missing")
+    assert hook_line(settings_with(["/tmp/x/ward-blood hook claude --pre-tool"], [want.clone()])) == "Gap runs another binary: /tmp/x/ward-blood hook claude --pre-tool -> ward-blood claude-hook install  (points it here)"
+    assert hook_line(settings_with([pre.clone(), "/tmp/x/ward-blood hook claude --pre-tool"], [want.clone()])).contains("2 ward hooks for one event")
+    for text in ["{}", "not json", settings_with(["/Applications/Ward.app/Contents/MacOS/ward hook claude --pre-tool"], ["/usr/bin/ward hook claude"])] {
+        assert hook_line(text) == "Gap not installed in /h/.claude/settings.json (rows show; answers stay in the terminal) -> ward-blood claude-hook install"
+    }
+    assert hook_check("/h/.claude", true, .Claude, .None, BIN, "ward-blood", false).mark is .Note
+    assert hook_check("/w/codex", false, .Codex, .None, BIN, "ward-blood", true).fix == .Some("ward-blood codex-hook install --config /w/codex")
+    let cx = hook_command(BIN, .Codex)
+    assert hook_check("/h/.codex", true, .Codex, .Some(settings_with(["$cx --pre-tool"], [cx.clone()])), BIN, "ward-blood", true).what.ends_with("trust it once in Codex (/hooks)")
+}
+
+priv fn settings_with(pre: Vec<str>, perm: Vec<str>) -> str {
+    let list = std.text.join(["{\"type\":\"command\",\"command\":${ward.feeds.json_str(c).encode()}}" for c in pre], ",")
+    let more = std.text.join(["{\"type\":\"command\",\"command\":${ward.feeds.json_str(c).encode()}}" for c in perm], ",")
+    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[$list]}],\"PermissionRequest\":[{\"matcher\":\"*\",\"hooks\":[$more]}]}}"
+}
+
+priv fn hook_line(text: str) -> str {
+    let c = hook_check("/h/.claude", true, .Claude, .Some(text.clone()), BIN, "ward-blood", true)
+    "${mark_word(c.mark)} ${c.what} -> ${c.fix ?? ""}"
+}
+
+priv fn mark_word(m: Mark) -> str { match m { .Works => "Works", .Gap => "Gap", .Note => "Note" } }
+
+test "terminals and alerts say what works and what to install" {
+    assert terminals_check(.Some("1.4.0"), false, false, false, false).mark is .Works
+    assert terminals_check(.Some("1.3.9"), false, false, false, false).mark is .Gap
+    assert terminals_check(.None, true, true, false, false).mark is .Works
+    assert terminals_check(.None, true, false, false, false).mark is .Gap
+    assert terminals_check(.None, false, false, true, true).what.contains("iTerm2")
+    assert terminals_check(.None, false, false, false, true).what.contains("Terminal.app")
+    assert (terminals_check(.None, false, false, false, false).fix ?? "").contains("Ghostty")
+    assert alerts_check(.NoApp).mark is .Note && alerts_check(.Allowed).mark is .Works && alerts_check(.Denied).mark is .Gap
+    let two = doctor_report([works("a", "fine"), gap("b", "broken", "do x")])
+    assert two.contains("FIX  b") && two.contains("-> do x") && two.ends_with("1 thing to fix.\n")
+    assert doctor_report([works("a", "fine")]).ends_with("Nothing to fix.\n")
+    assert host_of("http://opencode:hunter2@127.0.0.1:4096/x") == "127.0.0.1:4096"
+}
+
+test "a whole report names what answers, and holds no password, key or token" {
+    provide { Machine } {
+        let log = with_fake([], { f =>
+            f.route("/api/session/active", 200, j("{'data':{}}"))
+            f.route("/api/v1/threads*", 401, j("{'_tag':'capy/Unauthorized'}"))
+        }, { mut _app, _l, p, _f =>
+            let _ = try std.sys.write_text("${p.home}/key", "capy_t3stsecretkey42")
+            provide { KeyStore.InFile("${p.home}/key") } { [doctor_report(doctor(p, "0.0.1", BIN, .NoApp))] }
+        })?
+        let r = log[0].clone()
+        assert r.contains("ok   rail          running") && r.contains("service at 127.0.0.1:") && r.contains("answers") && r.contains("FIX  Capy          key rejected")
+        assert !r.contains("pw-secret") && !r.contains("t3stsecret") && !r.contains("tok-")
+
+        let empty = Places.under(short_dir()?)
+        defer { let _ = try std.sys.Fs.remove_tree(empty.home) }
+        let none = doctor(empty, "0.0.1", BIN, .NoApp)
+        for c in none { if c.tool != "terminals" { assert !(c.mark is .Gap) } }
+    }
+}

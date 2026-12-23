@@ -90,7 +90,7 @@ pub fn hook_pre_tool(agent: Agent) -> u8 needs { Firewall } {
 }
 
 /// The process that ran this one: Codex, for its hooks. `std` names no parent, so `ps` says.
-priv fn parent_pid() -> Option<u32> needs { std.sys.Process } {
+pub fn parent_pid() -> Option<u32> needs { std.sys.Process } {
     let cmd = std.sys.command("ps")
     cmd.args = ["-o", "ppid=", "-p", "${std.sys.Process.pid()}"]
     let out = (try std.sys.Process.run(cmd)).ok()?

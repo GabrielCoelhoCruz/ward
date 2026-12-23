@@ -38,7 +38,7 @@ pub shareable extern service KeySys {
 priv const NOT_FOUND: i32 = -25_300
 priv const DUPLICATE: i32 = -25_299
 /// The service each item is under.
-priv const KEY_SERVICE: str = "dev.ward.blood"
+pub const KEY_SERVICE: str = "dev.ward.blood"
 
 /// The login Keychain. `service` names the item: a test uses its own.
 pub layer KeyStore.Login(service: str): KeyStore needs { KeySys } {

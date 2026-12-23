@@ -1,0 +1,12 @@
+/// The `ward-blood` program without its window: the hooks the tools run, installs, the doctor, and a
+/// headless ward for tests. `ward.core` replaces `Rules.Missing` here once it has the policy engine.
+Package {
+    name: "ward.live.cli"
+    entry: "ward.live.cli.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "ward.live", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }
+        Dep { name: "ward.feeds", caps: [.Fs] }
+    ]
+}
