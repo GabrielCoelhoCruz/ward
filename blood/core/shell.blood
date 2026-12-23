@@ -49,6 +49,12 @@ pub fn PolicyConfig.shell(c: PolicyConfig, call: ToolCall) -> Verdict needs { st
     if refuses {
         if c.denied(pipes, mut budget) is .Some(v) { return v }
         if budget.spent { return deny_too_large() }
+        for p in pipes {
+            let found: Vec<Finding> = []
+            for cmd in p.commands { found.append_cloned(cmd.findings) }
+            found.append_cloned(p.findings)
+            for f in found { if f.kind == TOO_DEEP { return deny(f.category, "${told(f)}, so a deny rule may match it") } }
+        }
     }
     let own: Vec<Exact> = [Exact { rule: r.clone(), text: canonical(r) } for r in c.allow_commands]
     let repo: Vec<str> = [canonical(r) for r in c.repo_allow_commands]
@@ -149,7 +155,10 @@ priv fn deny_rule(rules: Vec<Rule>, words: Vec<str>, start: u64, depth: u64, mut
     }
     if depth >= 8 { return .None }
     let inner: Vec<str> = []
-    if is_shell(name) {
+    let split: Option<str> = if program.is_empty() { split_line(words) } else { .None }
+    if split is .Some(line) {
+        inner.push(line.clone())
+    } else if is_shell(name) {
         if args.find_index({ a => short(a, 'c') }) is .Some(i) {
             for a in tail(args, i + 1) {
                 if !a.starts_with("-") {
@@ -271,6 +280,8 @@ priv fn guard_safe(c: Command) -> bool {
     if new_wrapper(head(c.words, c.start)) { return false }
     for w in head(c.words, c.start) { if among(base(w), "sudo doas") || (w.contains("=") && !w.starts_with("-")) { return false } }
     let words = tail(c.words, c.start)
+    // What `env -S 'python3 x.py'` runs is in its text, not in the words after it.
+    if split_line(head(c.words, c.start)).is_some() { return false }
     if words.is_empty() { return true }
     let program = words[0].clone()
     let args = tail(words, 1)

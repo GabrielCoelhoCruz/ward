@@ -11,78 +11,108 @@ pub struct SedEdit {
     pub text_only: bool = false
 }
 
-/// A word that is no option, and whether BSD's `-i` takes it as a suffix.
-priv struct SedWord { text: str, suffix: bool }
+/// The arguments of `sed` as one of its versions reads them.
+priv struct SedArgs {
+    scripts: Vec<str> = []
+    script_files: Vec<str> = []
+    files: Vec<str> = []
+    /// Backup suffixes in the same word as `-i`.
+    suffixes: Vec<str> = []
+    in_place: bool = false
+    /// An `-i` whose word holds no suffix.
+    bare: bool = false
+    /// An option gives the script, so the first operand is a file.
+    given: bool = false
+    /// An option follows an operand.
+    late: bool = false
+}
 
-/// Reads the arguments of `sed` as both the BSD (macOS) and the GNU one do. BSD's `-i` takes the next
-/// word as the backup suffix (`sed -i '' script file`); GNU's never does (`sed -i script file`), so
-/// there `sed -i '' file` edits `file` with an empty script. Where the two differ, a word is a file
-/// `sed` writes unless it is plainly a script.
-pub fn sed_edit(args: Vec<str>, mut b: Budget) -> SedEdit {
-    let out = SedEdit {}
-    let words: Vec<SedWord> = []
-    let scripts: Vec<str> = []
-    let script_files: Vec<str> = []
-    let in_place = false
-    let given = false
-    let suffix = false
+/// `bsd`: a bare `-i` takes the next word, whatever it is, as the backup suffix, and the first operand
+/// ends the options. GNU's never does, and takes options anywhere.
+priv fn sed_args(args: Vec<str>, bsd: bool) -> SedArgs {
+    let out = SedArgs {}
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if a == "--" {
-            for w in tail(args, i) { words.push(SedWord { text: w.clone(), suffix: false }) }
+            out.files.append_cloned(tail(args, i))
             break
         }
         if !flagged(a) {
-            words.push(SedWord { text: a, suffix })
-            suffix = false
-            continue
+            out.files.push(a)
+            if !bsd { continue }
+            out.files.append_cloned(tail(args, i))
+            break
         }
-        suffix = false
-        if short(a, 'i') { in_place = true }
+        if !out.files.is_empty() { out.late = true }
+        if short(a, 'i') { out.in_place = true }
         let .Some(o) = option(a, "-e --expression -f --file -i -I --in-place -l --line-length", true) else { continue }
         if among(o.name, "-i -I --in-place") {
-            in_place = true
-            suffix = o.value.is_none() && !a.starts_with("--")
-            // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
-            if o.value is .Some(v) { if v.contains("/") { out.writes.push(v.replace("*", "x")) } }
+            out.in_place = true
+            if o.value is .Some(v) {
+                out.suffixes.push(v.clone())
+            } else if !a.starts_with("--") {
+                out.bare = true
+                if bsd { i += 1 }
+            }
         } else if among(o.name, "-l --line-length") {
             if o.value.is_none() && i < args.len() && trim_start_of(args[i], "0123456789").is_empty() { i += 1 }
         } else {
-            given = true
+            out.given = true
             let value = o.value.clone()
             if value.is_none() {
                 value = args.get_cloned(i)
                 i += 1
             }
-            if value is .Some(v) { if among(o.name, "-e --expression") { scripts.push(v.clone()) } else { script_files.push(v.clone()) } }
+            if value is .Some(v) { if among(o.name, "-e --expression") { out.scripts.push(v.clone()) } else { out.script_files.push(v.clone()) } }
         }
     }
-    let first = if words.is_empty() { "" } else { words[0].text.clone() }
-    let files: u64 = 0
-    if !given && !words.is_empty() {
-        files = 1
-        let taken = words[0].suffix && !plain_script(first)
-        if !taken || sed_script(first).whole { scripts.push(first.clone()) }
-        if taken && words.len() > 1 {
-            if sed_script(words[1].text).whole { scripts.push(words[1].text.clone()) }
-            if plain_script(words[1].text) { files = 2 }
-        }
+    if !out.given && !out.files.is_empty() {
+        out.scripts.push(out.files[0].clone())
+        out.files = tail(out.files, 1)
     }
+    out
+}
+
+/// Reads the arguments of `sed` as both the BSD (macOS) and the GNU one do, since a bare `-i` takes the
+/// next word for one (`sed -i '' script file`) and not for the other (`sed -i script file`), and an option
+/// after an operand is one only for GNU's (`sed script file -e more`). What either reads, writes or runs counts, and a word is a file `sed` writes unless it is plainly a script.
+pub fn sed_edit(args: Vec<str>, mut b: Budget) -> SedEdit {
+    let gnu = sed_args(args, false)
+    let two = gnu.bare || gnu.late
+    let bsd = if two { sed_args(args, true) } else { SedArgs {} }
+    let first = if gnu.given { "" } else { nth(gnu.scripts, 0) }
+    let known = gnu.given || plain_script(first)
+    let second = nth(bsd.scripts, 0)
+    let shared = !bsd.scripts.is_empty() && gnu.files.contains(second)
+    // With its script known, GNU's `sed` takes BSD's script for a file: `sed -i 's/a/b/' README.md`.
+    let a_file = gnu.bare && known && shared && (!has_space(second) || bsd.files.is_empty())
+    let out = SedEdit {}
+    let one = out.edits(gnu.scripts, true, mut b)
+    let other = !two || out.edits(bsd.scripts, !a_file, mut b) || a_file
+    out.text_only = one && other && gnu.script_files.is_empty() && looks_text_only(first)
+    // `sed -i '' '/x/d' f`: the script, no file.
+    let script_first = !known && shared && gnu.files[0] == second && plain_script(second)
+    let files = tail(gnu.files, if script_first { 1 } else { 0 })
+    files.append_cloned(gnu.script_files)
+    for w in bsd.files { if !plain_script(w) { files.push(w.clone()) } }
+    if gnu.in_place { out.writes.append_cloned(files) } else { out.reads.append_cloned(files) }
+    // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
+    for v in gnu.suffixes { if v.contains("/") { out.writes.push(v.replace("*", "x")) } }
+    out
+}
+
+/// Adds what `scripts` read and write, and with `runs` what they run; whether they only edit text.
+priv fn SedEdit.edits(mut out: SedEdit, scripts: Vec<str>, runs: bool, mut b: Budget) -> bool {
     let script = std.text.join(scripts, "\n")
     let _ = b.spend(script.len())
     let read = sed_script(script)
     let edits = read.whole && read.reads.is_empty() && read.writes.is_empty() && read.runs.is_empty()
-    out.text_only = script_files.is_empty() && looks_text_only(first) && (edits || (!read.whole && scripts.all({ s => looks_text_only(s) })))
-    let named: Vec<str> = []
-    for k in files..words.len() { named.push(words[k].text.clone()) }
-    named.append_cloned(script_files)
-    if in_place { out.writes.append_cloned(named) } else { out.reads.append_cloned(named) }
     out.reads.append_cloned(read.reads)
     out.writes.append_cloned(read.writes)
-    out.runs = read.runs.clone()
-    out
+    if runs { out.runs.append_cloned(read.runs) }
+    edits || (!read.whole && scripts.all({ s => looks_text_only(s) }))
 }
 
 /// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.

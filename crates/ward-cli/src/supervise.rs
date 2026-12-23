@@ -87,8 +87,11 @@ impl Steps for Judge {
 }
 
 /// A child at work. One thread writes to it and one reads from it, so neither can hold the hook.
+/// Dropped, it is stopped and reaped.
 struct Running {
     child: Child,
+    /// It was told something and has not answered, so it may have started programs of its own (git).
+    busy: bool,
     tell: Sender<Vec<u8>>,
     told: Receiver<Value>,
 }
@@ -96,13 +99,20 @@ struct Running {
 impl Running {
     fn start(agent: PreToolAgent, stdin: &str) -> Option<Self> {
         let mut cmd = Command::new(std::env::current_exe().ok()?);
-        cmd.args(["hook", agent_name(agent), "--pre-tool", JUDGE_FLAG]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.args(["hook", agent_name(agent), "--pre-tool", JUDGE_FLAG]);
+        Self::spawn(cmd, stdin)
+    }
+
+    fn spawn(mut cmd: Command, stdin: &str) -> Option<Self> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         // A group of its own, so what it started (git) stops with it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().ok()?;
         let (mut input, output) = (child.stdin.take()?, child.stdout.take()?);
         let (tell, lines) = mpsc::channel::<Vec<u8>>();
+        let (tx, told) = mpsc::channel();
+        let mut running = Self { child, busy: false, tell, told };
         std::thread::spawn(move || {
             for bytes in lines {
                 if input.write_all(&bytes).is_err() {
@@ -110,7 +120,6 @@ impl Running {
                 }
             }
         });
-        let (tx, told) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let said = line.ok().and_then(|l| serde_json::from_str(&l).ok());
@@ -119,25 +128,40 @@ impl Running {
                 }
             }
         });
-        let running = Self { child, tell, told };
         running.say([format!("{}\n", stdin.len()).as_bytes(), stdin.as_bytes()].concat());
         Some(running)
     }
 
-    fn say(&self, bytes: Vec<u8>) {
+    fn say(&mut self, bytes: Vec<u8>) {
+        self.busy = true;
         let _ = self.tell.send(bytes);
     }
 
     /// The child's next line within `limit`. A child that gives none, or no JSON, is stopped.
     fn hear(&mut self, limit: Duration) -> Option<Value> {
         let said = self.told.recv_timeout(limit).ok();
-        if said.is_none() {
-            #[cfg(unix)]
-            let _ = Command::new("/bin/kill").args(["-9", "--", &format!("-{}", self.child.id())]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if said.is_some() {
+            self.busy = false;
+        } else {
+            self.stop();
         }
         said
+    }
+
+    /// Stops the child and what it started, and reaps it.
+    fn stop(&mut self) {
+        #[cfg(unix)]
+        if std::mem::take(&mut self.busy) {
+            let _ = Command::new("/bin/kill").args(["-9", "--", &format!("-{}", self.child.id())]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -205,4 +229,48 @@ fn save_limit() -> Duration {
         return Duration::from_millis(ms);
     }
     SAVE
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn alive(pid: &Value) -> bool {
+        Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    /// A child that says its process ID and that of a program it started, then runs on. A dead child
+    /// nobody reaped still answers `kill -0`.
+    fn child() -> (Running, Vec<Value>) {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60 & echo $$; echo $!; wait"]);
+        let mut running = Running::spawn(cmd, "").unwrap();
+        let pids = (0..2).map(|_| running.hear(Duration::from_secs(20)).unwrap()).collect();
+        (running, pids)
+    }
+
+    #[test]
+    fn a_child_nobody_waits_for_any_more_is_stopped_and_reaped() {
+        let (mut running, pids) = child();
+        assert!(pids.iter().all(alive), "{pids:?}");
+        running.say(b"save\n".to_vec());
+        drop(running);
+        // The program it started is reaped by the system, a moment later.
+        let until = Instant::now() + Duration::from_secs(10);
+        while alive(&pids[1]) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pids.iter().any(alive), "{pids:?}");
+    }
+
+    #[test]
+    fn a_panic_stops_the_child() {
+        let (running, pids) = child();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = running;
+            panic!("told to");
+        }));
+        assert!(!alive(&pids[0]), "{pids:?}");
+        let _ = Command::new("/bin/kill").arg(pids[1].to_string()).status();
+    }
 }

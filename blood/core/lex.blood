@@ -257,7 +257,7 @@ priv fn var_at(s: str, at: u64) -> Option<str> {
 }
 
 /// The variables an expanding heredoc body names (`$X`, `${X}`, not `\$X`).
-priv fn var_names(text: str) -> Vec<str> {
+pub fn var_names(text: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..text.len() {
         if text.byte(i) == '$' && (i == 0 || text.byte(i - 1) != '\\') {
