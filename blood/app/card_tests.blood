@@ -1,0 +1,192 @@
+/// Failure modes: Return on the card's head answers; the card allows what its view never showed; a press
+/// for an earlier ask answers the next; the card steps on when its ask left without an answer; Escape
+/// sends.
+namespace ward.app
+
+priv fn wrapped() -> Rig { card_rig(wrapped_patch_rail()) }
+
+priv fn at_end(g: Rig) -> bool { let p = g.plan(.Card); let shown = p.bodies[0].y + p.bodies[0].h; shown <= p.view.y + p.view.h + 0.5 }
+
+test "the card opens on the oldest ask it can answer, with the keyboard on its head" {
+    let g = card_rig(stakes_rail())
+    assert g.focus() == CARD_HEAD
+    let says = g.label(CARD_HEAD, .Card)
+    assert says.starts_with("Permission: Verify the reconnect path.") && says.contains("$$ cargo test -p ward-core")
+    assert g.text("card-meta", .Card) == "OpenCode · ward · waiting 40s · 1 more"
+    assert g.text("card-keys", .Card) == "Tab moves · Return presses · Esc closes"
+    g.tell(.Enter)
+    assert g.sent() == ""
+}
+
+test "the card names what a destructive command destroys" {
+    let g = card_rig(only("rm1"))
+    assert g.text("danger-card", .Card) == "Destructive · rm -r, git reset --hard"
+    assert g.label(CARD_HEAD, .Card).contains("Destructive command.")
+}
+
+test "with nothing to answer the card says so and has nothing to press" {
+    let g = card_rig(first_run())
+    assert g.text("card-title", .Card) == "" && g.text("card-title-0", .Card) == "Nothing to answer"
+    assert g.text("card-keys", .Card) == "Esc closes"
+    assert g.plan(.Card).stops() == [CARD_HEAD.clone()]
+    g.tell(.Escape)
+    assert !g.s.shows(.Card)
+}
+
+test "one Return on Allow sends a routine command once" {
+    let g = card_rig(stakes_rail())
+    g.enter_on("card-allow")
+    assert g.sent() == "oc1-a:allow" && g.text("card-allow", .Card) == "Sending…"
+    g.tell(.Enter)
+    assert g.sent() == "oc1-a:allow"
+}
+
+test "a destructive command takes two Returns, and a held key does not count as two" {
+    let g = card_rig(only("rm1"))
+    g.enter_on("card-allow")
+    assert g.sent() == "" && g.text("card-allow", .Card) == "Yes, allow"
+    g.tell(.Enter)
+    assert g.sent() == "rm1-a:allow"
+    let h = card_rig(only("rm1"))
+    while h.focus() != "card-allow" { h.tell(.Tab { back: false }) }
+    h.tell(.Enter)
+    h.tell(.Enter)
+    assert h.sent() == ""
+}
+
+test "Tab stays in the card, both ways" {
+    let g = card_rig(stakes_rail())
+    let seen: Vec<str> = []
+    for _ in 0..5u64 { seen.push(g.focus()); g.tell(.Tab { back: false }) }
+    assert seen == ["card-head", "card-allow", "card-deny", "card-reason", "card-head"]
+    g.tell(.Tab { back: true })
+    assert g.focus() == "card-head"
+}
+
+test "Always shows on the card only where the row shows it" {
+    let g = card_rig(always_rail())
+    assert g.help("card-always", .Card) == "Always allow cargo test *"
+    let r = always_rail()
+    r.board.remove(ward.feeds.Key.new(.OpenCode, "oc1"))
+    assert !card_rig(move r).has("card-always", .Card)
+}
+
+test "a failed answer says why on the card and Allow works again" {
+    let g = card_rig(stakes_rail())
+    g.enter_on("card-allow")
+    g.tell(.Heard(.Sent { out: .Answer { to: ward.feeds.opencode_permission("oc1", "oc1-a", []), answer: .Allow }, failed: .Some("already answered") }))
+    assert g.text("card-error-head", .Card) == "Answer not sent" && g.text("card-error-0", .Card) == "already answered"
+    assert g.text("card-allow", .Card) == "Allow once"
+}
+
+test "after its answer the card steps to the next ask, and closes after the last" {
+    let g = card_rig(stakes_rail())
+    g.enter_on("card-allow")
+    g.answered("oc1")
+    assert g.text("card-title-0", .Card) == "Start the release from a clean tree"
+    // A Return meant for the first ask does nothing here.
+    g.tell(.Press { win: .Card, act: .Allow { key: ward.feeds.Key.new(.OpenCode, "oc1"), content: "old" } })
+    g.tell(.Enter)
+    assert g.sent() == "oc1-a:allow"
+    g.wait(400)
+    g.enter_on("card-deny")
+    g.answered("rm1")
+    assert !g.s.shows(.Card)
+}
+
+test "an ask that leaves without an answer from the card closes it" {
+    let g = card_rig(stakes_rail())
+    g.answered("oc1")
+    assert !g.s.shows(.Card)
+}
+
+test "an edit's card shows its diff, and one the rail can't show opens the session" {
+    provide { std.sys.MemFs } {
+        let g = card_rig(edits_rail())
+        g.enter_on("card-allow")
+        assert g.sent() == "" && g.opened() == "Tidy the README"
+        let r = edits_rail()
+        r.board.remove(ward.feeds.Key.new(.Claude, "ce-none"))
+        let h = card_rig(move r)
+        assert h.has("diff-card", .Card)
+        h.enter_on("card-allow")
+        assert h.sent() == "ce-ok-a:allow"
+    }
+}
+
+test "the card says a change is on its way and does not allow before it" {
+    let r = one_ask("edit: src/a.rs")
+    let s = scene_state(move r)
+    let g = Rig { s, clock: 100_000 }
+    update(mut g.s, .Answer, g.at())
+    g.clock += 1_000
+    assert g.text("card-loading", .Card) == "Loading the change…"
+    while g.focus() != "card-allow" { update(mut g.s, .Tab { back: false }, g.at()) }
+    update(mut g.s, .Enter, g.at())
+    assert g.sent() == "" && g.text("card-allow", .Card) == "Review"
+}
+
+test "Review pages a long patch down, and only then allows" {
+    let g = wrapped()
+    assert !at_end(g) && g.text("card-allow", .Card) == "Review"
+    let turns: u64 = 0
+    while g.text("card-allow", .Card) == "Review" && turns < 9 { g.enter_on("card-allow"); assert g.sent() == ""; turns += 1 }
+    assert at_end(g) && g.focus() == "card-allow" && g.text("card-allow", .Card) == "Allow once"
+    g.enter_on("card-allow")
+    assert g.sent() == "cx-wrap-a:allow"
+}
+
+test "a jump to the card's end keeps Review, which goes back to what never showed" {
+    let g = card_rig(long_command_rail())
+    let script = ""
+    for i in 0..90u64 { script.push("echo $i\n") }
+    g.change_command("sh1", "shell: ${script}rm -rf ~/work")
+    g.wait(500)
+    let at = Pointer { win: .Card, x: 100.0, y: 150.0 }
+    g.tell(.Wheel { at, dy: -10_000.0 })
+    g.wait(500)
+    assert at_end(g) && g.text("card-allow", .Card) == "Review"
+    g.enter_on("card-allow")
+    assert !at_end(g) && g.sent() == ""
+}
+
+test "Deny with a reason sends the typed reason, and an empty box sends nothing" {
+    let g = card_rig(only("rm1"))
+    g.enter_on("card-reason")
+    assert g.has("card-draft", .Card)
+    g.tell(.Enter)
+    assert g.sent() == ""
+    g.type_text("use cargo clean")
+    g.tell(.Enter)
+    assert g.sent() == "rm1-a:deny(use cargo clean)"
+    assert !g.has("card-draft", .Card)
+}
+
+test "a question is answered by its option" {
+    let r = control_rail()
+    r.board.remove(ward.feeds.Key.new(.OpenCode, "oc1"))
+    let g = card_rig(move r)
+    assert g.label(CARD_HEAD, .Card).starts_with("Question:")
+    g.enter_on("card-choice-1")
+    assert g.sent() == "oc4-a:choose(right)"
+}
+
+test "Escape closes the card and its box and sends nothing, and so does losing the keyboard" {
+    for how in 0..3u64 {
+        let g = card_rig(only("rm1"))
+        if how == 1 { g.enter_on("card-reason"); g.type_text("no") }
+        g.tell(.Focused(.Card))
+        g.tell(if how == 2 { .Blur(.Card) } else { .Escape })
+        assert !g.s.shows(.Card) && g.sent() == "" && g.s.rail.typed == ""
+    }
+}
+
+test "the shortcut toggles the card, and one box has the keys at a time" {
+    let g = rig(stakes_rail())
+    g.click("reason-rm1")
+    assert g.s.shows(.Box)
+    g.tell(.Answer)
+    assert g.s.shows(.Card) && !g.s.shows(.Box) && g.s.rail.draft.is_none()
+    g.tell(.Answer)
+    assert !g.s.shows(.Card)
+}

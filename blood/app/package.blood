@@ -11,5 +11,6 @@ Package {
         Dep { name: "ui.tokens" }
         Dep { name: "ward.os", allow_ffi: true }
         Dep { name: "ward.plugins" }
+        Dep { name: "ward.feeds", caps: [.Fs] }
     ]
 }

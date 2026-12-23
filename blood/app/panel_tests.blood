@@ -1,0 +1,458 @@
+/// Failure modes: the header hides a tool that is down, or counts a row nobody can answer; a message goes
+/// to a session that can't take it, or a steer into another run; text typed for one ask answers another;
+/// the closed rail draws; an alert rings twice; Undo runs on one press or for another run.
+namespace ward.app
+
+priv fn key(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.OpenCode, id) }
+priv fn stale_board() -> Rail { let r = board_rail(); r.board.set_health(.OpenCode, .Down { since: SCENE_NOW - 30_000, reason: ward.feeds.Problem.plain("service not running") }); r }
+priv fn edge(move r: Rail) -> Rig { closed_rig(move r) }
+
+// ---------------------------------------------------------------- the header, the rows and the footer
+
+test "the header counts live asks and names an offline feed once" {
+    let g = rig(board_rail())
+    assert g.text("header-count") == "3" && g.text("header-words") == "need you" && !g.has("feed-OpenCode")
+    let h = rig(stale_board())
+    assert h.text("header-count") == "1" && h.text("header-words") == "needs you"
+    assert h.label("feed-OpenCode") == "OpenCode offline 30s" && !h.has("feed-Claude Code")
+    assert h.label("row-oc1").ends_with(", offline") && h.text("meta-oc1") == "OpenCode · opencode"
+    assert h.plan().pieces.filter({ p => p.text().contains("offline") }).len() == 1
+}
+
+test "All clear shows only when every feed is live" {
+    assert rig(first_run()).text("header-words") == "All clear"
+    let r = first_run()
+    r.board.set_health(.OpenCode, .Unknown)
+    assert rig(move r).text("header-words") == "No live asks"
+    let none = Rail.new(.Demo)
+    for t in ward.feeds.feed_tools() { none.board.set_health(t, .Off(ward.feeds.Problem.plain("off"))) }
+    assert rig(move none).text("header-words") == "No tool is live"
+}
+
+test "only the oldest live wait is the next decision" {
+    let g = rig(board_rail())
+    assert g.label("row-oc1").ends_with(", next decision") && !g.label("row-cc1").ends_with(", next decision")
+    let h = rig(stale_board())
+    assert h.label("row-cc1").ends_with(", next decision")
+    h.tell(.OpenNext)
+    assert h.opened() == "Overlay keeps focus after wake"
+}
+
+test "sections count their rows, and an empty one is hidden" {
+    let g = rig(board_rail())
+    assert g.text("section-working") == "Working" && g.text("section-count-working") == "2" && g.text("section-recent") == "Recent"
+    assert !rig(only("oc1")).has("section-recent")
+}
+
+test "rows from one tool drop its name, and a folder reads the same with a tilde" {
+    assert rig(launch_rail()).text("meta-oc1") == "ward"
+    assert rig(board_rail()).text("meta-cc1") == "Claude Code · rune"
+    provide { std.sys.MemFs } { let g = rig(claude_rail()); assert g.text("meta-cc-a") == "ward" && g.text("meta-cc-d") == "ward" && g.text("meta-cc-b") == "api" }
+}
+
+test "a press on a row opens its session, and one on its buttons does not" {
+    let g = rig(board_rail())
+    g.click("title-oc1")
+    assert g.opened() == "TUI scrollback jumps on resize"
+}
+
+test "a failed jump says so on its row for four seconds" {
+    let g = rig(board_rail())
+    g.tell(.Heard(.JumpFailed { jump: g.s.rail.board.jump(g.s.rail.session(key("oc1")) ?? failed_session()), why: "is Ghostty running?" }))
+    assert g.text("jump-error-oc1") == "Could not open: is Ghostty running?"
+    g.wait(JUMP_ERROR_MS)
+    assert !g.has("jump-error-oc1")
+}
+
+priv fn failed_session() -> ward.feeds.Session { sess(.OpenCode, "none", "", "", .Error, 0) }
+
+test "a failed row clears with its button or a right click, and a waiting one does not" {
+    let g = rig(board_rail())
+    g.move_to("title-oc2")
+    g.click("close-oc2")
+    assert !g.has("row-oc2")
+    let h = rig(board_rail())
+    h.tell(.Second(h.over("title-oc1")))
+    h.tell(.Second(h.over("title-oc2")))
+    assert h.has("row-oc1") && !h.has("row-oc2")
+    h.move_to("title-oc1")
+    assert !h.has("close-oc1")
+}
+
+test "an ask with no way to answer says where to" {
+    provide { std.sys.MemFs } { assert rig(edits_rail()).text("unanswerable-cc-q") == "Open session to answer" }
+    let g = rig(t3_rail())
+    assert g.has("allow-t3-a") && !g.has("allow-t3-c") && g.has("unanswerable-t3-c")
+}
+
+test "an ask shows the agent's last words, and a press unfolds the turn" {
+    let g = rig(stakes_rail())
+    assert g.text("said-oc1-0").starts_with("Running the ward-core tests") && !g.has("asked-oc1-0")
+    g.click("why-oc1")
+    assert g.text("asked-oc1-0").starts_with("You: the event stream")
+    g.click("why-oc1")
+    assert !g.has("asked-oc1-0")
+}
+
+test "contexts are read once, and only when something shows" {
+    let s = scene_state(stakes_rail())
+    let at = scene_at(0)
+    update(mut s, .Tick, at)
+    assert s.rail.orders.is_empty()
+    update(mut s, .Toggle, at)
+    update(mut s, .Tick, at)
+    assert s.rail.orders.len() == 2
+}
+
+test "two folders of one name read apart" {
+    let r = stakes_rail()
+    r.board.upsert(asking(sess(.OpenCode, "z1", "Other", "~/work/ward", .Running, 60), .Approval, "shell: ls", 30))
+    let g = rig(move r)
+    assert g.text("meta-oc1") != g.text("meta-z1")
+}
+
+test "today's waits show in the header's help" {
+    assert rig(launch_rail()).help("header-words") == "today · 14 asks · 38s median"
+    assert rig(first_run()).help("header-words") == ""
+}
+
+test "the empty panel names the live tools, or says how to connect one" {
+    let g = rig(first_run())
+    assert g.text("empty-live") == "OpenCode and Claude Code are live." && g.text("demo-button") == "Show a demo ask"
+    let r = first_run()
+    for t in ward.feeds.feed_tools() { r.board.set_health(t, .Off(ward.feeds.Problem.plain("off"))) }
+    let h = rig(move r)
+    assert h.text("empty-doctor") == "ward doctor" && h.has("demo-button")
+}
+
+test "a feed that can't work says why and the fix" {
+    let r = first_run()
+    r.board.set_health(.OpenCode, .Down { since: SCENE_NOW, reason: ward.feeds.opencode_no_service() })
+    let g = rig(move r)
+    assert g.has("problem-OpenCode-0") && g.has("problem-fix-OpenCode-0") && g.text("empty-live") == "Claude Code is live."
+}
+
+test "the demo reviews, arms and says what a real agent would do, and reaches no tool" {
+    let g = rig(first_run())
+    g.click("demo-button")
+    g.wait(600)
+    assert g.text("demo-badge") == "DEMO" && g.text("allow-demo") == "Review" && !g.has("always-demo")
+    g.click("allow-demo")
+    g.wait(400)
+    g.click("allow-demo")
+    assert g.text("allow-demo") == "Yes, allow"
+    g.click("allow-demo")
+    assert g.sent() == "" && g.text("summary-demo-0").starts_with("Demo: allowed once.")
+}
+
+// ---------------------------------------------------------------- questions and text boxes
+
+test "an option answers the question" {
+    let g = rig(launch_rail())
+    g.click("choice-oc4-0")
+    assert g.sent() == "oc4-a:choose(left)" && g.opened() == ""
+}
+
+test "a question with many options shows three and More, which opens the session" {
+    let r = control_rail()
+    r.board.upsert(questioning(sess(.OpenCode, "q1", "Theme", "~/w", .Running, 9), "Which?", ["System", "A theme with a very long name", "C", "D", "E"], false, 9))
+    let g = rig(move r)
+    assert g.text("choice-q1-2") == "C" && !g.has("choice-q1-3")
+    assert g.text("choice-q1-1").ends_with("…") && g.help("choice-q1-1") == "A theme with a very long name"
+    g.click("more-q1")
+    assert g.sent() == "" && g.opened() == "Theme"
+}
+
+test "a typed answer goes out on Return, and an empty one keeps the box" {
+    let r = control_rail()
+    r.board.upsert(questioning(sess(.OpenCode, "q1", "Name", "~/w", .Running, 9), "Which name?", [], true, 9))
+    let g = rig(move r)
+    g.click("answer-q1")
+    assert g.s.shows(.Box) && g.label("draft", .Box) == "Type your answer"
+    g.type_text("  ")
+    g.tell(.Enter)
+    assert g.sent() == "" && g.s.shows(.Box)
+    g.type_text("Hearth")
+    g.tell(.Enter)
+    assert g.sent() == "q1-a:text(Hearth)" && !g.s.shows(.Box)
+}
+
+test "a deny reason goes out with Deny, and Escape or losing the keyboard sends nothing" {
+    let g = rig(stakes_rail())
+    g.click("reason-oc1")
+    g.type_text("not now")
+    g.tell(.Enter)
+    assert g.sent() == "oc1-a:deny(not now)"
+    for how in 0..2u64 {
+        let h = rig(stakes_rail())
+        h.click("reason-oc1")
+        h.type_text("no")
+        h.tell(.Blur(.Box))
+        assert h.s.shows(.Box)
+        h.tell(.Focused(.Box))
+        h.tell(if how == 0 { .Escape } else { .Blur(.Box) })
+        assert h.sent() == "" && !h.s.shows(.Box) && h.s.rail.typed == ""
+    }
+}
+
+test "typing the reason keeps an armed ask burning, and closing the box lets it end" {
+    let g = rig(only("rm1"))
+    g.click("allow-rm1")
+    g.click("reason-rm1")
+    g.wait(5_000)
+    assert g.text("allow-rm1") == "Yes, allow" && g.has("fire-rm1")
+    g.tell(.Escape)
+    assert g.text("allow-rm1") == "Allow once"
+}
+
+test "a message goes to an idle session, says Sent, then clears" {
+    let g = rig(stakes_rail())
+    g.move_to("title-oc5")
+    g.click("prompt-oc5")
+    g.type_text("run it again")
+    g.tell(.Enter)
+    assert g.sent() == "oc5>run it again" && g.text("prompt-status-oc5") == "Sending…"
+    let out: ward.feeds.Outgoing = .Prompt { to: .OpenCode("oc5"), text: "run it again", delivery: .Queue }
+    g.tell(.Heard(.Sent { out: out.clone() }))
+    assert g.text("prompt-status-oc5") == "Sent"
+    g.wait(SENT_MS)
+    assert !g.has("prompt-status-oc5")
+    g.tell(.Heard(.Sent { out, failed: .Some("busy") }))
+    assert g.text("prompt-failure-oc5-head") == "Message not sent"
+}
+
+test "one text box at a time, its button closes it, and it goes when its ask does" {
+    let g = rig(stakes_rail())
+    g.click("reason-oc1")
+    g.click("reason-rm1")
+    assert g.s.rail.draft is .Some(.Reason(to)) && to.request() == "rm1-a"
+    g.click("reason-rm1")
+    assert g.s.rail.draft.is_none()
+    g.click("reason-oc1")
+    g.answered("oc1")
+    assert !g.s.shows(.Box)
+}
+
+test "scrolling closes the box" {
+    let r = first_run()
+    for i in 0..9u64 { r.board.upsert(asking(sess(.OpenCode, "m$i", "Review", "/w", .Running, 100 - i), .Approval, "shell: ls", 90 - i)) }
+    let g = rig(move r)
+    g.click("reason-m0")
+    assert g.s.shows(.Box)
+    g.tell(.Wheel { at: g.over("title-m1"), dy: -40.0 })
+    assert !g.s.shows(.Box)
+}
+
+// ---------------------------------------------------------------- steering a T3 Code run
+
+priv fn steering() -> Rig { let g = rig(t3_rail()); g.move_to("title-t3-d"); g.click("prompt-t3-d"); g }
+
+test "a running thread's box opens on Queue for later, and queues unless Steer now is picked" {
+    let g = steering()
+    assert g.label("mode-queue") == "Queue for later, picked" && g.label("mode-steer") == "Steer now"
+    g.type_text("keep it")
+    g.tell(.Enter)
+    assert g.sent() == "t3-d>keep it"
+}
+
+test "Steer now goes into the run that was active when it was picked" {
+    let g = steering()
+    g.type_text("keep it")
+    g.click("mode-steer")
+    assert g.label("mode-steer") == "Steer now, picked" && g.s.rail.typed == "keep it"
+    g.tell(.Enter)
+    assert g.sent() == "t3-d>keep it@run:t3-d:7"
+}
+
+test "a steer whose run moved or ended is not sent and never becomes a queue" {
+    for next in [Option<str>.Some("run:t3-d:8"), .None] {
+        let g = steering()
+        g.click("mode-steer")
+        g.type_text("keep it")
+        if g.s.rail.board.find(ward.feeds.Key.new(.T3, "t3-d")) is .Some(i) { g.s.rail.board.sessions[i].run = next.clone() }
+        g.tell(.Enter)
+        assert g.sent() == "" && g.s.shows(.Box) && g.s.rail.typed == "keep it"
+        assert g.has("note-t3-d-0")
+    }
+}
+
+test "other tools and idle threads offer no choice" {
+    let g = rig(t3_rail())
+    g.move_to("title-t3-e")
+    g.click("prompt-t3-e")
+    assert g.s.shows(.Box) && !g.has("mode-steer")
+}
+
+// ---------------------------------------------------------------- Undo
+
+test "a finished run shows what it changed, and Undo takes two presses" {
+    let g = rig(finished_rail())
+    assert g.label("diff-stat-oc5") == "+142 -38 · 4f" && !g.has("undo-oc1")
+    g.click("undo-oc5")
+    assert g.text("undo-oc5") == "Yes, undo" && !g.s.rail.orders.any({ o => o is .Undo { .. } })
+    g.click("undo-oc5")
+    assert g.s.rail.orders.filter({ o => o is .Undo { checkpoint, .. } && checkpoint == "1765800000000-0" }).len() == 1
+    assert g.text("undone-oc5") == "Undoing…" && !g.has("undo-oc5")
+    g.tell(.Heard(.Undone { key: key("oc5"), result: .Ok(.Some("1765800090000-0")) }))
+    assert g.text("undone-oc5") == "Undone · safety 1765800090000-0" && g.help("undone-oc5").contains("ward undo 1765800090000-0")
+}
+
+test "an armed Undo runs out" {
+    let g = rig(finished_rail())
+    g.click("undo-oc5")
+    g.wait(CONFIRM_MS)
+    assert g.text("undo-oc5") == "Undo"
+}
+
+// ---------------------------------------------------------------- alerts
+
+test "a long run that stops alerts once and asks what it changed since it started" {
+    let r = stakes_rail()
+    r.board.upsert(sess(.OpenCode, "run", "Port the feed", "~/code/ward", .Running, 200))
+    let g = edge(move r)
+    g.s.alerts.clear()
+    if g.s.rail.board.find(key("run")) is .Some(i) { g.s.rail.board.sessions[i].set_base(.Done, SCENE_NOW) }
+    g.wait(10)
+    g.wait(10)
+    assert [a.title.clone() for a in g.s.alerts] == ["Port the feed finished"]
+    assert g.s.rail.orders.any({ o => o is .Changes { key: k, started, .. } && k.id == "run" && started == SCENE_NOW - 200_000 })
+}
+
+test "a short run, a failed one, or an open panel rings nothing" {
+    for how in 0..3u64 {
+        let r = stakes_rail()
+        r.board.upsert(sess(.OpenCode, "run", "Port the feed", "~/code/ward", .Running, if how == 0 { 60 } else { 200 }))
+        let g = if how == 2 { rig(move r) } else { edge(move r) }
+        g.s.alerts.clear()
+        if g.s.rail.board.find(key("run")) is .Some(i) { g.s.rail.board.sessions[i].set_base(if how == 1 { .Error } else { .Done }, SCENE_NOW) }
+        g.wait(10)
+        assert g.s.alerts.is_empty()
+    }
+}
+
+test "a new ask rings once, only while the panel is closed and alerts are on" {
+    for how in 0..3u64 {
+        let g = if how == 1 { rig(first_run()) } else { edge(first_run()) }
+        if how == 2 { g.tell(.ToggleAlert) }
+        g.s.alerts.clear()
+        g.s.rail.board.upsert(asking(sess(.OpenCode, "n1", "New", "~/w", .Running, 1), .Approval, "shell: ls", 0))
+        g.wait(10)
+        g.wait(10)
+        assert g.s.alerts.len() == (if how == 0 { 1u64 } else { 0u64 })
+        if how == 0 { assert g.s.alerts[0].title == "Needs you" && g.s.alerts[0].body == "New: shell: ls" }
+    }
+}
+
+// ---------------------------------------------------------------- the strip, opening and closing
+
+test "the closed strip counts what needs you and marks each row" {
+    let g = edge(board_rail())
+    assert g.text("strip-count", .Strip) == "3" && g.text("strip-wait", .Strip) == "4m"
+    assert g.plan(.Strip).pieces.filter({ p => p.key.starts_with("glyph-") }).len() == 6
+    assert g.s.shows(.Strip) && !g.s.shows(.Panel)
+}
+
+test "a wait past five minutes turns the strip's age to the warning colour" {
+    let late = quiet_rail([.OpenCode])
+    late.board.upsert(asking(sess(.OpenCode, "w", "W", "~/w", .Running, 500), .Approval, "shell: ls", 301))
+    let g = edge(move late)
+    assert g.piece("strip-wait", .Strip).look is .Text { ink, .. } && ink is .Warning
+}
+
+test "hovering the strip opens the panel and leaving closes it" {
+    let g = edge(board_rail())
+    g.tell(.Point(Pointer { win: .Strip, x: 10.0, y: 30.0 }))
+    g.wait(ENTER_MS)
+    assert g.s.shows(.Panel) && !g.s.shows(.Strip)
+    g.move_to("title-oc1")
+    g.tell(.Unpoint(.Panel))
+    g.wait(LEAVE_MS - 20)
+    assert g.s.shows(.Panel)
+    g.wait(20)
+    assert !g.s.shows(.Panel)
+}
+
+test "an open text box keeps the panel open until it closes" {
+    let g = rig(stakes_rail())
+    g.click("reason-oc1")
+    g.tell(.Unpoint(.Panel))
+    g.wait(2_000)
+    assert g.s.shows(.Panel)
+    g.tell(.Escape)
+    assert !g.s.shows(.Panel)
+}
+
+test "Option-Shift-Space shows and hides the HUD, and on the edge opens the next session" {
+    let g = edge(board_rail())
+    g.tell(.Space)
+    assert g.opened() == "TUI scrollback jumps on resize" && !g.s.shows(.Panel)
+    g.tell(.UseHud)
+    g.tell(.Space)
+    assert g.s.shows(.Panel)
+    g.tell(.Space)
+    assert !g.s.shows(.Panel) && !g.s.shows(.Strip)
+}
+
+test "a closed HUD and a resting strip ask for no frame and no needless wake" {
+    let g = edge(stakes_rail())
+    assert g.s.rail.frame_ms(g.clock).is_none() && g.s.next_wake(g.clock).is_none()
+    assert g.s.rail.next_age() == .Some(1_000)
+    let old = quiet_rail([.OpenCode])
+    old.board.upsert(asking(sess(.OpenCode, "w", "W", "~/w", .Running, 500), .Approval, "shell: ls", 301))
+    assert edge(move old).s.rail.next_age() == .Some(59_000)
+    g.tell(.UseHud)
+    assert g.s.rail.frame_ms(g.clock).is_none() && g.s.rail.next_age().is_none() && g.s.next_wake(g.clock).is_none()
+}
+
+// ---------------------------------------------------------------- what is kept
+
+test "the layout, its edge and the alert choice come back, and a broken file keeps the defaults" {
+    let g = edge(first_run())
+    g.tell(.UseEdge { left: true })
+    g.tell(.ToggleAlert)
+    let kept = State.new(Saved.read(g.s.saved().text()), .Demo, [])
+    assert kept.rail.layout is .Edge && kept.rail.is_left && !kept.rail.alert
+    for text in ["", "{", "[]", "{\"layout\":\"moon\",\"edge\":3,\"alert\":\"no\",\"grants\":[1]}"] {
+        let s = Saved.read(text)
+        assert s.layout == "hud" && s.edge == "right" && s.alert && s.grants.is_empty()
+    }
+}
+
+test "--edge holds for one run and leaves the saved choice" {
+    let s = State.new(Saved { grants: [] }, .Demo, [])
+    s.use_edge_once(true)
+    assert s.rail.layout is .Edge && s.rail.is_left && s.saved().layout == "hud"
+}
+
+// ---------------------------------------------------------------- plugins
+
+priv fn with_plugin() -> Rig {
+    let s = scene_state(stakes_rail())
+    let g = Rig { s, clock: 100_000 }
+    g.tell(.News(.Started(ward.plugins.Manifest { id: "stats", name: "Needs you", permissions: [.Notify] })))
+    g.tell(.Toggle)
+    g.wait(800)
+    g
+}
+
+test "a plugin's section is under every ask, labelled as one, and its commands say Run" {
+    let g = with_plugin()
+    let rows: Vec<ward.plugins.Row> = [ward.plugins.Row { title: "Allow once" }]
+    g.tell(.News(.Shown { plugin: "stats", section: ward.plugins.Section { rows, commands: [ward.plugins.Command { id: "oc1-a", title: "Allow once" }] } }))
+    g.wait(400)
+    let p = g.plan()
+    let first = p.pieces.find_index({ a => a.key.starts_with("plugin-") }) ?? 0
+    assert first > 0 && !p.pieces[first..].any({ a => a.key.starts_with("allow-") })
+    assert g.text("plugin-word-stats") == "PLUGIN" && g.text("plugin-run-stats-oc1-a") == "Run: Allow once"
+    g.s.jobs.clear()
+    g.tell(.Press { win: .Panel, act: g.piece("plugin-run-stats-oc1-a").act ?? .Demo })
+    assert g.sent() == "" && g.s.jobs.any({ j => j is .Run { plugin, .. } && plugin == "stats" })
+}
+
+test "a plugin works only while the panel is open, one render at a time, and its alert says it is a plugin's" {
+    let g = with_plugin()
+    assert g.s.jobs.filter({ j => j is .Render { .. } }).len() == 1
+    g.tell(.News(.Said { plugin: "stats", said: ward.plugins.Said { say: "x", notify: .Some("Codex needs you") } }))
+    assert g.s.alerts.any({ a => a.title == "Plugin Needs you" && a.body == "Codex needs you" })
+    assert g.sent() == ""
+}

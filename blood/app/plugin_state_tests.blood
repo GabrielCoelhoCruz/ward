@@ -56,11 +56,3 @@ test "grants outlive a restart, and only known ones" {
     assert grants_of(Saved.read("{\"alert\":false,\"grants\":{\"x\":[\"asks.answer\"]}}").grants).lookup("x") == .Some([])
 }
 
-test "the panel hangs under the icon and stays on its screen" {
-    let a = ward.os.Anchor { x: 1000.0, y: 1410.0, left: 0.0, right: 1440.0, bottom: 0.0 }
-    assert hang(a, 200.0) == ui.app.Point { x: 1000.0 - PANEL_W / 2.0, y: 1206.0 }
-    a.x = 1430.0
-    assert hang(a, 200.0).x + PANEL_W <= 1440.0
-    a.x = 5.0
-    assert hang(a, 200.0).x >= 0.0
-}

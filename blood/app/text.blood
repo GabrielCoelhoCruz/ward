@@ -1,0 +1,140 @@
+/// The rail's type: sizes, widths and where lines break. The app breaks every line itself, so it knows
+/// which line of a request is where before the frame draws.
+namespace ward.app
+
+/// One style of text. Sans is Inter; the rest is OpenMono.
+@derive(Copy, Eq, Hash, Show)
+pub enum Type { Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
+
+/// Its size and its line's height, in points.
+pub fn Type.size(t: Type) -> f32 {
+    match t {
+        .Count => 16.0
+        .Head => 14.0
+        .Title | .Field => 13.0
+        .Section | .Meta | .Prose | .Code => 12.0
+        .Button | .Small | .Badge | .Mono | .Diff | .StripCount => 11.0
+        .StripAge => 9.0
+    }
+}
+
+pub fn Type.line(t: Type) -> f32 {
+    match t {
+        .Count | .Head => 20.0
+        .Title | .Field => 18.0
+        .Prose | .Code => 17.0
+        .Section | .Meta | .Mono | .Button => 16.0
+        .Diff => 15.0
+        .Small | .Badge => 14.0
+        .StripCount => 13.0
+        .StripAge => 11.0
+    }
+}
+
+pub fn Type.is_mono(t: Type) -> bool { t is .Count | .Badge | .Mono | .Code | .Diff | .StripCount | .StripAge }
+priv fn Type.is_strong(t: Type) -> bool { t is .Head | .Title | .Section | .Button }
+
+/// OpenMono's cell, in parts of the size.
+const CELL: f32 = 0.6
+
+/// How many cells `c` takes in OpenMono. A character it lacks comes from another font, at most as wide
+/// as this.
+priv fn cells(c: u32) -> u64 { if c == '\t' { 4 } else if c >= 0x1100 { 2 } else { 1 } }
+
+/// Whether a character may draw wider than `cells` says: the one-character Arabic phrases. A request
+/// with one can't be shown whole.
+pub fn is_wider(c: u32) -> bool { (c >= 0xFDF0 && c <= 0xFDFF) || (c >= 0x12000 && c <= 0x12543) }
+
+pub fn Type.char_width(t: Type, c: u32) -> f32 {
+    if t.is_mono() { return cells(c).to_f32() * CELL * t.size() }
+    if c >= 32 && c < 127 {
+        let at = (c - 32).to_u64()
+        let units = if t.is_strong() { STRONG_WIDTHS[at] } else { TEXT_WIDTHS[at] }
+        return units.to_f32() / 2048.0 * t.size()
+    }
+    for o in OTHER_WIDTHS { if o.0 == c { return (if t.is_strong() { o.2 } else { o.1 }).to_f32() / 2048.0 * t.size() } }
+    (if c >= 0x1100 && !(c >= 0x2000 && c < 0x2070) { 1.0 } else { 0.64 }) * t.size()
+}
+
+pub fn Type.width(t: Type, text: str) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() { w += t.char_width(c) }
+    w
+}
+
+/// `text` in lines at most `room` points wide. A line breaks at a space; a word too long for a line
+/// breaks where the line is full, so nothing is ever cut.
+pub fn Type.wrap(t: Type, text: str, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in text.split("\n") { t.wrap_line(one, room, mut out) }
+    out
+}
+
+priv fn Type.wrap_line(t: Type, text: str, room: f32, mut out: Vec<str>) {
+    // Byte offsets: where the line starts, and where its last word does.
+    let start: u64 = 0
+    let word: u64 = 0
+    let (used, before_word): (f32, f32) = (0.0, 0.0)
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let w = t.char_width(d.c)
+        if d.c == ' ' {
+            // A space may hang over the end; it draws nothing.
+            used += w
+            at += d.len
+            word = at
+            before_word = used
+            continue
+        }
+        if used + w > room + 0.01 && at > start {
+            let cut = if word > start { word } else { at }
+            out.push(shown(text[start..cut]))
+            used = if cut == at { 0.0 } else { used - before_word }
+            start = cut
+            word = cut
+            before_word = 0.0
+            continue
+        }
+        used += w
+        at += d.len
+    }
+    out.push(shown(text[start..]))
+}
+
+/// `line` as it draws: a tab as its four spaces, a hidden character as a replacement mark.
+priv fn shown(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let d = std.text.decode_char(line, at)
+        out.push(if d.c == '\t' { "    " } else if ward.plugins.is_hidden(d.c) { "\u{FFFD}" } else { line[at..at + d.len] })
+        at += d.len
+    }
+    out
+}
+
+/// `text` on one line of `room` points, cut with `…`.
+pub fn Type.fit(t: Type, text: str, room: f32) -> str { t.fit_lines(text, room, 1)[0].clone() }
+
+/// The first `most` lines of `text`, the last with `…` when there is more.
+pub fn Type.fit_lines(t: Type, text: str, room: f32, most: u64) -> Vec<str> {
+    let all = t.wrap(if most == 1 { text.replace("\n", " ") } else { text.clone() }, room)
+    if all.len() <= most { return all }
+    // The rest of the text goes on in the last line, cut where it is full.
+    let last = all[most - 1].clone()
+    last.push(all[most])
+    all.truncate(most - 1)
+    let kept = ""
+    let used = t.width("…")
+    let at: u64 = 0
+    while at < last.len() {
+        let d = std.text.decode_char(last, at)
+        used += t.char_width(d.c)
+        if used > room { break }
+        kept.push(last[at..at + d.len])
+        at += d.len
+    }
+    all.push("${ward.feeds.trim_end(kept)}…")
+    all
+}

@@ -1,0 +1,25 @@
+/// What the user chose from the menu, kept between runs.
+namespace ward.app
+
+/// `settings.json`. A missing, broken or unknown value keeps its default.
+@derive(std.Json)
+pub struct Saved {
+    /// `hud`, or `edge` for the rail on a screen edge.
+    pub layout: str = "hud"
+    /// The edge the rail sits on, kept while the HUD shows.
+    pub edge: str = "right"
+    pub alert: bool = true
+    pub grants: Map<str, Vec<str>>
+}
+
+pub fn Saved.text(s: Saved) -> str { std.json.encode(s) }
+
+pub fn Saved.read(text: str) -> Saved {
+    let out = Saved { grants: [] }
+    let .Some(v) = ward.feeds.json_of(text) else { return out }
+    if ward.feeds.str_at(v, "layout") == .Some("edge") { out.layout = "edge" }
+    if ward.feeds.str_at(v, "edge") == .Some("left") { out.edge = "left" }
+    if v.get_view("alert") is .Some(.Bool(on)) { out.alert = on }
+    if v.get_view("grants") is .Some(grants) && grants is .Object { keys, .. } { for i in 0..grants.len() { out.grants.insert(keys[i].clone(), ward.feeds.strs_at(grants, keys[i])) } }
+    out
+}

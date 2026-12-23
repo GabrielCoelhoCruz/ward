@@ -1,192 +1,231 @@
-/// Draws the panel. Heights come from `layout.blood`; a button carries what it was drawn for.
+/// Draws a window's plan and hands the pointer back. It decides nothing: where things are, what they say
+/// and what a press does all come from the plan.
 namespace ward.app
 
-priv fn text(mut v: ui.View<Msg>, key: str, words: str, font: ui.Font, ink: ui.Color, h: f32, w: ui.Sizing = .Hug) {
-    v.text_box(key, words, w, .Fixed(h), v.style(ui.Style { font, color: .Some(ink) }))
+/// The pictures a window holds: the tools' marks and the fire of each burning row.
+pub struct Art {
+    pub marks: Map<(Win, Mark, bool), ui.ImageId>
+    pub fires: Map<(Win, str), ui.ImageId>
 }
 
-priv fn rule(mut v: ui.View<Msg>, p: Palette) { v.rect("rule", ui.Box { h: .Fixed(RULE), style: v.style(ui.Style { bg: .Some(p.line) }) }) }
+pub fn Art.new() -> Art { Art { marks: [], fires: [] } }
 
-/// "45s", "3m", "2h".
-pub fn age(ms: u64) -> str {
-    let s = ms / 1_000
-    if s < 60 { "${s}s" } else if s < 3_600 { "${s / 60}m" } else { "${s / 3_600}h" }
+/// The window is gone, and its pictures with it.
+pub fn Art.forget(mut a: Art, win: Win) {
+    for key in [k for k in a.marks.keys_view()] { if key.0 == win { let _ = a.marks.remove(key) } }
+    for key in [k.clone() for k in a.fires.keys_view()] { if key.0 == win { let _ = a.fires.remove(key) } }
 }
 
-pub fn draw_panel(s: State, mut v: ui.View<Msg>, now: u64) {
-    let p = Palette.of(s.dark)
-    let shell = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.edge), border_w: 1.0, radius: 10.0, clip_children: true })
-    v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(panel_height(s.rail, s.plugins)), style: shell }) { mut v =>
-        draw_header(s, mut v, p)
-        v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if s.rail.asks.is_empty() {
-                v.row("empty", ui.Box { h: .Fixed(EMPTY_H), align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v => text(mut v, "words", "Asks from your agents show here.", META, p.muted, 16.0) }
-            }
-            let (asks, plugins) = (s.rail.asks.len(), s.plugins.all.len())
-            // The footer has its own rule, so the last row draws none.
-            for i in 0..asks { draw_ask(s.rail, s.rail.asks[i], i, i + 1 == asks && plugins == 0, mut v, p, now) }
-            for i in 0..plugins { draw_plugin(s.plugins, s.plugins.all[i], i, i + 1 == plugins, mut v, p) }
+/// The layer of flat marks being gathered: rectangles, then text over them. A rectangle that must lie over
+/// earlier text starts the next layer.
+priv struct Brush { layer: u64 = 0, rects: Vec<ui.PaintRect> = [], texts: Vec<(str, ui.PaintText)> = [] }
+
+priv fn whole() -> ui.Box { ui.Box { w: .Fill, h: .Fill } }
+
+priv fn Brush.close(mut b: Brush, mut v: ui.View<Msg>) {
+    if b.rects.is_empty() && b.texts.is_empty() { return }
+    let g = v.open_stack_ix(b.layer, whole())
+    for r in b.rects { let _ = v.paint_rect(r) }
+    for t in b.texts { let _ = v.paint_text(t.0, t.1) }
+    v.end(move g)
+    b.layer += 1
+    b.rects.clear()
+    b.texts.clear()
+}
+
+priv fn Brush.rect(mut b: Brush, mut v: ui.View<Msg>, at: ui.Rect, fill: ui.Color, radius: f32, line: ui.Color) {
+    if !b.texts.is_empty() { b.close(mut v) }
+    b.rects.push(ui.PaintRect { at, fill, radius, border_w: if line.a > 0.0 { 1.0 } else { 0.0 }, border_color: line })
+}
+
+priv fn Brush.text(mut b: Brush, words: str, font: Type, x: f32, y: f32, w: f32, color: ui.Color) {
+    b.texts.push((words.clone(), ui.PaintText { at: ui.Rect.new(x, y, w + 4.0, font.line()), color, font: font.font() }))
+}
+
+/// A box of its own at (`x`, `y`), for what flat marks can't draw.
+priv fn Brush.place(mut b: Brush, mut v: ui.View<Msg>, x: f32, y: f32) -> ui.Group {
+    b.close(mut v)
+    let g = v.open_stack_ix(b.layer, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } })
+    b.layer += 1
+    g
+}
+
+pub fn draw(s: State, art: Art, win: Win, mut v: ui.View<Msg>, clock: u64) {
+    let plan = s.plan(win, clock)
+    let p = s.with_tip(win, move plan, clock)
+    let ground: Ink = if win is .Strip { .Strip } else { .Surface }
+    let radius: f32 = match win { .Strip => 8.0, .Box => 4.0, _ => 10.0 }
+    let shell = v.style(ui.Style { bg: .Some(ground.color(s.dark, 1.0)), border: .Some(Ink.Edge.color(s.dark, 1.0)), border_w: 1.0, radius, clip_children: true })
+    let has_margin = p.margin.0 + p.margin.1 > 0.0
+    let root = v.open_stack("ward", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), style: if has_margin { ui.StyleId.none() } else { shell } })
+    if has_margin {
+        let place = v.open_stack("ground-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.margin.0, top: p.margin.1 } })
+        let ground = v.open_stack("ground", ui.Box { w: .Fixed(p.w - 2.0 * p.margin.0), h: .Fixed(p.h - 2.0 * p.margin.1), style: shell })
+        v.end(move ground)
+        v.end(move place)
+    }
+    let b = Brush {}
+    let at = p.pieces.find_index({ a => a.is_listed }) ?? p.pieces.len()
+    for i in 0..at { s.piece(art, win, p.pieces[i], mut b, mut v, 0.0, clock) }
+    // The list shows only inside its view.
+    let end = at
+    while end < p.pieces.len() && p.pieces[end].is_listed { end += 1 }
+    if end > at {
+        let place = b.place(mut v, 0.0, p.view.y)
+        let clip = v.style(ui.Style { clip_children: true })
+        let view = v.open_stack("list", ui.Box { w: .Fixed(p.w), h: .Fixed(p.view.h), style: clip })
+        let c = Brush {}
+        for i in at..end { if p.pieces[i].y + p.pieces[i].h >= p.view.y && p.pieces[i].y <= p.view.y + p.view.h { s.piece(art, win, p.pieces[i], mut c, mut v, p.view.y, clock) } }
+        c.close(mut v)
+        v.end(move view)
+        v.end(move place)
+    }
+    for i in end..p.pieces.len() { s.piece(art, win, p.pieces[i], mut b, mut v, 0.0, clock) }
+    s.focus_ring(win, p, mut b, mut v)
+    b.close(mut v)
+    let has_field = win is .Box || (win is .Card && p.find("card-draft").is_some()) || (s.is_picture && p.find("draft").is_some())
+    if !(win is .Box) { catch_input(win, mut v) }
+    // Over the pointer's layer, so a click in it puts the caret there.
+    if has_field { s.field(win, p, mut v) }
+    v.end(move root)
+    if win is .Card || win is .Box {
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Escape, ui.Mods {}, .Escape)
+    }
+    if win is .Card {
+        v.key(.Tab, ui.Mods {}, .Tab { back: false })
+        v.key(.Tab, ui.Mods { shift: true }, .Tab { back: true })
+    }
+}
+
+/// One layer over everything takes the pointer; what it is over comes from the plan.
+priv fn catch_input(win: Win, mut v: ui.View<Msg>) {
+    let g = v.open_stack("pointer", whole())
+    v.end(move g)
+    v.on_input { move e =>
+        let at = Pointer { win, x: e.x, y: e.y }
+        match e.kind {
+            .Move => .Send(.Point(at))
+            .Down { button, .. } => if button is .Left { .Send(.Down(at)) } else if button is .Right { .Send(.Second(at)) } else { .Pass }
+            .Up { button } => if button is .Left { .Send(.Up(at)) } else { .Take }
+            .Leave | .Cancel => .Send(.Unpoint(win))
+            .Wheel { dy, .. } => .Send(.Wheel { at, dy: 0.0 - dy })
+            _ => .Pass
         }
-        draw_footer(mut v, p)
     }
 }
 
-priv fn draw_header(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let n = s.rail.asks.len()
-    v.row("header", ui.Box { h: .Fixed(HEADER_H - RULE), gap: 7.0, align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
-        if n > 0 { text(mut v, "count", "$n", HEAD, p.accent, 20.0) }
-        text(mut v, "words", if n == 0 { "Nothing waits" } else if n == 1 { "needs you" } else { "need you" }, HEAD, p.ink, 20.0)
-    }
-    rule(mut v, p)
+priv fn State.field(s: State, win: Win, p: Plan, mut v: ui.View<Msg>) {
+    let .Some(one) = p.find(if win is .Card { "card-draft" } else { "draft" }) else { return }
+    let g = v.open_stack("field-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: one.x, top: one.y } })
+    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Faint } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some(Ink.AccentInk.color(s.dark, 1.0)), border_w: 1.0, radius: 4.0, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
+    v.field(FIELD, one.label, s.rail.typed, ui.FieldSpec { w: .Fixed(one.w), h: .Fixed(one.h), font: .Some(Type.Field.font()), style: look }, { move text => .Typed(move text) })
+    v.end(move g)
+    // What sends it.
+    let hint = v.open_stack("field-hint", whole())
+    let _ = v.paint_text("↩", ui.PaintText { at: ui.Rect.new(one.x + one.w - 20.0, one.y + 6.0, 14.0, 16.0), color: Ink.Faint.color(s.dark, 1.0), font: Type.Mono.font() })
+    v.end(move hint)
 }
 
-priv fn draw_footer(mut v: ui.View<Msg>, p: Palette) {
-    v.rect("foot-rule", ui.Box { h: .Fixed(RULE), style: v.style(ui.Style { bg: .Some(p.line) }) })
-    v.row("footer", ui.Box { h: .Fixed(FOOTER_H - RULE), gap: 7.0, align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
-        let cap = v.style(ui.Style { bg: .Some(p.raised), radius: 3.0, pad: ui.Insets.xy(6.0, 0.0) })
-        v.row("keys", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: cap }) { mut v => text(mut v, "caps", "⌥ ⇧ Space", SMALL, p.muted, 14.0) }
-        text(mut v, "words", "Show or hide", META, p.muted, 16.0)
-    }
+/// The text box's name, for focus.
+pub const FIELD: str = "field"
+
+/// The pointer's words, in a bubble inside the window, once it has rested.
+fn State.with_tip(s: State, win: Win, move p: Plan, clock: u64) -> Plan {
+    let (.Some(tip), .Some(at)) = (s.tip.clone(), s.rail.pointer) else { return p }
+    if tip.win != win || clock < tip.at || win is .Strip { return p }
+    let .Some(one) = p.find(tip.key) else { return p }
+    let lines = Type.Small.fit_lines(one.help, p.w - 48.0, 6)
+    let w: f32 = 0.0
+    for l in lines { w = std.num.max(w, Type.Small.width(l)) }
+    let (bw, bh) = (w + 16.0, lines.len().to_f32() * 14.0 + 10.0)
+    let y = if at.y + 18.0 + bh < p.h - 6.0 { at.y + 18.0 } else { std.num.max(at.y - bh - 8.0, 6.0) }
+    let x = std.num.clamp(at.x - bw / 2.0, 6.0, std.num.max(p.w - bw - 6.0, 6.0))
+    p.pieces.push(Piece { key: "tip", x, y, w: bw, h: bh, look: .Fill { ink: .Raised, strength: 1.0, radius: 6.0, border: .Edge, border_strength: 2.0 } })
+    let _ = p.lines("tip-line", x + 8.0, y + 5.0, lines, .Small, .Ink, w)
+    p
 }
 
-priv fn draw_ask(r: Rail, a: Ask, ix: u64, last: bool, mut v: ui.View<Msg>, p: Palette, now: u64) {
-    let danger = a.is_destructive()
-    v.col_at("ask", ix, ui.Box { h: .Fixed(r.height(a)) }) { mut v =>
-        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(SIDE, ROW_PAD) }) { mut v =>
-            v.row("title", ui.Box { h: .Fixed(TITLE_H), gap: 8.0, align: .Center }) { mut v =>
-                v.row("words", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => text(mut v, "text", ward.plugins.tidy(a.title, 60), TITLE, p.ink, TITLE_H, .Fill) }
-                text(mut v, "age", age(now.saturating_sub(a.since_ms)), AGE, p.muted, 14.0)
-                mark(mut v, if danger { DESTRUCTIVE } else { APPROVAL }, if danger { p.danger } else { p.accent })
-            }
-            v.row("meta", ui.Box { h: .Fixed(META_H), align: .Center }) { mut v => text(mut v, "text", "${a.tool} · ${ward.plugins.tidy(a.place, 30)}", META, p.muted, 16.0, .Fill) }
-            if danger { note(mut v, "danger", "Destructive · ${a.danger}", p.danger) }
-            if !a.shows_as_is() { note(mut v, "odd", "Has hidden characters. Allow it in the session.", p.danger) }
-            if !r.trouble(a.id).is_empty() { note(mut v, "trouble", "Not sent: ${r.trouble(a.id)}", p.danger) }
-            v.spacer("above", .Fill, .Fixed(GAP))
-            draw_command(r, a, mut v, p)
-            v.spacer("below", .Fill, .Fixed(GAP))
-            draw_buttons(r, a, mut v, p, now)
+/// The keyboard's place on the card.
+priv fn State.focus_ring(s: State, win: Win, p: Plan, mut b: Brush, mut v: ui.View<Msg>) {
+    let .Some(card) = s.rail.answering else { return }
+    if !(win is .Card) || card.is_typing { return }
+    let key = if p.find(card.focus).is_some() { card.focus.clone() } else { CARD_HEAD.clone() }
+    let .Some(one) = p.find(key) else { return }
+    let out: f32 = if key == CARD_HEAD { 0.0 } else { 2.0 }
+    let ring = if s.dark { rgb(0x0b5394) } else { rgb(0x79b8ff) }
+    for w in [out, out + 1.0] { b.rect(mut v, ui.Rect.new(one.x - w, one.y - w, one.w + 2.0 * w, one.h + 2.0 * w), ui.Color.clear(), 6.0 + w - out, ring) }
+}
+
+priv fn State.is_hot(s: State, win: Win, a: Piece, dy: f32) -> bool {
+    let .Some(at) = s.rail.pointer else { return false }
+    at.win == win && a.act.is_some() && at.x >= a.x && at.x < a.x + a.w && at.y >= a.y && at.y < a.y + a.h
+}
+
+/// Draws `a`, `dy` points up: a listed piece is placed inside its view.
+priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v: ui.View<Msg>, dy: f32, clock: u64) {
+    let y = a.y - dy
+    let at = ui.Rect.new(a.x, y, a.w, a.h)
+    match a.look {
+        .Text { text, font, ink } => b.text(text, font, a.x, y, a.w, ink.color(s.dark, a.strength))
+        .Fill { ink, strength, radius, border, border_strength } => {
+            let edge = if border_strength > 0.0 { border.color(s.dark, border_strength * a.strength) } else { ui.Color.clear() }
+            // A changed line's tint lies on the diff's own ground.
+            let fill = if strength * a.strength <= 0.0 { ui.Color.clear() } else { ink.color_on(if ink is .Success | .Danger { .Raised } else { .Surface }, s.dark, strength * a.strength) }
+            if fill.a > 0.0 || edge.a > 0.0 { b.rect(mut v, at, fill, radius, edge) }
         }
-        if !last { rule(mut v, p) }
-    }
-}
-
-priv fn note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) {
-    v.row(key, ui.Box { h: .Fixed(NOTE_H), align: .Center }) { mut v => text(mut v, "text", words, SMALL, ink, 14.0, .Fill) }
-}
-
-/// The command as it was asked, every line of it, after a `$`. A hidden character shows as its code.
-priv fn draw_command(r: Rail, a: Ask, mut v: ui.View<Msg>, p: Palette) {
-    let lines = r.lines(a)
-    let danger = a.is_destructive()
-    let box = v.style(ui.Style { bg: .Some(p.raised), radius: 3.0, border_w: if danger { 1.0 } else { 0.0 }, border: .Some(p.danger_edge), pad: ui.Insets.xy(8.0, CODE_PAD) })
-    v.col("command", ui.Box { h: .Fixed(2.0 * CODE_PAD + lines.len().to_f32() * CODE_LINE_H), style: box }) { mut v =>
-        for i in 0..lines.len() {
-            v.row_ix(i, ui.Box { h: .Fixed(CODE_LINE_H), align: .Center }) { mut v =>
-                v.col("prompt", ui.Box { w: .Fixed(16.0) }) { mut v => text(mut v, "text", if i == 0 { "$$" } else { "" }, CODE, p.muted, CODE_LINE_H) }
-                text(mut v, "text", spelled(lines[i]), CODE, p.ink, CODE_LINE_H, .Fill)
+        .Button { text, face } => {
+            let paint = face.paint(s.dark, s.is_hot(win, a, dy), a.strength)
+            b.rect(mut v, ui.Rect.new(a.x - 0.5, y - 0.5, a.w + 1.0, a.h + 1.0), paint.fill, 5.0, paint.line)
+            let w = Type.Button.width(text)
+            b.text(text, .Button, a.x + (a.w - w) / 2.0, y + 2.0, w, paint.ink)
+        }
+        .Icon { mark, ink } => {
+            if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Hover.color(s.dark, a.strength), 4.0, ui.Color.clear()) }
+            let side: f32 = if mark is .Bubble | .Close { 16.0 } else { std.num.min(a.w, a.h) }
+            if art.marks.lookup((win, mark, ink is .Faint)) is .Some(id) {
+                let g = b.place(mut v, a.x + (a.w - side) / 2.0, y + (a.h - side) / 2.0)
+                let fade = v.style(ui.Style { opacity: a.strength })
+                v.image_styled("mark", ui.Size { w: side, h: side }, id, fade)
+                v.end(move g)
             }
         }
-    }
-}
-
-/// `line` with each hidden character written out as a replacement mark.
-priv fn spelled(line: str) -> str {
-    let out = ""
-    let at: u64 = 0
-    while at < line.len() {
-        let d = std.text.decode_char(line, at)
-        out.push(if ward.plugins.is_hidden(d.c) { "\u{FFFD}" } else { line[at..at + d.len] })
-        at += d.len
-    }
-    out
-}
-
-/// The Allow button fits its longest face, so Deny never moves.
-priv const ALLOW_W: f32 = 84.0
-priv const DENY_W: f32 = 50.0
-
-priv fn draw_buttons(r: Rail, a: Ask, mut v: ui.View<Msg>, p: Palette, now: u64) {
-    let face = r.face(a, now)
-    let content = a.content()
-    v.row("buttons", ui.Box { h: .Fixed(BUTTON_H), gap: 5.0 }) { mut v =>
-        match face {
-            .Unreadable => {}
-            .Sending => { text(mut v, "sending", "Sending…", META, p.muted, BUTTON_H); return }
-            _ => button(mut v, "allow", match face { .Confirm => "Yes, allow", .Review => "Review", _ => "Allow once" }, ALLOW_W, p, face is .Confirm, .Press(Press { ask: a.id.clone(), content: content.clone(), answer: .Allow }))
+        .Glyph { dots, ink, pitch, cell } => for gy in 0..5u64 { for gx in 0..dots[gy].len() { if dots[gy].byte(gx) == '#' { b.rect(mut v, ui.Rect.new(a.x + gx.to_f32() * pitch, y + gy.to_f32() * pitch, cell, cell), ink.color(s.dark, a.strength), 0.0, ui.Color.clear()) } } }
+        .Spinner => {
+            let unit = a.w / 16.0
+            for gy in 0..5u64 { for gx in 0..5u64 { b.rect(mut v, ui.Rect.new(a.x + (1.0 + gx.to_f32() * 3.0) * unit, y + (1.0 + gy.to_f32() * 3.0) * unit, 2.0 * unit, 2.0 * unit), Ink.Muted.color(s.dark, radar(gx, gy, clock) * a.strength), 0.0, ui.Color.clear()) } }
         }
-        button(mut v, "deny", "Deny", DENY_W, p, false, .Press(Press { ask: a.id.clone(), content, answer: .Deny }))
-    }
-}
-
-/// ward's button. `armed` fills it with the danger colour.
-priv fn button(mut v: ui.View<Msg>, key: str, label: str, w: f32, p: Palette, armed: bool, move msg: Msg) {
-    let style = v.style(ui.Style {
-        font: BUTTON, radius: 3.0, border_w: 1.0
-        bg: .Some(if armed { p.danger } else { p.raised })
-        hover_bg: .Some(if armed { p.danger } else { p.hover })
-        pressed_bg: .Some(if armed { p.danger } else { p.hover })
-        border: .Some(if armed { p.danger } else { p.button })
-        color: .Some(if armed { p.surface } else { p.ink })
-    })
-    v.button_box(key, label, .Fixed(w), .Fixed(BUTTON_H), style, move msg)
-}
-
-/// A plugin's section: on its own ground, under every ask, headed by ward with "PLUGIN" and its name. Its
-/// commands are plain words that start with "Run", never ward's buttons.
-priv fn draw_plugin(all: Plugins, e: Extension, ix: u64, last: bool, mut v: ui.View<Msg>, p: Palette) {
-    let wants = e.wants(all.grants)
-    let ground = v.style(ui.Style { bg: .Some(p.foreign), pad: ui.Insets.xy(SIDE, PLUGIN_PAD) })
-    v.col_at("plugin", ix, ui.Box { h: .Fixed(e.height(all.grants)) }) { mut v =>
-        v.col("body", ui.Box { h: .Fill, style: ground }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(PLUGIN_HEAD_H), gap: 7.0, align: .Center }) { mut v =>
-                let tag = v.style(ui.Style { radius: 2.0, border_w: 1.0, border: .Some(p.edge), pad: ui.Insets.xy(4.0, 0.0) })
-                v.row("tag", ui.Box { w: .Hug, h: .Fixed(14.0), align: .Center, style: tag }) { mut v => text(mut v, "text", "PLUGIN", TAG, p.muted, 11.0) }
-                text(mut v, "name", e.name, SMALL, p.muted, 14.0)
-            }
-            if !e.trouble.is_empty() { plugin_line(mut v, "trouble", "Stopped: ${e.trouble}", "", p.danger, p) }
-            if !wants.is_empty() {
-                v.row("wants", ui.Box { h: .Fixed(PLUGIN_BUTTON_H + 4.0), gap: 8.0, align: .Center }) { mut v =>
-                    text(mut v, "words", "Wants to ${std.text.join([w.says() for w in wants], ", ")}", SMALL, p.ink, 14.0, .Fill)
-                    button(mut v, "grant", "Grant", DENY_W, p, false, .Grant(Grant { plugin: e.id.clone(), asked: wants.clone() }))
+        .Crumbs { is_question, start, pitch, cell } => for c in crumbs(if is_question { QUESTION } else { APPROVAL }, ward.feeds.since(clock, start), pitch, cell) {
+            b.rect(mut v, ui.Rect.new(a.x + c.x - c.half, y + c.y - c.half, 2.0 * c.half, 2.0 * c.half), (if c.greyed > 0.5 { Ink.Faint } else { Ink.Accent }).color(s.dark, c.alpha), c.half * c.round, ui.Color.clear())
+        }
+        .Fire { .. } => if art.fires.lookup((win, a.key.clone())) is .Some(id) {
+            let g = b.place(mut v, a.x + 1.0, y)
+            v.image("fire", ui.Size { w: a.w - 2.0, h: a.h - 1.0 }, id)
+            v.end(move g)
+        }
+        .Dots => {
+            let gy: f32 = 3.0
+            while gy < a.h {
+                let gx: f32 = 3.0
+                while gx < a.w {
+                    let edge = smooth(0.0, 8.0, std.num.min(std.num.min(gx, a.w - gx), std.num.min(gy, a.h - gy)))
+                    b.rect(mut v, ui.Rect.new(a.x + gx - 0.6, y + gy - 0.6, 1.2, 1.2), Ink.Faint.color(s.dark, 0.5 * edge), 0.6, ui.Color.clear())
+                    gx += 6.0
                 }
-            }
-            for i in 0..e.section.rows.len() { v.col_at("line", i, ui.Box { h: .Fixed(PLUGIN_LINE_H) }) { mut v => plugin_line(mut v, "row", e.section.rows[i].title, e.section.rows[i].detail, p.ink, p) } }
-            if !e.said.is_empty() { plugin_line(mut v, "said", e.said, "", p.muted, p) }
-            if !e.section.commands.is_empty() {
-                v.row("commands", ui.Box { h: .Fixed(PLUGIN_BUTTON_H + 4.0), gap: 12.0, align: .Center }) { mut v =>
-                    for i in 0..e.section.commands.len() {
-                        let c = e.section.commands[i]
-                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(PLUGIN_BUTTON_H), align: .Center }) { mut v =>
-                            let link = v.style(ui.Style { font: SMALL, color: .Some(p.accent), bg: .Some(p.foreign), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), radius: 3.0, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 3.0, specified: true } })
-                            v.button_styled("run", "Run: ${c.title}", link, .Command { plugin: e.id.clone(), command: c.id.clone() })
-                        }
-                    }
-                }
+                gy += 6.0
             }
         }
-        if !last { rule(mut v, p) }
-    }
-}
-
-priv fn plugin_line(mut v: ui.View<Msg>, key: str, left: str, right: str, ink: ui.Color, p: Palette) {
-    v.row(key, ui.Box { h: .Fixed(PLUGIN_LINE_H), gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        text(mut v, "left", left, SMALL, ink, 14.0, .Fill)
-        if !right.is_empty() { text(mut v, "right", right, AGE, p.muted, 14.0) }
-    }
-}
-
-/// A 5 by 5 mark, as the shipped app draws them.
-const APPROVAL: [str; 5] = [".###.", ".#.#.", "#####", "##.##", "#####"]
-const DESTRUCTIVE: [str; 5] = ["#...#", "##.##", ".###.", "##.##", "#...#"]
-
-priv fn mark(mut v: ui.View<Msg>, rows: [str], ink: ui.Color) {
-    let dot = v.style(ui.Style { bg: .Some(ink) })
-    v.col("mark", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) }) { mut v =>
-        for y in 0..rows.len() {
-            v.row_ix(y, ui.Box { h: .Fixed(2.0) }) { mut v =>
-                for x in 0..rows[y].len() { v.rect(if x == 0 { "a" } else if x == 1 { "b" } else if x == 2 { "c" } else if x == 3 { "d" } else { "e" }, ui.Box { w: .Fixed(2.0), h: .Fixed(2.0), style: if rows[y].byte(x) == '#' { dot } else { ui.StyleId.none() } }) }
-            }
+        .Fade { is_top } => for i in 0..14u64 {
+            let k = (if is_top { 13 - i } else { i }).to_f32() / 14.0
+            let ground = Ink.Surface.color(s.dark, 1.0)
+            b.rect(mut v, ui.Rect.new(a.x, y + i.to_f32(), a.w, 1.0), ui.Color { a: k, ..ground }, 0.0, ui.Color.clear())
         }
+        .Field => {}
+    }
+    // What a press does, for VoiceOver, which reaches nodes and not flat marks.
+    if a.act is .Some(act) {
+        let g = b.place(mut v, a.x, y)
+        v.button_box("press", if a.label.is_empty() { a.text() } else { a.label.clone() }, .Fixed(a.w), .Fixed(a.h), v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) }), .Press { win, act: act.clone() })
+        v.end(move g)
     }
 }

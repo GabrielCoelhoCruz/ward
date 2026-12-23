@@ -1,0 +1,67 @@
+/// The plugins' sections in the panel, under every ask: each on its own ground, headed by ward with
+/// "PLUGIN" and its name. A plugin's commands are plain words that start with "Run", never ward's buttons.
+namespace ward.app
+
+const PLUGIN_PAD: f32 = 10.0
+const PLUGIN_LINE_H: f32 = 18.0
+const PLUGIN_BUTTON_H: f32 = 26.0
+
+/// Every section, one under the other.
+pub fn Plugins.sections(p: Plugins) -> Plan {
+    let out = Plan.new(PANEL_W)
+    for e in p.all {
+        let one = e.shown(p.grants)
+        let h = one.h
+        out.take(move one, 0.0, out.h, false)
+        out.h += h
+    }
+    out
+}
+
+pub fn Extension.shown(e: Extension, grants: Map<str, Vec<ward.plugins.Permission>>) -> Plan {
+    let p = Plan.new(PANEL_W)
+    let id = e.id.clone()
+    let x = TEXT_X
+    let room = PANEL_W - 2.0 * TEXT_X
+    p.fill("plugin-$id", Area { x: 1.0, y: 0.0, w: PANEL_W - 2.0, h: 0.0 }, .Foreign, 1.0, 0.0)
+    p.fill("plugin-rule-$id", Area { x: 0.0, y: 0.0, w: PANEL_W, h: 1.0 }, .Line, 1.0, 0.0)
+    let y = 1.0 + PLUGIN_PAD
+    let tag = Type.Badge.width("PLUGIN") + 8.0
+    p.pieces.push(Piece { key: "plugin-tag-$id", x, y: y + 1.0, w: tag, h: 14.0, look: .Fill { ink: .Foreign, strength: 1.0, radius: 2.0, border: .Edge, border_strength: 1.0 } })
+    let _ = p.line("plugin-word-$id", x + 4.0, y + 1.0, "PLUGIN", .Badge, .Muted, tag)
+    let _ = p.line("plugin-name-$id", x + tag + 7.0, y + 1.0, ward.plugins.tidy(e.name, 60), .Small, .Muted, room - tag - 7.0)
+    y += 20.0
+    if !e.trouble.is_empty() { let _ = p.line("plugin-trouble-$id", x, y + 2.0, "Stopped: ${e.trouble}", .Small, .Danger, room); y += PLUGIN_LINE_H }
+    let wants = e.wants(grants)
+    if !wants.is_empty() {
+        let w = button_w("Grant", 50.0)
+        let _ = p.line("plugin-wants-$id", x, y + 6.0, "Wants to ${std.text.join([w.says() for w in wants], ", ")}", .Small, .Ink, room - w - 8.0)
+        p.pieces.push(Piece { key: "plugin-grant-$id", x: x + room - w, y: y + 3.0, w, h: BUTTON_H, look: .Button { text: "Grant", face: .Neutral }, act: .Some(.Grant(Grant { plugin: id.clone(), asked: wants.clone() })) })
+        y += PLUGIN_BUTTON_H
+    }
+    for i in 0..e.section.rows.len() {
+        let row = e.section.rows[i].clone()
+        let detail = Type.Mono.fit(row.detail, room / 2.0)
+        let dw = Type.Mono.width(detail)
+        let _ = p.line("plugin-row-$id-$i", x, y + 2.0, row.title, .Small, .Ink, room - dw - 8.0)
+        if !detail.is_empty() { let _ = p.line("plugin-detail-$id-$i", x + room - dw, y + 1.0, detail, .Mono, .Muted, dw + 1.0) }
+        y += PLUGIN_LINE_H
+    }
+    if !e.said.is_empty() { let _ = p.line("plugin-said-$id", x, y + 2.0, e.said, .Small, .Muted, room); y += PLUGIN_LINE_H }
+    if !e.section.commands.is_empty() {
+        let bx = x
+        for c in e.section.commands {
+            let words = "Run: ${c.title}"
+            let w = std.num.min(Type.Small.width(words), x + room - bx)
+            if w < 20.0 { break }
+            let _ = p.line("plugin-run-$id-${c.id}", bx, y + 6.0, words, .Small, .AccentInk, w + 0.5)
+            let i = p.pieces.len() - 1
+            p.pieces[i].act = .Some(.Command { plugin: id.clone(), command: c.id.clone() })
+            bx += w + 12.0
+        }
+        y += PLUGIN_BUTTON_H
+    }
+    p.h = y + PLUGIN_PAD
+    p.pieces[0].h = p.h
+    p
+}

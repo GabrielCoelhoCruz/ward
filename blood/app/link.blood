@@ -1,0 +1,95 @@
+/// Everything the rail asks of the world outside the window, and what comes back. `blood/live` provides
+/// the real `Link`; `Link.Demo` plays the tools for the demo and the pictures.
+namespace ward.app
+
+/// One thing to do, off the UI thread.
+@derive(Eq, Show)
+pub enum Order {
+    /// Send an answer or a message to its tool. Answered by `Heard.Sent`.
+    Send { out: ward.feeds.Outgoing }
+    /// Open a session. Answered by `Heard.JumpFailed` only when it can't.
+    Open { jump: ward.feeds.Jump, title: str }
+    /// Read why a session asks. Answered by `Heard.Context`.
+    Context { session: ward.feeds.Session, ask: str }
+    /// Say what a finished run changed since `started`. Answered by `Heard.Changed`.
+    Changes { key: ward.feeds.Key, dir: str, started: u64 }
+    /// Put the session's folder back to `checkpoint`. Answered by `Heard.Undone`.
+    Undo { key: ward.feeds.Key, dir: str, checkpoint: str }
+    /// Add the command to the repo's `.ward.toml`. Answered by `Heard.RepoSaved`.
+    AllowRepo { key: ward.feeds.Key, dir: str, command: str }
+}
+
+/// What a session changed since the first checkpoint of its run, and that checkpoint.
+@derive(Eq, Show)
+pub struct Changes { pub stat: str, pub checkpoint: str }
+
+@derive(Eq, Show)
+pub enum Heard {
+    /// `failed`: why it didn't go.
+    Sent { out: ward.feeds.Outgoing, failed: Option<str> = .None }
+    JumpFailed { jump: ward.feeds.Jump, why: str }
+    Context { ask: str, context: Option<ward.feeds.Context> }
+    Changed { key: ward.feeds.Key, changes: Option<Changes> }
+    /// `Ok`: the checkpoint of what the undo replaced, `.None` when that was already saved.
+    Undone { key: ward.feeds.Key, result: Result<Option<str>, str> }
+    /// `Ok`: the rule that was saved.
+    RepoSaved { key: ward.feeds.Key, result: Result<str, str> }
+    /// Any program asked for the demo (`ward try`).
+    ShowDemo
+}
+
+/// The world outside the window. Both calls come from the UI thread and return at once: slow work runs on
+/// the link's own threads, which wake the app with `ward.os.Bell.ring` when `drain` has something.
+pub service Link {
+    fn perform(order: Order)
+    /// Applies what the feeds heard to `board`, and hands over the answers to orders, oldest first.
+    fn drain(mut board: ward.feeds.Board, now: u64) -> Vec<Heard>
+}
+
+/// What the tools would say to `order` at once, for the demo: an answer lands and its ask leaves.
+pub fn play(mut board: ward.feeds.Board, order: Order, now: u64) -> Vec<Heard> {
+    match order {
+        .Send(out) => {
+            if out is .Answer { to, answer } { board.answer_ask(to.route.key(), to.request(), answer is .Deny { .. }, now) }
+            [.Sent { out: out.clone() }]
+        }
+        .Context { session, ask } => [.Context { ask: ask.clone(), context: if session.top_ask() is .Some(a) { scene_context(ask, a.summary) } else { .None } }]
+        .Open { jump, .. } => [.JumpFailed { jump: jump.clone(), why: "the demo has no session to open" }]
+        .Changes { key, .. } => [.Changed { key: key.clone(), changes: .None }]
+        .Undo { key, .. } => [.Undone { key: key.clone(), result: .Err("the demo has no checkpoint") }]
+        .AllowRepo { key, .. } => [.RepoSaved { key: key.clone(), result: .Err("the demo has no repo") }]
+    }
+}
+
+/// Keeps the orders until `drain`, then plays them on the board. Touches nothing outside.
+pub layer Link.Demo(orders: std.sync.Shared<std.sync.Mutex<Vec<Order>>>): Link {
+    fn perform(order: Order) { orders.with_mutex { mut all => all.push(order.clone()) } }
+    fn drain(mut board: ward.feeds.Board, now: u64) -> Vec<Heard> {
+        let taken = orders.with_mutex { mut all => std.mem.replace(mut all, []) }
+        let out: Vec<Heard> = []
+        for order in taken { out.append_cloned(play(mut board, order, now)) }
+        out
+    }
+}
+
+/// Who says what a command destroys and which rule Allow repo may save. `ward.core` joins as a second
+/// variant once it is ported; the demo's own must never judge a real tool's ask.
+@derive(Copy, Eq, Show)
+pub enum Judge { Demo }
+
+/// The kinds of destructive command in `command` (`rm -r`); none for a routine one.
+pub fn Judge.kinds(j: Judge, command: str) -> Vec<str> { match j { .Demo => demo_kinds(command) } }
+
+/// The rule Allow repo would save for `command`; nothing when it may not be saved.
+pub fn Judge.repo_rule(j: Judge, command: str) -> Option<str> { match j { .Demo => demo_rule(command) } }
+
+/// Names the destructive commands of the demo boards. It is no policy: only `ward.core`'s own kinds may
+/// stand here when a real feed is connected.
+pub fn demo_kinds(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let known: [(str, str); 7] = [("rm -r", "rm -r"), ("rm -f", "rm -f"), ("git reset --hard", "git reset --hard"), ("git clean -f", "git clean"), ("git checkout -- ", "git checkout --"), (" -delete", "find -delete"), ("| sh", "curl | sh")]
+    for k in known { if command.contains(k.0) { out.push(k.1.clone()) } }
+    out
+}
+
+pub fn demo_rule(command: str) -> Option<str> { if ward.feeds.is_blank(command) || !demo_kinds(command).is_empty() { .None } else { .Some(ward.feeds.trim(command)) } }

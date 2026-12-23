@@ -1,0 +1,140 @@
+/// The answer card: the oldest ask the rail can answer, in a window that takes the keyboard, so an ask can
+/// be read and answered with Tab, Return and Escape. Every rule a click on the row follows holds here.
+namespace ward.app
+
+/// The card's first Tab stop, which VoiceOver reads as the ask.
+pub const CARD_HEAD: str = "card-head"
+/// The most of the ask the card shows at once.
+pub const CARD_VIEW: f32 = 380.0
+const CARD_W: f32 = 320.0
+
+/// "Answer oldest request" and its shortcut: opens the card on the oldest ask, or closes the open one. One
+/// text box at a time has the keys.
+pub fn Rail.answer_oldest(mut r: Rail) {
+    if r.answering.is_some() { r.answering = .None; r.typed = ""; return }
+    r.close_draft()
+    r.answer_on_card(r.next_open_ask())
+}
+
+/// The asks the card can take, oldest first: answerable, with no answer on its way.
+priv fn Rail.open_asks(r: Rail) -> Vec<ward.feeds.Ask> {
+    let out: Vec<ward.feeds.Ask> = []
+    for s in r.rows() { if r.answerable(s) is .Some(reply) && !r.is_sending(reply.request()) && s.top_ask() is .Some(a) { out.push(a) } }
+    out.sort_by({ a, b => a.since.cmp(b.since) })
+    out
+}
+
+priv fn Rail.next_open_ask(r: Rail) -> Option<str> {
+    let all = r.open_asks()
+    if all.is_empty() { .None } else { .Some(all[0].id.clone()) }
+}
+
+priv fn Rail.answer_on_card(mut r: Rail, request: Option<str>) {
+    if request is .Some(id) { let _ = r.unfolded.insert(id.clone()) }
+    r.typed = ""
+    r.answering = .Some(Answering { request: request.clone() })
+}
+
+/// The row whose ask the card answers.
+priv fn Rail.card_row(r: Rail) -> Option<ward.feeds.Session> { r.asking(r.answering?.request?) }
+
+/// Steps to the next oldest ask once the card's own answer went through, and closes when none is left or
+/// the ask left otherwise.
+fn Rail.sync_card(mut r: Rail) {
+    let .Some(card) = r.answering.clone() else { return }
+    if card.request.is_none() { return }
+    if r.card_row() is .Some(s) && r.answerable(s).is_some() { return }
+    let next: Option<str> = if card.is_answered { r.next_open_ask() } else { .None }
+    r.answering = .None
+    r.typed = ""
+    if next.is_some() { r.answer_on_card(next) }
+}
+
+/// What the card's open text box answers.
+fn Rail.card_target(r: Rail) -> Option<Target> {
+    if !r.answering?.is_typing { return .None }
+    let reply = r.answerable(r.card_row()?)?
+    .Some(if reply.shape is .Permission(_) { .Reason(reply) } else { .Text(reply) })
+}
+
+/// Opens the card's text box, unless `target` is an earlier ask's.
+fn Rail.type_on_card(mut r: Rail, target: Target, clock: u64) {
+    let .Some(card) = r.answering.clone() else { return }
+    let request: str = match target { .Reason(to) | .Text(to) => to.request(), _ => return }
+    if card.request != .Some(request.clone()) || r.is_sending(request) || !r.has_settled(.Card, request, clock) { return }
+    r.typed = ""
+    r.answering = .Some(Answering { is_typing: true, ..card })
+}
+
+/// What Tab visits: the head, then each button.
+fn Plan.stops(p: Plan) -> Vec<str> { [a.key.clone() for a in p.pieces if a.key == CARD_HEAD || a.act.is_some()] }
+
+priv fn Rail.card_body(r: Rail, s: ward.feeds.Session, ask: ward.feeds.Ask) -> Plan {
+    let p = Plan.new(CARD_W)
+    p.h = r.body(mut p, s, ask, "card", 0.0, 0.0, CARD_W, true, .Ink)
+    if ask.edits_file() && r.change(s).is_none() && r.is_loading(ask) { let _ = p.line("card-loading", 0.0, p.h + 8.0, "Loading the change…", .Small, .Muted, CARD_W); p.h += 22.0 }
+    p
+}
+
+fn Rail.card_scroll_most(r: Rail) -> f32 {
+    let .Some(s) = r.card_row() else { return 0.0 }
+    let .Some(ask) = s.top_ask() else { return 0.0 }
+    std.num.max(r.card_body(s, ask).h - CARD_VIEW, 0.0)
+}
+
+/// The open card.
+pub fn Rail.card(r: Rail, clock: u64) -> Plan {
+    let p = Plan.new(PANEL_W)
+    let x: f32 = 16.0
+    let card = r.answering.clone() ?? Answering { request: .None }
+    let row = r.card_row()
+    let (title, meta, label) = if row is .Some(s) && s.top_ask() is .Some(ask) {
+        let more = r.open_asks().filter({ a => a.id != ask.id }).len()
+        let is_prose = ask.kind is .Input
+        let danger = if r.is_dangerous(ask) { " Destructive command." } else { "" }
+        let body = if is_prose { ask.summary.clone() } else { request_text(ask.summary, s.dir) }
+        (ward.plugins.tidy(s.title, 200), "${source_of(s)} · ${r.place(s)} · waiting ${age(r.now, ask.since)}${if more > 0 { " · $more more" } else { "" }}", "${if is_prose { "Question" } else { "Permission" }}: ${s.title}.$danger $body")
+    } else { ("Nothing to answer", "", "Nothing to answer. No request waits for an answer the rail can send.") }
+    let titles = Type.Head.fit_lines(title, CARD_W, 2)
+    let head_h = titles.len().to_f32() * 20.0 + (if meta.is_empty() { 0.0 } else { 18.0 })
+    p.pieces.push(Piece { key: CARD_HEAD, x: x - 6.0, y: 12.0, w: CARD_W + 12.0, h: head_h + 8.0, look: .Fill { ink: .Surface, strength: 0.0, radius: 6.0 }, label })
+    let _ = p.lines("card-title", x, 16.0, titles, .Head, .Ink, CARD_W)
+    if !meta.is_empty() { let _ = p.line("card-meta", x, 16.0 + titles.len().to_f32() * 20.0 + 2.0, meta, .Meta, .Muted, CARD_W) }
+    let y = 16.0 + head_h + 10.0
+
+    let .Some(s) = row else {
+        p.fill("card-quote", Area { x, y, w: 1.0, h: 17.0 }, .Line, 1.0, 0.0)
+        y += p.lines("card-text", x + 10.0, y, Type.Prose.wrap("No request waits for an answer the rail can send.", CARD_W - 10.0), .Prose, .Ink, CARD_W - 10.0) + 10.0
+        let _ = p.line("card-keys", x, y, CARD_KEYS_CLOSE, .Small, .Faint, CARD_W)
+        p.h = y + 14.0 + 16.0
+        return p
+    }
+    let (.Some(ask), .Some(reply)) = (s.top_ask(), r.answerable(s)) else { p.h = y; return p }
+    let body = r.card_body(s, ask)
+    let content = r.content(s)
+    let view_h = std.num.min(body.h, CARD_VIEW)
+    let scroll = std.num.min(card.scroll, std.num.max(body.h - CARD_VIEW, 0.0))
+    p.view = Area { x: 0.0, y, w: PANEL_W, h: view_h }
+    p.content_h = body.h
+    p.bodies.push(AskAt { request: ask.id.clone(), content: content.clone(), y: y - scroll, h: body.h })
+    let is_in_view = body.h <= CARD_VIEW + 0.5
+    let rest = body.h
+    p.take(move body, x, y - scroll, true)
+    if scroll > 0.5 { p.pieces.push(Piece { key: "card-fade-top", x: 1.0, y, w: PANEL_W - 2.0, h: 14.0, look: .Fade { is_top: true } }) }
+    if scroll + view_h < rest - 0.5 { p.pieces.push(Piece { key: "card-fade-bottom", x: 1.0, y: y + view_h - 14.0, w: PANEL_W - 2.0, h: 14.0, look: .Fade { is_top: false } }) }
+    y += view_h + 10.0
+
+    let buttons = r.buttons(s, reply, content, .Card, is_in_view, clock)
+    for b in mut buttons { b.key = "card-${b.key}" }
+    let h = flow(mut p, buttons, x, y, CARD_W, "")
+    p.answers.push(AskAt { request: ask.id.clone(), content, y, h })
+    y += h + 10.0
+    if r.card_target() is .Some(target) {
+        p.pieces.push(Piece { key: "card-draft", x, y, w: CARD_W, h: FIELD_H, look: .Field, label: target.placeholder(false) })
+        y += FIELD_H + 10.0
+    }
+    if r.replies.lookup(ask.id) is .Some(.Failed(why)) { y += failure(mut p, "card-error", x, y, ANSWER_NOT_SENT, why, CARD_W, 3) + 10.0 }
+    let _ = p.line("card-keys", x, y, CARD_KEYS, .Small, .Faint, CARD_W)
+    p.h = y + 14.0 + 16.0
+    p
+}

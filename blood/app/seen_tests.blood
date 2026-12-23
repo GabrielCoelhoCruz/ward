@@ -1,0 +1,101 @@
+/// Failure modes: a span counts before it has rested, while it fades in, while the card covers it, or
+/// after a jump past it; what showed of one command counts for another; a gap in the middle is missed.
+namespace ward.app
+
+priv const S0: u64 = 50_000
+
+priv fn part(top: u32, bottom: u32) -> Span { Span { top, bottom } }
+
+test "a span counts only after it has rested in view" {
+    let s = Seen.new("a")
+    s.show(part(0, 100), 100, 40.0, S0, 0)
+    assert !s.count(S0 + REST_MS - 1) && !s.whole()
+    assert s.count(S0 + REST_MS) && s.whole()
+}
+
+test "a body that moves in the view rests again" {
+    let s = Seen.new("a")
+    s.show(part(0, 100), 100, 40.0, S0, 0)
+    s.show(part(0, 100), 100, 30.0, S0 + 200, 0)
+    assert !s.count(S0 + REST_MS)
+    assert s.count(S0 + 200 + REST_MS)
+    // The same place reported again is no move.
+    let still = Seen.new("a")
+    still.show(part(0, 100), 100, 40.0, S0, 0)
+    still.show(part(0, 100), 100, 40.0, S0 + 200, 0)
+    assert still.count(S0 + REST_MS)
+}
+
+test "text that still fades in does not count" {
+    let s = Seen.new("a")
+    s.show(part(0, 100), 100, 40.0, S0, S0 + 900)
+    assert !s.count(S0 + 899)
+    assert s.count(S0 + 900)
+}
+
+test "a jump past the middle leaves the middle unseen" {
+    let s = Seen.new("a")
+    s.show(part(0, 40), 100, 0.0, S0, 0)
+    let _ = s.count(S0 + REST_MS)
+    s.show(part(60, 100), 100, -60.0, S0 + 1_000, 0)
+    let _ = s.count(S0 + 2_000)
+    assert !s.whole() && s.unseen_from() == 40
+    s.show(part(38, 62), 100, -38.0, S0 + 3_000, 0)
+    let _ = s.count(S0 + 4_000)
+    assert s.whole()
+}
+
+test "a return to seen text drops what waited before it" {
+    let s = Seen.new("a")
+    s.show(part(0, 40), 100, 0.0, S0, 0)
+    let _ = s.count(S0 + REST_MS)
+    s.show(part(40, 100), 100, -40.0, S0 + 1_000, 0)
+    s.show(part(0, 40), 100, 0.0, S0 + 1_100, 0)
+    assert !s.count(S0 + 9_000) && !s.whole()
+}
+
+test "nothing counts under the card, and it rests again once the card lifts" {
+    let s = Seen.new("a")
+    s.show(part(0, 100), 100, 40.0, S0, 0)
+    s.cover()
+    assert !s.count(S0 + 9_000)
+    s.uncover(S0 + 10_000)
+    assert !s.count(S0 + 10_000 + REST_MS - 1)
+    assert s.count(S0 + 10_000 + REST_MS)
+}
+
+test "a new height starts over" {
+    let s = Seen.new("a")
+    s.show(part(0, 100), 100, 40.0, S0, 0)
+    let _ = s.count(S0 + REST_MS)
+    s.show(part(0, 100), 140, 40.0, S0 + 1_000, 0)
+    assert !s.whole()
+}
+
+/// Against a plain list of points: whole is true exactly when every point has rested in view.
+test "whole only when every point rested, over many random scrolls" {
+    let seed: u64 = 7
+    let wholes: u64 = 0
+    for _ in 0..400 {
+        let s = Seen.new("a")
+        let points: Vec<bool> = Vec.filled(60, false)
+        let clock = S0
+        for _ in 0..8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let top = (seed >> 33) % 60
+            let bottom = std.num.min(top + 5 + (seed >> 40) % 30, 60)
+            let wait = (seed >> 50) % 600
+            s.show(part(top.to_u32(), bottom.to_u32()), 60, 0.0 - top.to_f32(), clock, 0)
+            clock += wait
+            if s.count(clock) { for i in top..bottom { points[i] = true } }
+        }
+        // One point at the end, and between two spans, is rounding.
+        let missing: u64 = 0
+        for p in points { if !p { missing += 1 } }
+        assert missing > 0 || s.whole()
+        assert !s.whole() || missing <= 2
+        if s.whole() { wholes += 1 }
+    }
+    // Both ends of the rule came up.
+    assert wholes > 0 && wholes < 400
+}

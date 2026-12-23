@@ -1,0 +1,168 @@
+/// What the rail says for each state, once. The rows, the card, the tray and the tests read their words
+/// from here. This file turns model state into words and writes none.
+namespace ward.app
+
+const REVIEW: str = "Review"
+const CONFIRM_ONCE: str = "Yes, allow"
+const ALLOW_ONCE: str = "Allow once"
+const OPEN_SESSION: str = "Open session"
+const OPEN_SESSION_HELP: str = "The rail cannot show this change whole. Answer it in the session."
+const REVIEW_HELP: str = "Shows the rest of the request. Allow comes once all of it has shown."
+const ALWAYS: str = "Always"
+const ALLOW_REPO: str = "Allow repo"
+const UNDO: str = "Undo"
+const CONFIRM_UNDO: str = "Yes, undo"
+const UNDOING: str = "Undoing…"
+const DENY: str = "Deny"
+const DENY_REASON: str = "Deny with reason…"
+const SENDING: str = "Sending…"
+const MORE: str = "More…"
+const ANSWER: str = "Answer…"
+const SHOW_DEMO: str = "Show a demo ask"
+
+const STEER_NOW: str = "Steer now"
+const QUEUE_LATER: str = "Queue for later"
+const NOTE_STEER_STALE: str = "That run ended or changed. Nothing was sent. Pick Steer now or Queue for later."
+
+const CARD_KEYS: str = "Tab moves · Return presses · Esc closes"
+const CARD_KEYS_CLOSE: str = "Esc closes"
+const OPEN_NEXT: str = "Open next"
+const NEXT_KEYS: str = "⌥⇧Space"
+const ANSWER_OLDEST: str = "Answer"
+const ANSWER_KEYS: str = "⌥⇧↩"
+const ANSWER_NOT_SENT: str = "Answer not sent"
+const MESSAGE_NOT_SENT: str = "Message not sent"
+
+const ALL_CLEAR: str = "All clear"
+const NO_LIVE_ASKS: str = "No live asks"
+const NO_TOOL_LIVE: str = "No tool is live"
+const SETUP_HINT: str = "To connect a tool, run"
+const DOCTOR: str = "ward doctor"
+const ASKS_SHOW_HERE: str = "An ask shows here when an agent needs you."
+
+fn allow_repo_help(rule: str) -> str { "Allow this, and add `$rule` to allow_commands in this repo's .ward.toml" }
+fn repo_saved_line(rule: str) -> str { "Saved `$rule` to this repo's .ward.toml" }
+fn repo_failed_line(why: str) -> str { "Could not save the repo rule: $why" }
+fn destructive_line(kinds: Vec<str>) -> str { "Destructive · ${std.text.join(kinds, ", ")}" }
+fn always_rule(patterns: Vec<str>) -> str { "Always allow ${std.text.join(patterns, ", ")}" }
+fn open_next(title: Option<str>) -> str { if title is .Some(t) { "$OPEN_NEXT · $t" } else { OPEN_NEXT.clone() } }
+fn below_line(n: u64) -> str { "+$n below" }
+fn undo_help(stat: str) -> str { "Roll back $stat to before this run" }
+fn undone_line(safety: Option<str>) -> str { if safety is .Some(id) { "Undone · safety $id" } else { "Undone" } }
+fn undone_help(safety: Option<str>) -> str { if safety is .Some(id) { "Run `ward undo $id` to put back what Undo replaced" } else { "Nothing had changed since the last checkpoint" } }
+
+/// `45s`, `12m`, `3h`.
+pub fn age(now: u64, since: u64) -> str {
+    let s = ward.feeds.since(now, since) / 1_000
+    if s < 60 { "${s}s" } else if s < 3_600 { "${s / 60}m" } else { "${s / 3_600}h" }
+}
+
+/// What the box says while it is empty. `choice`: it offers Steer now and Queue for later.
+fn Target.placeholder(t: Target, choice: bool) -> str {
+    match t {
+        .Reason { .. } => "Tell it what to do instead"
+        .Text { .. } => "Type your answer"
+        .Prompt { to, delivery } => if delivery is .Steer(_) { "Tell it what to change now" } else if choice { "A message to send after this run" } else if to is .T3(_) { "Message this thread (queued if busy)" } else { "Message this session" }
+    }
+}
+
+/// `today · 14 asks · 38s median`; nothing before the first cleared ask of the day.
+pub fn wait_stat(log: ward.feeds.WaitLog, day: u32) -> Option<str> {
+    let median = log.median(day)?
+    let n = log.count(day)
+    .Some("today · $n ask${if n == 1 { "" } else { "s" }} · ${age(median, 0)} median")
+}
+
+/// A feed that is part of the setup.
+@derive(Eq, Show)
+pub enum Feed {
+    Live
+    Connecting
+    /// Down for this long: its rows are old and have no buttons.
+    Offline { age: str }
+    PartlyOffline
+    /// Down for a reason that waiting won't fix, in its words.
+    Stopped { state: str }
+}
+
+@derive(Eq, Show)
+pub struct FeedNote { pub tool: ward.feeds.Tool, pub feed: Feed, pub why: str }
+
+pub fn FeedNote.words(n: FeedNote) -> str {
+    match n.feed {
+        .Live => ""
+        .Connecting => "connecting"
+        .Offline(age) => "offline $age"
+        .PartlyOffline => "partly offline"
+        .Stopped(state) => state.clone()
+    }
+}
+
+/// The feeds in the setup. One that is off is not, and Rex, T3 Code and Capy count once they connect.
+fn feed_notes(board: ward.feeds.Board, now: u64) -> Vec<FeedNote> {
+    let out: Vec<FeedNote> = []
+    for tool in ward.feeds.feed_tools() {
+        match board.health(tool) {
+            .Off { .. } => {}
+            .Unknown => if !(tool is .Rex | .T3 | .Capy) { out.push(FeedNote { tool, feed: .Connecting, why: "connecting" }) }
+            .Down { since, reason } => out.push(FeedNote { tool, feed: if reason.state is .Some(state) { .Stopped(state.clone()) } else { .Offline(age(now, since)) }, why: reason.what.clone() })
+            .Live { .. } => if board.partial(tool) is .Some(why) { out.push(FeedNote { tool, feed: .PartlyOffline, why: why.what.clone() }) } else { out.push(FeedNote { tool, feed: .Live, why: "" }) }
+        }
+    }
+    out
+}
+
+/// The header: how many sessions need the user, or the board's state in words, and the feeds that are not
+/// live.
+@derive(Eq, Show)
+pub struct Header { pub count: u64, pub words: str, pub feeds: Vec<FeedNote> }
+
+pub fn Header.of(board: ward.feeds.Board, now: u64) -> Header {
+    let notes = feed_notes(board, now)
+    let count = board.attention()
+    let words = if count == 1 { "needs you" } else if count > 1 { "need you" } else if notes.is_empty() { NO_TOOL_LIVE } else if notes.any({ n => n.feed != .Live }) { NO_LIVE_ASKS } else { ALL_CLEAR }
+    Header { count, words: words.clone(), feeds: notes.filter({ n => n.feed != .Live }) }
+}
+
+/// What the panel shows in place of rows.
+@derive(Eq, Show)
+pub enum Empty {
+    Live { tools: Vec<ward.feeds.Tool> }
+    /// No feed is live: how to connect one.
+    Setup
+    /// A problem card or a connecting feed's chip already says why.
+    Quiet
+}
+
+pub fn Empty.of(board: ward.feeds.Board, now: u64) -> Empty {
+    let notes = feed_notes(board, now)
+    let live: Vec<ward.feeds.Tool> = []
+    for n in notes { if n.feed is .Live | .PartlyOffline { live.push(n.tool) } }
+    if !live.is_empty() { return .Live(live) }
+    if !board.problems().is_empty() || notes.any({ n => n.feed is .Connecting }) { .Quiet } else { .Setup }
+}
+
+/// `OpenCode is live.`, `A, B and C are live.`
+fn live_line(tools: Vec<ward.feeds.Tool>) -> str {
+    let names = [t.label() for t in tools]
+    if names.is_empty() { return "" }
+    let last = names[names.len() - 1].clone()
+    if names.len() == 1 { return "$last is live." }
+    names.truncate(names.len() - 1)
+    "${std.text.join(names, ", ")} and $last are live."
+}
+
+/// The longest body of a finished run's alert, in characters.
+const WORDS_CHARS: u64 = 140
+
+/// The agent's last paragraph on one line, cut at a word; the session's place when it said nothing.
+pub fn finished_body(said: Option<str>, dir: str) -> str {
+    let last = ""
+    if said is .Some(s) { for p in s.split("\n\n") { if !ward.feeds.is_blank(p) { last = p.clone() } } }
+    let words = std.text.join(ward.feeds.words(last), " ")
+    if words.is_empty() { return "In ${ward.feeds.place_name(dir)}" }
+    if ward.feeds.char_count(words) <= WORDS_CHARS { return words }
+    let fits = ward.feeds.take_chars(words, WORDS_CHARS - 1)
+    let cut = if ward.feeds.rsplit_once(fits, " ") is .Some(p) && !p.0.is_empty() { p.0.clone() } else { fits }
+    "${ward.feeds.trim_end_set(cut, ",;:.")}…"
+}

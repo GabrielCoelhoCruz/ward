@@ -1,176 +1,457 @@
-/// Failure modes: one press allows a destructive command; a second press lands after 3 s, on another
-/// ask, or on the same id with another command; a press aimed at what was there before the buttons
-/// moved goes through; a double-click arms and confirms at once; one ask is answered twice; hidden
-/// characters or an unread long command can be allowed.
+/// Failure modes: one press allows a destructive command, or a double-click does; an ask is allowed with
+/// part of it unread; an armed Allow or what was read holds for other text; Always or Allow repo shows on
+/// a destructive ask; a button slides under the pointer and takes a press meant for another; an answer
+/// goes out twice.
 namespace ward.app
 
-priv const T: u64 = 100_000
+test "one press allows a command that destroys nothing, and later presses do nothing" {
+    let g = rig(stakes_rail())
+    assert g.text("allow-oc1") == "Allow once"
+    g.click("allow-oc1")
+    assert g.sent() == "oc1-a:allow"
+    assert g.text("allow-oc1") == "Sending…"
+    g.click("allow-oc1")
+    g.click("deny-oc1")
+    assert g.sent() == "oc1-a:allow" && g.opened() == ""
+}
 
-priv fn plain(id: str) -> Ask { Ask { id: id.clone(), tool: "Codex", title: "Test", place: "ward", command: "cargo test" } }
-priv fn deadly(id: str) -> Ask { Ask { id: id.clone(), tool: "Codex", title: "Clean", place: "ward", command: "rm -rf target", danger: "rm -r" } }
+test "a destructive command takes Allow, then Yes, allow" {
+    let g = rig(only("rm1"))
+    g.click("allow-rm1")
+    assert g.sent() == "" && g.text("allow-rm1") == "Yes, allow"
+    g.click("allow-rm1")
+    assert g.sent() == "rm1-a:allow"
+    g.click("allow-rm1")
+    assert g.sent() == "rm1-a:allow"
+}
 
-/// An open panel whose buttons have rested.
-priv fn rail(move asks: Vec<Ask>) -> Rail {
-    let r = Rail.new()
-    r.load(move asks, T - 10_000)
-    r.open(T - 5_000)
+test "a double-click arms and never confirms" {
+    let g = rig(only("rm1"))
+    let at = g.over("allow-rm1")
+    g.press_at(at)
+    g.press_at(at)
+    assert g.sent() == "" && g.text("allow-rm1") == "Yes, allow"
+}
+
+test "an armed Allow runs out after 3 seconds" {
+    let g = rig(only("rm1"))
+    g.click("allow-rm1")
+    g.wait(2_500)
+    assert g.text("allow-rm1") == "Yes, allow"
+    g.wait(500)
+    assert g.text("allow-rm1") == "Allow once"
+    g.click("allow-rm1")
+    assert g.sent() == ""
+}
+
+test "leaving the row disarms Allow" {
+    let g = rig(stakes_rail())
+    g.click("allow-rm1")
+    g.move_to("title-oc1")
+    assert g.text("allow-rm1") == "Allow once"
+}
+
+test "an armed Allow does not hold for another command under the same request" {
+    let g = rig(only("rm1"))
+    g.click("allow-rm1")
+    g.change_command("rm1", "shell: rm -rf ~")
+    assert g.text("allow-rm1") != "Yes, allow"
+    g.click("allow-rm1")
+    assert g.sent() == ""
+}
+
+test "a press that began on another command does nothing" {
+    let g = rig(one_ask("shell: cargo test"))
+    let at = g.over("allow-x1")
+    g.tell(.Down(at))
+    g.change_command("x1", "shell: cargo publish")
+    g.tell(.Up(at))
+    assert g.sent() == ""
+}
+
+test "Deny sends on one press and opens nothing" {
+    let g = rig(stakes_rail())
+    g.click("deny-rm1")
+    assert g.sent() == "rm1-a:deny" && g.opened() == ""
+}
+
+test "Deny on an armed ask keeps Allow dim and armed until the ask clears" {
+    let g = rig(only("rm1"))
+    g.click("allow-rm1")
+    g.click("deny-rm1")
+    assert g.sent() == "rm1-a:deny"
+    assert g.text("allow-rm1") == "Yes, allow" && g.piece("allow-rm1").strength < 0.6
+}
+
+test "a failed answer says why on the row and its buttons work again" {
+    let g = rig(stakes_rail())
+    g.click("allow-oc1")
+    let to = ward.feeds.opencode_permission("oc1", "oc1-a", [])
+    g.tell(.Heard(.Sent { out: .Answer { to, answer: .Allow }, failed: .Some("already answered") }))
+    assert g.text("reply-failure-oc1-head") == "Answer not sent" && g.text("reply-failure-oc1-0") == "already answered"
+    g.wait(400)
+    g.click("allow-oc1")
+    assert g.sent() == "oc1-a:allow oc1-a:allow"
+}
+
+test "Always names its rule and sends it, and never shows on a destructive command" {
+    let g = rig(always_rail())
+    assert g.help("always-oc1") == "Always allow cargo test *"
+    assert !g.has("always-rm1")
+    g.click("always-oc1")
+    assert g.sent() == "oc1-a:always"
+    assert !rig(stakes_rail()).has("always-oc1")
+}
+
+test "Allow repo saves the rule and allows a hook's command in one press" {
+    provide { std.sys.MemFs } {
+        let g = rig(claude_rail())
+        assert g.text("allow-repo-cc-a") == "Allow repo"
+        assert g.help("allow-repo-cc-a").contains("`cargo test -p ward-core`")
+        assert !g.has("allow-repo-cc-b")
+        g.click("allow-repo-cc-a")
+        assert g.sent() == "cc-1:allow"
+        assert g.s.rail.orders.any({ o => o is .AllowRepo { command, dir, .. } && command == "cargo test -p ward-core" && dir == "/Users/me/code/ward" })
+        g.tell(.Heard(.RepoSaved { key: ward.feeds.Key.new(.Claude, "cc-a"), result: .Ok("cargo test -p ward-core") }))
+        assert g.help("repo-rule-cc-a") == "Saved `cargo test -p ward-core` to this repo's .ward.toml"
+    }
+}
+
+test "a Codex command offers Allow repo too, and its patch shows its diff first" {
+    provide { std.sys.MemFs } {
+        let g = rig(codex_rail())
+        assert g.has("allow-repo-cx-a") && !g.has("allow-repo-cx-b") && !g.has("allow-repo-cx-c")
+        g.tell(.Wheel { at: g.over("title-cc-a"), dy: -1_000.0 })
+        g.wait(400)
+        assert g.text("allow-cx-c") == "Review"
+        g.click("allow-cx-c")
+        g.wait(400)
+        assert g.has("diff-cx-c") && g.text("allow-cx-c") == "Allow once"
+        g.click("allow-cx-c")
+        assert g.sent() == "cx-3:allow"
+    }
+}
+
+test "tools ward's policy does not govern never offer Allow repo" {
+    assert !rig(stakes_rail()).has("allow-repo-oc1")
+    assert !rig(t3_rail()).has("allow-repo-t3-a")
+}
+
+test "what the policy calls Red Zone takes two presses, with no Always and no Allow repo" {
+    provide { std.sys.MemFs } {
+        let g = rig(policy_rail())
+        assert g.text("danger-rz-push") == "Destructive · protected branch push"
+        assert !g.has("allow-repo-rz-push") && !g.has("always-rz-push")
+        g.click("allow-rz-push")
+        assert g.sent() == "" && g.text("allow-rz-push") == "Yes, allow"
+        g.click("allow-rz-push")
+        assert g.sent() == "rz-push-a:allow"
+        g.click("allow-rz-out")
+        assert g.sent() == "rz-push-a:allow" && g.text("allow-rz-out") == "Yes, allow"
+    }
+}
+
+test "a cut destructive command unfolds before it arms" {
+    provide { std.sys.MemFs } {
+        let r = context_rail()
+        for id in ["oc1", "rm1", "oc5"] { r.board.remove(ward.feeds.Key.new(.OpenCode, id)) }
+        let g = rig(move r)
+        assert g.text("allow-long1") == "Review"
+        g.click("allow-long1")
+        assert g.sent() == "" && g.text("allow-long1") == "Allow once"
+        assert g.plan().pieces.any({ p => p.key.starts_with("ask-long1") && p.text().contains("| sh") })
+        g.click("allow-long1")
+        assert g.text("allow-long1") == "Yes, allow"
+        g.click("allow-long1")
+        assert g.sent() == "long1-a:allow"
+    }
+}
+
+test "a long command that destroys nothing sends with no Review" {
+    let g = rig(always_rail())
+    assert g.text("allow-lg1") == "Allow once"
+    g.click("allow-lg1")
+    assert g.sent() == "lg1-a:allow"
+}
+
+test "a file edit shows its diff before Allow sends" {
+    provide { std.sys.MemFs } {
+        let r = edits_rail()
+        r.board.remove(ward.feeds.Key.new(.Claude, "ce-none"))
+        let g = rig(move r)
+        assert g.text("allow-ce-ok") == "Review" && !g.has("diff-ce-ok")
+        g.click("allow-ce-ok")
+        assert g.has("diff-ce-ok") && g.sent() == "" && g.text("allow-ce-ok") == "Allow once"
+        g.click("allow-ce-ok")
+        assert g.sent() == "ce-ok-a:allow"
+    }
+}
+
+test "an edit the rail can't show opens the session and never allows" {
+    provide { std.sys.MemFs } {
+        for one in [("ce-none", edits_rail()), ("ce-long", long_edit_rail())] {
+            let g = rig(one.1.clone())
+            assert g.text("allow-${one.0}") == "Open session"
+            g.click("allow-${one.0}")
+            assert g.sent() == "" && g.opened() != ""
+        }
+    }
+}
+
+test "an OpenCode edit waits for its diff" {
+    let g = rig(one_ask("edit: src/a.rs"))
+    let key = ward.feeds.Key.new(.OpenCode, "x1")
+    g.s.rail.contexts.insert("x1-a", .Loading)
+    g.wait(400)
+    g.click("allow-x1")
+    assert g.sent() == "" && g.text("allow-x1") == "Review"
+    let change = ward.feeds.change_of("/w/src/a.rs", [("one", "two")])
+    g.tell(.Heard(.Context { ask: "x1-a", context: .Some(ward.feeds.Context { asked: .None, said: .None, change: .Some(change) }) }))
+    g.wait(400)
+    if g.text("allow-x1") == "Review" { g.click("allow-x1") }
+    assert g.text("allow-x1") == "Allow once"
+    g.click("allow-x1")
+    assert g.sent() == "x1-a:allow"
+    let none = rig(one_ask("edit: src/a.rs"))
+    assert none.text("allow-x1") == "Open session"
+    assert none.s.rail.session(key).is_some()
+}
+
+test "text that draws other than it reads opens the session, from any tool" {
+    for summary in ["shell: echo safe \u{202E}fr- mr", "shell: rm\u{200B} -rf /", "shell: echo a\rrm -rf /", "shell: echo \u{FDFD}"] {
+        let g = rig(one_ask(summary))
+        assert g.text("allow-x1") == "Open session"
+        g.click("allow-x1")
+        assert g.sent() == "" && g.opened() == "One"
+    }
+}
+
+test "a changed line that can't show whole, or hides a character, never allows" {
+    assert shows_whole(ward.feeds.change_of("a", [("one", "two")]))
+    assert !shows_whole(ward.feeds.change_of("a", [("one", "tw\u{200B}o")]))
+    let long = ""
+    for _ in 0..400u64 { long.push("x") }
+    assert !shows_whole(ward.feeds.change_of("a", [("one", long)]))
+    assert !shows_whole(ward.feeds.change_of("a", []))
+}
+
+// ---------------------------------------------------------------- read before Allow
+
+test "a command taller than the panel never allows before all of it has shown" {
+    let g = rig(long_command_rail())
+    assert g.text("allow-sh1") == "Review"
+    g.click("allow-sh1")
+    let turns: u64 = 0
+    while g.text("allow-sh1") == "Review" && turns < 9 { g.click("allow-sh1"); assert g.sent() == ""; turns += 1 }
+    assert turns > 0 && turns < 9
+    assert g.text("allow-sh1") == "Allow once"
+    // The list just moved the buttons into view.
+    g.wait(400)
+    g.click("allow-sh1")
+    assert g.sent() == "" && g.text("allow-sh1") == "Yes, allow"
+    g.click("allow-sh1")
+    assert g.sent() == "sh1-a:allow"
+}
+
+test "a jump past the middle of a long ask keeps Review, and scrolling through it ends it" {
+    let g = rig(long_command_rail())
+    let script = ""
+    for i in 0..90u64 { script.push("echo $i\n") }
+    g.change_command("sh1", "shell: ${script}rm -rf ~/work")
+    g.click("allow-sh1")
+    let at = g.over("allow-sh1")
+    g.tell(.Wheel { at, dy: 10_000.0 })
+    g.wait(500)
+    g.tell(.Wheel { at, dy: -10_000.0 })
+    g.wait(500)
+    assert g.text("allow-sh1") == "Review"
+    g.tell(.Wheel { at, dy: 10_000.0 })
+    for _ in 0..20u64 { g.tell(.Wheel { at, dy: -100.0 }); g.wait(400) }
+    assert g.text("allow-sh1") == "Allow once"
+    assert g.sent() == ""
+}
+
+test "scrolling without a rest shows nothing" {
+    let g = rig(long_command_rail())
+    g.click("allow-sh1")
+    let at = g.over("allow-sh1")
+    g.tell(.Wheel { at, dy: 10_000.0 })
+    for _ in 0..30u64 { g.tell(.Wheel { at, dy: -30.0 }); g.wait(40) }
+    g.wait(500)
+    assert g.text("allow-sh1") == "Review"
+}
+
+test "a short ask says Allow once from its first frame, but a press before it has faded in and rested does nothing" {
+    let s = scene_state(only("rm1"))
+    let g = Rig { s, clock: 5_000 }
+    g.s.rail.open(g.clock)
+    assert g.text("allow-rm1") == "Allow once"
+    g.press_at(g.over("allow-rm1"))
+    assert g.text("allow-rm1") == "Allow once" && g.sent() == ""
+    g.wait(400)
+    g.click("allow-rm1")
+    assert g.text("allow-rm1") == "Yes, allow"
+}
+
+test "a row under the open card does not count as seen" {
+    let g = rig(only("rm1"))
+    let fresh = scene_state(only("rm1"))
+    let h = Rig { s: fresh, clock: 5_000 }
+    h.s.rail.open(h.clock)
+    h.s.rail.answering = .Some(Answering { request: .None })
+    h.wait(2_000)
+    let s = h.s.rail.session(ward.feeds.Key.new(.OpenCode, "rm1"))
+    if s is .Some(one) { assert !h.s.rail.has_seen("rm1-a", h.s.rail.content(one)) }
+    h.tell(.Escape)
+    h.wait(400)
+    if s is .Some(one) { assert h.s.rail.has_seen("rm1-a", h.s.rail.content(one)) }
+    assert g.sent() == ""
+}
+
+test "what was read of a short command does not carry to a longer one under the same request" {
+    let g = rig(only("rm1"))
+    let script = ""
+    for i in 0..60u64 { script.push("echo $i\n") }
+    g.change_command("rm1", "shell: ${script}rm -rf ~")
+    g.wait(500)
+    assert g.text("allow-rm1") == "Review"
+}
+
+// ---------------------------------------------------------------- nothing slides under the pointer
+
+test "a press on buttons that just appeared or moved does nothing" {
+    let g = rig(stakes_rail())
+    let below = g.over("deny-rm1")
+    g.remove("oc1")
+    // Without the pointer on a row, rm1 moved up; its new place takes no press yet.
+    assert g.piece("deny-rm1").y < below.y - 20.0
+    g.press_at(g.over("deny-rm1"))
+    assert g.sent() == ""
+    g.wait(400)
+    g.click("deny-rm1")
+    assert g.sent() == "rm1-a:deny"
+}
+
+test "the button under the pointer stays put while rows above come and go" {
+    let g = rig(stakes_rail())
+    g.move_to("deny-rm1")
+    let y = g.piece("deny-rm1").y
+    g.answered("oc1")
+    assert g.piece("deny-rm1").y == y
+    g.s.rail.board.upsert(asking(sess(.OpenCode, "oc8", "Clean the cache", "~/code/ward", .Running, 600), .Approval, "shell: ls", 500))
+    g.wait(100)
+    assert g.piece("deny-rm1").y == y
+    g.remove("oc8")
+    assert g.piece("deny-rm1").y == y
+    g.click("deny-rm1")
+    assert g.sent() == "rm1-a:deny"
+}
+
+test "a row answered under the pointer leaves its room, so no other button slides in" {
+    let g = rig(stakes_rail())
+    let y = g.piece("deny-rm1").y
+    g.click("allow-oc1")
+    g.answered("oc1")
+    assert g.piece("deny-rm1").y == y
+    g.tell(.Unpoint(.Panel))
+    g.wait(100)
+    assert g.piece("deny-rm1").y < y
+}
+
+test "scrolling moves the buttons, so a press right after does nothing" {
+    let g = rig(context_free())
+    let at = g.over("allow-more0")
+    g.tell(.Wheel { at, dy: -8.0 })
+    g.press_at(Pointer { win: .Panel, x: at.x, y: at.y - 8.0 })
+    assert g.sent() == ""
+    g.wait(400)
+    g.press_at(Pointer { win: .Panel, x: at.x, y: at.y - 8.0 })
+    assert g.sent() == "more0-a:allow"
+}
+
+/// Nine routine asks: more than the view holds.
+priv fn context_free() -> Rail {
+    let r = first_run()
+    for i in 0..9u64 { r.board.upsert(asking(sess(.OpenCode, "more$i", "Review the migration", "/code/ward", .Running, 100 - i), .Approval, "shell: bun run typecheck", 90 - i)) }
     r
 }
 
-/// A press on the button as it is drawn now.
-priv fn press(mut r: Rail, id: str, answer: Answer, now: u64) {
-    let p = Press { ask: id.clone(), content: "", answer }
-    for a in r.asks { if a.id == id { p.content = a.content() } }
-    r.press(p, now)
+test "the footer counts the rows below, and names the next one once it is out of view" {
+    let g = rig(context_free())
+    assert g.text("footer-below").starts_with("+") && g.text("footer-below").ends_with(" below")
+    assert g.text("footer-next") == "Open next"
+    g.tell(.Wheel { at: g.over("title-more0"), dy: -10_000.0 })
+    g.wait(400)
+    assert g.text("footer-below") == ""
+    assert g.text("footer-next").starts_with("Open next · Re") && g.help("footer-next") == "Open next · Review the migration"
 }
 
-priv fn sent(r: Rail) -> str { std.text.join(["${s.ask}:${s.answer}" for s in r.sent], " ") }
+// ---------------------------------------------------------------- the fire
 
-test "one press allows an ask that destroys nothing, and one denies" {
-    let r = rail([plain("a"), deadly("b")])
-    press(mut r, "a", .Allow, T)
-    press(mut r, "b", .Deny, T)
-    assert sent(r) == "a:Answer.Allow b:Answer.Deny"
+test "arming sets the row on fire, and leaving it cools the fire out" {
+    let g = rig(stakes_rail())
+    assert !g.has("fire-rm1") && g.is_red("inset-rm1") && !g.is_red("inset-oc1")
+    g.click("allow-rm1")
+    assert g.has("fire-rm1") && g.is_red("row-rm1")
+    g.move_to("title-oc1")
+    assert g.has("fire-rm1")
+    g.wait(COOL_MS)
+    assert !g.has("fire-rm1") && !g.is_red("row-rm1")
+    assert g.s.rail.frame_ms(g.clock) == .Some(72)
 }
 
-test "a destructive ask takes two presses within 3 seconds" {
-    let r = rail([deadly("a")])
-    assert r.face(r.asks[0], T) == .AllowOnce
-    press(mut r, "a", .Allow, T)
-    assert sent(r) == ""
-    assert r.face(r.asks[0], T) == .Confirm
-    press(mut r, "a", .Allow, T + 2_999)
-    assert sent(r) == "a:Answer.Allow"
+test "under Reduce Motion the armed row has a still red edge and nothing moves" {
+    let r = stakes_rail()
+    r.is_reduced = true
+    let g = rig(move r)
+    g.click("allow-rm1")
+    assert !g.has("fire-rm1") && g.is_red("row-rm1")
+    assert g.s.rail.frame_ms(g.clock).is_none()
+    g.click("allow-rm1")
+    g.answered("rm1")
+    assert !g.has("dissolve-rm1")
 }
 
-test "a second press at 3 seconds arms again" {
-    let r = rail([deadly("a")])
-    press(mut r, "a", .Allow, T)
-    assert r.face(r.asks[0], T + CONFIRM_MS) == .AllowOnce
-    press(mut r, "a", .Allow, T + CONFIRM_MS)
-    assert sent(r) == ""
+test "an answer from the rail dissolves its glyph, and one from elsewhere just goes" {
+    let g = rig(stakes_rail())
+    g.click("allow-oc1")
+    g.answered("oc1")
+    assert g.has("dissolve-oc1")
+    g.wait(DISSOLVE_MS)
+    assert !g.has("dissolve-oc1")
+    g.answered("rm1")
+    assert !g.has("dissolve-rm1")
 }
 
-test "a double-click never confirms" {
-    let r = rail([deadly("a")])
-    press(mut r, "a", .Allow, T)
-    press(mut r, "a", .Allow, T + SETTLE_MS - 1)
-    assert sent(r) == ""
-    press(mut r, "a", .Allow, T + SETTLE_MS)
-    assert sent(r) == "a:Answer.Allow"
+test "a deny from the rail is noted on the row with its reason" {
+    let g = rig(only("rm1"))
+    g.click("deny-rm1")
+    g.answered("rm1")
+    assert g.text("denied-rm1") == "Denied: rm -rf target && git reset --hard"
 }
 
-test "arming one ask never confirms another" {
-    let r = rail([deadly("a"), deadly("b")])
-    press(mut r, "a", .Allow, T)
-    press(mut r, "b", .Allow, T + 500)
-    assert sent(r) == ""
+test "while the panel's window is still coming up nothing in it counts as seen, and no press lands" {
+    let g = closed_rig(launch_rail())
+    g.s.rail.coming = [.Row]
+    g.s.rail.open(g.clock)
+    g.wait(5_000)
+    assert g.text("allow-oc1") == "Allow once"
+    g.click("allow-oc1")
+    assert g.sent() == ""
+    g.s.rail.coming = []
+    g.tell(.Tick)
+    g.click("allow-oc1")
+    assert g.sent() == ""
+    g.wait(1_000)
+    g.click("allow-oc1")
+    assert g.sent() == "oc1-a:allow"
 }
 
-test "an armed ask whose command changes starts over, and the old button's press is dropped" {
-    let r = rail([deadly("a")])
-    let old = Press { ask: "a", content: r.asks[0].content(), answer: .Allow }
-    r.press(old, T)
-    let changed = deadly("a")
-    changed.command = "rm -rf /"
-    r.load([changed], T + 100)
-    assert r.face(r.asks[0], T + 100) == .AllowOnce
-    r.press(old, T + 1_000)
-    assert sent(r) == ""
-    press(mut r, "a", .Allow, T + 1_000)
-    assert sent(r) == ""
-}
-
-test "a press does nothing until the buttons have rested" {
-    let r = Rail.new()
-    r.load([plain("a"), plain("b")], T)
-    r.open(T)
-    press(mut r, "a", .Allow, T + SETTLE_MS - 1)
-    assert sent(r) == ""
-    press(mut r, "a", .Allow, T + SETTLE_MS)
-    assert sent(r) == "a:Answer.Allow"
-}
-
-test "an ask that moves up rests again, and one that stays put does not" {
-    let r = rail([plain("a"), plain("b")])
-    r.load([plain("b"), plain("c")], T)
-    press(mut r, "b", .Deny, T + 100)
-    assert sent(r) == ""
-    r.load([plain("b"), plain("c"), plain("d")], T + 1_000)
-    press(mut r, "b", .Deny, T + 1_001)
-    assert sent(r) == "b:Answer.Deny"
-}
-
-test "an ask is answered once" {
-    let r = rail([plain("a")])
-    press(mut r, "a", .Allow, T)
-    press(mut r, "a", .Deny, T + 1_000)
-    assert sent(r) == "a:Answer.Allow"
-    assert r.face(r.asks[0], T) == .Sending
-}
-
-test "a send that failed says why and can be tried again" {
-    let r = rail([deadly("a")])
-    press(mut r, "a", .Deny, T)
-    r.failed("a", "Codex closed", T + 100)
-    assert r.trouble("a") == "Codex closed"
-    press(mut r, "a", .Allow, T + 1_000)
-    assert sent(r) == "a:Answer.Deny"
-    assert r.face(r.asks[0], T + 1_000) == .Confirm
-}
-
-test "a closed panel takes no press and forgets what was armed" {
-    let r = rail([deadly("a")])
-    press(mut r, "a", .Allow, T)
-    r.close()
-    press(mut r, "a", .Allow, T + 1_000)
-    assert sent(r) == ""
-    r.open(T + 1_100)
-    assert r.face(r.asks[0], T + 1_500) == .AllowOnce
-}
-
-test "a long command unfolds before it can be allowed" {
-    let long = deadly("a")
-    long.command = "echo ${"x".repeat(900)}; rm -rf target"
-    let r = rail([long])
-    assert r.face(r.asks[0], T) == .Review
-    press(mut r, "a", .Allow, T)
-    assert r.face(r.asks[0], T) == .AllowOnce
-    assert sent(r) == ""
-    // It grew, so its buttons moved.
-    press(mut r, "a", .Allow, T + 100)
-    assert r.face(r.asks[0], T + 100) == .AllowOnce
-    press(mut r, "a", .Allow, T + 1_000)
-    press(mut r, "a", .Allow, T + 2_000)
-    assert sent(r) == "a:Answer.Allow"
-}
-
-test "a command with hidden characters can only be denied" {
-    let odd = plain("a")
-    odd.command = "echo \u{202E}ok"
-    let r = rail([odd])
-    assert r.face(r.asks[0], T) == .Unreadable
-    press(mut r, "a", .Allow, T)
-    assert sent(r) == ""
-    press(mut r, "a", .Deny, T)
-    assert sent(r) == "a:Answer.Deny"
-}
-
-test "a new ask alerts once, and only while the panel is closed" {
-    let r = Rail.new()
-    r.load([plain("a")], T)
-    assert r.take_alert() == .Some("Test: cargo test")
-    assert r.take_alert() is .None
-    r.load([plain("a"), plain("b"), plain("c")], T)
-    assert r.take_alert() == .Some("Test: cargo test (+1 more)")
-    r.open(T)
-    r.load([plain("d")], T)
-    assert r.take_alert() is .None
-}
-
-test "every line of a command shows, cut only between characters" {
-    let lines = wrap("ab\n\n${"é".repeat(LINE_CELLS + 1)}\n日本", LINE_CELLS)
-    assert lines.len() == 5
-    assert lines[1] == "" && lines[3] == "é" && lines[4] == "日本"
-    assert wrap("日".repeat(LINE_CELLS), LINE_CELLS).len() == 2
+test "while the card's window is still coming up Return does nothing" {
+    let g = closed_rig(launch_rail())
+    g.s.rail.coming = [.Card]
+    g.tell(.Answer)
+    g.wait(5_000)
+    assert g.s.rail.seen.keys_view().len() == 0 || !g.s.rail.seen.keys_view().any({ k => k.0 is .Card })
+    assert !g.s.rail.rests.keys_view().any({ k => k.0 is .Card })
 }

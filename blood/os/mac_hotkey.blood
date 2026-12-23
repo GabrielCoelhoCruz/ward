@@ -1,4 +1,4 @@
-/// Option-Shift-Space through Carbon, the one way to a global shortcut that needs neither
+/// Option-Shift-Space and Option-Shift-Return through Carbon, the one way to a global shortcut that needs neither
 /// Accessibility nor Input Monitoring.
 namespace ward.os
 
@@ -8,6 +8,7 @@ pub extern service HotkeySys {
     /// `EventHotKeyID` is two 32-bit numbers handed over in one register: the signature, then the id.
     fn register(code: u32, mods: u32, id: u64, target: Ref, options: u32, mut out: Option<Ref>) -> i32 = "RegisterEventHotKey"
     fn unregister(key: Ref) -> i32 = "UnregisterEventHotKey"
+    fn parameter(event: Ref, name: u32, kind: u32, found: Option<Ref>, room: u64, size: Option<Ref>, @ptr mut out: [u8]) -> i32 = "GetEventParameter"
     @c_symbol("ward_os_hotkey") fn hotkey_work() -> std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>) -> i32>
 }
 
@@ -15,16 +16,21 @@ pub extern service HotkeySys {
 priv const KEYBOARD: u32 = 0x6B65_7962
 priv const PRESSED: u32 = 5
 priv const SPACE: u32 = 49
+priv const RETURN: u32 = 36
+/// `kEventParamDirectObject`, `typeEventHotKeyID`: which shortcut was pressed.
+priv const DIRECT: u32 = 0x2D2D_2D2D
+priv const HOTKEY_ID: u32 = 0x686B_6964
 priv const OPTION_SHIFT: u32 = 0x0A00
 /// `Ward`.
 priv const SIGNATURE: u64 = 0x5761_7264
 /// Without it Carbon lets two apps take one shortcut, and both answer it.
 priv const EXCLUSIVE: u32 = 1
 
-/// The shortcut, or nothing when another app holds it.
-fn hotkey_open(pipe: Pipe) -> Option<Ref> needs { Cf, HotkeySys } {
-    let key: Option<Ref> = .None
-    if HotkeySys.register(SPACE, OPTION_SHIFT, SIGNATURE | 1 << 32, HotkeySys.target(), EXCLUSIVE, mut key) != 0 { return .None }
+/// The two shortcuts; each is nothing when another app holds it.
+fn hotkeys_open(pipe: Pipe) -> (Option<Ref>, Option<Ref>) needs { Cf, HotkeySys } {
+    let (space, answer): (Option<Ref>, Option<Ref>) = (.None, .None)
+    if HotkeySys.register(SPACE, OPTION_SHIFT, SIGNATURE | SHOW_KEY.to_u64() << 32, HotkeySys.target(), EXCLUSIVE, mut space) != 0 { space = .None }
+    if HotkeySys.register(RETURN, OPTION_SHIFT, SIGNATURE | ANSWER_KEY.to_u64() << 32, HotkeySys.target(), EXCLUSIVE, mut answer) != 0 { answer = .None }
     let types = std.bytes.Bytes.new()
     types.push_u32_le(KEYBOARD)
     types.push_u32_le(PRESSED)
@@ -32,16 +38,20 @@ fn hotkey_open(pipe: Pipe) -> Option<Ref> needs { Cf, HotkeySys } {
     let context = Cf.calloc(1, 8)
     poke(context, 0, pipe.write.to_u64())
     if HotkeySys.install(HotkeySys.target(), HotkeySys.hotkey_work(), 1, types.view_of(), context, .None) != 0 {
-        if key is .Some(k) { let _ = HotkeySys.unregister(k) }
-        return .None
+        for k in [space, answer] { if k is .Some(one) { let _ = HotkeySys.unregister(one) } }
+        return (.None, .None)
     }
-    key
+    (space, answer)
 }
 
-/// Carbon calls this on the main thread. This process has one shortcut, so it needn't ask which.
+/// Carbon calls this on the main thread, and the event says which shortcut it was.
 @c_fn("ward_os_hotkey")
-pub fn on_hotkey(_next: Option<Ref>, _event: Option<Ref>, context: Option<Ref>) -> i32 {
-    let .Some(memory) = context else { return -9874 }
-    provide { Cf, std.os.Libc } { pipe_send(peek(memory, 0).to_i32(), HOTKEY, 0) }
+pub fn on_hotkey(_next: Option<Ref>, event: Option<Ref>, context: Option<Ref>) -> i32 {
+    let (.Some(pressed), .Some(memory)) = (event, context) else { return -9874 }
+    provide { Cf, HotkeySys, std.os.Libc } {
+        let id: [u8; 8] = [0u8; 8]
+        if HotkeySys.parameter(pressed, DIRECT, HOTKEY_ID, .None, 8, .None, mut id[0..8]) != 0 { return -9874 }
+        pipe_send(peek(memory, 0).to_i32(), HOTKEY, number_le(id[4..8]).to_u32())
+    }
     0
 }

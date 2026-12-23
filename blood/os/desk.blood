@@ -18,6 +18,8 @@ pub enum Event {
     Menu(u32)
     /// Option-Shift-Space, in any app.
     Hotkey
+    /// Option-Shift-Return, in any app.
+    AnswerKey
     /// Whether the user lets ward post notifications.
     Notices(bool)
 }
@@ -40,12 +42,15 @@ pub struct Port {
     /// The callbacks' memory (`mac_tray.blood`).
     priv object: Ref
     priv hotkey: Option<Ref>
+    priv answer_key: Option<Ref>
     /// macOS lets this process post notifications: it is an app bundle.
     priv bundled: bool
 }
 
 /// Whether Option-Shift-Space is ward's. Another app that holds it keeps it.
 pub fn Port.has_hotkey(p: Port) -> bool { p.hotkey is .Some(_) }
+/// The same for Option-Shift-Return.
+pub fn Port.has_answer_key(p: Port) -> bool { p.answer_key is .Some(_) }
 
 pub service Desk {
     /// Puts the icon in the menu bar. `icon`: a PNG drawn as a template, 18 points square.
@@ -65,6 +70,8 @@ pub service Desk {
     fn sound()
     /// Whether the system draws dark.
     fn dark() -> bool
+    /// Whether the user asked macOS for less motion.
+    fn reduced() -> bool
 }
 
 /// Wakes the app's loop from a worker.
@@ -76,10 +83,11 @@ pub layer Desk.Native: Desk needs { Cf, TraySys, HotkeySys, NoticeSys, std.os.Li
     fn open(icon: str) -> Port fails { Refused } {
         let pipe = pipe_open()?
         let object = tray_open(pipe, icon)?
-        Port { wake: pipe.read, pipe, object, hotkey: hotkey_open(pipe), bundled: in_bundle() }
+        let (hotkey, answer_key) = hotkeys_open(pipe)
+        Port { wake: pipe.read, pipe, object, hotkey, answer_key, bundled: in_bundle() }
     }
     fn close(port: Port) {
-        if port.hotkey is .Some(key) { let _ = HotkeySys.unregister(key) }
+        for key in [port.hotkey, port.answer_key] { if key is .Some(k) { let _ = HotkeySys.unregister(k) } }
         tray_close(port.object)
         pipe_close(port.pipe)
     }
@@ -94,6 +102,7 @@ pub layer Desk.Native: Desk needs { Cf, TraySys, HotkeySys, NoticeSys, std.os.Li
     }
     fn sound() { glass() }
     fn dark() -> bool { tray_dark() }
+    fn reduced() -> bool { less_motion() }
 }
 
 /// What a callback writes on the pipe.
@@ -102,6 +111,9 @@ const ICON: u32 = 1
 const MENU: u32 = 2
 const HOTKEY: u32 = 3
 const NOTICES: u32 = 4
+/// Which shortcut a `HOTKEY` was.
+const SHOW_KEY: u32 = 1
+const ANSWER_KEY: u32 = 2
 
 fn events_of(sent: [(u32, u32)]) -> Vec<Event> {
     let out: Vec<Event> = []
@@ -109,7 +121,7 @@ fn events_of(sent: [(u32, u32)]) -> Vec<Event> {
         match m.0 {
             ICON => out.push(.Icon)
             MENU => out.push(.Menu(m.1))
-            HOTKEY => out.push(.Hotkey)
+            HOTKEY => out.push(if m.1 == ANSWER_KEY { .AnswerKey } else { .Hotkey })
             NOTICES => out.push(.Notices(m.1 != 0))
             _ => {}
         }
