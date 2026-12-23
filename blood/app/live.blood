@@ -48,6 +48,9 @@ pub layer Link.Live(tools: Tools): Link needs { Outside } {
         }
     }
     fn drain(mut board: ward.feeds.Board, now: u64) -> Vec<Heard> {
+        if !tools.feeds.optional {
+            for t in ward.feeds.feed_tools() { if !tools.feeds.tools.contains(t) { ward.live.set_off(mut board, t, ward.feeds.Problem.plain("turned off with --feeds")) } }
+        }
         let out: Vec<Heard> = []
         for n in move tools.link.take(mut board, now, { c => shows_whole(c) }) {
             match n {

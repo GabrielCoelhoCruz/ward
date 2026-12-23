@@ -224,7 +224,10 @@ priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v:
     }
     // What a press does, for VoiceOver, which reaches nodes and not flat marks.
     if a.act is .Some(act) {
-        let g = b.place(mut v, a.x, y)
+        b.close(mut v)
+        // Named by its piece: a place numbered by drawing order moves when flames come up, and VoiceOver
+        // would lose the button it is on.
+        let g = v.open_stack("act-${a.key}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.x, top: y } })
         v.button_box("press", if a.label.is_empty() { a.text() } else { a.label.clone() }, .Fixed(a.w), .Fixed(a.h), v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) }), .Press { win, act: act.clone() })
         v.end(move g)
     }

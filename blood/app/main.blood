@@ -308,6 +308,7 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
             if s.is_changed { r.invalidate_all(); s.is_changed = false }
             stoke(mut r, mut art, flames, s, at.clock)
 
+            let drawn = ready.clone()
             if !r.next(mut s,
                 { s, sh => { let now = clock_ms(); for win in up { declare(s, mut sh, win, now) }; wakes(s, mut sh, port, now) } },
                 { win, s, mut v => if ready.contains(win) { draw(s, art, win, mut v, clock_ms()) } },
@@ -322,7 +323,8 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
             }
             if s.is_changed { r.wake_now() }
             let wants = wants_caret(s)
-            if wants is .Some(c) && !ready.contains(c.0) { continue }
+            // The caret goes only into a field that is on screen: a window draws from the turn after it is ready.
+            if wants is .Some(c) && !drawn.contains(c.0) { continue }
             if wants != caret {
                 caret = wants
                 if caret is .Some(c) { let _ = r.send(mut s, c.0, .Tick, { mut _s, move _m, mut cmds => cmds.focus(ui.key("ward").child("field-place").child(FIELD)) }) }
