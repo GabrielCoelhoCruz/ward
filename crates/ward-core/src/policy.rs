@@ -76,6 +76,17 @@ impl Default for PolicyConfig {
     }
 }
 
+/// The most files one tool call may name, and the most times one shell call may try a rule on a
+/// command. Past either, judging it could outlast the hook, so it stops as Red Zone.
+const MAX_FILES: usize = 4096;
+const MAX_MATCHES: usize = 1_000_000;
+
+/// The stop for a call past [`MAX_FILES`] or [`MAX_MATCHES`].
+fn too_large(should_checkpoint: bool) -> Verdict {
+    let f = risk::too_large();
+    red(f.category, format!("{}: {}", f.kind, f.detail), None, should_checkpoint)
+}
+
 /// One tool call an agent wants to make. `cwd` is where it runs; `repo_root` bounds where it may
 /// write (`cwd` when there is no repo).
 #[derive(Clone, Copy, Debug)]
@@ -168,6 +179,9 @@ impl PolicyConfig {
             // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
             return red(RiskCategory::Unclassified, format!("cannot tell which file {} changes", call.tool_name), None, self.checkpoint);
         }
+        if targets.len() > MAX_FILES {
+            return too_large(self.checkpoint);
+        }
         let lower_root = place.root.as_deref().map(str::to_ascii_lowercase);
         for t in &targets {
             // The path as named and, through its links, the file it reaches (`envlink -> .env`).
@@ -235,6 +249,9 @@ impl PolicyConfig {
         let opened: Vec<String> = self.allow_paths.iter().map(|r| expand(r, &place)).collect();
         let pipes = risk::assess(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened);
 
+        if pipes.iter().map(|p| p.commands.len()).sum::<usize>().saturating_mul(self.deny_commands.len() + self.allow_commands.len() + self.repo_allow_commands.len()) > MAX_MATCHES {
+            return too_large(self.checkpoint);
+        }
         for c in pipes.iter().flat_map(|p| &p.commands) {
             if let Some(rule) = self.deny_rule(&c.words, c.start, 0) {
                 let category = worst(&c.findings).map_or(RiskCategory::Unclassified, |f| f.category);
@@ -774,7 +791,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
             _ => continue,
         };
-        for file in patch_files(&patch) {
+        for file in patch_files(&patch).into_iter().take(MAX_FILES + 1) {
             out.push(path(&file, false));
         }
     }
@@ -785,6 +802,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
 /// unified diff `+++ b/` and `--- a/` lines.
 fn patch_files(patch: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in patch.lines() {
         let file = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "]
             .iter()
@@ -793,7 +811,7 @@ fn patch_files(patch: &str) -> Vec<String> {
             .map(str::trim)
             .filter(|f| !f.is_empty() && *f != "/dev/null");
         if let Some(f) = file
-            && !out.iter().any(|o| o == f)
+            && seen.insert(f)
         {
             out.push(f.to_owned());
         }
