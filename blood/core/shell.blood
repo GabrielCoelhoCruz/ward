@@ -120,8 +120,8 @@ priv fn PolicyConfig.deny_rule(c: PolicyConfig, words: Vec<str>, start: u64, dep
     // `git -C dir push` is `git push`: git's own options come before its subcommand.
     let plain = bare.clone()
     if name == "git" {
-        plain = tail(args, git_subcommand(args))
-        let _ = try { plain.insert(0, "git")? } catch { NotFound {} => () }
+        plain = ["git"]
+        plain.append_cloned(tail(args, git_subcommand(args)))
     }
     if c.deny_commands.find_index({ r => matches_rule(r, words) || matches_rule(r, program) || matches_rule(r, bare) || matches_rule(r, plain) }) is .Some(i) {
         return .Some(c.deny_commands[i].clone())

@@ -64,7 +64,7 @@ pub fn Run.script(mut r: Run, l: Lang, code: str, mut out: Vec<Finding>) needs {
     let moves_away = l == Lang.Python && code.contains("shutil.move") && code.contains("/dev/null")
     if mentions(code, marks.split(" ")) || moves_away { red(mut out, .ScriptDestructive, kind, "a one-line script deletes files") }
     for w in script_writes(l, code) {
-        if w.path is .Some(path) { r.check_write(path, false, w.follows, mut out) } else { unknown_write(mut out, "a script writes to a path built at run time") }
+        if w.path is .Some(path) { r.check_write(Write { path: path.clone(), expands: false, follows: w.follows }, mut out) } else { unknown_write(mut out, "a script writes to a path built at run time") }
     }
     let shells_out = mentions(code, ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"])
     for lit in literals(code) {

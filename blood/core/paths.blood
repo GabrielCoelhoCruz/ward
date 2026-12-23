@@ -27,7 +27,7 @@ pub fn Run.paths(mut r: Run, name: str, args: Vec<str>, s: Simple, mut out: Vec<
     if r.remote { return }
     // These change the link itself, never the file it points to.
     let follows = !among(name, "rm unlink rmdir mv ln")
-    for w in f.writes { r.check_write(w, !words.plain.contains(w) || words.expands.contains(w), follows, mut out) }
+    for w in f.writes { r.check_write(Write { path: w.clone(), expands: !words.plain.contains(w) || words.expands.contains(w), follows }, mut out) }
     // The program text of `awk` and `jq` holds spaces and may start with `/`.
     let program_text = among(name, "awk gawk mawk nawk jq yq")
     for w in f.reads {
@@ -78,13 +78,22 @@ priv fn Run.check_secret(mut r: Run, w: str, words: Spoken, mut out: Vec<Finding
     if kind is .Some(k) { red(mut out, .SecretAccess, k, "touches ${w}") }
 }
 
-/// Adds what a write to `w` risks: a sensitive place, a place outside the repo, or a place that
-/// cannot be told (a variable or substitution ward does not expand, a dangling link). `follows`:
-/// the write goes through a link at `w` to what it points to.
-pub fn Run.check_write(mut r: Run, w: str, expands: bool, follows: bool, mut out: Vec<Finding>) needs { std.sys.Fs } {
+/// A write to `path`.
+pub struct Write {
+    pub path: str
+    /// The shell expands a `$` or backtick in it.
+    pub expands: bool = true
+    /// The write goes through a link at `path` to what it points to.
+    pub follows: bool = true
+}
+
+/// Adds what a write risks: a sensitive place, a place outside the repo, or a place that cannot be
+/// told (a variable or substitution ward does not expand, a dangling link).
+pub fn Run.check_write(mut r: Run, to_file: Write, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let w = to_file.path.clone()
     if r.remote || w.is_empty() { return }
     let place = resolve(w, r.dir, r.home)
-    if place is .None && expands && has_any(w, "$$`") {
+    if place is .None && to_file.expands && has_any(w, "$$`") {
         unknown_write(mut out, "cannot tell where ${w} is")
         return
     }
@@ -93,7 +102,7 @@ pub fn Run.check_write(mut r: Run, w: str, expands: bool, follows: bool, mut out
     if place.clone() is .Some(p) {
         if r.budget.real(p) is .Some(to) {
             place = .Some(to)
-        } else if follows {
+        } else if to_file.follows {
             red(mut out, .ScopeEscape, "dangling link write", "cannot tell where ${w} points")
             return
         }
@@ -162,10 +171,10 @@ pub fn Run.patch_writes(mut r: Run, git: bool, args: Vec<str>, stdin: Option<str
         }
     }
     if value_of(args, "-o --output") is .Some(o) {
-        r.check_write(o, true, true, mut out)
+        r.check_write(Write { path: o }, mut out)
     } else if !files.is_empty() && (from_file || files.len() >= 2) {
         // `patch file patchfile`: the file it changes is named.
-        r.check_write(files[0], true, true, mut out)
+        r.check_write(Write { path: files[0].clone() }, mut out)
     } else {
         r.patched(if from_file { .None } else { stdin.clone() }, strip_count(args, 0), "", mut out)
     }
@@ -177,7 +186,10 @@ priv fn strip_count(args: Vec<str>, usual: u64) -> u64 {
     let .Some(n) = value_of(args, "-p --strip") else { return usual }
     let digits = after(n, "+") ?? n.clone()
     if digits.is_empty() || !descriptor(digits) || digits.contains("-") { return usual }
-    std.num.parse_u64(digits) catch { _ => usual }
+    std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => usual
+        std.Overflow { .. } => usual
+    }
 }
 
 /// Checks each file the patch `text` names, its first `strip` folders dropped, under `prefix`.
@@ -198,7 +210,7 @@ priv fn Run.patched(mut r: Run, text: Option<str>, strip: u64, prefix: str, mut 
     }
     named.retain({ p => !p.is_empty() })
     if named.is_empty() { unknown_write(mut out, "applies a patch that names no file") }
-    for path in named { r.check_write("${prefix}${path}", true, true, mut out) }
+    for path in named { r.check_write(Write { path: "${prefix}${path}" }, mut out) }
 }
 
 /// `ln` whose target is a secret, or is outside the repo: a link in the repo that later writes
