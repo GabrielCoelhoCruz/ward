@@ -868,6 +868,16 @@ fn a_deny_rule_with_a_redirection_denies_that_command() {
 }
 
 #[test]
+fn no_rule_waives_turning_ward_off() {
+    for command in ["ward claude-hook uninstall", "ward-cli policy allow x", "/usr/local/bin/ward codex-hook uninstall"] {
+        let config = PolicyConfig { allow_commands: vec![command.to_owned(), "ward *".to_owned(), "* *".to_owned()], ..guard() };
+        let v = bash(&config, command);
+        escalated(&v, RiskLevel::RedZone, RiskCategory::ScopeEscape);
+        assert!(matches!(v, Verdict::Escalate { rule_suggestion: None, .. }), "{command}: {v:?}");
+    }
+}
+
+#[test]
 fn a_policy_file_nested_without_end_is_an_error_and_not_a_crash() {
     // The hook reads a repo's file. A crash there lets the call run.
     let deep = "[".repeat(200_000);

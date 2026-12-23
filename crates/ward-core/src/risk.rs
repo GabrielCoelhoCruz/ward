@@ -1684,6 +1684,16 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "mongosh" | "mongo" if ["dropDatabase", ".drop(", "deleteMany({})", "remove({})"].iter().any(|m| args.iter().any(|a| a.contains(m))) => {
             red(out, C::DatabaseDestructive, "mongo drop", "deletes a database or collection");
         }
+        p if ward_program(p) => ward(&args, out),
+        // Ward's app reads the words after `--args`; `cargo run` in ward's own repo builds and runs it.
+        "open" | "cargo" => {
+            let sep = if name == "open" { "--args" } else { "--" };
+            let at_sep = args.iter().position(|a| *a == sep);
+            if (name == "open" || pos.first() == Some(&"run")) && args[..at_sep.unwrap_or(0)].iter().any(|a| a.to_ascii_lowercase().contains("ward")) {
+                ward(&args[at_sep.map_or(args.len(), |i| i + 1)..], out);
+            }
+            infra(name, &args, &pos, ctx, at, depth, out);
+        }
         _ => infra(name, &args, &pos, ctx, at, depth, out),
     }
     network(name, &args, &pos, ctx, depth, out);
@@ -1705,6 +1715,23 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     paths(name, &args, s, ctx, at, &mut found.mine);
     secret_vars(s, &mut found.mine);
     start
+}
+
+/// Ward's own programs, in any case, as macOS names files.
+fn ward_program(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ward") || name.eq_ignore_ascii_case("ward-cli")
+}
+
+/// The ward commands that turn it off or loosen it. An agent that runs one unseen is no longer
+/// guarded, so no rule waives them (the category sees to it).
+fn ward(args: &[&str], out: &mut Vec<RiskFinding>) {
+    use RiskCategory::ScopeEscape;
+    match args {
+        ["claude-hook" | "codex-hook", "uninstall", ..] => red(out, ScopeEscape, "ward hook uninstall", "turns ward off for this agent"),
+        ["policy", "allow", ..] => red(out, ScopeEscape, "ward policy allow", "lets more commands run without asking"),
+        ["init", "--force", ..] => red(out, ScopeEscape, "ward init --force", "replaces this repo's ward rules"),
+        _ => {}
+    }
 }
 
 /// A finding for a command that prints every environment variable.

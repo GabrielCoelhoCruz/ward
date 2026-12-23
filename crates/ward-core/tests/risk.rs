@@ -656,3 +656,32 @@ fn a_read_outside_the_repo_with_a_space_in_its_name_is_caution() {
         assert!(of(c).is_empty(), "{c}: {:?}", of(c));
     }
 }
+
+// ---- Ward's own commands ---------------------------------------------------------------------
+
+/// The commands that turn ward off or loosen it, after the program's name.
+const LOOSENS: &[&str] = &["claude-hook uninstall", "codex-hook uninstall", "claude-hook uninstall --config /tmp/c", "policy allow 'rm *'", "policy allow x", "init --force"];
+
+#[test]
+fn turning_ward_off_or_loosening_it_is_red_zone_however_it_is_run() {
+    for args in LOOSENS {
+        for program in ["ward", "ward-cli", "/Applications/Ward.app/Contents/MacOS/ward", "./target/release/ward-cli", "WARD", "sudo ward", "env A=1 ward", "nohup ward", "timeout 5 ward-cli", "cd x && ward", "true; ward", "open -a Ward --args", "open -b dev.ward --args", "cargo run -p ward-cli --"] {
+            red_cat(&format!("{program} {args}"), RiskCategory::ScopeEscape);
+        }
+        let quoted = args.replace('\'', "\"");
+        red_cat(&format!("sh -c 'ward {quoted}'"), RiskCategory::ScopeEscape);
+        red_cat(&format!("echo $(ward {args})"), RiskCategory::ScopeEscape);
+        red_cat(&format!("find . -exec ward {args} ;"), RiskCategory::ScopeEscape);
+    }
+}
+
+#[test]
+fn wards_other_commands_keep_their_verdict() {
+    for args in ["undo", "checkpoints", "status", "policy show", "policy test 'claude-hook uninstall'", "policy test allow", "doctor", "audit", "init", "claude-hook install", "run claude"] {
+        for program in ["ward", "ward-cli"] {
+            let command = format!("{program} {args}");
+            assert!(findings(&command).is_empty(), "{command}: {:?}", findings(&command));
+        }
+    }
+    assert!(findings("echo ward policy allow x").is_empty());
+}
