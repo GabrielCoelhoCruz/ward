@@ -702,3 +702,40 @@ fn many_paths_in_a_folder_mounted_on_demand_are_judged_at_once() {
     }
     red_cat("echo x > /home/me/.zshrc", RiskCategory::ScopeEscape);
 }
+
+#[test]
+fn a_command_built_to_cost_time_is_judged_in_time_that_follows_its_length() {
+    // Each makes some check compare every word, call or folder with every other one.
+    let n = 200_000;
+    let list = |f: &dyn Fn(usize) -> String, each: usize| (0..n / each).map(f).collect::<Vec<_>>().join(" ");
+    let cases = [
+        ("the same file many times", format!("touch {}", "a ".repeat(n / 2))),
+        ("many files", format!("touch {}", list(&|i| format!("/x{i}"), 8))),
+        ("many globs", format!("cat {}", list(&|i| format!("a{i}*"), 8))),
+        ("many quoted globs", format!("cat {}", list(&|i| format!("'a{i}*'"), 10))),
+        ("many variables", format!("echo {}", list(&|i| format!("$T{i}_TOKEN"), 14))),
+        ("awk calls in calls", format!("awk '{}'", "system(".repeat(n / 7))),
+        ("python calls in calls", format!("python3 -c \"{}\"", "open(".repeat(n / 5))),
+        ("node calls in calls", format!("node -e \"{}\"", "rm(".repeat(n / 3))),
+        ("folders in folders", "cd a;".repeat(n / 5)),
+    ];
+    for (name, command) in cases {
+        let start = Instant::now();
+        assert!(level(&command) >= RiskLevel::Safe);
+        assert!(start.elapsed() < SLOW, "{name}: {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn a_limit_on_work_never_hides_what_a_command_does() {
+    for (command, kind) in [
+        (format!("touch {} && rm -r src", (0..500).map(|i| format!("/x{i}")).collect::<Vec<_>>().join(" ")), "rm -r"),
+        (format!("awk 'BEGIN{{{}system(\"rm -r x\")}}'", "system(\"ls\");".repeat(500)), "hidden payload"),
+        (format!("python3 -c \"{}open('/etc/x','w')\"", "f(".repeat(3) + &"open(".repeat(40_000)), "unknown write destination"),
+        (format!("{} echo x > .zshrc", "cd aaaaaaaaaaaaaaaaaaa;".repeat(400)), "too large to inspect"),
+    ] {
+        red_kind(&command, kind);
+    }
+    // Many plain calls are no reason to stop.
+    not_red(&format!("python3 -c \"{}\"", "open('a.txt').read();".repeat(5_000)));
+}

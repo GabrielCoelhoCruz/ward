@@ -9,6 +9,8 @@
 //! shell, an SQL client or an interpreter, `find -exec`, `xargs`, `npx`, and commands sent over
 //! `ssh` or `docker exec`.
 
+use std::collections::HashSet;
+
 /// How much a command risks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RiskLevel {
@@ -70,9 +72,7 @@ pub fn analyze_shell(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     let mut out: Vec<RiskFinding> = Vec::new();
     for p in assess(command, cwd, repo_root, protected_branches, &[]) {
         for f in p.commands.into_iter().flat_map(|c| c.findings).chain(p.findings) {
-            if !out.iter().any(|o| o.kind == f.kind && o.detail == f.detail) {
-                out.push(f);
-            }
+            push(&mut out, f.level, f.category, f.kind, f.detail);
         }
     }
     out
@@ -985,6 +985,16 @@ struct Ctx<'a> {
 
 /// The longest command read at all; a longer one is Red Zone as [`too_large`].
 const MAX_INPUT: usize = 256 * 1024;
+/// The most findings of one kind kept, so a command that names thousands of files costs no more
+/// than its length. The first of each kind decides, and no kind is lost.
+const SAME_KIND: usize = 64;
+/// The most `system(…)` calls read in one awk program; more is a payload ward cannot read.
+const AWK_CALLS: usize = 64;
+/// How many characters of arguments are read for one function of a script. Calls inside calls are
+/// read once for each call around them, so past this where the rest write cannot be told.
+const CALL_TEXT: usize = 4 << 20;
+/// A path longer than this names nothing on any system ward runs on.
+const PATH_MAX: usize = 4096;
 /// The most filesystem calls one analysis makes; past it the command is Red Zone as [`too_large`].
 const FS_BUDGET: usize = 4096;
 
@@ -1039,7 +1049,7 @@ impl Budget {
 }
 
 /// The finding for a command ward will not read whole: too long, or past the filesystem budget.
-fn too_large() -> RiskFinding {
+pub(crate) fn too_large() -> RiskFinding {
     RiskFinding { level: RiskLevel::RedZone, category: RiskCategory::Unclassified, kind: "too large to inspect", detail: "command too large to inspect".to_owned() }
 }
 
@@ -1121,9 +1131,14 @@ struct Found {
 
 fn push(out: &mut Vec<RiskFinding>, level: RiskLevel, category: RiskCategory, kind: &'static str, detail: impl Into<String>) {
     let detail = detail.into();
-    if !out.iter().any(|f| f.kind == kind && f.detail == detail) {
-        out.push(RiskFinding { level, category, kind, detail });
+    let mut same = 0;
+    for f in out.iter().filter(|f| f.kind == kind) {
+        same += 1;
+        if same == SAME_KIND || f.detail == detail {
+            return;
+        }
     }
+    out.push(RiskFinding { level, category, kind, detail });
 }
 
 fn red(out: &mut Vec<RiskFinding>, category: RiskCategory, kind: &'static str, detail: impl Into<String>) {
@@ -1486,7 +1501,7 @@ fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
             SHELLS.iter().any(|sh| rest.strip_prefix('"').is_some_and(|r| r.strip_prefix(sh).is_some_and(|r| r.starts_with([' ', '"']))))
         });
         let mut calls = Vec::new();
-        for (k, _) in program.match_indices("system(") {
+        for (k, _) in program.match_indices("system(").take(AWK_CALLS + 1) {
             let body = &program[k + "system(".len()..];
             let mut depth_paren = 1;
             let end = body.char_indices().find(|&(_, c)| {
@@ -1504,6 +1519,10 @@ fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
                 nested(&lit, ctx, at, depth, out);
             }
             hidden_payload(out, "pipes text an awk program builds into a shell");
+        }
+        if calls.len() > AWK_CALLS {
+            hidden_payload(out, "runs a command an awk program builds at run time");
+            calls.clear();
         }
         for call in calls {
             let lits = literals(call);
@@ -1572,7 +1591,12 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     match name {
         "cd" | "pushd" => {
             let target = pos.first().copied().unwrap_or("~");
-            at.dir = resolve(target, at.dir.as_deref(), ctx.home.as_deref());
+            let to = resolve(target, at.dir.as_deref(), ctx.home.as_deref());
+            if to.as_ref().is_some_and(|d| d.len() > PATH_MAX) {
+                ctx.budget.exhausted.set(true); // no such folder, and each step would cost more
+            } else {
+                at.dir = to;
+            }
             at.moved = true;
         }
         "popd" => {
@@ -2416,11 +2440,19 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
     let mut out = Vec::new();
     for &(call, which, follows) in calls {
         for args in call_args(code, call) {
+            let Some(args) = args else {
+                out.push((None, follows));
+                continue;
+            };
             out.extend(which.iter().filter_map(|&i| args.get(i)).map(|a| (string_literal(a), follows)));
         }
     }
     if matches!(lang, Lang::Python) {
         for args in call_args(code, "open") {
+            let Some(args) = args else {
+                out.push((None, true));
+                continue;
+            };
             let mode = args.iter().find_map(|a| a.strip_prefix("mode=")).or_else(|| args.get(1).map(String::as_str).filter(|a| !a.contains('='))).and_then(string_literal);
             let path = args.iter().find_map(|a| a.strip_prefix("file=")).or_else(|| args.first().map(String::as_str).filter(|a| !a.contains('=')));
             if mode.is_some_and(|m| m.contains(['w', 'a', 'x', '+'])) {
@@ -2444,16 +2476,23 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
 
 /// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
 /// longer identifier), split at the commas outside brackets and quotes, trimmed.
-fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+/// `None` for a call past the first [`CALL_TEXT`] characters read.
+fn call_args(code: &str, name: &str) -> Vec<Option<Vec<String>>> {
     let mut out = Vec::new();
+    let mut read = 0;
     for (k, _) in code.match_indices(&format!("{name}(")) {
         let head = name.split('.').next().unwrap_or(name);
         if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && !head.is_empty() {
             continue;
         }
+        if read > CALL_TEXT {
+            out.push(None);
+            break;
+        }
         let (mut args, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None::<char>);
         let mut chars = code[k + name.len() + 1..].chars();
         while let Some(c) = chars.next() {
+            read += 1;
             match (quote, c) {
                 (Some(q), c) if c == q => quote = None,
                 (Some(_), '\\') => {
@@ -2478,7 +2517,7 @@ fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
         if !cur.trim().is_empty() {
             args.push(cur.trim().to_owned());
         }
-        out.push(args);
+        out.push(Some(args));
     }
     out
 }
@@ -2648,7 +2687,9 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     // `ls` arguments are names it lists, not files it reads.
     let named = |w: &&&str| name != "ls" || writes.contains(*w);
     // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
-    let globbed = |w: &str| s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).any(|x| x.glob && x.text.contains(w));
+    let words = || s.words.iter().chain(s.redirects.iter().map(|(_, t)| t));
+    let globs: HashSet<&str> = words().filter(|x| x.glob).map(|x| x.text.as_str()).collect();
+    let globbed = |w: &str| globs.contains(w) || globs.iter().any(|g| g.contains(w));
     for w in reads.iter().chain(&writes).filter(named) {
         // A read through a link reads what the link points to (`envlink -> .env`).
         let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).filter(|_| !ctx.remote && pathish(w)).and_then(|p| ctx.budget.real(&p));
@@ -2665,10 +2706,10 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
     // A `$` or backtick the shell leaves as a letter (`'$OUT'`): every word with this text
     // expands nothing.
-    let literal_word = |w: &str| {
-        let mut same = s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).filter(|x| x.text == w).peekable();
-        same.peek().is_some() && same.all(|x| x.vars.is_empty() && x.subs.is_empty())
-    };
+    let (plain, expanding): (Vec<&Word>, Vec<&Word>) = words().partition(|x| x.vars.is_empty() && x.subs.is_empty());
+    let texts = |ws: Vec<&'_ Word>| ws.into_iter().map(|x| x.text.clone()).collect::<HashSet<String>>();
+    let (plain, expanding) = (texts(plain), texts(expanding));
+    let literal_word = |w: &str| plain.contains(w) && !expanding.contains(w);
     for w in &writes {
         check_write(w, !literal_word(w), follows, ctx, at, out);
     }
@@ -3184,7 +3225,7 @@ fn toks(pattern: &str) -> Vec<Tok> {
 /// Some text matches both globs `a` and `b` (`*`, `?`, `[…]`).
 fn overlap(a: &str, b: &str) -> bool {
     let (a, b) = (toks(a), toks(b));
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut stack = vec![(0, 0)];
     while let Some((i, j)) = stack.pop() {
         if !seen.insert((i, j)) {
@@ -3329,29 +3370,28 @@ fn real_with(path: &str, root: Option<&str>, take: &mut dyn FnMut() -> bool) -> 
     if cfg!(windows) || !path.starts_with('/') || on_demand(path, root) {
         return Some(path.to_owned());
     }
-    let mut head = std::path::PathBuf::from(path);
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    // The part of `path` still to find; what follows it does not exist.
+    let mut to = path.len();
     loop {
+        let head = if to == 0 { "/" } else { &path[..to] };
+        // Asking about a name longer than [`PATH_MAX`] always fails, and copies it.
+        let short = to <= PATH_MAX;
         if !take() {
             return Some(path.to_owned());
         }
-        if let Ok(mut resolved) = std::fs::canonicalize(&head) {
-            resolved.extend(rest.iter().rev());
-            return Some(resolved.to_str().map_or_else(|| path.to_owned(), normalize));
+        if short && let Ok(found) = std::fs::canonicalize(head) {
+            return Some(found.to_str().map_or_else(|| path.to_owned(), |f| normalize(&format!("{f}/{}", &path[to..]))));
         }
         if !take() {
             return Some(path.to_owned());
         }
-        if std::fs::symlink_metadata(&head).is_ok() {
+        if short && to > 0 && std::fs::symlink_metadata(head).is_ok() {
             return None; // a dangling link, or one that cannot be followed
         }
-        match (head.file_name().map(ToOwned::to_owned), head.parent()) {
-            (Some(name), Some(up)) => {
-                rest.push(name);
-                head = up.to_path_buf();
-            }
-            _ => return Some(path.to_owned()),
+        if to == 0 {
+            return Some(path.to_owned());
         }
+        to = path[..to].rfind('/').unwrap_or(0);
     }
 }
 
