@@ -1,0 +1,114 @@
+/// The plugins' place in the panel: what each showed last, what it may do, and why it stopped. A
+/// plugin's words and commands live only here, never in the rail, so none can become an ask.
+namespace ward.app
+
+pub struct Extension {
+    pub id: str
+    pub name: str
+    /// `.None`: it never started.
+    pub manifest: Option<ward.plugins.Manifest> = .None
+    pub section: ward.plugins.Section = ward.plugins.Section {}
+    pub trouble: str = ""
+    /// What its last command answered.
+    pub said: str = ""
+}
+
+/// A press on Grant, pinned to the permissions it named.
+@derive(Eq, Show)
+pub struct Grant { pub plugin: str, pub asked: Vec<ward.plugins.Permission> }
+
+pub struct Plugins {
+    pub all: Vec<Extension>
+    pub grants: Map<str, Vec<ward.plugins.Permission>>
+    priv rests: Map<str, Rest>
+}
+
+pub fn Plugins.new(move grants: Map<str, Vec<ward.plugins.Permission>>) -> Plugins { Plugins { all: [], grants: move grants, rests: [] } }
+
+/// What it asks for and the user hasn't granted.
+pub fn Extension.wants(e: Extension, grants: Map<str, Vec<ward.plugins.Permission>>) -> Vec<ward.plugins.Permission> {
+    if !e.trouble.is_empty() { return [] }
+    if e.manifest is .Some(m) { m.wants(grants.lookup(e.id) ?? []) } else { [] }
+}
+
+/// Takes in what the worker told. The words of a notification a plugin may send, when it asked for one.
+pub fn Plugins.news(mut p: Plugins, move news: ward.plugins.News) -> Option<str> {
+    match move news {
+        .Started(manifest) => {
+            let i = p.find(manifest.id)
+            p.all[i].name = manifest.name.clone()
+            p.all[i].trouble = ""
+            p.all[i].manifest = .Some(manifest)
+        }
+        .Shown { plugin, section } => { let i = p.find(plugin); p.all[i].section = section }
+        .Said { plugin, said } => { let i = p.find(plugin); p.all[i].said = said.say.clone(); return said.notify.clone() }
+        .Broke { plugin, why } => {
+            let i = p.find(plugin)
+            p.all[i].trouble = why
+            p.all[i].section = ward.plugins.Section {}
+            p.all[i].said = ""
+        }
+    }
+    .None
+}
+
+/// Where `id` is, at the end when it is new.
+priv fn Plugins.find(mut p: Plugins, id: str) -> u64 {
+    if p.all.find_index({ e => e.id == id }) is .Some(i) { return i }
+    p.all.push(Extension { id: id.clone(), name: id.clone() })
+    p.all.len() - 1
+}
+
+/// Notes which sections' buttons moved. `top`: where the first section starts. `opened`: the panel just
+/// appeared, so all of them did.
+pub fn Plugins.settle(mut p: Plugins, top: f32, now: u64, opened: bool) {
+    if opened { p.rests = [] }
+    let y = top
+    for e in p.all {
+        let still = if p.rests.lookup(e.id) is .Some(rest) { rest.y == y } else { false }
+        if !still { p.rests.insert(e.id.clone(), Rest { y, since: now }) }
+        y += e.height(p.grants)
+    }
+}
+
+/// Whether a press on plugin `id`'s section counts: it hasn't just moved.
+pub fn Plugins.rested(p: Plugins, id: str, now: u64) -> bool { if p.rests.lookup(id) is .Some(rest) { now >= rest.since + SETTLE_MS } else { false } }
+
+/// Grants what the button named, if that is still all the plugin asks for. True when it did.
+pub fn Plugins.grant(mut p: Plugins, g: Grant, now: u64) -> bool {
+    let .Some(i) = p.all.find_index({ e => e.id == g.plugin }) else { return false }
+    let wants = p.all[i].wants(p.grants)
+    if !p.rested(g.plugin, now) || wants.is_empty() || wants != g.asked { return false }
+    let all = p.grants.lookup(g.plugin) ?? []
+    for w in wants { all.push(w) }
+    p.grants.insert(g.plugin.clone(), all)
+    true
+}
+
+/// What the app keeps between runs.
+@derive(std.Json)
+pub struct Saved { pub alert: bool = true, pub grants: Map<str, Vec<str>> }
+
+pub fn Saved.text(s: Saved) -> str { std.json.encode(s) }
+
+/// A missing or broken file grants nothing.
+pub fn Saved.read(text: str) -> Saved { try { std.json.decode<Saved>(text)? } catch { std.json.Bad { .. } => Saved { grants: [] } } }
+
+pub fn names_of(grants: Map<str, Vec<ward.plugins.Permission>>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = []
+    grants.for_each({ id, all => out.insert(id.clone(), [p.name() for p in all]) })
+    out
+}
+
+/// A permission this ward doesn't know is dropped.
+pub fn grants_of(names: Map<str, Vec<str>>) -> Map<str, Vec<ward.plugins.Permission>> {
+    let out: Map<str, Vec<ward.plugins.Permission>> = []
+    names.for_each({ id, all =>
+        let known: Vec<ward.plugins.Permission> = []
+        for n in all { if ward.plugins.Permission.parse(n) is .Some(p) { known.push(p) } }
+        out.insert(id.clone(), known)
+    })
+    out
+}
+
+pub fn Plugins.name(p: Plugins, id: str) -> str { if p.all.find_index({ e => e.id == id }) is .Some(i) { p.all[i].name.clone() } else { id.clone() } }

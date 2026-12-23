@@ -1,0 +1,176 @@
+/// Failure modes: one press allows a destructive command; a second press lands after 3 s, on another
+/// ask, or on the same id with another command; a press aimed at what was there before the buttons
+/// moved goes through; a double-click arms and confirms at once; one ask is answered twice; hidden
+/// characters or an unread long command can be allowed.
+namespace ward.app
+
+priv const T: u64 = 100_000
+
+priv fn plain(id: str) -> Ask { Ask { id: id.clone(), tool: "Codex", title: "Test", place: "ward", command: "cargo test" } }
+priv fn deadly(id: str) -> Ask { Ask { id: id.clone(), tool: "Codex", title: "Clean", place: "ward", command: "rm -rf target", danger: "rm -r" } }
+
+/// An open panel whose buttons have rested.
+priv fn rail(move asks: Vec<Ask>) -> Rail {
+    let r = Rail.new()
+    r.load(move asks, T - 10_000)
+    r.open(T - 5_000)
+    r
+}
+
+/// A press on the button as it is drawn now.
+priv fn press(mut r: Rail, id: str, answer: Answer, now: u64) {
+    let p = Press { ask: id.clone(), content: "", answer }
+    for a in r.asks { if a.id == id { p.content = a.content() } }
+    r.press(p, now)
+}
+
+priv fn sent(r: Rail) -> str { std.text.join(["${s.ask}:${s.answer}" for s in r.sent], " ") }
+
+test "one press allows an ask that destroys nothing, and one denies" {
+    let r = rail([plain("a"), deadly("b")])
+    press(mut r, "a", .Allow, T)
+    press(mut r, "b", .Deny, T)
+    assert sent(r) == "a:Answer.Allow b:Answer.Deny"
+}
+
+test "a destructive ask takes two presses within 3 seconds" {
+    let r = rail([deadly("a")])
+    assert r.face(r.asks[0], T) == .AllowOnce
+    press(mut r, "a", .Allow, T)
+    assert sent(r) == ""
+    assert r.face(r.asks[0], T) == .Confirm
+    press(mut r, "a", .Allow, T + 2_999)
+    assert sent(r) == "a:Answer.Allow"
+}
+
+test "a second press at 3 seconds arms again" {
+    let r = rail([deadly("a")])
+    press(mut r, "a", .Allow, T)
+    assert r.face(r.asks[0], T + CONFIRM_MS) == .AllowOnce
+    press(mut r, "a", .Allow, T + CONFIRM_MS)
+    assert sent(r) == ""
+}
+
+test "a double-click never confirms" {
+    let r = rail([deadly("a")])
+    press(mut r, "a", .Allow, T)
+    press(mut r, "a", .Allow, T + SETTLE_MS - 1)
+    assert sent(r) == ""
+    press(mut r, "a", .Allow, T + SETTLE_MS)
+    assert sent(r) == "a:Answer.Allow"
+}
+
+test "arming one ask never confirms another" {
+    let r = rail([deadly("a"), deadly("b")])
+    press(mut r, "a", .Allow, T)
+    press(mut r, "b", .Allow, T + 500)
+    assert sent(r) == ""
+}
+
+test "an armed ask whose command changes starts over, and the old button's press is dropped" {
+    let r = rail([deadly("a")])
+    let old = Press { ask: "a", content: r.asks[0].content(), answer: .Allow }
+    r.press(old, T)
+    let changed = deadly("a")
+    changed.command = "rm -rf /"
+    r.load([changed], T + 100)
+    assert r.face(r.asks[0], T + 100) == .AllowOnce
+    r.press(old, T + 1_000)
+    assert sent(r) == ""
+    press(mut r, "a", .Allow, T + 1_000)
+    assert sent(r) == ""
+}
+
+test "a press does nothing until the buttons have rested" {
+    let r = Rail.new()
+    r.load([plain("a"), plain("b")], T)
+    r.open(T)
+    press(mut r, "a", .Allow, T + SETTLE_MS - 1)
+    assert sent(r) == ""
+    press(mut r, "a", .Allow, T + SETTLE_MS)
+    assert sent(r) == "a:Answer.Allow"
+}
+
+test "an ask that moves up rests again, and one that stays put does not" {
+    let r = rail([plain("a"), plain("b")])
+    r.load([plain("b"), plain("c")], T)
+    press(mut r, "b", .Deny, T + 100)
+    assert sent(r) == ""
+    r.load([plain("b"), plain("c"), plain("d")], T + 1_000)
+    press(mut r, "b", .Deny, T + 1_001)
+    assert sent(r) == "b:Answer.Deny"
+}
+
+test "an ask is answered once" {
+    let r = rail([plain("a")])
+    press(mut r, "a", .Allow, T)
+    press(mut r, "a", .Deny, T + 1_000)
+    assert sent(r) == "a:Answer.Allow"
+    assert r.face(r.asks[0], T) == .Sending
+}
+
+test "a send that failed says why and can be tried again" {
+    let r = rail([deadly("a")])
+    press(mut r, "a", .Deny, T)
+    r.failed("a", "Codex closed", T + 100)
+    assert r.trouble("a") == "Codex closed"
+    press(mut r, "a", .Allow, T + 1_000)
+    assert sent(r) == "a:Answer.Deny"
+    assert r.face(r.asks[0], T + 1_000) == .Confirm
+}
+
+test "a closed panel takes no press and forgets what was armed" {
+    let r = rail([deadly("a")])
+    press(mut r, "a", .Allow, T)
+    r.close()
+    press(mut r, "a", .Allow, T + 1_000)
+    assert sent(r) == ""
+    r.open(T + 1_100)
+    assert r.face(r.asks[0], T + 1_500) == .AllowOnce
+}
+
+test "a long command unfolds before it can be allowed" {
+    let long = deadly("a")
+    long.command = "echo ${"x".repeat(900)}; rm -rf target"
+    let r = rail([long])
+    assert r.face(r.asks[0], T) == .Review
+    press(mut r, "a", .Allow, T)
+    assert r.face(r.asks[0], T) == .AllowOnce
+    assert sent(r) == ""
+    // It grew, so its buttons moved.
+    press(mut r, "a", .Allow, T + 100)
+    assert r.face(r.asks[0], T + 100) == .AllowOnce
+    press(mut r, "a", .Allow, T + 1_000)
+    press(mut r, "a", .Allow, T + 2_000)
+    assert sent(r) == "a:Answer.Allow"
+}
+
+test "a command with hidden characters can only be denied" {
+    let odd = plain("a")
+    odd.command = "echo \u{202E}ok"
+    let r = rail([odd])
+    assert r.face(r.asks[0], T) == .Unreadable
+    press(mut r, "a", .Allow, T)
+    assert sent(r) == ""
+    press(mut r, "a", .Deny, T)
+    assert sent(r) == "a:Answer.Deny"
+}
+
+test "a new ask alerts once, and only while the panel is closed" {
+    let r = Rail.new()
+    r.load([plain("a")], T)
+    assert r.take_alert() == .Some("Test: cargo test")
+    assert r.take_alert() is .None
+    r.load([plain("a"), plain("b"), plain("c")], T)
+    assert r.take_alert() == .Some("Test: cargo test (+1 more)")
+    r.open(T)
+    r.load([plain("d")], T)
+    assert r.take_alert() is .None
+}
+
+test "every line of a command shows, cut only between characters" {
+    let lines = wrap("ab\n\n${"é".repeat(LINE_CELLS + 1)}\n日本", LINE_CELLS)
+    assert lines.len() == 5
+    assert lines[1] == "" && lines[3] == "é" && lines[4] == "日本"
+    assert wrap("日".repeat(LINE_CELLS), LINE_CELLS).len() == 2
+}

@@ -1,0 +1,48 @@
+/// ward's colours and type, taken from the shipped app.
+namespace ward.app
+
+struct Palette {
+    surface: ui.Color
+    raised: ui.Color
+    hover: ui.Color
+    ink: ui.Color
+    muted: ui.Color
+    line: ui.Color
+    edge: ui.Color
+    /// A button's outline.
+    button: ui.Color
+    accent: ui.Color
+    danger: ui.Color
+    danger_edge: ui.Color
+    /// The ground of a plugin's section, which no ask is drawn on.
+    foreign: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn Palette.of(dark: bool) -> Palette {
+    if dark {
+        Palette { surface: rgb(0x161616), raised: rgb(0x242424), hover: rgb(0x2e2e2e), ink: rgb(0xfafafa), muted: rgb(0xaeaeae), line: rgb(0x282828), edge: rgb(0x3f3f3f), button: rgb(0x3f3f3f), accent: rgb(0xa2bcff), danger: rgb(0xf17471), danger_edge: rgb(0x764443), foreign: rgb(0x101010) }
+    } else {
+        Palette { surface: rgb(0xffffff), raised: rgb(0xfafafa), hover: rgb(0xefefef), ink: rgb(0x161616), muted: rgb(0x5c5c5c), line: rgb(0xebebeb), edge: rgb(0xdadada), button: rgb(0xdadada), accent: rgb(0x3b5cf6), danger: rgb(0xb82d35), danger_edge: rgb(0xe0a8ab), foreign: rgb(0xf3f3f3) }
+    }
+}
+
+/// OpenMono, which ships with ward.
+const MONO: u8 = ui.FACE_USER
+const MONO_BOLD: u8 = ui.FACE_USER + 1
+
+const HEAD: ui.Font = ui.Font { scale: 14.0 / 13.0, size_pt: 14.0, face: ui.FACE_MEDIUM, explicit_face: true }
+const TITLE: ui.Font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true }
+const META: ui.Font = ui.Font { scale: 12.0 / 13.0, size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true }
+const SMALL: ui.Font = ui.Font { scale: 11.0 / 13.0, size_pt: 11.0, face: ui.FACE_REGULAR, explicit_face: true }
+const TAG: ui.Font = ui.Font { scale: 9.0 / 13.0, size_pt: 9.0, face: MONO_BOLD, explicit_face: true }
+const BUTTON: ui.Font = ui.Font { scale: 11.5 / 13.0, size_pt: 11.5, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center, explicit_face: true }
+const CODE: ui.Font = ui.Font { scale: 12.0 / 13.0, size_pt: 12.0, face: MONO, explicit_face: true }
+const AGE: ui.Font = ui.Font { scale: 11.0 / 13.0, size_pt: 11.0, face: MONO, explicit_face: true }
+
+/// Registers OpenMono on a window. Requests show exactly as typed, so `->` and `&&` stay apart.
+fn install_faces(mut w: ui.Window, fonts: str) needs { ui.WindowHost } {
+    if w.font(MONO, "$fonts/OpenMono-Regular.ttf", 0) { let _ = w.font_features(MONO, "-calt,-liga") } else { let _ = w.font(MONO, "Menlo", 0) }
+    if !w.font(MONO_BOLD, "$fonts/OpenMono-Bold.ttf", 3) { let _ = w.font(MONO_BOLD, "Menlo", 3) }
+}

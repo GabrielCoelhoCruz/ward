@@ -1,0 +1,123 @@
+/// Everything the app holds, and what each message does to it. It touches nothing outside: what has to
+/// be done is left in `jobs`, `rail.sent`, `alerts` and `unsaved` for `main`.
+namespace ward.app
+
+pub struct State {
+    pub rail: Rail
+    pub plugins: Plugins
+    pub anchor: Option<ward.os.Anchor> = .None
+    pub dark: bool = true
+    /// Alert on a new ask while the panel is closed.
+    pub alert: bool = true
+    /// Where plugins are: ward's own, then the user's.
+    pub folders: Vec<str>
+    pub jobs: Vec<ward.plugins.Job>
+    /// The plugins haven't answered the last render yet, and whether the board changed since.
+    priv rendering: bool = false
+    priv stale: bool = false
+    pub alerts: Vec<Alert>
+    pub unsaved: bool = false
+    pub quits: bool = false
+    priv demos: u64 = 0
+}
+
+/// A notification: from ward, or a plugin's with its name in front.
+@derive(Eq, Show)
+pub struct Alert { pub title: str, pub body: str }
+
+pub enum Msg {
+    Press(Press)
+    Grant(Grant)
+    Command { plugin: str, command: str }
+    /// The icon, the hotkey, or the menu's first line.
+    Toggle
+    Demo
+    ToggleAlert
+    Reload
+    ForgetGrants
+    Quit
+    News(ward.plugins.News)
+    /// The plugins are done with the last job.
+    Idle
+    /// Something to draw changed by itself: an age, or an armed Allow that ran out.
+    Tick
+    /// The desktop has events to read.
+    Wake
+}
+
+pub fn State.new(saved: Saved, move folders: Vec<str>) -> State {
+    let s = State { rail: Rail.new(), plugins: Plugins.new(grants_of(saved.grants)), alert: saved.alert, folders: move folders, jobs: [], alerts: [] }
+    s.jobs.push(.Load { folders: s.folders.clone() })
+    s
+}
+
+pub fn State.saved(s: State) -> Saved { Saved { alert: s.alert, grants: names_of(s.plugins.grants) } }
+
+/// The board changed. A send that the feeds took shows as its ask leaving.
+pub fn State.load(mut s: State, move asks: Vec<Ask>, now: u64) {
+    s.rail.load(move asks, now)
+    if s.rail.take_alert() is .Some(body) { if s.alert { s.alerts.push(Alert { title: "Needs you", body }) } }
+    s.changed(now)
+}
+
+/// The panel's content changed: where its buttons are, and what plugins should show.
+priv fn State.changed(mut s: State, now: u64) {
+    s.plugins.settle(s.rail.list_height(), now, false)
+    if s.rail.is_open { s.render(now) }
+}
+
+/// One render at a time, so a slow plugin can't queue up work.
+priv fn State.render(mut s: State, now: u64) {
+    if s.rendering { s.stale = true; return }
+    s.rendering = true
+    s.stale = false
+    s.jobs.push(.Render { grants: s.plugins.grants.clone(), facts: s.rail.facts(now) })
+}
+
+pub fn update(mut s: State, move msg: Msg, now: u64) {
+    match move msg {
+        .Press(p) => { s.rail.press(p, now); s.plugins.settle(s.rail.list_height(), now, false) }
+        .Grant(g) => if s.plugins.grant(g, now) { s.unsaved = true; s.changed(now) }
+        .Command { plugin, command } => if s.rail.is_open && s.plugins.rested(plugin, now) { s.jobs.push(.Run { plugin, command, grants: s.plugins.grants.clone(), facts: s.rail.facts(now) }) }
+        .Toggle => if s.rail.is_open { s.rail.close() } else {
+            s.rail.open(now)
+            s.plugins.settle(s.rail.list_height(), now, true)
+            s.render(now)
+        }
+        .Demo => {
+            s.demos += 1
+            let asks = s.rail.asks.clone()
+            asks.push(demo_ask(s.demos, now))
+            s.load(move asks, now)
+        }
+        .ToggleAlert => { s.alert = !s.alert; s.unsaved = true }
+        .Reload => {
+            s.plugins.all = []
+            s.jobs.push(.Load { folders: s.folders.clone() })
+            s.changed(now)
+        }
+        .ForgetGrants => { s.plugins.grants = []; s.unsaved = true; s.changed(now) }
+        .Quit => s.quits = true
+        .News(news) => {
+            let from = match news { .Said { plugin, .. } => plugin.clone(), _ => "" }
+            if s.plugins.news(news) is .Some(words) { s.alerts.push(Alert { title: "Plugin ${s.plugins.name(from)}", body: words }) }
+            s.plugins.settle(s.rail.list_height(), now, false)
+        }
+        .Idle => {
+            s.rendering = false
+            if s.stale && s.rail.is_open { s.render(now) }
+        }
+        .Tick | .Wake => {}
+    }
+}
+
+/// Stands in for the feeds: an answer to a demo ask arrives and the ask leaves the board; any other has
+/// nowhere to go yet, and its row says so.
+pub fn State.demo_feeds(mut s: State, now: u64) -> bool {
+    let sent = std.mem.replace(mut s.rail.sent, [])
+    if sent.is_empty() { return false }
+    for d in sent { if !d.ask.starts_with("demo-") { s.rail.failed(d.ask, "no feed is connected", now) } }
+    let left = s.rail.asks.filter({ a => !(a.id.starts_with("demo-") && sent.any({ d => d.ask == a.id })) })
+    s.load(move left, now)
+    true
+}

@@ -1,0 +1,175 @@
+/// The rail: the asks on the panel and what a press on one does. It has no window and no clock: `now`
+/// is monotonic milliseconds, and an answer to send is left in `sent`.
+namespace ward.app
+
+/// How long an armed Allow waits for its second press.
+pub const CONFIRM_MS: u64 = 3_000
+/// How long after its buttons appear, move or change an ask ignores presses: they were aimed at what was
+/// there before.
+pub const SETTLE_MS: u64 = 300
+/// A command with more lines than this unfolds before it can be allowed.
+pub const FOLDED_LINES: u64 = 6
+
+/// What the Allow button says.
+@derive(Copy, Eq, Show)
+pub enum Face {
+    AllowOnce
+    /// Armed: the second press sends.
+    Confirm
+    /// Part of the command doesn't show yet.
+    Review
+    /// The command draws other than it reads: only Deny works here.
+    Unreadable
+    Sending
+}
+
+/// Where one ask is between its first press and its answer.
+@derive(Eq, Show)
+priv enum Step {
+    Armed { until: u64 }
+    Sending
+    Failed { why: str }
+}
+
+/// A press, pinned to the ask and the content its button was drawn for.
+@derive(Eq, Show)
+pub struct Press { pub ask: str, pub content: str, pub answer: Answer }
+
+@derive(Eq, Show)
+pub struct Sent { pub ask: str, pub answer: Answer }
+
+/// Where an ask's buttons were last, and since when.
+@derive(Copy, Eq)
+priv struct Rest { y: f32, since: u64 }
+
+pub struct Rail {
+    pub asks: Vec<Ask>
+    pub is_open: bool
+    /// Answers for the feeds to send, oldest first. Whoever sends them empties it.
+    pub sent: Vec<Sent>
+    priv steps: Map<str, Step>
+    priv unfolded: Set<str>
+    priv rests: Map<str, Rest>
+    priv unheard: Vec<str>
+}
+
+pub fn Rail.new() -> Rail { Rail { asks: [], is_open: false, sent: [], steps: [], unfolded: Set.new(), rests: [], unheard: [] } }
+
+/// The feeds' asks, oldest first, in place of the ones before.
+pub fn Rail.load(mut r: Rail, move asks: Vec<Ask>, now: u64) {
+    let before = std.mem.replace(mut r.asks, move asks)
+    for a in r.asks {
+        let known = before.find_index({ b => b.id == a.id })
+        if known is .None && !r.is_open { r.unheard.push("${ward.plugins.tidy(a.title, 60)}: ${ward.plugins.tidy(a.command, 80)}") }
+        // Another command under the same id is another ask.
+        if known is .Some(i) { if before[i].content() != a.content() { r.forget(a.id) } }
+    }
+    for b in before { if !r.asks.any({ a => a.id == b.id }) { r.forget(b.id) } }
+    r.settle(now)
+}
+
+priv fn Rail.forget(mut r: Rail, id: str) {
+    let _ = r.steps.remove(id)
+    let _ = r.unfolded.remove(id)
+    let _ = r.rests.remove(id)
+}
+
+pub fn Rail.open(mut r: Rail, now: u64) {
+    r.is_open = true
+    r.unheard.clear()
+    r.rests = []
+    r.settle(now)
+}
+
+/// Closing disarms.
+pub fn Rail.close(mut r: Rail) {
+    r.is_open = false
+    for a in r.asks { if r.steps.get_view(a.id) is .Some(.Armed(_)) { let _ = r.steps.remove(a.id) } }
+}
+
+/// Notes which asks' buttons are not where they were.
+priv fn Rail.settle(mut r: Rail, now: u64) {
+    let y: f32 = 0.0
+    for i in 0..r.asks.len() {
+        y += r.height(r.asks[i])
+        let id = r.asks[i].id.clone()
+        let still = if r.rests.lookup(id) is .Some(rest) { rest.y == y } else { false }
+        if !still { r.rests.insert(id, Rest { y, since: now }) }
+    }
+}
+
+pub fn Rail.face(r: Rail, a: Ask, now: u64) -> Face {
+    if !a.shows_as_is() { return if r.steps.get_view(a.id) is .Some(.Sending) { .Sending } else { .Unreadable } }
+    match r.steps.get_view(a.id) {
+        .Some(.Sending) => .Sending
+        .Some(.Armed(until)) if now < until => .Confirm
+        _ => if r.is_folded(a) { .Review } else { .AllowOnce }
+    }
+}
+
+pub fn Rail.is_folded(r: Rail, a: Ask) -> bool { !r.unfolded.contains(a.id) && wrap(a.command, LINE_CELLS).len() > FOLDED_LINES }
+
+/// Why the last answer to `ask` didn't go; empty when nothing failed.
+pub fn Rail.trouble(r: Rail, ask: str) -> str { if r.steps.get_view(ask) is .Some(.Failed(why)) { why.clone() } else { "" } }
+
+/// Does what the pressed button said, unless it has moved, changed or gone since it was drawn.
+pub fn Rail.press(mut r: Rail, p: Press, now: u64) {
+    if !r.is_open { return }
+    let .Some(i) = r.asks.find_index({ a => a.id == p.ask && a.content() == p.content }) else { return }
+    let rested = if r.rests.lookup(p.ask) is .Some(rest) { now >= rest.since + SETTLE_MS } else { false }
+    if !rested { return }
+    let face = r.face(r.asks[i], now)
+    if face is .Sending { return }
+    if p.answer is .Deny { r.send(p); return }
+    match face {
+        .AllowOnce if r.asks[i].is_destructive() => {
+            r.steps.insert(p.ask.clone(), .Armed(now + CONFIRM_MS))
+            // The button says something else now, so the second half of a double-click isn't an answer.
+            if r.rests.lookup(p.ask) is .Some(rest) { r.rests.insert(p.ask.clone(), Rest { y: rest.y, since: now }) }
+        }
+        .AllowOnce | .Confirm => r.send(p)
+        .Review => { let _ = r.unfolded.insert(p.ask.clone()); r.settle(now) }
+        .Unreadable | .Sending => {}
+    }
+}
+
+priv fn Rail.send(mut r: Rail, p: Press) {
+    r.steps.insert(p.ask.clone(), .Sending)
+    r.sent.push(Sent { ask: p.ask.clone(), answer: p.answer })
+}
+
+/// An answer didn't go. The row grows by the reason, so the buttons rest again.
+pub fn Rail.failed(mut r: Rail, ask: str, why: str, now: u64) {
+    if !r.asks.any({ a => a.id == ask }) { return }
+    r.steps.insert(ask.clone(), .Failed(ward.plugins.tidy(why, 60)))
+    r.settle(now)
+}
+
+/// When the panel next has to be drawn again by itself: the first armed Allow to run out.
+pub fn Rail.next_change(r: Rail, now: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    for a in r.asks {
+        if r.steps.get_view(a.id) is .Some(.Armed(until)) { if until > now && until < (first ?? std.u64.MAX) { first = .Some(until) } }
+    }
+    first
+}
+
+/// The words of one alert for every ask that came while the panel was closed, since the last call.
+pub fn Rail.take_alert(mut r: Rail) -> Option<str> {
+    let all = std.mem.replace(mut r.unheard, [])
+    if all.is_empty() { return .None }
+    let more = if all.len() > 1 { " (+${all.len() - 1} more)" } else { "" }
+    .Some("${all[0]}$more")
+}
+
+/// What plugins may be told of the asks (`ward.plugins.facts_json` keeps to each one's permissions).
+pub fn Rail.facts(r: Rail, now: u64) -> ward.plugins.Facts {
+    let f = ward.plugins.Facts { waiting: r.asks.len() }
+    for a in r.asks {
+        let waited_ms = now.saturating_sub(a.since_ms)
+        if a.is_destructive() { f.destructive += 1 }
+        f.longest_ms = std.num.max(f.longest_ms, waited_ms)
+        f.asks.push(ward.plugins.Fact { tool: a.tool.clone(), title: a.title.clone(), place: a.place.clone(), command: a.command.clone(), destructive: a.is_destructive(), waited_ms })
+    }
+    f
+}

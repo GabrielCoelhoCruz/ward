@@ -1,0 +1,68 @@
+/// Failure modes: a plugin's notification passes for ward's; renders queue up behind a slow plugin; a
+/// closed panel keeps the plugins working; a plugin's command answers an ask.
+namespace ward.app
+
+priv const ST: u64 = 100_000
+
+priv fn opened() -> State {
+    let s = State.new(Saved { grants: [] }, ["/p"])
+    s.load(demo_asks(ST - 9_000), ST - 9_000)
+    s.jobs.clear()
+    s.alerts.clear()
+    update(mut s, .News(.Started(ward.plugins.Manifest { id: "stats", name: "Needs you", permissions: [.Notify] })), ST - 8_000)
+    update(mut s, .Toggle, ST - 8_000)
+    s
+}
+
+test "plugins work only while the panel is open, one render at a time" {
+    let s = opened()
+    assert s.jobs.len() == 1
+    s.load(demo_asks(ST), ST)
+    s.load([], ST)
+    assert s.jobs.len() == 1
+    update(mut s, .Idle, ST)
+    assert s.jobs.len() == 2
+    update(mut s, .Idle, ST)
+    update(mut s, .Toggle, ST)
+    s.load(demo_asks(ST), ST)
+    assert s.jobs.len() == 2
+}
+
+test "a plugin's notification always says it is a plugin's" {
+    let s = opened()
+    update(mut s, .News(.Said { plugin: "stats", said: ward.plugins.Said { say: "x", notify: .Some("Codex needs you") } }), ST)
+    assert s.alerts == [Alert { title: "Plugin Needs you", body: "Codex needs you" }]
+}
+
+test "nothing a plugin sends or a press on its section answers an ask" {
+    let s = opened()
+    let shown = ward.plugins.Section { rows: [ward.plugins.Row { title: "demo-1" }], commands: [ward.plugins.Command { id: "demo-1", title: "Allow once" }] }
+    update(mut s, .News(.Shown { plugin: "stats", section: shown }), ST)
+    update(mut s, .Command { plugin: "stats", command: "demo-1" }, ST + 1_000)
+    update(mut s, .News(.Said { plugin: "stats", said: ward.plugins.Said { say: "demo-1" } }), ST + 2_000)
+    assert s.rail.sent.is_empty()
+    assert s.rail.asks.len() == 2
+}
+
+test "an alert that is off stays quiet" {
+    let s = State.new(Saved { alert: false, grants: [] }, [])
+    s.load(demo_asks(ST), ST)
+    assert s.alerts.is_empty()
+}
+
+test "an answered ask leaves the board" {
+    let s = opened()
+    update(mut s, .Press(Press { ask: "demo-1", content: s.rail.asks[0].content(), answer: .Allow }), ST)
+    assert s.demo_feeds(ST)
+    assert s.rail.asks.len() == 1 && s.rail.asks[0].id == "demo-2"
+}
+
+test "an answer with no feed to take it stays, and says so" {
+    let s = opened()
+    let real = demo_ask(1, ST)
+    real.id = "codex-1"
+    s.load([real.clone()], ST)
+    update(mut s, .Press(Press { ask: "codex-1", content: real.content(), answer: .Deny }), ST + 1_000)
+    assert s.demo_feeds(ST + 1_000)
+    assert s.rail.asks.len() == 1 && s.rail.trouble("codex-1") == "no feed is connected"
+}
