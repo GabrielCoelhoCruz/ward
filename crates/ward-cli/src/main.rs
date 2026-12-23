@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use ward_cli::{audit, commands};
+use ward_cli::{audit, commands, supervise};
 use ward_core::pre_tool::PreToolAgent;
 
 const USAGE: &str = "\
@@ -26,6 +26,8 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["hook", "claude", "--pre-tool"] => commands::hook_pre_tool(PreToolAgent::Claude, None),
         ["hook", "codex", "--pre-tool"] => commands::hook_pre_tool(PreToolAgent::Codex, None),
+        ["hook", "claude", "--pre-tool", supervise::JUDGE_FLAG] => supervise::judge(PreToolAgent::Claude),
+        ["hook", "codex", "--pre-tool", supervise::JUDGE_FLAG] => supervise::judge(PreToolAgent::Codex),
         // `ward run` also installs the `PermissionRequest` hook. With no rail to ask, it prints
         // nothing and the tool's own dialog decides.
         ["hook", "claude" | "codex"] => {}

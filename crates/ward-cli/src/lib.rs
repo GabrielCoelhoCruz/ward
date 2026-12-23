@@ -7,3 +7,4 @@
 pub mod audit;
 pub mod commands;
 pub mod policy_eval;
+pub mod supervise;
