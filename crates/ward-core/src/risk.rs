@@ -1255,7 +1255,8 @@ fn program_start(words: &[&str]) -> (usize, bool, bool) {
             _ => break,
         }
     }
-    (i, sudo, many)
+    // A wrapper cut short (`timeout`, `sudo -u`) skips a word that is not there.
+    (i.min(words.len()), sudo, many)
 }
 
 /// The command line an `env -S '…'` (`--split-string`) among the wrappers `words` splits and runs.
