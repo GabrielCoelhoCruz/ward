@@ -1,0 +1,275 @@
+/// The verdict for a shell command.
+namespace ward.core
+
+/// The command line of a shell tool call: a string, or an argv list (`["bash", "-lc", "…"]` gives
+/// the string it runs).
+pub fn shell_command(input: std.json.Value) -> Option<str> {
+    let given = input.get_view("command")
+    if given is .None { given = input.get_view("cmd") }
+    let .Some(v) = given else { return .None }
+    if v.as_str() is .Some(s) { return .Some(s) }
+    if !v.is_array() { return .None }
+    let words = texts(v.to_owned())
+    if words.len() >= 3 && among(base(words[0]), "sh bash zsh dash") && words[1].starts_with("-") && words[1].contains("c") { return .Some(words[2].clone()) }
+    .Some(std.text.join([quote(w) for w in words], " "))
+}
+
+priv fn worst(findings: Vec<Finding>) -> Option<RiskCategory> {
+    let out: Option<RiskCategory> = .None
+    let level: RiskLevel = .Safe
+    for f in findings {
+        if f.level >= level {
+            level = f.level
+            out = .Some(f.category)
+        }
+    }
+    out
+}
+
+/// A Red Zone finding an exact allow rule may cover. Formatting a disk, writing raw bytes, secrets
+/// and writes outside the repo are never covered (`allow_paths` opens a folder instead), nor is
+/// turning ward off.
+priv fn waivable(f: Finding) -> bool { f.category != RiskCategory.SecretAccess && f.category != RiskCategory.ScopeEscape && f.kind != "mkfs" && f.kind != "dd of=" }
+
+priv fn told(f: Finding) -> str { "${f.kind}: ${f.detail}" }
+
+pub fn PolicyConfig.shell(c: PolicyConfig, call: ToolCall) -> Verdict needs { std.sys.Fs } {
+    // A deny rule of only wildcards (`*`) is every shell command, however it is written.
+    if c.deny_commands.find_index({ r => only_wildcards(r) }) is .Some(i) { return deny(.Unclassified, "every shell command matches the deny rule `${c.deny_commands[i]}`") }
+    let .Some(command) = shell_command(call.input) else { return ask(.Unclassified, "cannot read the command", .None, false) }
+    let place = Place.of(call)
+    let cwd = place.cwd.clone()
+    for key in ["dir", "cwd", "workdir"] {
+        if text_at(call.input, key) is .Some(d) { cwd = resolve(d, .Some(place.cwd.clone()), place.home) ?? place.cwd.clone() }
+    }
+    let opened: Vec<str> = [place.expand(r) for r in c.allow_paths]
+    let pipes = assess(command, .Some(cwd), .Some(place.root.clone()), c.protected_branches, opened)
+    if c.denied(pipes) is .Some(v) { return v }
+    for p in pipes {
+        // Only the user's own exact rule waives the Red Zone; any rule covers what is left.
+        let whole = !p.moved && c.allow_commands.any({ r => same_rule(r, p.text, command) })
+        for cmd in p.commands {
+            let own = whole || (!p.moved && c.allow_commands.any({ r => same_rule(r, cmd.text, command) }))
+            if c.stopped(cmd.findings, own, cmd.text, p.moved) is .Some(v) { return v }
+        }
+        if c.stopped(p.findings, whole, p.text, p.moved) is .Some(v) { return v }
+    }
+    for p in pipes {
+        let whole = !p.moved && (c.allow_commands.any({ r => same_rule(r, p.text, command) }) || c.repo_allow_commands.any({ r => canonical(r) == p.text }))
+        if whole { continue }
+        for cmd in p.commands {
+            if c.allow_commands.any({ r => matches_rule(r, cmd.words) }) || c.repo_allow_commands.any({ r => matches_rule(r, cmd.words) }) { continue }
+            // Allowed above by an exact rule.
+            if cmd.findings.any({ f => f.level == RiskLevel.RedZone }) { continue }
+            if cmd.findings.find_index({ f => f.level == RiskLevel.Caution }) is .Some(i) {
+                return ask(cmd.findings[i].category, told(cmd.findings[i]), suggest(cmd), false)
+            }
+            if !((c.mode == PolicyMode.Guard && guard_safe(cmd)) || routine(cmd.text)) {
+                return ask(.Unclassified, "`${cmd.text}` is not a known local command", suggest(cmd), false)
+            }
+        }
+    }
+    allow("local command")
+}
+
+/// The stop for the first Red Zone finding no rule waives; `waived`: an exact rule covers `text`.
+priv fn PolicyConfig.stopped(c: PolicyConfig, findings: Vec<Finding>, waived: bool, text: str, moved: bool) -> Option<Verdict> {
+    for f in findings {
+        if f.level != RiskLevel.RedZone || (waivable(f) && waived) { continue }
+        let rule: Option<str> = if waivable(f) && !moved { .Some(text.clone()) } else { .None }
+        return .Some(stop(f.category, told(f), rule, c.checkpoint))
+    }
+    .None
+}
+
+/// The refusal for the first command or pipe a deny rule matches.
+priv fn PolicyConfig.denied(c: PolicyConfig, pipes: Vec<Pipeline>) -> Option<Verdict> needs { std.sys.Fs } {
+    if c.deny_commands.is_empty() { return .None }
+    for p in pipes {
+        for cmd in p.commands {
+            if c.deny_rule(cmd.words, cmd.start, 0) is .Some(rule) { return .Some(deny(worst(cmd.findings) ?? .Unclassified, "`${cmd.text}` matches the deny rule `${rule}`")) }
+        }
+    }
+    // A rule that names a redirection matches the command or pipeline as written, with it.
+    for p in pipes {
+        let written: Vec<str> = [cmd.text.clone() for cmd in p.commands]
+        written.push(p.text.clone())
+        for text in written {
+            let words = words_of(text, "")
+            let .Some(i) = c.deny_commands.find_index({ r => matches_rule(r, words) || matches_rule(glue_redirects(r), words) }) else { continue }
+            let category: Option<RiskCategory> = .None
+            for cmd in p.commands { if category is .None { category = worst(cmd.findings) } }
+            return .Some(deny(category ?? .Unclassified, "`${text}` matches the deny rule `${c.deny_commands[i]}`"))
+        }
+    }
+    .None
+}
+
+/// The deny rule one simple command (`words`, its program at `start`) matches: as written, from
+/// its program on, with its program named without its folder (`/usr/bin/git`), and for a command
+/// that runs another command line (`bash -c '…'`, `eval …`, `find -exec …`) any command in that line.
+priv fn PolicyConfig.deny_rule(c: PolicyConfig, words: Vec<str>, start: u64, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    let program = tail(words, start)
+    let name = base(nth(program, 0))
+    let args = tail(program, 1)
+    let bare = program.clone()
+    if !bare.is_empty() { bare[0] = name.clone() }
+    // `git -C dir push` is `git push`: git's own options come before its subcommand.
+    let plain = bare.clone()
+    if name == "git" {
+        plain = tail(args, git_subcommand(args))
+        let _ = try { plain.insert(0, "git")? } catch { NotFound {} => () }
+    }
+    if c.deny_commands.find_index({ r => matches_rule(r, words) || matches_rule(r, program) || matches_rule(r, bare) || matches_rule(r, plain) }) is .Some(i) {
+        return .Some(c.deny_commands[i].clone())
+    }
+    if depth >= 8 { return .None }
+    let inner: Vec<str> = []
+    if is_shell(name) {
+        if args.find_index({ a => short(a, 'c') }) is .Some(i) {
+            for a in tail(args, i + 1) {
+                if !a.starts_with("-") {
+                    inner.push(a.clone())
+                    break
+                }
+            }
+        }
+    } else if name == "eval" {
+        inner.push(std.text.join(args, " "))
+    } else if name == "find" {
+        let i: u64 = 0
+        while i < args.len() {
+            i += 1
+            if !among(args[i - 1], "-exec -execdir -ok -okdir") { continue }
+            let run: Vec<str> = []
+            while i < args.len() && !among(args[i], "; \\; +") {
+                run.push(quote(args[i]))
+                i += 1
+            }
+            inner.push(std.text.join(run, " "))
+        }
+    }
+    for line in inner {
+        for p in assess(line, .None, .None, [], []) {
+            for cmd in p.commands { if c.deny_rule(cmd.words, cmd.start, depth + 1) is .Some(rule) { return .Some(rule) } }
+        }
+    }
+    .None
+}
+
+/// The exact allow rule `rule` names the command whose `canonical` text is `text`, in the call's
+/// command line `raw`. Canonical text drops quoting, so `'$OUT'`, `"$OUT"` and `$OUT` read alike
+/// though a shell expands them differently. When `text` holds anything an expansion, quoting or a
+/// redirection could change (`$`, a backtick, a glob, `~`, a quote, a backslash, braces, `>`), the
+/// rule must be the whole command line, quoted and expanded the same way (`same_command`);
+/// otherwise the call needs review.
+priv fn same_rule(rule: str, text: str, raw: str) -> bool {
+    if canonical(rule) != text { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(is_alpha(c) || is_digit(c) || one_of(c, " -_./:=@%+,|;")) { return same_command(rule, raw) }
+    }
+    true
+}
+
+/// `rule` covers the command `words`: word by word, `*` inside a word is any text, and a last word
+/// `*` is any further words (`docker compose *`).
+priv fn matches_rule(rule: str, words: Vec<str>) -> bool {
+    let pattern = words_of(rule, "")
+    let open = !pattern.is_empty() && pattern[pattern.len() - 1] == "*"
+    if open { pattern.truncate(pattern.len() - 1) }
+    if pattern.is_empty() || words.len() < pattern.len() || (!open && words.len() > pattern.len()) { return false }
+    for i in 0..pattern.len() { if !glob(pattern[i], words[i]) { return false } }
+    true
+}
+
+/// `rule` with each redirection joined to its target (`> /dev/null` → `>/dev/null`), the way
+/// `canonical` writes a command.
+priv fn glue_redirects(rule: str) -> str {
+    let out = ""
+    let glue = true
+    for w in words_of(rule, "") {
+        if !glue { out.push(" ") }
+        out.push(w)
+        let op = trim_start_of(w, "0123456789&")
+        glue = has_any(op, "<>") && trim_start_of(op, "<>|").is_empty()
+    }
+    out
+}
+
+/// "Allow for repo" for an unknown command: its program and subcommand with `*` (`npm install *`,
+/// `git push *`), or its program with `*` (`curl *`). None when a wrapper runs it or its program
+/// runs arbitrary code (`bash`, `python`, `sudo`), where a wildcard would allow anything.
+priv fn suggest(c: Command) -> Option<str> {
+    if c.start != 0 || c.words.is_empty() { return .None }
+    let program = c.words[0].clone()
+    if runs_anything(program) || has_any(program, "$$`(") { return .None }
+    let sub = nth(c.words, 1)
+    if subcommand(sub) && among(base(program), "git cargo npm pnpm yarn bun npx bunx go docker podman kubectl brew pip pip3 uv poetry gh aws gcloud terraform fly flyctl vercel make just apt apt-get dnf rustup swift deno mise helm dotnet mvn gradle") {
+        return .Some("${program} ${sub} *")
+    }
+    .Some("${program} *")
+}
+
+/// `word` reads as a subcommand: a lower-case letter, then letters, digits, `-`, `:` and `_`.
+priv fn subcommand(word: str) -> bool {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(is_alpha(c) || (i > 0 && (is_digit(c) || one_of(c, "-:_")))) { return false }
+    }
+    !word.is_empty() && word.byte(0) >= 'a'
+}
+
+/// A command Guard mode runs silently once the risk check found nothing in it: reading, searching,
+/// building, testing, formatting and local git. Package installs, network tools, deploys,
+/// interpreters and unknown programs are not on it.
+priv fn guard_safe(c: Command) -> bool {
+    for w in head(c.words, c.start) { if among(base(w), "sudo doas") || (w.contains("=") && !w.starts_with("-")) { return false } }
+    let words = tail(c.words, c.start)
+    if words.is_empty() { return true }
+    let program = words[0].clone()
+    let args = tail(words, 1)
+    // A path is a script of the repo: arbitrary code.
+    if program.contains("/") { return false }
+    let pos: Vec<str> = []
+    for a in args { if !a.starts_with("-") { pos.push(a.clone()) } }
+    let sub = nth(pos, 0)
+    if args.len() == 1 && among(args[0], "--version --help") { return true }
+    if among(program, "ls pwd cat head tail wc echo printf true false : test [ sleep date sort uniq cut tr diff cmp comm jq yq basename dirname realpath readlink stat file du which type tree rg grep egrep fgrep column nl paste tac rev xxd hexdump od shasum sha256sum md5 md5sum uname whoami id cd pushd popd export mkdir touch cp ln tee chmod pytest mypy ruff tsc eslint prettier black isort rustfmt gofmt goimports vitest jest biome oxlint shellcheck shfmt clang-format swiftformat swiftlint") { return true }
+    match program {
+        "env" => args.is_empty()
+        "find" => !(any_starts(args, "-exec") || any_starts(args, "-ok") || any_starts(args, "-fprint") || any_among(args, "-delete -fls"))
+        "fd" | "fdfind" => !any_among(args, "-x --exec -X --exec-batch")
+        "sed" => pos.is_empty() || sed_safe(sub)
+        "awk" => !args.any({ a => mentions(a, ["system", "|", ">", "getline"]) })
+        "git" => match sub {
+            "status" | "diff" | "log" | "show" | "add" | "commit" | "switch" | "checkout" | "branch" | "fetch" | "rev-parse" | "blame" | "ls-files" | "describe" | "shortlog" | "merge-base" | "tag" | "restore" | "reset" | "init" | "mv" | "grep" => true
+            "reflog" => pos.len() == 1 || pos[1] == "show"
+            "remote" => pos.len() == 1
+            "stash" => pos.len() == 1 || among(pos[1], "push list show apply pop save")
+            _ => false
+        }
+        "cargo" => among(sub, "build b check c test t run r fmt clippy doc bench clean tree metadata nextest fix")
+        "npm" | "pnpm" | "yarn" | "bun" => if among(sub, "run run-script") { pos.len() > 1 && !risky_name(pos[1]) } else { among(sub, "test t lint typecheck check build dev start format fmt ls list outdated why") }
+        "go" => among(sub, "build test vet run fmt generate list doc version env")
+        "make" | "just" => !pos.any({ t => risky_name(t) || t.contains("=") }) && !any_among(args, "-f --justfile")
+        "python" | "python3" => nth(args, 0) == "-m" && among(nth(args, 1), "pytest unittest mypy black ruff")
+        "swift" | "dotnet" => among(sub, "build test")
+        _ => false
+    }
+}
+
+priv fn risky_name(s: str) -> bool { mentions(s, ["deploy", "publish", "release", "destroy", "prod", "upload", "push"]) }
+
+/// A `sed` script that only edits text: no `e` (run a command), `w` (write a file) or `r` (read
+/// one) command or flag.
+priv fn sed_safe(script: str) -> bool {
+    for part in script.replace("\n", ";").replace("}", ";").split(";") {
+        let cmd = trim_start_of(part, "0123456789 ,$$!{")
+        if starts_with_any(cmd, "ewWrR") { return false }
+        if cmd.len() < 2 || cmd.byte(0) != 's' { continue }
+        let mark = cmd[1..step(cmd, 1)].clone()
+        if has_any(nth(cmd.split(mark), 3), "ew") { return false }
+    }
+    true
+}

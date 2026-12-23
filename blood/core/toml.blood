@@ -1,0 +1,388 @@
+/// The part of TOML a policy file needs, read and edited in place.
+namespace ward.core
+
+/// A policy file that cannot be read, and where (`line 3: expected a value`).
+@derive(Eq)
+pub struct BadPolicy { pub why: str }
+
+/// A TOML value: strings, booleans and lists. Anything else (numbers, dates, inline tables) is read
+/// past and kept as `Other`.
+@derive(Eq)
+pub enum Toml {
+    Str(str)
+    Bool(bool)
+    List(Vec<Toml>)
+    Other
+}
+
+/// One `key = value` line: whether it sits under a `[table]`, where its value starts and ends, and
+/// the place just past its line.
+pub struct Entry {
+    pub table: bool
+    pub key: str
+    pub value: Toml
+    pub line: u64
+    pub from: u64
+    pub to: u64
+    pub line_end: u64
+}
+
+pub struct Doc {
+    pub entries: Vec<Entry> = []
+    /// Where the first `[table]` line starts.
+    pub first_table: Option<u64> = .None
+}
+
+/// Lists nested deeper than this are an error: each level takes stack, and a policy needs one.
+const MAX_LISTS: u64 = 64
+
+/// `depth`: how many lists the value being read sits in.
+priv struct Parser { s: str, i: u64 = 0, depth: u64 = 0 }
+
+/// The byte order mark an editor may start a file with.
+const MARK: str = "\u{feff}"
+
+pub fn parse_doc(text: str) -> Doc fails { BadPolicy } {
+    let p = Parser { s: text.clone(), i: if text.starts_with(MARK) { MARK.len() } else { 0 } }
+    let doc = Doc {}
+    let table = false
+    loop {
+        p.blank()
+        if p.done() { return doc }
+        if p.peek() == '[' {
+            if doc.first_table is .None {
+                let at = p.i
+                while at > 0 && p.s.byte(at - 1) != '\n' { at -= 1 }
+                doc.first_table = .Some(at)
+            }
+            p.i += 1
+            let array = p.eat('[')
+            let _ = p.key()?
+            if !p.eat(']') || (array && !p.eat(']')) { fail p.bad(p.i, "expected `]`") }
+            p.eol()?
+            table = true
+            continue
+        }
+        let line = p.line(p.i)
+        let key = p.key()?
+        p.spaces()
+        if !p.eat('=') { fail p.bad(p.i, "expected `=`") }
+        p.spaces()
+        let from = p.i
+        let value = p.value()?
+        let to = p.i
+        p.eol()?
+        doc.entries.push(Entry { table, key, value, line, from, to, line_end: p.i })
+    }
+}
+
+priv fn Parser.done(p: Parser) -> bool { p.i >= p.s.len() }
+
+/// The byte at the cursor; NUL at the end, which `done` tells from a NUL in the text.
+priv fn Parser.peek(p: Parser) -> u8 { if p.done() { 0 } else { p.s.byte(p.i) } }
+
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    let yes = !p.done() && p.peek() == c
+    if yes { p.i += 1 }
+    yes
+}
+
+priv fn Parser.line(p: Parser, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min(at, p.s.len()) { if p.s.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn Parser.bad(p: Parser, at: u64, why: str) -> BadPolicy { BadPolicy { why: "line ${p.line(at)}: ${why}" } }
+
+priv fn Parser.spaces(mut p: Parser) { while !p.done() && one_of(p.peek(), " \t") { p.i += 1 } }
+
+priv fn Parser.comment(mut p: Parser) { if p.peek() == '#' { while !p.done() && p.peek() != '\n' { p.i += 1 } } }
+
+/// Spaces, comments and newlines.
+priv fn Parser.blank(mut p: Parser) {
+    loop {
+        p.spaces()
+        p.comment()
+        if !(p.eat('\n') || p.eat('\r')) { break }
+    }
+}
+
+priv fn Parser.eol(mut p: Parser) fails { BadPolicy } {
+    p.spaces()
+    p.comment()
+    let _ = p.eat('\r')
+    if !p.done() && !p.eat('\n') { fail p.bad(p.i, "expected the end of the line") }
+}
+
+priv fn Parser.key(mut p: Parser) -> str fails { BadPolicy } {
+    let out = ""
+    loop {
+        p.spaces()
+        let c = p.peek()
+        if c == '"' {
+            out.push(p.basic()?)
+        } else if c == '\'' {
+            out.push(p.literal()?)
+        } else {
+            let from = p.i
+            while is_alpha(p.peek()) || is_digit(p.peek()) || one_of(p.peek(), "_-") { p.i += 1 }
+            if from == p.i { fail p.bad(p.i, "expected a key") }
+            out.push(p.s[from..p.i])
+        }
+        p.spaces()
+        if !p.eat('.') { return out }
+        out.push(".")
+    }
+}
+
+priv fn Parser.value(mut p: Parser) -> Toml fails { BadPolicy } {
+    let from = p.i
+    let c = p.peek()
+    if std.text.matches_at(p.s, from, "\"\"\"") { return .Str(p.multiline("\"\"\"")?) }
+    if std.text.matches_at(p.s, from, "'''") { return .Str(p.multiline("'''")?) }
+    if c == '"' { return .Str(p.basic()?) }
+    if c == '\'' { return .Str(p.literal()?) }
+    if c == '[' {
+        if p.depth >= MAX_LISTS { fail p.bad(from, "list nested too deep") }
+        p.depth += 1
+        let list = p.list()?
+        p.depth -= 1
+        return .List(list)
+    }
+    if c == '{' {
+        p.inline_table()?
+        return .Other
+    }
+    while !p.done() && !one_of(p.peek(), ",]\n#\r") { p.i += 1 }
+    let v = trim_end(p.s[from..p.i])
+    if v.is_empty() { fail p.bad(from, "expected a value") }
+    if v == "true" || v == "false" { return .Bool(v == "true") }
+    if is_digit(v.byte(0)) || one_of(v.byte(0), "+-") || among(v, "inf nan") { return .Other }
+    fail p.bad(from, "`${v}` is not a value")
+}
+
+priv fn Parser.inline_table(mut p: Parser) fails { BadPolicy } {
+    let from = p.i
+    let depth: u64 = 0
+    while !p.done() {
+        let c = p.peek()
+        if c == '"' {
+            let _ = p.basic()?
+            continue
+        }
+        p.i += 1
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return }
+        }
+    }
+    fail p.bad(from, "unclosed inline table")
+}
+
+priv fn Parser.list(mut p: Parser) -> Vec<Toml> fails { BadPolicy } {
+    let from = p.i
+    p.i += 1
+    let items: Vec<Toml> = []
+    loop {
+        p.blank()
+        if p.eat(']') { return items }
+        if p.done() { fail p.bad(from, "unclosed list") }
+        items.push(p.value()?)
+        p.blank()
+        if p.eat(']') { return items }
+        if !p.eat(',') { fail p.bad(if p.done() { from } else { p.i }, "expected `,` or `]`") }
+    }
+}
+
+/// A `"…"` string.
+priv fn Parser.basic(mut p: Parser) -> str fails { BadPolicy } {
+    let from = p.i
+    p.i += 1
+    let out = ""
+    loop {
+        if p.done() || p.peek() == '\n' { fail p.bad(from, "unclosed string") }
+        let c = p.peek()
+        if c == '\\' {
+            p.i += 1
+            out.push(p.escape(from)?)
+        } else {
+            let start = p.i
+            p.i = step(p.s, start)
+            if c == '"' { return out }
+            out.push(p.s[start..p.i])
+        }
+    }
+}
+
+/// The character an escape names, its backslash just read, in the string that starts at `from`.
+priv fn Parser.escape(mut p: Parser, from: u64) -> str fails { BadPolicy } {
+    let c = p.peek()
+    if p.done() || c >= 128 { fail p.bad(from, "bad escape") }
+    p.i += 1
+    match c {
+        'n' => "\n"
+        't' => "\t"
+        'r' => "\r"
+        'b' => "\u{8}"
+        'f' => "\u{c}"
+        'e' => "\u{1b}"
+        '"' => "\""
+        '\\' => "\\"
+        'u' | 'U' => {
+            let n: u64 = 0
+            let digits: u64 = if c == 'u' { 4 } else { 8 }
+            for _ in 0..digits {
+                let .Some(d) = digit_of(p.peek(), 16) else { fail p.bad(from, "bad unicode escape") }
+                n = n * 16 + d.to_u64()
+                p.i += 1
+            }
+            let text = char_text(n)
+            if text.is_empty() { fail p.bad(from, "bad unicode escape") }
+            text
+        }
+        _ => fail p.bad(from, "bad escape")
+    }
+}
+
+/// A `'…'` string.
+priv fn Parser.literal(mut p: Parser) -> str fails { BadPolicy } {
+    let from = p.i
+    p.i += 1
+    while !p.done() && !one_of(p.peek(), "'\n") { p.i += 1 }
+    let to = p.i
+    if !p.eat('\'') { fail p.bad(from, "unclosed string") }
+    p.s[from + 1..to].clone()
+}
+
+/// A string between triple quotes.
+priv fn Parser.multiline(mut p: Parser, quote: str) -> str fails { BadPolicy } {
+    let from = p.i
+    p.i += 3
+    let _ = p.eat('\n')
+    let out = ""
+    loop {
+        if std.text.matches_at(p.s, p.i, quote) {
+            p.i += 3
+            return out
+        }
+        if p.done() { fail p.bad(from, "unclosed string") }
+        let start = p.i
+        if p.peek() == '\\' && quote == "\"\"\"" {
+            p.i += 1
+            let end = p.i
+            while end < p.s.len() && one_of(p.s.byte(end), " \t") { end += 1 }
+            if end < p.s.len() && one_of(p.s.byte(end), "\r\n") {
+                // A backslash that ends a line joins the next text line to this one.
+                while !p.done() && one_of(p.peek(), " \t\r\n") { p.i += 1 }
+            } else {
+                out.push(p.escape(from)?)
+            }
+        } else {
+            p.i = step(p.s, start)
+            out.push(p.s[start..p.i])
+        }
+    }
+}
+
+/// `value` as a TOML basic string.
+priv fn toml_string(value: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < value.len() {
+        let to = step(value, i)
+        let c = std.text.scalar_at(value, i)
+        if c == '"' || c == '\\' {
+            out.push("\\")
+            out.push(value[i..to])
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c < 32 || (c >= 127 && c < 160) {
+            out.push("\\u${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}")
+        } else {
+            out.push(value[i..to])
+        }
+        i = to
+    }
+    out.push("\"")
+    out
+}
+
+/// `existing` with `pattern` added to `allow_commands`, keeping its comments, other keys and
+/// tables. Unchanged when the pattern is already there, or when the text is not valid TOML
+/// (`PolicyConfig.parse_toml` says why).
+pub fn add_repo_allow_command(existing: str, pattern: str) -> str { add_to_list(existing, "allow_commands", pattern) }
+
+/// `existing` with `pattern` added to `allow_paths`. See `add_repo_allow_command`.
+pub fn add_repo_allow_path(existing: str, pattern: str) -> str { add_to_list(existing, "allow_paths", pattern) }
+
+priv fn add_to_list(text: str, key: str, pattern: str) -> str {
+    // A byte order mark stays first; the edit works on the text after it.
+    if after(text, MARK) is .Some(rest) { return "${MARK}${add_to_list(rest, key, pattern)}" }
+    let doc = parse_doc(text) catch { BadPolicy { .. } => return text.clone() }
+    let item = toml_string(pattern)
+    let last_top: Option<u64> = .None
+    for i in 0..doc.entries.len() {
+        if doc.entries[i].table { continue }
+        if doc.entries[i].key == key { return extend_list(text, doc.entries[i], pattern, item) }
+        last_top = .Some(i)
+    }
+    let line = "${key} = [${item}]\n"
+    let at = if last_top is .Some(i) { doc.entries[i].line_end } else { doc.first_table ?? text.len() }
+    let front = text[..at].clone()
+    let back = text[at..].clone()
+    let gap = if front.is_empty() || front.ends_with("\n") { "" } else { "\n" }
+    let blank = if last_top is .None && !(doc.first_table is .None) { "\n" } else { "" }
+    "${front}${gap}${line}${blank}${back}"
+}
+
+/// `text` with `item` (`pattern` as TOML) at the end of the list `e` holds.
+priv fn extend_list(text: str, e: Entry, pattern: str, item: str) -> str {
+    let e_value = e.value.clone()
+    let .List(items) = e_value else { return text.clone() }
+    if items.any({ v => v == Toml.Str(pattern.clone()) }) { return text.clone() }
+    let close = e.to - 1
+    let last = list_tail(text, e.from)
+    let line_start = close
+    while line_start > 0 && text.byte(line_start - 1) != '\n' { line_start -= 1 }
+    if line_start <= e.from || !trim(text[line_start..close]).is_empty() {
+        let front = trim_end(text[..close])
+        let sep = if last is .Some(l) { if l.1 { " " } else { ", " } } else { "" }
+        let back = text[close..].clone()
+        return "${front}${sep}${item}${back}"
+    }
+    // The closing bracket stands alone on its line: the item takes a line before it.
+    let first_line = nth(text[e.from + 1..close].clone().split("\n"), 1)
+    let indent = first_line[..first_line.len() - trim_start_of(first_line, " \t").len()].clone()
+    if trim(first_line).is_empty() || indent.is_empty() { indent = "    " }
+    let front = text[..line_start].clone()
+    if last is .Some(l) {
+        if !l.1 {
+            front = text[..l.0].clone()
+            front.push(",")
+            front.push(text[l.0..line_start])
+        }
+    }
+    let back = text[line_start..].clone()
+    "${front}${indent}${item},\n${back}"
+}
+
+/// For the list that starts at `at` in `text`: the place just past its last item, and whether a
+/// comma follows that item. `.None` for an empty list.
+priv fn list_tail(text: str, at: u64) -> Option<(u64, bool)> {
+    let p = Parser { s: text.clone(), i: at + 1 }
+    let last: Option<(u64, bool)> = .None
+    loop {
+        p.blank()
+        if p.done() || p.peek() == ']' { return last }
+        let _ = p.value() catch { BadPolicy { .. } => return last }
+        let end = p.i
+        p.blank()
+        let comma = p.eat(',')
+        last = .Some((end, comma))
+        if !comma { return last }
+    }
+}

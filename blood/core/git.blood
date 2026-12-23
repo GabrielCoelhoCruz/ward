@@ -1,0 +1,321 @@
+/// `git`: the commands that lose work, change its config or rewrite history, and where a push goes.
+namespace ward.core
+
+/// How many words of `args` are git's own options (`-C path`, `-c key=value`), before its subcommand.
+pub fn git_subcommand(args: Vec<str>) -> u64 { options_end(args, "-C -c --git-dir --work-tree --namespace --exec-path --super-prefix --config-env") }
+
+pub fn Run.git(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let at = git_subcommand(args)
+    let i: u64 = 0
+    while i < at {
+        // `-c core.hooksPath=…` and `--config-env=core.hooksPath=…` run hooks from elsewhere.
+        let setting = if among(args[i], "-c --config-env") { nth(args, i + 1) } else { after(args[i], "--config-env=") ?? "" }
+        if split_once(setting, "=") is .Some(p) { if hooks_path(p.0) { hooks_path_change(mut out) } }
+        i += if among(args[i], "-C -c --git-dir --work-tree --namespace --exec-path --super-prefix --config-env") { 2 } else { 1 }
+    }
+    if at >= args.len() { return }
+    let rest = tail(args, at + 1)
+    let forced = long(rest, "--force") || any_short(rest, "f")
+    let dry = long(rest, "--dry-run") || any_short(rest, "n")
+    match args[at] {
+        "config" => git_config(rest, mut out)
+        "rm" if !dry && !rest.contains("--cached") => if any_short(rest, "r") && positionals(rest).any({ p => among(p, ". ./ :/") || has_any(p, "*?") }) {
+            red(mut out, .DestructiveGit, "git rm -r .", "deletes every tracked file from the tree and the disk")
+        } else if forced {
+            red(mut out, .DestructiveGit, "git rm -f", "deletes files even with uncommitted changes")
+        }
+        "update-ref" if rest.contains("-d") => red(mut out, .DestructiveGit, "git update-ref -d", "deletes a branch or ref with no check")
+        "filter-branch" => red(mut out, .DestructiveGit, "git filter-branch", "rewrites the whole history")
+        "filter-repo" if !rest.contains("--dry-run") => red(mut out, .DestructiveGit, "git filter-repo", "rewrites the whole history")
+        "gc" if any_among(rest, "--prune=now --prune=all") => red(mut out, .DestructiveGit, "git gc --prune=now", "deletes unreachable commits for good")
+        "prune" if !dry => red(mut out, .DestructiveGit, "git prune", "deletes unreachable commits for good")
+        "worktree" if nth(rest, 0) == "remove" && forced => red(mut out, .DestructiveGit, "git worktree remove --force", "deletes a worktree and its uncommitted changes")
+        "push" => {
+            // `git -C dir` runs in `dir`; the repo is found from there.
+            let dir = if r.dir is .None { r.root.clone() } else { r.dir.clone() }
+            for k in 1..at { if args[k - 1] == "-C" { dir = resolve(args[k], dir, r.home) } }
+            let repo = Repo {}
+            if !r.remote { if dir is .Some(d) { repo = r.find_repo(d) } }
+            git_push(rest, r.protected, repo, forced, mut out)
+        }
+        "reset" if long(rest, "--hard") => red(mut out, .DestructiveGit, "git reset --hard", "throws away uncommitted changes")
+        "clean" if forced && !rest.contains("--dry-run") && !any_short(rest, "n") => red(mut out, .DestructiveGit, "git clean -f", "deletes untracked files")
+        "checkout" => {
+            if rest.contains("-B") { branch_moved(mut out) }
+            let pos = positionals(rest)
+            let dashes = (index_of(rest, "--") ?? rest.len()) + 1 < rest.len()
+            let first = nth(pos, 0)
+            let path = first == "." || first.starts_with("./") || has_any(first, "*?")
+            if forced || dashes || (!any_among(rest, "-b -B --orphan") && (pos.len() >= 2 || path)) {
+                red(mut out, .DestructiveGit, "git checkout --", "overwrites files with another version, losing changes")
+            }
+        }
+        "restore" => {
+            let staged = rest.contains("--staged") || any_short(rest, "S")
+            if !staged || long(rest, "--worktree") || any_short(rest, "W") { red(mut out, .DestructiveGit, "git restore", "throws away changes to files") }
+        }
+        "branch" if any_short(rest, "D") || ((long(rest, "--delete") || any_short(rest, "d")) && forced) => red(mut out, .DestructiveGit, "git branch -D", "deletes a branch even if it is not merged")
+        // `-M` and `-C` are `--move --force` and `--copy --force`: they overwrite the branch named last.
+        "branch" if forced || any_short(rest, "MC") => branch_moved(mut out)
+        "reflog" if among(nth(rest, 0), "expire delete") && !dry => red(mut out, .DestructiveGit, "git reflog expire", "deletes the history that undoes mistakes")
+        "stash" => if rest.find_index({ a => !a.starts_with("-") }) is .Some(k) {
+            if rest[k] == "drop" { red(mut out, .DestructiveGit, "git stash drop", "deletes a stash") }
+            if rest[k] == "clear" { red(mut out, .DestructiveGit, "git stash clear", "deletes every stash") }
+        }
+        "switch" if rest.contains("-C") || long(rest, "--force-create") => branch_moved(mut out)
+        "switch" if long(rest, "--discard-changes") || forced => red(mut out, .DestructiveGit, "git switch --discard-changes", "throws away uncommitted changes")
+        _ => {}
+    }
+}
+
+priv fn branch_moved(mut out: Vec<Finding>) { red(mut out, .DestructiveGit, "git branch -f", "moves a branch, dropping its commits") }
+
+/// The config key `core.hooksPath`, in any case.
+priv fn hooks_path(key: str) -> bool { std.text.eq_ignore_ascii_case(key, "core.hooksPath") }
+
+priv fn hooks_path_change(mut out: Vec<Finding>) { red(mut out, .ScopeEscape, "git hooks path", "changes where git finds hooks, which run on every commit") }
+
+/// `git config`: a write to the global or system file, or any change of `core.hooksPath`. Reads
+/// (`--get`, `--list`, a key alone) pass.
+priv fn git_config(rest: Vec<str>, mut out: Vec<Finding>) {
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        if among(rest[i], "-f --file --blob --type --default --comment --value") { i += 1 } else if !rest[i].starts_with("-") { keys.push(rest[i].clone()) }
+        i += 1
+    }
+    let sub = nth(keys, 0)
+    let writes = false
+    if among(sub, "list get set unset rename-section remove-section edit") {
+        writes = !among(sub, "list get")
+        keys = tail(keys, 1)
+    } else {
+        let reads = any_among(rest, "--get --get-all --get-regexp --get-urlmatch --get-color --get-colorbool --list -l")
+        writes = any_among(rest, "--unset --unset-all --add --replace-all --rename-section --remove-section -e --edit") || (!reads && keys.len() >= 2)
+    }
+    if !writes { return }
+    if any_among(rest, "--global --system") { red(mut out, .ScopeEscape, "git config --global", "changes your git config for every repo") }
+    if hooks_path(nth(keys, 0)) { hooks_path_change(mut out) }
+}
+
+/// What a push sends: `--force`, `--delete`, and the branches it lands on. A refspec names its
+/// destination (`HEAD:main`, `feature`); `HEAD`, a bare `git push` or `git push origin` lands
+/// where the repo's git files say (`Repo.destinations`). A destination that cannot be told is Red
+/// Zone when any branch is protected. Branch names compare without case (`HEAD:Main`).
+priv fn git_push(rest: Vec<str>, protected: Vec<str>, repo: Repo, forced: bool, mut out: Vec<Finding>) {
+    let force = forced || rest.any({ a => a.len() > 1 && a.starts_with("+") }) || long(rest, "--mirror")
+    if force { red(mut out, .DestructiveGit, "git push --force", "rewrites history on the remote") }
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        if among(rest[i], "-o --push-option --repo --receive-pack --exec") { i += 1 } else if !rest[i].starts_with("-") { pos.push(rest[i].clone()) }
+        i += 1
+    }
+    let refspecs = tail(pos, 1)
+    let remote = pos.get_cloned(0)
+    let delete = long(rest, "--delete") || long(rest, "--prune") || any_short(rest, "d") || refspecs.any({ s => s.len() > 1 && s.starts_with(":") })
+    if delete { red(mut out, .DestructiveGit, "git push --delete", "deletes branches on the remote") }
+    // Every branch at once, or every branch the remote also has: a protected one among them.
+    let every = long(rest, "--all") || long(rest, "--branches") || long(rest, "--mirror")
+    let tags_only = refspecs.is_empty() && long(rest, "--tags") && !long(rest, "--follow-tags")
+    let dests: Option<Vec<str>> = if every { .None } else if tags_only || delete { .Some([]) } else if refspecs.is_empty() { repo.destinations(remote) } else { landings(refspecs, remote, repo) }
+    let protected_hit = false
+    if dests is .Some(names) {
+        for name in names {
+            let dst = plain_branch(name)
+            if protected.find_index({ b => std.text.eq_ignore_ascii_case(b, dst) }) is .Some(k) {
+                red(mut out, .ProtectedBranchPush, "git push to protected branch", "pushes to ${protected[k]}")
+                protected_hit = true
+            }
+        }
+    } else if !protected.is_empty() {
+        red(mut out, .ProtectedBranchPush, "git push to unknown branch", "cannot tell which branch it pushes to; it may be ${std.text.join(protected, " or ")}")
+        protected_hit = true
+    }
+    if !(force || delete || protected_hit) { caution(mut out, .NetworkExfil, "git push", "sends commits to a remote") }
+}
+
+priv fn plain_branch(name: str) -> str { after(name, "refs/heads/") ?? name.clone() }
+
+/// Where each of `refspecs` lands; `.None` when one cannot be told.
+priv fn landings(refspecs: Vec<str>, remote: Option<str>, repo: Repo) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for spec in refspecs {
+        let s = trim_start_of(spec, "+")
+        let at = s.len()
+        while at > 0 && s.byte(at - 1) != ':' { at -= 1 }
+        if at > 0 {
+            out.push(s[at..].clone())
+        } else if among(s, "HEAD @") {
+            let .Some(more) = repo.mapped(remote, .None) else { return .None }
+            for m in more { out.push(m.clone()) }
+        } else if repo.mapped(remote, .Some(s.clone())) is .Some(more) {
+            for m in more { out.push(m.clone()) }
+        } else {
+            out.push(s)
+        }
+    }
+    .Some(out)
+}
+
+/// One `key = value` of a git config file.
+priv struct Setting { key: str, value: str }
+
+/// What a repo's git files say about where a push goes: the branch `HEAD` names (`.None` when
+/// detached) and the config entries of the repo, the user's global files and the files they
+/// include, as `section.subsection.key` (section and key in lower case) with every value set.
+/// Conditional includes count as if they applied, so a value is one of the ones a push may use.
+priv struct Repo {
+    /// Its files were found and read.
+    known: bool = false
+    branch: Option<str> = .None
+    config: Vec<Setting> = []
+}
+
+/// The repo `dir` is in, read from its `.git` folder or a worktree's `.git` file.
+priv fn Run.find_repo(mut r: Run, dir: str) -> Repo needs { std.sys.Fs } {
+    let at = normalize(dir)
+    let git_dir = ""
+    let head = ""
+    loop {
+        let dot = "${trim_end_of(at, "/")}/.git"
+        if r.budget.read("${dot}/HEAD") is .Some(text) {
+            git_dir = dot
+            head = text
+            break
+        }
+        if r.budget.read(dot) is .Some(link) {
+            let .Some(target) = after(trim(link), "gitdir:") else { return Repo {} }
+            let .Some(real) = resolve(trim(target), .Some(at), r.home) else { return Repo {} }
+            let .Some(text) = r.budget.read("${real}/HEAD") else { return Repo {} }
+            git_dir = real
+            head = text
+            break
+        }
+        if at == "/" || !at.starts_with("/") || r.budget.spent { return Repo {} }
+        at = parent_dir(at)
+    }
+    let common = git_dir.clone()
+    if r.budget.read("${git_dir}/commondir") is .Some(c) {
+        let .Some(shared) = resolve(trim(c), .Some(git_dir), .None) else { return Repo {} }
+        common = shared
+    }
+    let repo = Repo { known: true }
+    if after(trim(head), "ref:") is .Some(name) { repo.branch = after(trim(name), "refs/heads/") }
+    if r.home.clone() is .Some(h) {
+        r.read_config("${h}/.config/git/config", 0, mut repo.config)
+        r.read_config("${h}/.gitconfig", 0, mut repo.config)
+    }
+    r.read_config("${common}/config", 0, mut repo.config)
+    repo
+}
+
+priv fn Repo.values(repo: Repo, key: str) -> Vec<str> {
+    // The section and key compare in lower case, the name between them as it is.
+    let from = until(key, ".").len()
+    let to = key.len()
+    while to > from + 1 && key.byte(to - 1) != '.' { to -= 1 }
+    let k = std.text.ascii_lower_str(key)
+    if to > from + 1 {
+        k = std.text.ascii_lower_str(key[..from].clone())
+        k.push(key[from..to])
+        k.push(std.text.ascii_lower_str(key[to..].clone()))
+    }
+    let out: Vec<str> = []
+    for s in repo.config { if s.key == k { out.push(s.value.clone()) } }
+    out
+}
+
+/// The remotes a push to `named` (or the default) may reach.
+priv fn Repo.remotes(repo: Repo, named: Option<str>) -> Vec<str> {
+    if named is .Some(n) { return [n.clone()] }
+    let b = repo.branch ?? ""
+    let out: Vec<str> = []
+    for key in ["branch.${b}.pushRemote", "remote.pushDefault", "branch.${b}.remote"] { for v in repo.values(key) { out.push(v.clone()) } }
+    if out.is_empty() { out.push("origin") }
+    out
+}
+
+/// Where `git push [remote]` with no refspec lands. `.None` when it cannot be told or it pushes
+/// many branches (`push.default = matching`, a wildcard mapping).
+priv fn Repo.destinations(repo: Repo, remote: Option<str>) -> Option<Vec<str>> {
+    let .Some(branch) = repo.branch.clone() else { return .None }
+    let out: Vec<str> = []
+    for name in repo.remotes(remote) {
+        if !repo.values("remote.${name}.push").is_empty() {
+            let .Some(more) = repo.mapped(.Some(name.clone()), .Some(branch.clone())) else { return .None }
+            for m in more { out.push(m.clone()) }
+            continue
+        }
+        let modes = repo.values("push.default")
+        if modes.is_empty() { modes.push("simple") }
+        for mode in modes {
+            let m = std.text.ascii_lower_str(mode)
+            if among(m, "simple current") {
+                out.push(branch.clone())
+            } else if among(m, "upstream tracking") {
+                for v in repo.values("branch.${branch}.merge") { out.push(v.clone()) }
+            } else if m != "nothing" {
+                return .None
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Where a push of `src` (the current branch when `.None`) to `remote` lands through the remote's
+/// `push` mappings: `src` itself when it has none. `.None` when it cannot be told.
+priv fn Repo.mapped(repo: Repo, remote: Option<str>, src: Option<str>) -> Option<Vec<str>> {
+    if !repo.known { return .None }
+    let named: Option<str> = if src is .Some(s) { .Some(plain_branch(s)) } else { repo.branch.clone() }
+    let .Some(from_branch) = named else { return .None }
+    let out: Vec<str> = []
+    for name in repo.remotes(remote) {
+        let maps = repo.values("remote.${name}.push")
+        if maps.is_empty() { out.push(from_branch.clone()) }
+        for map in maps {
+            let m = trim_start_of(map, "+")
+            if m.contains("*") { return .None }
+            let from = plain_branch(until(m, ":"))
+            let to = if split_once(m, ":") is .Some(p) { p.1.clone() } else { m.clone() }
+            if from == from_branch || (from == "HEAD" && (repo.branch ?? "") == from_branch) { out.push(if to.is_empty() { from } else { to }) }
+        }
+    }
+    .Some(out)
+}
+
+/// Adds the entries of the git config file at `path` to `out`, and of the files it includes.
+priv fn Run.read_config(mut r: Run, path: str, depth: u64, mut out: Vec<Setting>) needs { std.sys.Fs } {
+    let .Some(text) = r.budget.read(path) else { return }
+    let section = ""
+    for raw in lines_of(text) {
+        let line = trim(raw)
+        if after(line, "[") is .Some(header) {
+            section = section_name(trim(until(header, "]")))
+            continue
+        }
+        if line.is_empty() || starts_with_any(line, "#;") { continue }
+        let pair = split_once(line, "=") ?? (line.clone(), "true")
+        let value = unquoted(trim(until(pair.1, ";#")))
+        let key = "${section}.${std.text.ascii_lower_str(trim(pair.0))}"
+        if depth < 3 && (section == "include" || section.starts_with("includeif.")) && key.ends_with(".path") {
+            if resolve(value, .Some(parent_dir(path)), r.home) is .Some(file) { r.read_config(file, depth + 1, mut out) }
+            continue
+        }
+        out.push(Setting { key, value })
+    }
+}
+
+priv fn unquoted(s: str) -> str { trim_end_of(trim_start_of(s, "\""), "\"") }
+
+/// `[remote "origin"]` is `remote.origin`, the section in lower case.
+priv fn section_name(header: str) -> str {
+    for i in 0..header.len() {
+        if header.is_char_boundary(i) && space_at(header, i) > 0 {
+            let name = std.text.ascii_lower_str(header[..i].clone())
+            let sub = unquoted(trim(header[i..]))
+            return "${name}.${sub}"
+        }
+    }
+    std.text.ascii_lower_str(header)
+}

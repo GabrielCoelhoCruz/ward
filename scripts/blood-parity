@@ -1,22 +1,56 @@
 #!/usr/bin/env python3
 """Runs the same cases through the Rust firewall and its Blood port and prints every difference.
 
-Cases: every string in the Rust firewall tests, read as a command, and random shell lines built from
-a seeded generator. Only the fields the Blood side answers are compared.
+Cases, all from one seed: every string in the Rust firewall tests, read as a command; random shell
+lines; the same lines under other folders, policies and tools; policy files, sound and broken; file,
+patch and web tools; and calls in a scratch repo with real links and git files. Every field the Rust
+side answers is compared.
 
-usage: scripts/blood-parity [--random N] [--seed S] [--show N]
+usage: scripts/blood-parity [--random N] [--seed S] [--show N] [--no-build]
 """
-import argparse, collections, json, pathlib, random, re, subprocess, sys
+import argparse, collections, concurrent.futures, json, os, pathlib, random, re, shutil, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ["crates/ward-core/tests/policy.rs", "crates/ward-core/tests/risk.rs", "crates/ward-core/tests/props_risk.rs",
          "crates/ward-core/tests/props_firewall.rs", "crates/ward-core/tests/props_policy.rs", "crates/ward-core/src/risk.rs",
          "crates/ward-core/src/policy.rs", "crates/ward-cli/tests/pre_tool.rs", "verify/firewall/firewall.rs"]
 CWD = "/Users/me/code/app"
+# How many processes answer at once on each side.
+JOBS = 4
 TOKENS = ["git", "reset", "--hard", "rm", "-rf", "target", "cat", ".env", "echo", "x", "sudo", "env", "A=1", "sh", "-c", "eval", "xargs", "cd", "..",
           "/tmp", "~/.zshrc", "~", "'", '"', "`", "$(", ")", "(", "$X", "${X}", "${#X:-a}", "$'\\x2eenv'", '$"a"', "\\", "\\\n", "\n", ";", "&&", "||", "|", "|&", "&",
           ">", ">>", ">|", "2>&1", "&>", "<", "<<EOF", "<<-'EOF'", "\nEOF\n", "\n\tEOF\n", "<<<", "<(", "*", "?", "[a]", "{a,b}", "#", "é", "日本", "\u0001", "then", "if", "fi", "{", "}",
           "curl", "https://x.y", "push", "origin", "main", "+main", "-f", "psql", "DROP TABLE t", "python3", "node", "-e", "/etc/hosts", "'a b'", "a\\ b", "--", "=", "find", "-delete", "-exec"]
+# Words of each kind, joined with spaces into lines that parse, so a rule deep in a program is reached.
+PROGRAMS = """rm unlink shred env printenv set export declare typeset find fd rsync mv cp ln install chmod chown dd mkfs mkfs.ext4 git git git git patch sh bash zsh eval source . python3 python node deno
+bun ruby perl psql mysql sqlite3 watch parallel su script flock osascript awk gawk hostname scutil hostnamectl drop redis-cli mongosh terraform pulumi kubectl helm aws gcloud gsutil fly vercel netlify cargo npm pnpm
+yarn npx bunx twine uv docker podman gh security gpg curl wget nc scp ssh ls cat head rg grep sed jq tee touch mkdir sort tar unzip make go pytest ruff tsc ward ward-cli open cd pushd popd echo printf base64 xxd openssl
+/usr/bin/git ./run.sh WARD tree which stash true""".split()
+WRAPS = ["", "", "", "", "", "sudo", "sudo -u root", "env A=1", "env", "env -S 'rm -r x'", "nohup", "timeout 5", "timeout", "xargs", "xargs -n 1", "nice -n 5", "A=1", "time", "command", "command -v", "exec -a x", "then", "function f {", "for x in", "doas", "busybox"]
+WORDS = """reset --hard --h clean -fd -n push origin main master HEAD HEAD:main feature +main :main --force -f --force-with-lease --mirror --all --tags --follow-tags --delete -d -D -M -C checkout -- . ./a -b -B switch
+restore --staged -S -W --worktree branch stash drop clear list pop reflog expire filter-branch filter-repo gc --prune=now prune worktree add remove update-ref config --global --get core.hooksPath core.hooksPath=/x -c user.name clone
+mv rm apply commit -m status log diff show remote rev-parse init --cached --index --check --stat -p1 -p --directory=/etc -r -R -rf -i -o -a -s -x --exec -exec ; + {} -name -type -delete -print --recursive 777 0777 755 of=/dev/disk1 of=out if=.env /dev/null
+.env .env.example .env.local .ENV my/.env .ssh/id_rsa ~/.ssh/id_rsa ~/.aws/credentials .netrc gh/hosts.yml .kube/config x.pem *.pem .en? .e*v .[e]nv .{env,x} {a..z} *.rs src src/a.rs a.txt b.txt notes ../x ../../x ~/x ~me/x ~+/x ~-/x
+$HOME/x ${HOME}/.zshrc $OUT $API_TOKEN ${DB_PASSWORD} /etc/hosts /etc/shadow /usr/local/x /tmp/x /private/tmp/y /Users/me/x /Users/other/x /home/me/.bashrc /root/x .git/hooks/pre-commit .git/config .husky/x .githooks/a .ward.toml .envrc
+.claude/settings.json .claude/agents/a.md .codex/config.toml ~/.config/x a:b host:x me@host:x A=1 A=/etc/x a= =b --x=/etc/passwd --output=/etc/x -o/etc/x https://x.y https://u@webhook.site/a http://169.254.169.254/x https://a.ngrok.io ghp_abcdefghijklmnopqrstuvwxyz0123
+-X POST --request=DELETE -XPUT -d @.env --data-binary -T -F --post-file=x --method=post -O - -- -e -E --eval --eval=1 --print -c -lc --command --command=ls test run build lint deploy publish --dry-run install upgrade destroy apply up delete exec dlx x compose
+pr merge repo release auth token api --show-token -t --prod sync s3 rb ec2 terminate-instances find-generic-password --export-secret-keys flushall set-hostname --set ::: file host -h 5 -5 -N policy allow show claude-hook uninstall codex-hook --force --args Ward -p
+main:x refs/heads/main --no-ignore --pre -q -uu -rn -iw --noEmit --check fmt clippy --fix --version --help -exec -print0 é 日本 -é [ ]""".split()
+QUOTED = ["rm -rf x", "git push --force", "a b", "/Users/someone/a b/f", "../a b", "my dir/.git/hooks/x", "/etc/a b", "$OUT", "/Users/someone/$f", "*", "dist*", "DROP TABLE t", "drop -- x\ntable t", "delete from t", "delete from t -- where\n", "truncate t",
+          "import shutil; shutil.rmtree('/etc/x')", "open('/etc/x','w')", "open('a b', mode=\"w\")", "open(p, 'w')", "open('.env')", "from pathlib import Path; Path('/etc/x').write_text('a')", "shutil.copy(a, r'/Users/x/y')", "os.rename('a', \"/etc/b\")",
+          "import os; os.system('rm -rf x')", "require('fs').writeFileSync('/etc/x', `a${b}`)", "fs.rename('a','../b', [1,(2)])", "fs.rm(`x`)", "unlink 'a'", "do shell script \"rm -r x\"", "do shell script x", "BEGIN{system(\"rm -r x\")}", "{print | \"sh\"}",
+          "{system(\"rm \" $1)}", "/a b/ {print}", "s/a/b/w x", "s/a/b/", "1e", "sleep 1; ward policy allow x", "", " ", "\u00a0", "it's", "a\\'b", "<b>", "@.env", "x\u2003y"]
+STATEMENTS = ["$(cat .env)", "$(curl https://x.y)", "`rm -r x`", "$(echo x | base64 -d)", "<(curl https://x.y)", "\"$(git push -f)\"", "\"$API_TOKEN\"", "'$API_TOKEN'"]
+JOINS = [" && ", "; ", " | ", " | ", " || ", "\n", " |& ", " & "]
+REDIRECTS = ["", "", "", "", "", " > out", " > /etc/x", " >> ~/.zshrc", " > '/Users/someone/a b'", " > $OUT", " 2>&1", " > /dev/null", " < .env", " <<< 'rm -r x'", " <<EOF\nrm -r x\n$API_TOKEN\nEOF\n", " <<'EOF'\n--- a/x\n+++ /etc/y b\nEOF\n",
+             " <<E\nDROP TABLE t;\nE\n", " > 'a:b/../../../../x'", " &> x y", " >&- "]
+RULES = ["git *", "* *", "*", "rm -rf target", "rm -r *", "git push origin main", "npm run *", "python *", "/usr/bin/python3.12 *", "py* x", "bash deploy.sh", "curl *", "* > /etc/x", "echo x > out", "echo x >out", "ward policy allow x", "sudo *", "xargs *", "git push --force",
+         "terraform apply", "?*", "find *", "eval *", "cat a | sh", "", "  ", "psql -c 'DROP TABLE t'", "echo '$OUT'", "a'b", "\"", "\\", "\u0001", "é*", "git push *", "drop table t"]
+PATH_RULES = ["/Users/someone/**", "~/x", "~/notes/*", "../x", "*.log", "/etc/*", "src/**/a.rs", "**", "**/**/x", "/", "", "src/", "/Users/me/code/app/x", "/Users/me/code/*", "$HOME/x", "~", ".env*", "/tmp", "a/*", "./x", "//a", "**/*.pem", "/Users/me/code/app/../../x/*"]
+PATHS = ["a.rs", "src/a.rs", "../x", "~/x", "/etc/hosts", ".env", ".ENV", "x/.env.example", "/Users/someone/a b", ".git/hooks/x", ".GIT/config", ".ward.toml", ".claude/settings.json", ".claude/a.md", "~/.ssh/id_rsa", "$HOME/x", "$X/y", "", ".", "/", "x.log", "~/notes/a", "/tmp/x",
+         "/dev/null", "/Users/me/code/app", "é.rs", "a\u0000b", "/Users/me/code/app/src/x/a.rs", "~other/x", "x/../../y", "x.pem", "a//b", "**/.env*", "src/**/*.rs", "/etc/**", "*.{js,env}", "{a,b}/x", "~/*.pem"]
+PLACES = [(CWD, CWD)] * 6 + [(CWD, None), (None, None), (None, CWD), (CWD + "/src", CWD), ("/", None), ("/", "/"), ("/Users/me", "/Users/me"), ("/srv/app", "/srv/app"), ("app", None), ("app", "app"), ("", ""), (CWD + "/", CWD + "/"), ("/tmp/x", CWD),
+                             ("/Users/me/code/../code/app", CWD), ("~/x", "~/x"), ("/root/x", "/root/x"), ("/users/me/x", "/users/me/x")]
 
 
 def strings(path):
@@ -30,21 +64,150 @@ def strings(path):
         yield re.sub(r"\\(x[0-9a-fA-F]{2}|.)", lambda e: {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(e.group(1), chr(int(e.group(1)[1:], 16)) if len(e.group(1)) == 3 else e.group(1)), s, flags=re.S)
 
 
-def cases(n, seed):
+def quote(rng, s):
+    return rng.choice(["'" + s.replace("'", "'\\''") + "'", '"' + s.replace('"', '\\"') + '"', '"' + s + '"'])
+
+
+def simple(rng, extra=()):
+    words = [w for w in [rng.choice(WRAPS), rng.choice(PROGRAMS)] if w]
+    for _ in range(rng.randint(0, 6)):
+        kind = rng.random()
+        words.append(rng.choice(extra) if extra and kind < 0.35 else rng.choice(WORDS) if kind < 0.75 else quote(rng, rng.choice(QUOTED)) if kind < 0.94 else rng.choice(STATEMENTS))
+    return " ".join(words) + rng.choice(REDIRECTS)
+
+
+def line(rng, extra=(), depth=0):
+    out = simple(rng, extra)
+    while rng.random() < 0.3:
+        out += rng.choice(JOINS) + simple(rng, extra)
+    if depth < 9 and rng.random() < 0.15:
+        inner = line(rng, extra, depth + 1)
+        out = rng.choice(["sh -c {}", "bash -lc {}", "eval {}", "echo $({})", "watch {}", "ssh host {}", "su -c {}", "find . -exec {} \\;", "npx {}", "python3 -c {}"])
+        out = out.replace("{}", inner if "$(" in out or "-exec" in out or out.startswith("npx") else quote(rng, inner))
+    return out
+
+
+def soup(rng):
+    return "".join(rng.choice(TOKENS) + rng.choice(["", " ", " "]) for _ in range(rng.randint(1, 12)))
+
+
+def toml_text(rng, s):
+    return rng.choice([json.dumps(s), json.dumps(s, ensure_ascii=False), "'" + s.replace("'", "") + "'", '"""' + s.replace("\\", "").replace('"', "") + '"""', "'''" + s.replace("'", "") + "'''"])
+
+
+def toml_list(rng, items):
+    parts = [toml_text(rng, i) for i in items]
+    return rng.choice(["[" + ", ".join(parts) + "]", "[" + ", ".join(parts) + ",]", "[\n" + "".join(f"  {p}, # why\n" for p in parts) + "]", "[\n" + ",\n".join(parts) + "\n]", "[ # a\n\n" + ",".join(parts) + " ]"]) if parts else rng.choice(["[]", "[ ]", "[\n]"])
+
+
+def policy(rng):
+    keys, out = ["mode", "checkpoint", "protected_branches", "allow_commands", "deny_commands", "allow_paths", "deny_paths", "x", "[ui]"], []
+    for key in rng.sample(keys[:7], rng.randint(0, 4)) + ([rng.choice(keys)] if rng.random() < 0.15 else []):
+        if key == "mode":
+            value = rng.choice(['"guard"', '"strict"', "'STRICT'", '"x"', "1"])
+        elif key == "checkpoint":
+            value = rng.choice(["true", "false", "false # c", "0"])
+        elif key == "[ui]":
+            out.append(rng.choice(["[ui]", "[[a.b]]", "[ui", "[ui] x"]))
+            continue
+        else:
+            pool = PATH_RULES if "paths" in key else ["main", "release", "Main", ""] if "branches" in key else RULES
+            value = toml_list(rng, [rng.choice(pool) for _ in range(rng.randint(0, 3))])
+        out.append(f"{key} = {value}" + rng.choice(["", "", " # note", "  "]))
+    text = rng.choice(["\n", "\n", "\n\n", "\r\n"]).join(out) + rng.choice(["", "\n"])
+    if rng.random() < 0.2:
+        # Broken: a character dropped, doubled or replaced.
+        for _ in range(rng.randint(1, 3)):
+            at = rng.randint(0, len(text))
+            text = text[:at] + rng.choice(["", '"', "'", "[", "]", "\\", "\\u00e9", "\\u+041", "\\U0010ffff", "{", "}", "{a=\"}\"}", "#", "=", ",", "\n", "\r", "é", "\u00a0", '"""', "1", ".", "\ufeff", "\\\n  "]) + text[at + rng.randint(0, 2):]
+    return rng.choice(["", "", "", "\ufeff"]) + text
+
+
+def tool_input(rng, paths):
+    path = lambda: rng.choice(paths)
+    patch = lambda: "*** Begin Patch\n" + "".join(rng.choice(["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: ", "+++ b/", "--- a/", "+++ "]) + path() + rng.choice(["\n", "\r\n", " \n"]) for _ in range(rng.randint(0, 3)))
+    return rng.choice([
+        lambda: ("Read", {"file_path": path()}), lambda: ("Edit", {"file_path": path(), "old_string": "a"}), lambda: ("Write", {"file_path": path(), "content": "x"}), lambda: ("Write", {}), lambda: ("NotebookEdit", {"notebook_path": path()}),
+        lambda: ("Glob", {"pattern": path(), "path": path()}), lambda: ("Glob", {"pattern": path()}), lambda: ("Grep", {"pattern": "x", "glob": path()}), lambda: ("grep", {"include": path(), "path": path()}), lambda: ("LS", {"path": path()}),
+        lambda: ("apply_patch", {"command": patch()}), lambda: ("apply_patch", {"command": ["apply_patch", patch()]}), lambda: ("patch", {"patchText": patch(), "input": patch()}), lambda: ("apply_patch", {"input": 3}),
+        lambda: ("WebFetch", {"url": rng.choice(["https://x.y", "http://169.254.169.254/a", "https://a.webhook.site/?q", "https://x.y/?t=ghp_abcdefghijklmnopqrstuvwxyz", "http://[fd00:ec2::254]/", "HTTPS://U:P@NGROK.IO:80", "x", ""])}),
+        lambda: ("WebSearch", {"query": rng.choice(["how to", "sk-ant-abcdefghijklmnopqrst", "-----BEGIN KEY"])}), lambda: ("TodoWrite", {"todos": []}), lambda: ("mcp__x__y", {"a": 1}),
+        lambda: ("shell", {"command": rng.choice([["bash", "-lc", line(rng)], ["git", "push", "a b"], ["/bin/sh", "-c"], [], [1, "ls"]])}), lambda: ("bash", {"cmd": line(rng), "workdir": path()}), lambda: ("Bash", {"command": None}), lambda: ("Bash", {"command": 1, "cmd": "ls"}),
+        lambda: ("Bash", {}), lambda: ("Edit", "x"),
+    ])()
+
+
+def scratch(seed):
+    """A repo with links and git files, outside every temp folder, and the paths worth naming in it."""
+    base = ROOT / "target" / f"parity-{seed}-{os.getpid()}"
+    shutil.rmtree(base, ignore_errors=True)
+    repo = base / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "my dir").mkdir()
+    (base / "outside").mkdir()
+    for name, text in {"src/a.rs": "a", ".env": "K=1", "a.txt": "a", "my dir/f": "x"}.items():
+        (repo / name).write_text(text)
+    (base / "outside" / ".zshrc").write_text("x")
+    for link, to in {"out": "../outside", "envlink": ".env", "my link": ".env", "gone": "nowhere", "loop": "loop", "in": "src", "abs": str(base / "outside" / ".zshrc"), "deep": "out/new/file", "tmp": "/tmp", "home": "~", "my dir/up": "../../outside", "hooks": ".git/hooks"}.items():
+        (repo / link).symlink_to(to)
+    git = lambda at, head, config: ((at / ".git" / "hooks").mkdir(parents=True), (at / ".git/HEAD").write_text(head), (at / ".git/config").write_text(config))
+    git(repo, "ref: refs/heads/main\n", "[remote \"origin\"]\n\turl = x\n")
+    configs = ["[push]\n default = upstream\n[branch \"feat\"]\n remote = origin\n merge = refs/heads/main\n", "[remote \"origin\"]\n push = refs/heads/*:refs/heads/*\n", "[remote \"origin\"]\n\tpush = +feat:main ; c\n[push]\ndefault=nothing\n", "[push]\n default = matching # x\n",
+               "[include]\n path = extra\n", "[includeIf \"gitdir:~/x\"]\npath=extra\n", "[branch \"feat\"]\n pushRemote = up\n[remote \"up\"]\n push = HEAD:refs/heads/Master\n", "garbage\n[broken\nx\n= y\n[a.b] z\n", "[REMOTE \"origin\"]\n\tPUSH = \"feat:main\"\n", ""]
+    for i, config in enumerate(configs):
+        git(base / f"g{i}", ["ref: refs/heads/feat\n", "ref: refs/heads/feat\n", "0123456\n"][i % 3 if i > 4 else 0], config)
+        (base / f"g{i}" / ".git/extra").write_text("[push]\ndefault = upstream\n[branch \"feat\"]\nmerge = refs/heads/main\n")
+    tree = base / "tree"
+    tree.mkdir()
+    (base / "g0/.git/worktrees/tree").mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {base}/g0/.git/worktrees/tree\n")
+    (base / "g0/.git/worktrees/tree/HEAD").write_text("ref: refs/heads/feat\n")
+    (base / "g0/.git/worktrees/tree/commondir").write_text("../..\n")
+    names = ["src/a.rs", "out/x", "out/.zshrc", "envlink", "'my link'", "gone", "gone/x", "loop", "loop/a", "in/new", "abs", "deep", "tmp/x", "home/x", "'my dir/up/x'", "'my dir/f'", "'my dir'/new", "hooks/pre-commit", "SRC/a.rs", "OUT/x", ".ENV", "new/a/b", "src/../out/x", "../outside", "../outside/x",
+             str(base / "outside/x"), str(base / "repo/src/new"), str(base).upper() + "/repo/x", "a.txt/x", "src/a.rs/../x", "x" * 300, "é/x", "origin", "HEAD", "feat", "main", "-C ../g0", "-C ../tree"]
+    places = [(repo, repo)] * 8 + [(repo / "src", repo), (repo / "out", repo), (repo / "in", repo / "in"), (repo, None), (tree, tree)] + [(base / f"g{i}", base / f"g{i}") for i in range(len(configs))]
+    return base, names, [(str(a), str(b) if b else None) for a, b in places]
+
+
+def cases(n, seed, base, names, places):
     found = list(dict.fromkeys(s for t in TESTS for s in strings(t) if s and len(s) < 4000))
     rng = random.Random(seed)
-    lines = found + ["".join(rng.choice(TOKENS) + rng.choice(["", " ", " "]) for _ in range(rng.randint(1, 12))) for _ in range(n)]
+    lines = found + [soup(rng) if i % 3 else line(rng) for i in range(n)] + [line(rng) for _ in range(n)]
     for i, c in enumerate(lines):
         # `other`: the same line respaced, or another one, so same_command answers both ways.
         other = c.replace(" ", "  ") if i % 2 else rng.choice(lines)
-        yield {"command": c, "other": other, "cwd": CWD, "root": CWD, "protected": ["main", "master"]}
+        cwd, root = (CWD, CWD) if i < len(found) else rng.choice(PLACES)
+        yield {"command": c, "other": other, "cwd": cwd, "root": root, "protected": rng.choice([["main", "master"], ["main", "master"], [], ["release"]])}
+    for i in range(n):
+        cwd, root = rng.choice(PLACES)
+        c = rng.choice([lambda: line(rng), lambda: rng.choice(RULES), lambda: rng.choice(found), lambda: rng.choice(["echo ", "ls "]) + rng.choice(WORDS)])()
+        case = {"command": c, "cwd": cwd, "root": root, "policy": rng.choice(found) if rng.random() < 0.03 else policy(rng)}
+        if rng.random() < 0.4:
+            case["repo_policy"] = policy(rng)
+        if rng.random() < 0.5:
+            case["tool"], case["input"] = tool_input(rng, PATHS)
+        yield case
+    plain = [x.strip("'").replace("'", "") for x in names]
+    for i in range(n):
+        cwd, root = rng.choice(places)
+        case = {"command": rng.choice([lambda: line(rng, names), lambda: "git " + " ".join(rng.choice(["push", "push", "-C ../g1", "origin", "HEAD", "feat", "@", "up", "--tags", "main", "+feat"]) for _ in range(rng.randint(1, 4)))])(), "cwd": cwd, "root": root, "protected": ["main", "master"]}
+        if rng.random() < 0.3:
+            case["policy"] = f"allow_paths = [{json.dumps(rng.choice([str(base / 'outside') + '/**', 'out/**', '~/x', str(base) + '/*']))}]"
+        if rng.random() < 0.4:
+            case["tool"], case["input"] = tool_input(rng, plain)
+        yield case
 
 
-def run(cmd, text):
-    r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        sys.exit(f"{cmd[0]} failed ({r.returncode}):\n{r.stderr[-2000:]}")
-    return [json.loads(line) for line in r.stdout.split("\n") if line]
+def run(cmd, lines):
+    """What `cmd` answers to each case, split over `JOBS` processes."""
+    def part(some):
+        r = subprocess.run(cmd, input="".join(some), capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            sys.exit(f"{cmd[0]} failed ({r.returncode}):\n{r.stderr[-2000:]}")
+        return [json.loads(answer) for answer in r.stdout.split("\n") if answer]
+    size = -(-len(lines) // JOBS)
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        return [a for some in pool.map(part, [lines[i:i + size] for i in range(0, len(lines), size)]) for a in some]
 
 
 def main():
@@ -52,25 +215,32 @@ def main():
     ap.add_argument("--random", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--show", type=int, default=10)
+    ap.add_argument("--no-build", action="store_true", help="compare the two oracles already built")
     a = ap.parse_args()
-    subprocess.run(["cargo", "build", "-q", "-p", "ward-core", "--example", "oracle"], cwd=ROOT, check=True)
     (ROOT / "target").mkdir(exist_ok=True)
-    subprocess.run(["blood", "build", "ward.oracle.main", "-o", str(ROOT / "target/blood-oracle")], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
-    all_cases = list(cases(a.random, a.seed))
-    text = "".join(json.dumps(c) + "\n" for c in all_cases)
-    rust, blood = run([str(ROOT / "target/debug/examples/oracle")], text), run([str(ROOT / "target/blood-oracle")], text)
+    if not a.no_build:
+        subprocess.run(["cargo", "build", "-q", "--release", "-p", "ward-core", "--example", "oracle"], cwd=ROOT, check=True)
+        subprocess.run(["blood", "build", "ward.oracle.main", "-o", str(ROOT / "target/blood-oracle")], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
+    base, names, places = scratch(a.seed)
+    try:
+        all_cases = list(cases(a.random, a.seed, base, names, places))
+        lines = [json.dumps(c) + "\n" for c in all_cases]
+        rust, blood = run([str(ROOT / "target/release/examples/oracle")], lines), run([str(ROOT / "target/blood-oracle")], lines)
+    finally:
+        shutil.rmtree(base)
     if not len(rust) == len(blood) == len(all_cases):
         sys.exit(f"answers do not line up: {len(all_cases)} cases, rust {len(rust)}, blood {len(blood)}")
     wrong, shown = collections.Counter(), 0
     for c, r, b in zip(all_cases, rust, blood):
-        bad = [k for k in b if b[k] != r[k]]
+        bad = [k for k in r.keys() | b.keys() if k not in r or k not in b or b[k] != r[k]]
         wrong.update(bad)
         if bad and shown < a.show:
             shown += 1
-            print(f"{c['command']!r}  (other {c['other']!r})")
-            for k in bad:
-                print(f"  {k}: rust  {json.dumps(r[k])}\n  {' ' * len(k)}  blood {json.dumps(b[k])}")
-    print(f"{len(all_cases)} cases, fields {', '.join(blood[0])}: " + (f"differences {dict(wrong)}" if wrong else "no difference"))
+            print(json.dumps(c, ensure_ascii=False)[:1500])
+            for k in sorted(bad):
+                print(f"  {k}: rust  {json.dumps(r.get(k))}\n  {' ' * len(k)}  blood {json.dumps(b.get(k))}")
+    verdicts = collections.Counter(r["policy"]["verdict"] + (" " + r["policy"]["level"] if "level" in r["policy"] else "") for r in rust)
+    print(f"seed {a.seed}: {len(all_cases)} cases ({', '.join(f'{n} {v}' for v, n in verdicts.most_common())}), fields {', '.join(rust[0])}: " + (f"differences {dict(wrong)}" if wrong else "no difference"))
     return bool(wrong)
 
 

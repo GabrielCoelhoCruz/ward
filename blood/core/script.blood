@@ -1,0 +1,356 @@
+/// Code inside a command: one-line scripts, awk programs, and the command line another program is
+/// given to run.
+namespace ward.core
+
+@derive(Copy, Eq)
+pub enum Lang { Python, Js, Ruby, Perl }
+
+pub fn lang(name: str) -> Option<Lang> {
+    if name == "python" || name.starts_with("python2") || name.starts_with("python3") || name.starts_with("pypy") { return .Some(.Python) }
+    match name {
+        "node" | "nodejs" | "bun" | "deno" => .Some(.Js)
+        "ruby" => .Some(.Ruby)
+        "perl" => .Some(.Perl)
+        _ => .None
+    }
+}
+
+/// The code an interpreter runs from its arguments (`-c`, `-e`, `--eval`), else from standard
+/// input when it names no script.
+pub fn code_of(l: Lang, name: str, args: Vec<str>, stdin: Option<str>) -> Vec<str> {
+    let flags = match l {
+        .Python => "-c"
+        .Js => "-e --eval -p --print"
+        .Ruby => "-e"
+        .Perl => "-e -E"
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let cluster = l == Lang.Perl && a.starts_with("-") && !a.starts_with("--") && (a.ends_with("e") || a.ends_with("E"))
+        if among(a, flags) || cluster || (name == "deno" && a == "eval") {
+            if i + 1 < args.len() { out.push(args[i + 1].clone()) }
+            i += 2
+            continue
+        }
+        if after(a, "--eval=") is .Some(code) {
+            out.push(code)
+        } else if after(a, "--print=") is .Some(code) {
+            out.push(code)
+        } else if a == "-m" || !a.starts_with("-") {
+            return out
+        }
+        i += 1
+    }
+    if out.is_empty() { if stdin is .Some(text) { out.push(text.clone()) } }
+    out
+}
+
+/// What a one-line script deletes and writes, and the shell commands and secret paths in its strings.
+pub fn Run.script(mut r: Run, l: Lang, code: str, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let kind = match l {
+        .Python => "python delete"
+        .Js => "node delete"
+        .Ruby => "ruby delete"
+        .Perl => "perl delete"
+    }
+    let marks = match l {
+        .Python => "rmtree os.remove os.unlink .unlink( os.rmdir .rmdir( removedirs send2trash"
+        .Js => "rmSync unlinkSync rmdirSync promises.rm promises.unlink fs.rm( fs.unlink( fs.rmdir( rimraf Deno.remove"
+        .Ruby => "rm_rf rm_r FileUtils.rm FileUtils.remove File.delete File.unlink Dir.rmdir"
+        .Perl => "unlink rmtree remove_tree rmdir"
+    }
+    let moves_away = l == Lang.Python && code.contains("shutil.move") && code.contains("/dev/null")
+    if mentions(code, marks.split(" ")) || moves_away { red(mut out, .ScriptDestructive, kind, "a one-line script deletes files") }
+    for w in script_writes(l, code) {
+        if w.path is .Some(path) { r.check_write(path, false, w.follows, mut out) } else { unknown_write(mut out, "a script writes to a path built at run time") }
+    }
+    let shells_out = mentions(code, ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"])
+    for lit in literals(code) {
+        if secret(lit) is .Some(k) { red(mut out, .SecretAccess, k, "a script opens ${lit}") }
+        if shells_out {
+            let inner: Vec<Finding> = []
+            r.nested(lit, mut inner)
+            for f in inner { if f.level == RiskLevel.RedZone { push(mut out, f) } }
+        }
+    }
+}
+
+/// A file a script writes: `path` is `.None` when it is not a plain string literal. `follows`: the
+/// write goes through a link there (a delete or rename does not).
+priv struct ScriptWrite { path: Option<str>, follows: bool }
+
+/// The calls that write a file, by whether the write follows links and which arguments it writes:
+/// the first, the second, or both.
+priv struct Calls { names: str, first: bool, second: bool, follows: bool }
+
+/// The files a one-line Python or JavaScript script writes: `open(…, 'w')`, `Path(…).write_text`,
+/// `shutil` copies and moves, `os.remove`/`rename`, `fs.writeFileSync` and the like.
+priv fn script_writes(l: Lang, code: str) -> Vec<ScriptWrite> {
+    let calls: Vec<Calls> = match l {
+        .Python => [
+            Calls { names: "shutil.copy shutil.copy2 shutil.copyfile shutil.copytree", first: false, second: true, follows: true },
+            Calls { names: "shutil.move", first: true, second: true, follows: false },
+            Calls { names: "shutil.rmtree", first: true, second: false, follows: false },
+            Calls { names: "os.rename os.replace", first: true, second: true, follows: false },
+            Calls { names: "os.remove os.unlink", first: true, second: false, follows: false },
+        ]
+        .Js => [
+            Calls { names: "writeFileSync appendFileSync writeFile appendFile createWriteStream", first: true, second: false, follows: true },
+            Calls { names: "copyFileSync copyFile cpSync", first: false, second: true, follows: true },
+            Calls { names: "renameSync rename", first: true, second: true, follows: false },
+            Calls { names: "rmSync unlinkSync rm unlink", first: true, second: false, follows: false },
+        ]
+        _ => []
+    }
+    let out: Vec<ScriptWrite> = []
+    for c in calls {
+        for name in c.names.split(" ") {
+            for args in call_args(code, name) {
+                if c.first && !args.is_empty() { out.push(ScriptWrite { path: string_literal(args[0]), follows: c.follows }) }
+                if c.second && args.len() > 1 { out.push(ScriptWrite { path: string_literal(args[1]), follows: c.follows }) }
+            }
+        }
+    }
+    if l != Lang.Python { return out }
+    for args in call_args(code, "open") {
+        let mode = argument(args, "mode=", 1)
+        if mode is .Some(m) {
+            if has_any(string_literal(m) ?? "", "wax+") {
+                let path: Option<str> = if argument(args, "file=", 0) is .Some(p) { string_literal(p) } else { .None }
+                out.push(ScriptWrite { path, follows: true })
+            }
+        }
+    }
+    for method in [".write_text(", ".write_bytes("] {
+        for at in places_of(code, method) { out.push(ScriptWrite { path: path_before(code[..at]), follows: true }) }
+    }
+    out
+}
+
+/// The argument given by `name` (`mode=`), else the one at `at` when it is not a named one.
+priv fn argument(args: Vec<str>, name: str, at: u64) -> Option<str> {
+    for a in args { if after(a, name) is .Some(v) { return .Some(v) } }
+    if at < args.len() && !args[at].contains("=") { .Some(args[at].clone()) } else { .None }
+}
+
+/// The string in the `Path('…')` that `code` ends with.
+priv fn path_before(code: str) -> Option<str> {
+    let .Some(call) = before(code, ")") else { return .None }
+    let at = call.rfind("Path(") catch { NotFound {} => return .None }
+    if at > 0 && (is_alpha(call.byte(at - 1)) || is_digit(call.byte(at - 1)) || call.byte(at - 1) == '_') { return .None }
+    string_literal(call[at + 5..])
+}
+
+/// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
+/// longer identifier), split at the commas outside brackets and quotes, trimmed.
+priv fn call_args(code: str, name: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for at in places_of(code, "${name}(") {
+        if at > 0 && (is_alpha(code.byte(at - 1)) || is_digit(code.byte(at - 1)) || code.byte(at - 1) == '_') { continue }
+        let args: Vec<str> = []
+        let from = at + name.len() + 1
+        let i = from
+        let depth: i64 = 0
+        let open: u8 = 0
+        while i < code.len() {
+            let c = code.byte(i)
+            if open != 0 {
+                if c == open { open = 0 } else if c == '\\' && i + 1 < code.len() { i = step(code, i + 1) - 1 }
+            } else if one_of(c, "'\"`") {
+                open = c
+            } else if one_of(c, "([{") {
+                depth += 1
+            } else if c == ')' && depth == 0 {
+                break
+            } else if one_of(c, ")]}") {
+                depth -= 1
+            } else if c == ',' && depth == 0 {
+                args.push(trim(code[from..i]))
+                from = i + 1
+            }
+            i += 1
+        }
+        let last = trim(code[from..i])
+        if !last.is_empty() { args.push(last) }
+        out.push(args)
+    }
+    out
+}
+
+/// The text of `expr` when it is one plain string literal (`'x'`, `"x"`, `r'x'`, a template with
+/// no `${…}`); `.None` for anything computed.
+priv fn string_literal(expr: str) -> Option<str> {
+    let e = trim(expr)
+    if e.len() > 1 && one_of(e.byte(0), "rRbBuU") && one_of(e.byte(1), "'\"") { e = e[1..].clone() }
+    if e.len() < 2 || !one_of(e.byte(0), "'\"`") || e.byte(e.len() - 1) != e.byte(0) { return .None }
+    let q = e[..1].clone()
+    let body = e[1..e.len() - 1].clone()
+    if (body.contains(q) && !body.contains("\\")) || (q == "`" && body.contains("$${")) { return .None }
+    let lits = literals(e)
+    if lits.len() == 1 { .Some(lits[0].clone()) } else { .None }
+}
+
+/// The quoted strings in `code`, their backslashes applied, never an empty one.
+priv fn literals(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let open = code.byte(i)
+        i += 1
+        if !one_of(open, "'\"`") { continue }
+        let lit = ""
+        i = string_body(code, i, open, mut lit)
+        if !lit.is_empty() { out.push(lit) }
+    }
+    out
+}
+
+/// Reads the string whose opening quote was just before `from` into `into`, each backslash giving
+/// the character after it, and returns the place past its closing quote.
+priv fn string_body(code: str, from: u64, open: u8, mut into: str) -> u64 {
+    let i = from
+    // The text from here to `i` is still to copy.
+    let start = from
+    while i < code.len() && code.byte(i) != open {
+        if code.byte(i) == '\\' {
+            into.push(code[start..i])
+            start = i + 1
+            i = if start < code.len() { step(code, start) } else { start }
+        } else {
+            i += 1
+        }
+    }
+    into.push(code[start..i])
+    i + 1
+}
+
+priv fn hidden_payload(mut out: Vec<Finding>, detail: str) { red(mut out, .Unclassified, "hidden payload", detail) }
+
+/// The words after the options, where `valued` options take the next word.
+priv fn after_options(args: Vec<str>, valued: str) -> Vec<str> {
+    let i: u64 = 0
+    while i < args.len() && flagged(args[i]) { i += if among(args[i], valued) { 2 } else { 1 } }
+    tail(args, i)
+}
+
+/// The value of `-c`, `--command x` or `--command=x`, also in a cluster (`su -lc`).
+priv fn command_flag(name: str, args: Vec<str>) -> Option<str> {
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if after(a, "--command=") is .Some(v) { return .Some(v) }
+        if (among(a, "-c --command") || (name == "su" && short(a, 'c') && a.ends_with("c"))) && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+/// The command another program runs: `watch`, `parallel`, `su -c`, `script`, `flock`, and the
+/// `do shell script` of `osascript`. Each is read like any command line.
+pub fn Run.payload(mut r: Run, name: str, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    if name == "watch" {
+        // `watch` joins its words with spaces for `sh -c`, losing their quotes; they are read both
+        // as that line and as the words they were.
+        let rest = after_options(args, "-n --interval -q --equexit")
+        if !rest.is_empty() {
+            r.nested_words(rest, false, mut out)
+            if !any_among(args, "-x --exec") { r.nested(std.text.join(rest, " "), mut out) }
+        }
+    } else if name == "parallel" {
+        let rest = after_options(args, "-j -J -S -a -N -n -L -d -I -E --jobs --sshlogin --arg-file --delay --timeout --joblog --results --colsep --delimiter --tagstring --workdir --env --halt")
+        let end = rest.find_index({ a => a.starts_with(":::") }) ?? rest.len()
+        if end > 0 {
+            r.nested_words(head(rest, end), false, mut out)
+            r.nested(std.text.join(head(rest, end), " "), mut out)
+        } else {
+            for a in tail(rest, 1) { if !a.starts_with(":::") { r.nested(a, mut out) } }
+        }
+    } else if name == "osascript" {
+        r.applescript(args, mut out)
+    } else {
+        // `su -c cmd`; `script -c cmd file` (util-linux) or `script [-q] file cmd …` (BSD, macOS);
+        // `flock lock cmd …` or `flock lock -c cmd`. A `-c` may belong to the command that follows
+        // the file, so both readings count.
+        if command_flag(name, args) is .Some(c) { r.nested(c, mut out) }
+        if name == "su" { return }
+        let cmd = tail(after_options(args, if name == "script" { "-t -T -I -O -B --timing -E --echo -m --logging-format" } else { "-w --wait --timeout -E --conflict-exit-code" }), 1)
+        if !cmd.is_empty() { r.nested_words(cmd, false, mut out) }
+    }
+}
+
+priv fn Run.applescript(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for i in 1..args.len() { if args[i - 1] == "-e" { lines.push(args[i].clone()) } }
+    let script = std.text.join(lines, "\n")
+    let mark = "do shell script"
+    for at in places_of(std.text.ascii_lower_str(script), mark) {
+        let rest = trim_start(script[at + mark.len()..])
+        if rest.starts_with("\"") {
+            let text = ""
+            let _ = string_body(rest, 1, '"', mut text)
+            r.nested(text, mut out)
+        } else {
+            hidden_payload(mut out, "runs a shell command built at run time")
+        }
+    }
+}
+
+/// An awk program: the commands its `system("…")` calls and the text it prints into a shell
+/// (`print … | "sh"`) are read like any command line. A command built from input data cannot be
+/// read, so it is Red Zone.
+pub fn Run.awk(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    for program in awk_programs(args) {
+        if places_of(program, "|").any({ k => shell_string(trim_start(program[k + 1..])) }) {
+            for lit in literals(program) { r.nested(lit, mut out) }
+            hidden_payload(mut out, "pipes text an awk program builds into a shell")
+        }
+        for at in places_of(program, "system(") {
+            let from = at + 7
+            let to = from
+            let depth: u64 = 1
+            while to < program.len() {
+                let c = program.byte(to)
+                if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+                if depth == 0 { break }
+                to += 1
+            }
+            let call = trim(program[from..to])
+            let lits = literals(call)
+            for lit in lits { r.nested(lit, mut out) }
+            let whole = lits.len() == 1 && call.starts_with("\"") && call.ends_with("\"") && call.len() == lits[0].len() + 2
+            if !whole { hidden_payload(mut out, "runs a command an awk program builds at run time") }
+        }
+    }
+}
+
+/// `text` starts with a string that names a shell: `"sh"`, `"bash -x"`.
+priv fn shell_string(text: str) -> bool {
+    let .Some(name) = after(text, "\"") else { return false }
+    let end = until(name, " \"")
+    end.len() < name.len() && is_shell(end)
+}
+
+/// The programs in awk's arguments: each `-e`, else the first word that is no option unless `-f`
+/// names a file.
+priv fn awk_programs(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let from_file = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if among(a, "-e --source") {
+            if i < args.len() { out.push(args[i].clone()) }
+            i += 1
+        } else if among(a, "-f --file -F -v --field-separator --assign") {
+            if among(a, "-f --file") { from_file = true }
+            i += 1
+        } else if a == "--" || !flagged(a) {
+            if !from_file && out.is_empty() {
+                if a != "--" { out.push(a) } else if i < args.len() { out.push(args[i].clone()) }
+            }
+            break
+        }
+    }
+    out
+}

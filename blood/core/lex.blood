@@ -264,7 +264,7 @@ priv fn var_names(text: str) -> Vec<str> {
 }
 
 /// Shell words that open or close a block and run nothing.
-priv fn is_keyword(w: str) -> bool {
+pub fn is_keyword(w: str) -> bool {
     match w {
         "{" | "}" | "!" | "then" | "else" | "elif" | "do" | "if" | "while" | "until" | "fi" | "done" | "esac" => true
         _ => false
@@ -397,7 +397,7 @@ priv fn Lexer.dquote(mut lx: Lexer, mut w: Word) {
     lx.broken = true
 }
 
-priv fn digit_of(c: u8, radix: u32) -> Option<u32> {
+pub fn digit_of(c: u8, radix: u32) -> Option<u32> {
     let d: u32 = if is_digit(c) { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 99 }
     if d < radix { .Some(d) } else { .None }
 }
