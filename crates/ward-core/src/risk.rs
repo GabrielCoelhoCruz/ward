@@ -412,7 +412,7 @@ const LOCALE: char = '\u{7}';
 
 /// One simple command: its words, its redirections (`2>&1`, `> out`, `<<EOF`), what a heredoc or
 /// `<<<` feeds it, and whether a `|` feeds it the previous command's output.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Simple {
     words: Vec<Word>,
     redirects: Vec<(String, Word)>,
@@ -1471,11 +1471,28 @@ pub(crate) fn new_wrapper(words: &[&str]) -> bool {
     })
 }
 
-/// The folder the wrappers `words` run the command in (`env -C dir`, `sudo -D dir`).
-fn wrapped_in<'a>(words: &[&'a str]) -> Option<&'a str> {
-    let at = words.iter().position(|w| matches!(program_name(w), "env" | "sudo"))?;
-    let (flag, all) = if program_name(words[at]) == "env" { ("-C", ENV_VALUED) } else { ("-D", WRAPPERS[0].valued) };
-    values_of(&words[at + 1..], &[flag, "--chdir"], all).last().copied()
+/// The folders the wrappers `words` change to before the command, each from the one before (`env -C
+/// dir`, `sudo -D dir`).
+fn wrapped_in<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let (mut dirs, mut now, mut dir, mut i) = (Vec::new(), None::<&Wrapper>, None, 0);
+    while let Some(&word) = words.get(i) {
+        i += 1;
+        if let Some((name, (flag, value))) = now.and_then(|w| Some((w.name, option(word, w.valued, w.clusters)?))) {
+            let value = value.or_else(|| {
+                i += 1;
+                words.get(i - 1).copied()
+            });
+            // Of two in one wrapper, the last counts.
+            if matches!((name, flag), ("env", "-C" | "--chdir") | ("sudo", "-D" | "--chdir")) {
+                dir = value;
+            }
+        } else if let Some(w) = WRAPPERS.iter().find(|w| w.name == program_name(word)) {
+            dirs.extend(dir.take());
+            now = Some(w);
+        }
+    }
+    dirs.extend(dir);
+    dirs
 }
 
 /// Where the program starts in `words`, after `NAME=value`, shell keywords and wrappers that run
@@ -1812,15 +1829,18 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     };
     // `env -C dir`, `sudo -D dir`: the command runs there, the ones after it do not.
     let mut there = at.clone();
-    let at = match wrapped_in(&words[..start]) {
-        Some(dir) => {
-            there.enter(dir, ctx);
-            &mut there
-        }
-        // A program that wraps `cd` moves itself, not the shell.
-        None if new_wrapper(&words[..start]) => &mut there,
-        None => at,
-    };
+    let dirs = wrapped_in(&words[..start]);
+    // The shell opens the redirections before it runs the command, so those files are where it is now.
+    let mut inner = None;
+    if !dirs.is_empty() || matches!(name, "cd" | "pushd" | "popd") {
+        paths("", &[], &Simple { redirects: s.redirects.clone(), ..Simple::default() }, ctx, at, out);
+        inner = Some(Simple { redirects: Vec::new(), ..s.clone() });
+    }
+    for dir in &dirs {
+        there.enter(dir, ctx);
+    }
+    // A program that wraps `cd` moves itself, not the shell.
+    let at = if dirs.is_empty() && !new_wrapper(&words[..start]) { at } else { &mut there };
     let rest = (start + 1).min(s.words.len());
     let wargs = &s.words[rest..];
     let args: Vec<&str> = words[rest..].to_vec();
@@ -1970,7 +1990,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             red(&mut found.pipe, C::NetworkExfil, "env to network", "sends environment variables, often tokens, over the network");
         }
     }
-    paths(name, &args, s, ctx, at, &mut found.mine);
+    paths(name, &args, inner.as_ref().unwrap_or(s), ctx, at, &mut found.mine);
     secret_vars(s, &mut found.mine);
     start
 }
@@ -3019,7 +3039,8 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
     let start = program_start(&all).0;
     if new_wrapper(&all[..start]) || all.get(start).is_some_and(|w| base(w) != name) {
-        f.named.extend(all.iter().filter(|w| !w.starts_with('-')).map(|w| (*w).to_owned()));
+        let value = |w: &&&str| if w.starts_with('-') { w.split_once('=').map(|(_, v)| v.to_owned()) } else { Some((**w).to_owned()) };
+        f.named.extend(all.iter().filter_map(|w| value(&w)));
         f.named.extend(fed.iter().cloned());
     }
     let Files { reads, writes, named, text } = f;
