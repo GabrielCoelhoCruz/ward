@@ -2,14 +2,14 @@
 /// small table in its place.
 namespace ward.guard
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum RiskLevel { Safe, Caution, RedZone }
 
 /// What a finding risks: its name in the code (`DestructiveFs`) and in words (`destructive fs`).
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Category { pub name: str, pub label: str }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub enum Verdict {
     /// Run it without asking.
     Allow { reason: str }

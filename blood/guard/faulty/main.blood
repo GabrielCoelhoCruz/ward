@@ -1,0 +1,26 @@
+/// `ward-cli` whose hook child dies as `WARD_TEST_FAULT` says (`judge:abort`), for the tests of a hook
+/// that must answer anyway. The program ward ships is built without this package.
+namespace ward.faulty
+
+pub fn main() -> u8 needs { ward.guard.Machine, std.sys.Stdio, std.sys.Signals } {
+    provide { ward.guard.Rules.Core, ward.guard.Rail.Absent, Fault.Told } { ward.guard.cli(std.os.args()) }
+}
+
+layer Fault.Told: ward.guard.Fault needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    fn at(step: str) {
+        let told = std.sys.Env.var("WARD_TEST_FAULT") ?? ""
+        if told == "$step:panic" { let _ = [0u64][told.len()] }
+        if told == "$step:abort" { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 6) }
+        if told == "$step:overflow" && deep(told.len()) == 1 { std.sys.Process.exit(3) }
+        if told == "$step:exit" { std.sys.Process.exit(0) }
+        if told == "$step:garbage" { let _ = try std.sys.Stdio.write_out("no JSON\n") }
+        if told == "$step:garbage" || told == "$step:stall" { std.sys.Clock.sleep(std.time.millis(60000)) }
+    }
+    fn save_ms() -> Option<u64> { (try std.num.parse_u64(std.sys.Env.var("WARD_TEST_SAVE_MS") ?? "")).ok() }
+}
+
+/// Recurses until the stack ends.
+fn deep(n: u64) -> u64 {
+    let here = [n, n + 1, n + 2, n + 3]
+    if n == 0 { 0 } else { deep(n + 1) + here[(n % 4)] % 2 }
+}

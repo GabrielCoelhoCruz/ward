@@ -5,7 +5,7 @@ Each scenario builds the same repository twice, runs the same commands on each s
 after every command: what it printed and its exit code, every file, link and mode in the working
 tree, `git status`, `git log`, `git stash`, HEAD and the index, and each checkpoint's commit
 (its tree, parent and message). Scenarios: linked worktrees, staged and deleted files, symlinks, odd names, nested
-repositories, attributes, the hooks, `ward run`, and random file operations from a seed.
+repositories, attributes, the hooks, a hook that crashes or stalls, `ward run`, and random file operations from a seed.
 
 HOME, TMPDIR and every config folder point into a temp folder that is removed at the end. Each side
 uses its own policy engine; scripts/blood-parity compares those alone.
@@ -16,6 +16,8 @@ import argparse, concurrent.futures, json, os, pathlib, random, re, shutil, stat
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUST, BLOOD = ROOT / "target/debug/ward-cli", ROOT / "target/blood-ward-cli"
+# `ward-cli` whose hook can be told to die. In Rust every debug build can; Blood has a program for it.
+FAULTY = ROOT / "target/blood-ward-faulty"
 DATE = "1700000000 +0000"
 NAMES = ["a", "a/inner", "b.txt", "d/x", "d/e/z", "sp ace.txt", "ünï.txt", "日本/ファイル.md", "-dash", "new\nline", "tab\there", 'qu"ote', "d", "*.star", ":(top)x"]
 IGNORED = ["x.log", "d/q.log", "a/k.log", "ign/f"]
@@ -413,6 +415,21 @@ def hooks(s):
     yield "read needs none", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": "git status"}, "default"))
 
 
+def crashes(s):
+    """A hook whose child dies or stalls while it judges the call or saves the tree."""
+    s.init()
+    if s.binary == BLOOD:
+        s.binary = FAULTY
+    for step in ["judge", "save"]:
+        for how in ["panic", "abort", "overflow", "exit", "garbage", "stall"]:
+            for agent, mode in [("claude", "bypassPermissions")] if (step, how) == ("judge", "stall") else [("claude", "default"), ("claude", "bypassPermissions"), ("codex", "default")]:
+                call = lambda s: json.dumps({"session_id": "s1", "cwd": str(s.repo), "permission_mode": mode, "tool_name": "Bash", "tool_input": {"command": "touch x"}}).encode()
+                began = time.time()
+                said = s.ward("hook", agent, "--pre-tool", stdin=call, env={"WARD_TEST_FAULT": f"{step}:{how}", "WARD_TEST_SAVE_MS": "1000"})
+                # A crash prints its own words on stderr.
+                yield f"{step} {how} {agent} {mode}", {"exit": said["exit"], "out": said["out"], "in time": time.time() - began < 20}
+
+
 def parallel(s):
     """Hooks of six sessions at once, each of which must keep its own checkpoint."""
     s.init()
@@ -505,7 +522,8 @@ def main():
     a = ap.parse_args()
     subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-cli"], cwd=ROOT, check=True)
     subprocess.run(["blood", "build", "ward.cli.main", "-o", str(BLOOD)], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
-    todo = [hooks, many, secrets, runs, basics, same_second_edit, worktrees, unborn, nested, refusals, attributes, usage, parallel] + [random_ops(a.seed + i) for i in range(a.random)]
+    subprocess.run(["blood", "build", "ward.faulty.main", "-o", str(FAULTY)], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
+    todo = [hooks, crashes, many, secrets, runs, basics, same_second_edit, worktrees, unborn, nested, refusals, attributes, usage, parallel] + [random_ops(a.seed + i) for i in range(a.random)]
     todo = [t for t in todo if a.only in t.__name__]
     base = pathlib.Path(tempfile.mkdtemp(prefix="ward-parity-"))
     try:

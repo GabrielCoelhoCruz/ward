@@ -23,7 +23,7 @@ priv const USAGE: str = """
     """
 
 /// Everything a command may use.
-pub bundle Cli = { Firewall, std.sys.Signals }
+pub bundle Cli = { Firewall, Fault, std.sys.Signals }
 
 /// Why a command stopped, and its exit code.
 pub struct Stop { pub why: str, pub code: u8 }
@@ -51,7 +51,12 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Cli } fails { Stop, std.sys.IoErr
         // `ward run` also installs the `PermissionRequest` hook. With no rail to ask, it prints
         // nothing and the tool's own dialog decides.
         if rest.len() == 1 { return 0 }
-        if rest.len() == 2 && rest[1] == "--pre-tool" { return hook_pre_tool(if rest[0] == "codex" { .Codex } else { .Claude }) }
+        let agent: Agent = if rest[0] == "codex" { .Codex } else { .Claude }
+        if rest.len() == 2 && rest[1] == "--pre-tool" { return hook_pre_tool(agent) }
+        if rest.len() == 3 && rest[1] == "--pre-tool" && rest[2] == "--judge" {
+            judge_hook(agent)?
+            return 0
+        }
     }
     if command == "run" { return run(rest, .None)? }
     if command == "init" { init(rest)? }
@@ -75,14 +80,17 @@ pub fn codex_home() -> str needs { std.sys.Env } { var("CODEX_HOME") ?? std.path
 
 /// `ward hook claude|codex --pre-tool`: reads the hook's input on stdin and prints the decision.
 /// Always exits 0.
-pub fn hook_pre_tool(agent: Agent) -> u8 needs { Firewall } {
+pub fn hook_pre_tool(agent: Agent) -> u8 needs { Firewall, Fault } {
     let b = std.bytes.Bytes.new()
     // Input cut short or not UTF-8 is judged as it reads: silence would let the call run unseen.
     try { while std.sys.Stdio.read_in(mut b)? > 0 {} } catch { std.sys.IoError { .. } => {} }
     try {
         let env = HookEnv.from_env()
         if agent is .Codex { env.pid = parent_pid() }
-        if evaluate_pre_tool(agent, std.text.from_utf8_lossy(b), env) is .Some(out) { say(out)? }
+        // With no path to itself there is no child, which reads as one that died.
+        let me = (try std.sys.Process.self_path()).ok() ?? ""
+        let child: Vec<str> = [me, "hook", if agent is .Codex { "codex" } else { "claude" }, "--pre-tool", "--judge"]
+        if supervised(agent, std.text.from_utf8_lossy(b), env, child) is .Some(out) { say(out)? }
     } catch {
         std.sys.IoError { .. } => return 0
     }
