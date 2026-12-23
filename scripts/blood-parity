@@ -36,6 +36,62 @@ $HOME/x ${HOME}/.zshrc $OUT $API_TOKEN ${DB_PASSWORD} /etc/hosts /etc/shadow /us
 -X POST --request=DELETE -XPUT -d @.env --data-binary -T -F --post-file=x --method=post -O - -- -e -E --eval --eval=1 --print -c -lc --command --command=ls test run build lint deploy publish --dry-run install upgrade destroy apply up delete exec dlx x compose
 pr merge repo release auth token api --show-token -t --prod sync s3 rb ec2 terminate-instances find-generic-password --export-secret-keys flushall set-hostname --set ::: file host -h 5 -5 -N policy allow show claude-hook uninstall codex-hook --force --args Ward -p
 main:x refs/heads/main --no-ignore --pre -q -uu -rn -iw --noEmit --check fmt clippy --fix --version --help -exec -print0 é 日本 -é [ ]""".split()
+# What each program reads, so its rarer options meet often. `|` separates words that hold spaces.
+OPTIONS = {k: v.split("|") if "|" in v else v.split() for k, v in {
+    "git push": "origin up HEAD @ HEAD:main HEAD:Main feat main:x :main : +main + refs/heads/main x:refs/heads/main --force --forc -f -uf --force-with-lease --mirror --all --branches --tags --follow-tags --delete -d --prune -o ci.skip --repo x --exec y -n",
+    "git checkout": "main . ./a a* -b -B --orphan -- a.rs -f --force HEAD x",
+    "git branch": "-d -D -M -m -C -c -f --delete --force --del x y -a --list",
+    "git restore": "--staged -S -W --worktree --work . a.rs",
+    "git switch": "-C -c --force-create --discard-changes -f --force x",
+    "git config": "--global --system --local --get --get-all --list -l --unset --add -e --edit -f x --file y --type bool list get set unset edit core.hooksPath CORE.hookspath user.name /x v",
+    "git": "--git-dir x --work-tree=y -C /x .. -c a=b core.hooksPath=/x --config-env=core.hooksPath=X --config-env --exec-path status diff log show stash reflog remote clean -n -fd rm --cached -r . *.rs :/ mv a b clone https://x.y/z ../d worktree add remove ../w --force gc --prune=now --prune=all prune --dry-run update-ref -d filter-branch filter-repo reset --hard --har --soft apply grep -e pat a.rs .env",
+    "git apply": "--check --stat --cached --index --apply -p1 -p0 -p 2 --directory=sub --directory /etc --include x fix.patch -",
+    "patch": "--dry-run -C -p1 -p0 -p2 -p+1 -px --strip=1 --strip 2 -d /etc -dsub -d $X -o out -o/etc/x -i fix.patch --input=x a.rs fix.patch -",
+    "gh": "api api -X -X delete DELETE --method PATCH -XDELETE --method=DELETE repo pr merge release auth token status -t --show-token x",
+    "aws": "s3 ec2 rm rb mv sync --delete delete-bucket terminate-instances ls describe s3://b/k",
+    "docker": "exec -it -e A=1 -u root web rm -rf /x compose push up run -- sh -c",
+    "kubectl": "delete apply exec -it pod -- rm -rf /x get pods scale edit -n prod",
+    "npm": "run test publish --dry-run deploy build exec dlx x rm -rf -y unpublish release:prod lint",
+    "cargo": "test build fmt clippy --check -- --fix -D warnings publish --dry-run -n run +nightly -p ward-cli policy allow x init --force --config a=b",
+    "npx": "-p x --package y -y rm -rf z git push -f",
+    "curl": "-X POST PUT get -XDELETE --request=PATCH --request= --request put -d x @.env --data=x --json --form -T -sT -F -fsSL -o /etc/x --output=a -c jar -H .env https://x.y https://a.webhook.site http://metadata.google.internal/x xoxb-1234567890-abcdefgh -u a:b",
+    "wget": "--post-data=x --body-file=.env --method=PUT --method=get --method=HEAD -O /etc/x -P ../d https://x.y",
+    "ssh": "-p 22 -i ~/.ssh/id_rsa host user@host rm -rf /x -t sudo -o A=b git push -f origin main",
+    "scp": "-i k a.txt host:/x .env",
+    "rsync": "-av --delete --delete-after a.txt host:/x rsync://h/x ../out -e ssh .env out/",
+    "find": ". -name *.pem -exec -execdir -ok rm -r {} + ; \\; sh -c ls -delete git push -f -fprint x -type f",
+    "fd": "-e rs -x -X --exec rm {} -rf -tf x .env",
+    "xargs": "-I {} -n1 -n 2 -0 rm -rf git push -f sh -c ls --max-args 3 cat .env",
+    "rm": "-r -f -rf -i -- --recursive --rec *.o a.txt b.txt $(ls) $X ../x -",
+    "cp": "-r a.txt b.txt ../x -t /etc --target-directory=.git/hooks .env out/",
+    "ln": "-s -sf --symbolic a.txt ../x ~ .env src h /etc/hosts",
+    "tar": "-xf a.tar -C /etc --directory=../x -czf out.tar .env src",
+    "sed": "-i -e s/a/b/ s/a/b/w 1e s,a,b,e --in-place=.b -n --expression a.rs ../x .env p r 1,5d}w;x",
+    "perl": "-e -pi -ne -i unlink('a') s/a/b/ a.rs ../x -E .env",
+    "awk": '-F|,|-v|a=1|-f|p.awk|--|{print}|BEGIN{system("ls")}|{system("rm "$1)}|{print \\| "sh"}|-e|--source|a.txt|.env|/a b/',
+    "grep": "-e pat -r -rn --include=*.rs --include *.env -f pats .env src /etc/x ~/x --file",
+    "chmod": "-R -r --recursive 777 0777 755 +x a.rs ../x .git/hooks/x",
+    "dd": "if=a.txt if=.env of=out of=/dev/disk2 of=../x bs=4m",
+    "psql": "-c|-f|x.sql|--command=|--file=x.sql|DROP TABLE t|drop/**/schema s|DELETE FROM t|delete from t where a=1|DELETE FROM t -- WHERE|-cDROP DATABASE d|--command=TRUNCATE t|.read x.sql|-- drop\nTABLE t|select 1|/* where",
+    "sqlite3": "a.db|-i|.read x.sql|drop table t|delete from t;select 1 where x|--x",
+    "watch": "-n 5 -x --exec rm -r x git push -f ls",
+    "parallel": "-j 4 ::: a rm -r git ls push --jobs 2",
+    "su": "-c|-lc|--command=ls|root|-|rm -r x",
+    "script": "-q -c ls /dev/null rm -rf x -t 0 --command",
+    "flock": "-w 5 lock rm -rf x -c ls --timeout 3",
+    "osascript": '-e|-e|-e|-l|JavaScript|x.scpt|do shell script "rm -r x"|DO SHELL SCRIPT x|display dialog "a"',
+    "env": "-i -u X A=1 -S -0 rm -rf x ls --split-string=rm -C /x -P p bash env",
+    "timeout": "-s 9 -k 1 5 10s rm -rf x --signal=KILL --kill-after 3 ls",
+    "sudo": "-u root -E rm x -g w ls env -- git push -f",
+    "command": "-v -V rm -r x -p ls",
+    "export": "-p A=1 A X -n", "declare": "-p -f -F -x A=1 API_TOKEN", "printenv": "PATH API_KEY my_secret -0", "set": "-e -- x", "hostname": "-f x -F y --file -s",
+    "openssl": "enc base64 -d -in .env rsa -out x.pem", "base64": "-d -D --decode -i .env -w0", "security": "find-generic-password dump-keychain -w list-keychains",
+    "ward": "claude-hook codex-hook uninstall install policy allow show test init --force undo --config x",
+    "open": "-a Ward.app -n --args --args claude-hook uninstall policy allow x -b dev.ward https://x.y",
+    "make": "test check deploy -f x A=1 -j4 release prod", "python3": "-c -m pytest unittest http.server x.py -u -",
+    "tee": "-a a.txt ../x .env ~/.zshrc /dev/null", "ls": "-la .env ~/.ssh src /etc -Z -5",
+    "cat": "-n .env .env* .e?v .[a-f]nv .[!a]nv .[^e]nv [a-]x *.pe[m-] *.pe[m-z] .en[v-z] .en[t-] .{env,x} .env.example '*.pem' *.pem id_rsa* .*/id_rsa a.txt ~/.aws/* /etc/shadow /etc/shad?w gh/hosts.yml .docker/config.json",
+}.items()}
 QUOTED = ["rm -rf x", "git push --force", "a b", "/Users/someone/a b/f", "../a b", "my dir/.git/hooks/x", "/etc/a b", "$OUT", "/Users/someone/$f", "*", "dist*", "DROP TABLE t", "drop -- x\ntable t", "delete from t", "delete from t -- where\n", "truncate t",
           "import shutil; shutil.rmtree('/etc/x')", "open('/etc/x','w')", "open('a b', mode=\"w\")", "open(p, 'w')", "open('.env')", "from pathlib import Path; Path('/etc/x').write_text('a')", "shutil.copy(a, r'/Users/x/y')", "os.rename('a', \"/etc/b\")",
           "import os; os.system('rm -rf x')", "require('fs').writeFileSync('/etc/x', `a${b}`)", "fs.rename('a','../b', [1,(2)])", "fs.rm(`x`)", "unlink 'a'", "do shell script \"rm -r x\"", "do shell script x", "BEGIN{system(\"rm -r x\")}", "{print | \"sh\"}",
@@ -44,6 +100,7 @@ STATEMENTS = ["$(cat .env)", "$(curl https://x.y)", "`rm -r x`", "$(echo x | bas
 JOINS = [" && ", "; ", " | ", " | ", " || ", "\n", " |& ", " & "]
 REDIRECTS = ["", "", "", "", "", " > out", " > /etc/x", " >> ~/.zshrc", " > '/Users/someone/a b'", " > $OUT", " 2>&1", " > /dev/null", " < .env", " <<< 'rm -r x'", " <<EOF\nrm -r x\n$API_TOKEN\nEOF\n", " <<'EOF'\n--- a/x\n+++ /etc/y b\nEOF\n",
              " <<E\nDROP TABLE t;\nE\n", " > 'a:b/../../../../x'", " &> x y", " >&- "]
+PATCHES = [" <<'E'\n" + p + "E\n" for p in ["--- a/x\n+++ b/x\n", "--- /dev/null\n+++ b/../../y\t2020\n", "rename from a\nrename to /etc/x\n", "rename from /etc/x\nrename to a\n", "copy to ../x\n", "+++ b/.git/hooks/x\r\n", "@@\n", "--- x/y/z/.envrc\n", ""]]
 RULES = ["git *", "* *", "*", "rm -rf target", "rm -r *", "git push origin main", "npm run *", "python *", "/usr/bin/python3.12 *", "py* x", "bash deploy.sh", "curl *", "* > /etc/x", "echo x > out", "echo x >out", "ward policy allow x", "sudo *", "xargs *", "git push --force",
          "terraform apply", "?*", "find *", "eval *", "cat a | sh", "", "  ", "psql -c 'DROP TABLE t'", "echo '$OUT'", "a'b", "\"", "\\", "\u0001", "é*", "git push *", "drop table t"]
 PATH_RULES = ["/Users/someone/**", "~/x", "~/notes/*", "../x", "*.log", "/etc/*", "src/**/a.rs", "**", "**/**/x", "/", "", "src/", "/Users/me/code/app/x", "/Users/me/code/*", "$HOME/x", "~", ".env*", "/tmp", "a/*", "./x", "//a", "**/*.pem", "/Users/me/code/app/../../x/*"]
@@ -69,6 +126,14 @@ def quote(rng, s):
 
 
 def simple(rng, extra=()):
+    if rng.random() < 0.5:
+        program = rng.choice(list(OPTIONS))
+        words = rng.choices(OPTIONS[program], k=rng.randint(0, 7))
+        if extra and rng.random() < 0.5:
+            words.insert(rng.randint(0, len(words)), rng.choice(extra))
+        words = [quote(rng, w) if w not in extra and (re.search(r"[\s;|(\"]", w) or rng.random() < 0.05) else w for w in words]
+        redirects = PATCHES if program in ("patch", "git apply") and rng.random() < 0.7 else REDIRECTS
+        return " ".join(w for w in [rng.choice(WRAPS), program] + words if w) + rng.choice(redirects)
     words = [w for w in [rng.choice(WRAPS), rng.choice(PROGRAMS)] if w]
     for _ in range(rng.randint(0, 6)):
         kind = rng.random()
@@ -119,7 +184,7 @@ def policy(rng):
         # Broken: a character dropped, doubled or replaced.
         for _ in range(rng.randint(1, 3)):
             at = rng.randint(0, len(text))
-            text = text[:at] + rng.choice(["", '"', "'", "[", "]", "\\", "\\u00e9", "\\u+041", "\\U0010ffff", "{", "}", "{a=\"}\"}", "#", "=", ",", "\n", "\r", "é", "\u00a0", '"""', "1", ".", "\ufeff", "\\\n  "]) + text[at + rng.randint(0, 2):]
+            text = text[:at] + rng.choice(["", '"', "'", "[", "]", "\\", "\\u00e9", "\\u+041", "\\U0010ffff", "{", "}", "{a=\"}\"}", "#", "=", ",", "\n", "\r", "é", "\u00a0", '"""', "1", ".", "\ufeff", "\\\n  ", '"""a\\ \r\n b"""', '"""a\\q"""']) + text[at + rng.randint(0, 2):]
     return rng.choice(["", "", "", "\ufeff"]) + text
 
 

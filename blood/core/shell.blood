@@ -44,6 +44,9 @@ pub fn PolicyConfig.shell(c: PolicyConfig, call: ToolCall) -> Verdict needs { st
     }
     let opened: Vec<str> = [place.expand(r) for r in c.allow_paths]
     let pipes = assess(command, .Some(cwd), .Some(place.root.clone()), c.protected_branches, opened)
+    let commands: u64 = 0
+    for p in pipes { commands += p.commands.len() }
+    if commands * (c.deny_commands.len() + c.allow_commands.len() + c.repo_allow_commands.len()) > MAX_MATCHES { return stop_too_large(c.checkpoint) }
     if c.denied(pipes) is .Some(v) { return v }
     for p in pipes {
         // Only the user's own exact rule waives the Red Zone; any rule covers what is left.

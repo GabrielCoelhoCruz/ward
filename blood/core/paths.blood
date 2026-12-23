@@ -18,7 +18,7 @@ pub fn Run.paths(mut r: Run, name: str, args: Vec<str>, s: Simple, mut out: Vec<
     // `rsync` writes to another machine too; every other write names a file here, whatever
     // characters its name holds.
     if name == "rsync" { f.writes.retain({ w => pathish(w) }) }
-    let words = Spoken { plain: Set.new(), expands: Set.new() }
+    let words = Spoken { globs: Set.new(), plain: Set.new(), expands: Set.new() }
     for w in s.words { words.add(w) }
     for x in s.redirects { words.add(x.target) }
     // `ls` arguments are names it lists, not files it reads.
@@ -41,15 +41,22 @@ pub fn Run.paths(mut r: Run, name: str, args: Vec<str>, s: Simple, mut out: Vec<
 /// How the shell reads the words of a command, by their text.
 priv struct Spoken {
     /// Words left as globs.
-    globs: Vec<str> = []
+    globs: Set<str>
     /// Words that expand nothing, and words that expand a variable or substitution.
     plain: Set<str>
     expands: Set<str>
 }
 
 priv fn Spoken.add(mut s: Spoken, w: Word) {
-    if w.glob && !s.globs.contains(w.text) { s.globs.push(w.text.clone()) }
+    if w.glob { let _ = s.globs.insert(w.text.clone()) }
     let _ = if w.vars.is_empty() && w.subs.is_empty() { s.plain.insert(w.text.clone()) } else { s.expands.insert(w.text.clone()) }
+}
+
+/// `text` is a word left as a glob, or part of one (`--x=*.pem`).
+priv fn Spoken.globbed(s: Spoken, text: str) -> bool {
+    if s.globs.contains(text) { return true }
+    for g in s.globs.items_view() { if g.contains(text) { return true } }
+    false
 }
 
 /// A file descriptor a redirection copies or closes (`2>&1`, `>&-`).
@@ -61,7 +68,7 @@ pub fn descriptor(t: str) -> bool {
 /// Adds the secret `w` names, or reaches through a link (`envlink -> .env`).
 priv fn Run.check_secret(mut r: Run, w: str, words: Spoken, mut out: Vec<Finding>) needs { std.sys.Fs } {
     // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
-    let literal = wild(w) && !words.globs.any({ g => g.contains(w) })
+    let literal = wild(w) && !words.globbed(w)
     let kind = if literal { secret(literal_glob(w)) } else { secret(w) }
     if kind is .None && !r.remote && pathish(w) {
         if resolve(w, r.dir, r.home) is .Some(p) {

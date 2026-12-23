@@ -158,8 +158,20 @@ pub fn home_above(root: Option<str>, dir: Option<str>) -> Option<str> {
     if dir is .Some(d) { home_of(d) } else { .None }
 }
 
+/// The most findings of one kind kept, so a command that names thousands of files costs no more
+/// than its length. The first of each kind decides, and no kind is lost.
+const SAME_KIND: u64 = 64
+
 /// Adds a finding once.
-pub fn push(mut out: Vec<Finding>, f: Finding) { if !out.any({ o => o.kind == f.kind && o.detail == f.detail }) { out.push(f.clone()) } }
+pub fn push(mut out: Vec<Finding>, f: Finding) {
+    let same: u64 = 0
+    for o in out {
+        if o.kind != f.kind { continue }
+        same += 1
+        if same == SAME_KIND || o.detail == f.detail { return }
+    }
+    out.push(f.clone())
+}
 
 pub fn red(mut out: Vec<Finding>, category: RiskCategory, kind: str, detail: str) {
     push(mut out, Finding { level: .RedZone, category, kind: kind.clone(), detail: detail.clone() })
@@ -358,7 +370,9 @@ priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64
     let rest = s.words.slice(std.num.min(start + 1, s.words.len()), s.words.len())
     match name {
         "cd" | "pushd" => {
-            r.dir = resolve(if pos.is_empty() { "~" } else { pos[0].clone() }, r.dir, r.home)
+            let to = resolve(if pos.is_empty() { "~" } else { pos[0].clone() }, r.dir, r.home)
+            // No such folder when its name is that long, and each step would cost more.
+            if (to.clone() ?? "").len() > PATH_MAX { r.budget.spent = true } else { r.dir = to }
             r.moved = true
         }
         "popd" => {

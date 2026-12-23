@@ -47,6 +47,14 @@ pub struct PolicyConfig {
     pub broken: Option<str> = .None
 }
 
+/// The most files one tool call may name, and the most times one shell call may try a rule on a
+/// command. Past either, judging it could outlast the hook, so it stops as Red Zone.
+pub const MAX_FILES: u64 = 4096
+pub const MAX_MATCHES: u64 = 1000000
+
+/// The stop for a call past `MAX_FILES` or `MAX_MATCHES`.
+pub fn stop_too_large(checkpoint: bool) -> Verdict { stop(.Unclassified, "too large to inspect: command too large to inspect", .None, checkpoint) }
+
 /// One tool call an agent wants to make. `cwd` is where it runs; `root` bounds where it may write
 /// (`cwd` when there is no repo).
 pub struct ToolCall {

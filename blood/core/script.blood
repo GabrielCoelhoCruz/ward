@@ -107,14 +107,18 @@ priv fn script_writes(l: Lang, code: str) -> Vec<ScriptWrite> {
     let out: Vec<ScriptWrite> = []
     for c in calls {
         for name in c.names.split(" ") {
-            for args in call_args(code, name) {
+            let read = call_args(code, name)
+            if read.cut { out.push(ScriptWrite { path: .None, follows: c.follows }) }
+            for args in read.calls {
                 if c.first && !args.is_empty() { out.push(ScriptWrite { path: string_literal(args[0]), follows: c.follows }) }
                 if c.second && args.len() > 1 { out.push(ScriptWrite { path: string_literal(args[1]), follows: c.follows }) }
             }
         }
     }
     if l != Lang.Python { return out }
-    for args in call_args(code, "open") {
+    let opens = call_args(code, "open")
+    if opens.cut { out.push(ScriptWrite { path: .None, follows: true }) }
+    for args in opens.calls {
         let mode = argument(args, "mode=", 1)
         if mode is .Some(m) {
             if has_any(string_literal(m) ?? "", "wax+") {
@@ -143,14 +147,24 @@ priv fn path_before(code: str) -> Option<str> {
     string_literal(call[at + 5..])
 }
 
+/// How much of a script is read for the arguments of one function. Calls inside calls are read once
+/// for each call around them, so past this where the rest write cannot be told.
+const CALL_TEXT: u64 = 4194304
+
+/// What `call_args` read: `cut` when it stopped before the last call.
+priv struct CallArgs { calls: Vec<Vec<str>>, cut: bool }
+
 /// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
 /// longer identifier), split at the commas outside brackets and quotes, trimmed.
-priv fn call_args(code: str, name: str) -> Vec<Vec<str>> {
+priv fn call_args(code: str, name: str) -> CallArgs {
     let out: Vec<Vec<str>> = []
+    let read: u64 = 0
     for at in places_of(code, "${name}(") {
         if at > 0 && (is_alpha(code.byte(at - 1)) || is_digit(code.byte(at - 1)) || code.byte(at - 1) == '_') { continue }
+        if read > CALL_TEXT { return CallArgs { calls: out, cut: true } }
         let args: Vec<str> = []
         let from = at + name.len() + 1
+        let begin = from
         let i = from
         let depth: i64 = 0
         let open: u8 = 0
@@ -175,8 +189,9 @@ priv fn call_args(code: str, name: str) -> Vec<Vec<str>> {
         let last = trim(code[from..i])
         if !last.is_empty() { args.push(last) }
         out.push(args)
+        read += i - begin
     }
-    out
+    CallArgs { calls: out, cut: false }
 }
 
 /// The text of `expr` when it is one plain string literal (`'x'`, `"x"`, `r'x'`, a template with
@@ -225,6 +240,9 @@ priv fn string_body(code: str, from: u64, open: u8, mut into: str) -> u64 {
     into.push(code[start..i])
     i + 1
 }
+
+/// The most `system(…)` calls read in one awk program; more is a payload ward cannot read.
+const AWK_CALLS: u64 = 64
 
 priv fn hidden_payload(mut out: Vec<Finding>, detail: str) { red(mut out, .Unclassified, "hidden payload", detail) }
 
@@ -304,7 +322,12 @@ pub fn Run.awk(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sy
             for lit in literals(program) { r.nested(lit, mut out) }
             hidden_payload(mut out, "pipes text an awk program builds into a shell")
         }
-        for at in places_of(program, "system(") {
+        let calls = places_of(program, "system(")
+        if calls.len() > AWK_CALLS {
+            hidden_payload(mut out, "runs a command an awk program builds at run time")
+            continue
+        }
+        for at in calls {
             let from = at + 7
             let to = from
             let depth: u64 = 1

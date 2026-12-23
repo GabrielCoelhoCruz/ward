@@ -52,6 +52,7 @@ pub fn PolicyConfig.files(c: PolicyConfig, call: ToolCall, write: bool) -> Verdi
         // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
         return stop(.Unclassified, "cannot tell which file ${call.tool} changes", .None, c.checkpoint)
     }
+    if targets.len() > MAX_FILES { return stop_too_large(c.checkpoint) }
     for t in targets {
         // The path as named and, through its links, the file it reaches (`envlink -> .env`).
         let kind = secret(t.probe)
@@ -110,7 +111,7 @@ priv fn Place.targets(mut p: Place, call: ToolCall, write: bool) -> Vec<Target> 
     // Codex sends `apply_patch` as `{"command": "<patch>"}` (or an argv that holds it).
     for key in ["input", "patch", "patchText", "patch_text", "command"] {
         let .Some(v) = call.input.get_view(key) else { continue }
-        for file in patch_files(v.as_str() ?? std.text.join(texts(v.to_owned()), "\n")) { out.push(p.target(file, false, write)) }
+        for file in head(patch_files(v.as_str() ?? std.text.join(texts(v.to_owned()), "\n")), MAX_FILES + 1) { out.push(p.target(file, false, write)) }
     }
     out
 }
@@ -142,13 +143,14 @@ pub fn texts(v: std.json.Value) -> Vec<str> {
 /// unified diff `+++ b/` and `--- a/` lines.
 priv fn patch_files(patch: str) -> Vec<str> {
     let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
     for line in lines_of(patch) {
         let file = ""
         for mark in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] { if after(line, mark) is .Some(f) { file = trim(f) } }
         for mark in ["+++ ", "--- "] {
             if after(line, mark) is .Some(f) { file = trim(if starts_with_any(f, "ab") && std.text.matches_at(f, 1, "/") { f[2..].clone() } else { f.clone() }) }
         }
-        if !file.is_empty() && file != "/dev/null" { union(mut out, [file]) }
+        if !file.is_empty() && file != "/dev/null" && seen.insert(file.clone()) { out.push(file) }
     }
     out
 }
