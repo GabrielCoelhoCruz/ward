@@ -3,3 +3,4 @@ target/
 /proof/
 .DS_Store
 .tear-failures/
+.blood/

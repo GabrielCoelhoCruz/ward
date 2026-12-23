@@ -1,0 +1,19 @@
+namespace ward.oracle
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(.Str(s)) { s.clone() } else { "" }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 {}
+    let all = b.to_str() ?? ""
+    let out = std.bytes.Bytes.new()
+    for line in all.lines() {
+        let case = std.json.Value.parse(line) ?? .Null
+        let command = text(case, "command")
+        out.push_str("{\"canonical\":${std.json.encode<str>(ward.core.canonical(command))}")
+        out.push_str(",\"same\":${ward.core.same_command(command, text(case, "other"))}}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Runs the same cases through the Rust firewall and its Blood port and prints every difference.
+
+Cases: every string in the Rust firewall tests, read as a command, and random shell lines built from
+a seeded generator. Only the fields the Blood side answers are compared.
+
+usage: scripts/blood-parity [--random N] [--seed S] [--show N]
+"""
+import argparse, collections, json, pathlib, random, re, subprocess, sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TESTS = ["crates/ward-core/tests/policy.rs", "crates/ward-core/tests/risk.rs", "crates/ward-core/tests/props_risk.rs",
+         "crates/ward-core/tests/props_firewall.rs", "crates/ward-core/tests/props_policy.rs", "crates/ward-core/src/risk.rs",
+         "crates/ward-core/src/policy.rs", "crates/ward-cli/tests/pre_tool.rs", "verify/firewall/firewall.rs"]
+CWD = "/Users/me/code/app"
+TOKENS = ["git", "reset", "--hard", "rm", "-rf", "target", "cat", ".env", "echo", "x", "sudo", "env", "A=1", "sh", "-c", "eval", "xargs", "cd", "..",
+          "/tmp", "~/.zshrc", "~", "'", '"', "`", "$(", ")", "(", "$X", "${X}", "${#X:-a}", "$'\\x2eenv'", '$"a"', "\\", "\\\n", "\n", ";", "&&", "||", "|", "|&", "&",
+          ">", ">>", ">|", "2>&1", "&>", "<", "<<EOF", "<<-'EOF'", "\nEOF\n", "\n\tEOF\n", "<<<", "<(", "*", "?", "[a]", "{a,b}", "#", "é", "日本", "\u0001", "then", "if", "fi", "{", "}",
+          "curl", "https://x.y", "push", "origin", "main", "+main", "-f", "psql", "DROP TABLE t", "python3", "node", "-e", "/etc/hosts", "'a b'", "a\\ b", "--", "=", "find", "-delete", "-exec"]
+
+
+def strings(path):
+    src = (ROOT / path).read_text()
+    for m in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', src, re.S):
+        if m.group(1) is not None:
+            yield m.group(1)
+            continue
+        s = re.sub(r"\\\n\s*", "", m.group(2))
+        s = re.sub(r"\\u\{([0-9a-fA-F]+)\}", lambda u: chr(int(u.group(1), 16)), s)
+        yield re.sub(r"\\(x[0-9a-fA-F]{2}|.)", lambda e: {"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(e.group(1), chr(int(e.group(1)[1:], 16)) if len(e.group(1)) == 3 else e.group(1)), s, flags=re.S)
+
+
+def cases(n, seed):
+    found = list(dict.fromkeys(s for t in TESTS for s in strings(t) if s and len(s) < 4000))
+    rng = random.Random(seed)
+    lines = found + ["".join(rng.choice(TOKENS) + rng.choice(["", " ", " "]) for _ in range(rng.randint(1, 12))) for _ in range(n)]
+    for i, c in enumerate(lines):
+        # `other`: the same line respaced, or another one, so same_command answers both ways.
+        other = c.replace(" ", "  ") if i % 2 else rng.choice(lines)
+        yield {"command": c, "other": other, "cwd": CWD, "root": CWD, "protected": ["main", "master"]}
+
+
+def run(cmd, text):
+    r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        sys.exit(f"{cmd[0]} failed ({r.returncode}):\n{r.stderr[-2000:]}")
+    return [json.loads(line) for line in r.stdout.split("\n") if line]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--random", type=int, default=20000)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--show", type=int, default=10)
+    a = ap.parse_args()
+    subprocess.run(["cargo", "build", "-q", "-p", "ward-core", "--example", "oracle"], cwd=ROOT, check=True)
+    (ROOT / "target").mkdir(exist_ok=True)
+    subprocess.run(["blood", "build", "ward.oracle.main", "-o", str(ROOT / "target/blood-oracle")], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
+    all_cases = list(cases(a.random, a.seed))
+    text = "".join(json.dumps(c) + "\n" for c in all_cases)
+    rust, blood = run([str(ROOT / "target/debug/examples/oracle")], text), run([str(ROOT / "target/blood-oracle")], text)
+    if not len(rust) == len(blood) == len(all_cases):
+        sys.exit(f"answers do not line up: {len(all_cases)} cases, rust {len(rust)}, blood {len(blood)}")
+    wrong, shown = collections.Counter(), 0
+    for c, r, b in zip(all_cases, rust, blood):
+        bad = [k for k in b if b[k] != r[k]]
+        wrong.update(bad)
+        if bad and shown < a.show:
+            shown += 1
+            print(f"{c['command']!r}  (other {c['other']!r})")
+            for k in bad:
+                print(f"  {k}: rust  {json.dumps(r[k])}\n  {' ' * len(k)}  blood {json.dumps(b[k])}")
+    print(f"{len(all_cases)} cases, fields {', '.join(blood[0])}: " + (f"differences {dict(wrong)}" if wrong else "no difference"))
+    return bool(wrong)
+
+
+sys.exit(main())
