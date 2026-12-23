@@ -1,0 +1,9 @@
+/// `ward.guard`: shadow checkpoints and undo, the `PreToolUse` hook protocol and `ward run`, ported
+/// from `crates/ward-core` and `crates/ward-cli`. The policy engine reaches it through the
+/// `ward.guard.Rules` service.
+Package {
+    name: "ward.guard"
+    entry: "ward.guard.main"
+    deps: [Dep { name: "ward.core" }]
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+}

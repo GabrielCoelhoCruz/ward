@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Runs the Rust ward-cli and its Blood port on twin throwaway repositories and prints every difference.
+
+Each scenario builds the same repository twice, runs the same commands on each side and compares,
+after every command: what it printed and its exit code, every file, link and mode in the working
+tree, `git status`, `git log`, `git stash`, HEAD and the index, and each checkpoint's commit
+(its tree, parent and message). Scenarios: linked worktrees, staged and deleted files, symlinks, odd names, nested
+repositories, attributes, the hooks, `ward run`, and random file operations from a seed.
+
+HOME, TMPDIR and every config folder point into a temp folder that is removed at the end. The
+policy verdicts of the Blood side come from the Rust oracle, so a difference is in the guard.
+
+usage: scripts/blood-guard-parity [--random N] [--seed S] [--jobs N] [--only TEXT] [--times]
+"""
+import argparse, concurrent.futures, json, os, pathlib, random, re, shutil, stat, subprocess, sys, tempfile, time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RUST, BLOOD, ORACLE = ROOT / "target/debug/ward-cli", ROOT / "target/blood-guard-parity", ROOT / "target/debug/examples/oracle"
+DATE = "1700000000 +0000"
+NAMES = ["a", "a/inner", "b.txt", "d/x", "d/e/z", "sp ace.txt", "ünï.txt", "日本/ファイル.md", "-dash", "new\nline", "tab\there", 'qu"ote', "d", "*.star", ":(top)x"]
+IGNORED = ["x.log", "d/q.log", "a/k.log", "ign/f"]
+CONTENTS = [b"", b"one\n", b"two\r\nlines\r\n", b"\x00\x01\xffbin", b"three\n", b"no newline"]
+
+
+class Side:
+    """One of the twins: its own root folder, home and binary."""
+
+    def __init__(self, base, name, binary):
+        self.root, self.binary = base / name, binary
+        self.home, self.repo = self.root / "home", self.root / "repo"
+        for d in [self.home, self.repo, self.root / "tmp", self.root / "bin", self.root / "outside"]:
+            d.mkdir(parents=True)
+        (self.root / "outside/keep.txt").write_text("outside\n")
+        self.env = {"HOME": str(self.home), "TMPDIR": str(self.root / "tmp"), "XDG_CONFIG_HOME": str(self.home / ".config"), "WARD_ORACLE": str(ORACLE),
+                    "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_DATE": DATE, "GIT_COMMITTER_DATE": DATE, "LC_ALL": "en_US.UTF-8"}
+        self.ids = {}
+
+    def git(self, *args, cwd=None, ok=False, data=None):
+        r = subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", *args], cwd=cwd or self.repo, env=self.env, capture_output=True, input=data)
+        if r.returncode and not ok:
+            raise RuntimeError(f"git {args}: {r.stderr.decode()}")
+        return r.stdout
+
+    def init(self, commit=True, at=None):
+        at = at or self.repo
+        at.mkdir(parents=True, exist_ok=True)
+        self.git("init", "-q", cwd=at)
+        self.git("symbolic-ref", "HEAD", "refs/heads/main", cwd=at)
+        if commit:
+            self.write(".gitignore", b"*.log\nign/\n")
+            self.write("b.txt", b"base\n")
+            self.write("src/main.rs", b"fn main() {}\n")
+            self.write("gone.txt", b"deleted later\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "init")
+
+    def clear(self, rel):
+        cur = self.repo
+        parts = rel.split("/")
+        for i, part in enumerate(parts):
+            cur = cur / part
+            if cur.is_symlink() or cur.is_file():
+                cur.unlink()
+            elif cur.is_dir() and i + 1 == len(parts):
+                shutil.rmtree(cur)
+        cur.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, rel, data, mode=0o644, at=None):
+        if at is None:
+            self.clear(rel)
+        path = (at or self.repo) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+
+    def link(self, rel, target):
+        self.clear(rel)
+        # Relative, so both sides store the same link.
+        os.symlink("../" * (rel.count("/") + 1) + "outside" if target == "@outside" else target, self.repo / rel)
+
+    def remove(self, rel):
+        path = self.repo / rel
+        if any(p.is_symlink() for p in path.parents):
+            return
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+    def plain(self, text):
+        """`text` with this side's folders and ids replaced by names both sides share."""
+        text = text.replace(os.path.realpath(self.root), "@root").replace(str(self.root), "@root").replace(str(self.binary), "@ward")
+        # A checkpoint's commit holds the time it was taken.
+        text = re.sub(r"(git update-ref \S+ )[0-9a-f]{40}", r"\1@commit", text)
+        text = re.sub(r"\b1[6-9]\d{11}-\d+\b", lambda m: self.ids.setdefault(m.group(), f"@id{len(self.ids)}"), text)
+        return re.sub(r'("created_ms":)\d+', r"\1@ms", re.sub(r"ward-(run|index)-[0-9-]+", r"ward-\1-@n", text))
+
+    def ward(self, *args, cwd=None, stdin=b"", env=None):
+        args = [a(self) if callable(a) else a for a in args]
+        r = subprocess.run([str(self.binary), *args], cwd=cwd(self) if cwd else self.repo, env={**self.env, **(env or {})}, input=stdin(self) if callable(stdin) else stdin, capture_output=True, timeout=120)
+        return {"exit": r.returncode, "out": self.plain(r.stdout.decode("utf-8", "backslashreplace")), "err": self.plain(r.stderr.decode("utf-8", "backslashreplace"))}
+
+    def refs(self):
+        """Every checkpoint, oldest first: id, tree, message."""
+        out = self.git("for-each-ref", "--format=%(refname:lstrip=3)%00%(objectname)%00%(raw)%00", "refs/ward/", ok=True).decode().split("\0")
+        return sorted(((out[i].strip(), *out[i + 1:i + 3]) for i in range(0, len(out) - 3, 3)), key=lambda r: [int(n) if n.isdigit() else 0 for n in r[0].split("-")])
+
+    def files(self, top):
+        out = {}
+        for d, dirs, names in os.walk(top):
+            if ".git" in dirs:
+                dirs.remove(".git")
+            if ".git" in names:
+                names.remove(".git")
+            for n in names + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
+                p = os.path.join(d, n)
+                st = os.lstat(p)
+                out[os.path.relpath(p, top)] = self.plain(os.readlink(p)) if stat.S_ISLNK(st.st_mode) else (oct(st.st_mode & 0o777), open(p, "rb").read())
+            if not names and not dirs:
+                out[os.path.relpath(d, top) + "/"] = "empty folder"
+        return out
+
+    def state(self):
+        s = {"left in tmp": os.listdir(self.root / "tmp"), "files": {n: self.files(self.root / n) for n in ["repo", "outside", "wt"] if (self.root / n).exists()}}
+        for top in ["repo", "wt"]:
+            d = self.root / top
+            if not (d / ".git").exists():
+                continue
+            for name, args in {"index": ["ls-files", "-s", "-z"], "status": ["status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=all", "--ignored"],
+                               "log": ["log", "--exclude=refs/ward/*", "--all", "--format=%H %P %D %s"]}.items():
+                s[f"{top} {name}"] = self.git(*args, cwd=d, ok=True)
+        if (self.repo / ".git").exists():
+            s["checkpoints"] = [(self.plain(i), self.plain(message)) for i, _, message in self.refs()]
+        return s
+
+
+def cp(n):
+    """The id of the nth checkpoint, oldest first."""
+    return lambda s: (s.refs() or [["none"]])[min(n, len(s.refs()) - 1)][0]
+
+
+# ---- Scenarios: each takes a side and yields a label with what a command printed ----------------
+
+def basics(s):
+    s.init()
+    yield "no checkpoints", s.ward("checkpoints")
+    yield "diff with none", s.ward("diff")
+    yield "undo with none", s.ward("undo")
+    s.write("sp ace.txt", b"space\n")
+    s.write("ünï.txt", "ü\n".encode())
+    s.write("日本/ファイル.md", b"jp\n")
+    s.write("new\nline", b"nl\n")
+    s.write("run.sh", b"#!/bin/sh\n", 0o755)
+    s.link("link", "b.txt")
+    s.link("dangling", "nowhere")
+    s.link("out", "@outside")
+    s.write("b.txt", b"staged\n")
+    s.git("add", "b.txt")
+    s.write("b.txt", b"staged then edited\n")
+    s.remove("gone.txt")
+    s.git("add", "ünï.txt")
+    s.write("x.log", b"ignored\n")
+    yield "checkpoint", s.ward("checkpoint", "before", "ünïcode edit")
+    yield "again", s.ward("checkpoint")
+    time.sleep(0.002)
+    for n in ["sp ace.txt", "link", "日本", "run.sh"]:
+        s.remove(n)
+    s.write("src/main.rs", b"fn main() { broken }\n")
+    s.write("rogue dir/deep/ü.bin", b"\x00\xff")
+    s.write("link", b"now a file\n")
+    yield "diff", s.ward("diff")
+    yield "list", s.ward("checkpoints", "--limit", "1")
+    yield "undo", s.ward("undo", cwd=lambda s: s.repo / "src")
+    yield "undo the undo", s.ward("undo", cp(1))
+    yield "undo to the first", s.ward("undo", cp(0))
+    yield "list", s.ward("checkpoints")
+    yield "unknown id", s.ward("undo", "nope")
+    yield "diff id", s.ward("diff", cp(1))
+
+
+def same_second_edit(s):
+    """An edit of the same size in the second git last wrote the index: only its bytes tell."""
+    s.init()
+    for i in range(2):
+        time.sleep(1.05 - time.time() % 1)
+        s.write("b.txt", b"%d...\n" % i, at=s.repo)
+        s.git("add", "b.txt")
+        s.write("b.txt", b"%d!!!\n" % i, at=s.repo)
+        time.sleep(1.1)
+        yield f"checkpoint {i}", s.ward("checkpoint", f"n{i}")
+        yield f"diff {i}", s.ward("diff")
+
+
+def worktrees(s):
+    s.init()
+    wt = s.root / "wt"
+    s.git("worktree", "add", "-q", "-b", "feature", str(wt))
+    s.write("main only.txt", b"main\n")
+    yield "main", s.ward("checkpoint", "main")
+    s.write("b.txt", b"from the worktree\n", at=wt)
+    s.write("wt ü.txt", b"new\n", at=wt)
+    s.git("add", "b.txt", cwd=wt)
+    at = lambda s: s.root / "wt"
+    yield "worktree", s.ward("checkpoint", "feature", cwd=at)
+    yield "list main", s.ward("checkpoints")
+    yield "list worktree", s.ward("checkpoints", cwd=at)
+    s.write("b.txt", b"broken\n", at=wt)
+    (wt / "wt ü.txt").unlink()
+    s.write("main only.txt", b"main broken\n")
+    yield "undo worktree", s.ward("undo", cwd=at)
+    yield "undo main", s.ward("undo")
+    yield "other worktree's by id", s.ward("undo", cp(1))
+    s.git("worktree", "remove", "--force", str(wt))
+    yield "after removal", s.ward("checkpoint", "later")
+
+
+def unborn(s):
+    s.init(commit=False)
+    yield "empty", s.ward("checkpoint")
+    s.write("first.txt", b"hello\n")
+    s.write("staged.txt", b"staged\n")
+    s.git("add", "staged.txt")
+    yield "files", s.ward("checkpoint", "files")
+    s.remove("first.txt")
+    s.write("junk", b"junk\n")
+    yield "undo", s.ward("undo")
+
+
+def nested(s):
+    s.init()
+    lib = s.root / "lib"
+    s.init(commit=False, at=lib)
+    s.write("l.txt", b"lib\n", at=lib)
+    s.git("add", "-A", cwd=lib)
+    s.git("commit", "-q", "-m", "lib", cwd=lib)
+    s.git("submodule", "add", "-q", "../lib", "sub")
+    s.git("commit", "-q", "-m", "sub")
+    yield "submodule", s.ward("checkpoint", "sub")
+    for name in ["vendor/unborn", "vendor/done"]:
+        s.init(commit=False, at=s.repo / name)
+        s.write("f.txt", b"nested\n", at=s.repo / name)
+    s.git("add", "-A", cwd=s.repo / "vendor/done")
+    s.git("commit", "-q", "-m", "n", cwd=s.repo / "vendor/done")
+    yield "nested", s.ward("checkpoint", "nested")
+    s.write("b.txt", b"agent\n")
+    yield "undo", s.ward("undo")
+    s.write("d/x", b"saved\n")
+    yield "d", s.ward("checkpoint", "d")
+    s.remove("d")
+    s.init(commit=False, at=s.repo / "d")
+    yield "refuses into a nested repo", s.ward("undo")
+
+
+def refusals(s):
+    s.init()
+    s.write("a", b"a file\n")
+    s.write("y.txt", b"kept\n")
+    yield "checkpoint", s.ward("checkpoint")
+    s.remove("a")
+    s.write("a/k.log", b"only copy\n")
+    s.write("a/inner", b"saved anyway\n")
+    s.write(".gitignore", b"*.log\nign/\ny.txt\n")
+    s.write("y.txt", b"newer\n")
+    yield "refused", s.ward("undo")
+    s.remove("a/k.log")
+    s.write("y.txt", b"kept\n")
+    yield "now it runs", s.ward("undo")
+    yield "undone", s.ward("undo", cp(1))
+
+
+def attributes(s):
+    s.init()
+    s.write(".gitattributes", b"* text=auto\n")
+    s.write("tracked.txt", b"kept\r\nas is\r\n")
+    s.git("add", "-A")
+    s.git("commit", "-q", "-m", "crlf")
+    s.write("new.txt", b"windows\r\n")
+    yield "crlf", s.ward("checkpoint")
+    s.write("tracked.txt", b"agent\n")
+    s.write("new.txt", b"agent\n")
+    yield "diff", s.ward("diff")
+    yield "undo", s.ward("undo")
+    (s.repo / ".git/info").mkdir(exist_ok=True)
+    (s.repo / ".git/info/attributes").write_text("# note\nnew.txt filter=up\nb.txt ident\ntracked.txt eol=lf\nbin -text\n")
+    s.git("config", "filter.up.clean", "tr a-z A-Z")
+    s.git("config", "filter.up.smudge", "tr a-z A-Z")
+    s.write("new.txt", b"changed\n")
+    s.write("src/main.rs", b"changed\n")
+    yield "left out", s.ward("checkpoint", "x")
+    yield "refused", s.ward("undo", cp(0))
+    s.git("config", "core.autocrlf", "true")
+    s.write("crlf2.txt", b"1\r\n2\r\n")
+    yield "autocrlf", s.ward("checkpoint", "autocrlf")
+
+
+def many(s):
+    """More paths than a pipe holds at once, and more checkpoints than ward keeps."""
+    s.init()
+    for i in range(4000):
+        s.write(f"many/a rather long folder name {i % 40}/file number {i} with a long name.txt", b"%d\n" % i, at=s.repo)
+    yield "checkpoint", s.ward("checkpoint", "many")
+    shutil.rmtree(s.repo / "many")
+    yield "undo", s.ward("undo")
+    shutil.rmtree(s.repo / "many")
+    for i in range(52):
+        s.write("b.txt", b"%d\n" % i)
+        r = s.ward("checkpoint", f"n{i}")
+    yield "retention", r
+
+
+def secrets(s):
+    s.init()
+    lines = re.findall(r'\("(shell: (?:[^"\\]|\\.)*)", "', (ROOT / "crates/ward-core/tests/checkpoint.rs").read_text())
+    lines = [json.loads(f'"{l}"') for l in lines] + ["git clone https://git@h/x", "x -u a: b", 'say "token": tail', "a é://ü:ñ@h", "Cookie: a=b\nsecond line", "--token", "-u", "x TOKEN=", "\\\"password\\\": \\\"é", "env ;TOKEN='open", "日本 PASSWORD=日本", " ", "a\u00a0b\r\nc"]
+    assert len(lines) > 30
+    for i, l in enumerate(lines):
+        s.write("b.txt", b"%d\n" % i)
+        yield repr(l), s.ward("checkpoint", l)
+    yield "list", s.ward("checkpoints", "--limit", "100")
+
+
+def usage(s):
+    yield "outside git", s.ward("checkpoint")
+    yield "init outside git", s.ward("init")
+    s.init()
+    for args in [["--version"], ["-V"], ["--help"], ["help"], [], ["frob"], ["--version", "x"], ["hook"], ["hook", "claude"], ["hook", "x", "--pre-tool"], ["undo", "a", "b"], ["diff", "a", "b"], ["checkpoints", "--limit"], ["checkpoints", "--limit", "-1"],
+                 ["checkpoints", "--limit", "0"], ["init", "x"], ["init"], ["init"], ["init", "--force"], ["policy", "x"], ["policy", "test"], ["run"], ["run", "--strict"], ["run", "--yolo", "claude"], ["run", "opencode"], ["run", "--"], ["run", "--", "-x"]]:
+        yield " ".join(args) or "nothing", s.ward(*args, cwd=lambda s: s.repo / "src")
+    for c in ["git status", "git reset --hard", "docker compose up", "cat .env"]:
+        yield f"policy test {c}", s.ward("policy", "test", c)
+    os.rmdir(s.repo / ".git/refs/ward") if (s.repo / ".git/refs/ward").exists() else None
+    (s.repo / ".git/refs/ward").write_text("not a folder\n")
+    yield "refs blocked", s.ward("checkpoint")
+
+
+FAKE = """#!/bin/sh
+printf 'args:'; for a in "$@"; do printf ' [%s]' "$a"; done; echo
+echo "mode=$WARD_POLICY_MODE ephemeral=$WARD_EPHEMERAL home=$CODEX_HOME socket=$WARD_CLAUDE_SOCKET"
+[ "$1" = --settings ] && cat "$2"
+[ -n "$CODEX_HOME" ] && ls -l "$CODEX_HOME" | sed 's/.* \\([^ ]* -> .*\\)/\\1/;s/.*:[0-9][0-9] //;/^total/d' && cat "$CODEX_HOME/hooks.json" && echo edited > "$CODEX_HOME/auth.json"
+[ "$DIE" = 1 ] && kill -TERM $$
+exit 7
+"""
+
+
+def runs(s):
+    s.init()
+    for name in ["claude", "codex"]:
+        (s.root / "bin" / name).write_text(FAKE)
+        (s.root / "bin" / name).chmod(0o755)
+    (s.home / ".codex/sessions").mkdir(parents=True)
+    (s.home / ".codex/auth.json").write_text("secret\n")
+    (s.home / ".codex/hooks.json").write_text("real hooks\n")
+    os.symlink("nowhere", s.home / ".codex/dangling")
+    (s.home / "mine.json").write_text('{"z":1,"a":{"b":[]},"hooks":{"Stop":[],"PreToolUse":[{"matcher":"Bash","hooks":[]}]}}')
+    yield "claude", s.ward("run", "claude", "-p", "fix  it", "--")
+    yield "strict", s.ward("run", "--strict", "--", "claude", "--", "x")
+    yield "codex", s.ward("run", "codex", "--strict")
+    yield "codex home", s.ward("run", "codex", env={"CODEX_HOME": str(s.home / "none")})
+    yield "settings file", s.ward("run", "claude", "--settings", lambda s: str(s.home / "mine.json"), "-p")
+    yield "settings inline", s.ward("run", "claude", '--settings={"model":"é","n":1.5}')
+    yield "signal", s.ward("run", "claude", env={"DIE": "1"})
+    for bad in [["--settings"], ["--settings", "/nope.json"], ["--settings", "[]"], ["--settings", '{"hooks":[]}'], ["--settings", '{"hooks":{"PreToolUse":{}}}'], ["--settings", "{}", "--settings={}"]]:
+        yield f"bad {bad}", s.ward("run", "claude", *bad)
+    (s.root / "bin/codex").unlink()
+    yield "not on PATH", s.ward("run", "codex", env={"PATH": "/usr/bin:/bin"})
+    yield "home after", {"files": s.files(s.home)}
+
+
+def hooks(s):
+    s.init()
+    calls = [("Bash", {"command": c}) for c in ["git status", "touch x", "rm -rf src", "git reset --hard", "cat .env", "docker compose up", "TOKEN=a /usr/bin/make -j", "$(x) y", "cd ..", "a\u0000b", ""]]
+    calls += [("Bash", {"command": ["bash", "-lc", "touch z"]}), ("Bash", {"command": ["rm", "-rf", "a b"]}), ("Bash", {}), ("Bash", None), ("Edit", {"file_path": "src/ü ü.rs"}), ("Edit", {"file_path": "/etc/hosts"}), ("Write", {"content": "x"}), ("Read", {"file_path": "b.txt"}),
+              ("apply_patch", {"command": "*** Begin Patch\n*** Add File: n.rs\n+x\n*** Update File: b.txt\r\n*** Move to: c.txt\n*** Delete File: gone.txt\n*** End Patch"}), ("mcp__db__q", {"a": "é", "n": [1, 2.5, None, True]}), ("Tool\u2028x", "text"), ("NotebookEdit", {"notebook_path": " n.ipynb "})]
+    modes = ["default", "bypassPermissions", "dontAsk", None, "yolo"]
+    def call(tool, tool_input, mode, **extra):
+        v = {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, **extra}
+        if mode is not None:
+            v["permission_mode"] = mode
+        return lambda s: json.dumps({"cwd": str(s.repo), **v}).encode()
+    for i, (tool, tool_input) in enumerate(calls):
+        for agent, mode in [("claude", m) for m in modes[i % 2:: 2]] + [("codex", "default")]:
+            s.write("b.txt", b"%d %s\n" % (i, str(mode).encode()))
+            yield f"{agent} {mode} {tool} {tool_input}", s.ward("hook", agent, "--pre-tool", stdin=call(tool, tool_input, mode))
+    yield "sdk", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": "rm -rf src"}, "bypassPermissions"), env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
+    yield "strict", s.ward("hook", "claude", "--pre-tool", stdin=call("Edit", {"file_path": "b.txt"}, "auto"), env={"WARD_POLICY_MODE": "strict"})
+    for where in ["", "/nope", "src", "/", "a\u0000b", "relative/none"]:
+        yield f"cwd {where!r}", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": "touch q"}, "bypassPermissions", cwd=where))
+    ok = '"session_id":"s","tool_name":"Bash","tool_input":{"command":"rm -rf /"},"permission_mode":"bypassPermissions"'
+    for text in ["", "null", "[]", "{", "{}", '"x"', f"{{{ok}", f"{{{ok}}} x", f"{{{ok}}}", f"\ufeff{{{ok}}}", f'{{{ok},"cwd":null}}', f'{{{ok},"cwd":1}}', f'{{{ok},"hook_event_name":"Stop"}}', f'{{{ok},"hook_event_name":null}}', f'{{{ok},"title":3}}',
+                 f'{{{ok},"extra":{{"deep":[1,2]}}}}', '{"session_id":"","tool_name":"Bash"}', '{"session_id":"s","tool_name":7}', '{"session_id":"s","tool_name":"Bash"}', " \n{" + ok + "}\n"]:
+        yield f"input {text[:40]!r}…{text[-20:]!r}", s.ward("hook", "claude", "--pre-tool", stdin=text.encode())
+    yield "not UTF-8", s.ward("hook", "claude", "--pre-tool", stdin=b'{"session_id":"\xff"}')
+    config = s.home / ".config/ward"
+    config.mkdir(parents=True)
+    for toml in ['mode = "strict"\n', "checkpoint = false\n", 'mode = "yolo"\n', 'deny_commands = ["touch *"]\n', 'allow_commands = ["git reset --hard"]\n']:
+        (config / "policy.toml").write_text(toml)
+        for command in ["touch q", "git reset --hard", "git status"]:
+            s.write("b.txt", (toml + command).encode())
+            yield f"{toml!r} {command}", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": command}, "bypassPermissions"))
+    (config / "policy.toml").unlink()
+    subprocess.run(["git", "for-each-ref", "--format=delete %(refname)", "refs/ward/"], cwd=s.repo, env=s.env, stdout=subprocess.PIPE)
+    shutil.rmtree(s.repo / ".git/refs/ward")
+    (s.repo / ".git/refs/ward").write_text("not a folder\n")
+    yield "failed checkpoint blocks", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": "touch q"}, "default"))
+    yield "failed checkpoint, codex", s.ward("hook", "codex", "--pre-tool", stdin=call("Edit", {"file_path": "b.txt"}, None))
+    yield "read needs none", s.ward("hook", "claude", "--pre-tool", stdin=call("Bash", {"command": "git status"}, "default"))
+
+
+def random_ops(seed):
+    """Random file operations before and after each checkpoint, then an undo and its undo."""
+    def scenario(s):
+        rng = random.Random(seed)
+        s.init(commit=rng.random() < 0.8)
+        for step in range(3):
+            for _ in range(rng.randint(1, 7)):
+                op, rel, data = rng.randrange(12), rng.choice(NAMES), rng.choice(CONTENTS)
+                exe, target, stage, flag = rng.random() < 0.2, rng.choice(["b.txt", "missing", "d", "@outside"]), rng.choice(NAMES), rng.random() < 0.5
+                if op < 5: s.write(rel, data, 0o755 if exe else 0o644)
+                elif op == 5: s.write(rng.choice(IGNORED), data)
+                elif op == 6: s.link(rel, target)
+                elif op == 7: s.remove(rel)
+                elif op == 8: s.git("--literal-pathspecs", "add", "-A", "--", stage, ok=True)
+                elif op == 9: s.write(".gitignore", b"*.log\nign/\n" + (b"b.txt\n" if flag else b""))
+                elif op == 10: s.write(".gitattributes", b"* text=auto\n") if flag else s.remove(".gitattributes")
+                else: s.git("add", "-A"), s.git("commit", "-q", "--allow-empty", "-m", "c")
+            yield f"checkpoint {step}", s.ward("checkpoint", f"step {step}")
+        yield "diff", s.ward("diff", cp(0))
+        yield "undo", s.ward("undo", cp(0))
+        yield "undo again", s.ward("undo", cp(-1))
+    scenario.__name__ = f"random {seed}"
+    return scenario
+
+
+def compare(scenario, base):
+    """Runs `scenario` on both sides in step; the differences, and how many commands it compared."""
+    name = scenario.__name__
+    sides = [Side(base / name.replace(" ", "-"), n, b) for n, b in [("r", RUST), ("b", BLOOD)]]
+    found, steps = [], 0
+    def play(side):
+        return [(label, r, side.state()) for label, r in scenario(side)]
+    began = time.time()
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        twins = list(pool.map(play, sides))
+    for (label, rust, *states), (_, blood, state) in zip(*twins, strict=True):
+        steps += 1
+        states.append(state)
+        for what, r, b in [("printed", rust, blood), *((k, states[0][k], states[1].get(k)) for k in states[0])]:
+            if r != b and not explained(name, label, what, r, b):
+                found.append(f"{name} / {label} / {what}:\n" + around(str(r), str(b)))
+    shutil.rmtree(base / name.replace(" ", "-"), ignore_errors=True)
+    return found, steps, f"{time.time() - began:.0f}s {name}"
+
+
+def around(r, b):
+    """The first place two texts differ, with a little before and after."""
+    at = next((i for i, (x, y) in enumerate(zip(r, b)) if x != y), min(len(r), len(b)))
+    return "".join(f"  {n} …{t[max(at - 80, 0):at + 160]}\n" for n, t in [("rust ", r), ("blood", b)])
+
+
+def explained(name, label, what, r, b):
+    """Differences that are meant, each narrowed to where it shows."""
+    if what != "printed" or "out" not in r:
+        return False
+    # The standalone Rust ward-cli sorts JSON keys; the app, and Blood, keep the user's order.
+    if name == "runs" and r["exit"] == b["exit"] and r["err"] == b["err"]:
+        split = lambda t: re.match(r"(?s)(.*?\n)(\{\n.*\n\}\n)?$", t).groups()
+        (rh, rj), (bh, bj) = split(r["out"]), split(b["out"])
+        return rh == bh and rj and bj and json.loads(rj) == json.loads(bj)
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--random", type=int, default=24)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--times", action="store_true", help="how long each scenario took")
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-cli"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "ward-core", "--example", "oracle"], cwd=ROOT, check=True)
+    subprocess.run(["blood", "build", "ward.parity.main", "-o", str(BLOOD)], cwd=ROOT / "blood", check=True, stdout=subprocess.DEVNULL)
+    todo = [hooks, many, secrets, runs, basics, same_second_edit, worktrees, unborn, nested, refusals, attributes, usage] + [random_ops(a.seed + i) for i in range(a.random)]
+    todo = [t for t in todo if a.only in t.__name__]
+    base = pathlib.Path(tempfile.mkdtemp(prefix="ward-parity-"))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            results = list(pool.map(lambda t: compare(t, base), todo))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    found = [f for r in results for f in r[0]]
+    print("\n".join(found[:25]))
+    if a.times:
+        print(*sorted((r[2] for r in results), key=lambda t: -int(t.split("s")[0])), sep="\n")
+    print(f"{len(todo)} scenarios, {sum(r[1] for r in results)} commands compared: " + (f"{len(found)} differences" if found else "no difference"))
+    return bool(found)
+
+
+sys.exit(main())

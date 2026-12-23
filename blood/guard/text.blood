@@ -1,0 +1,142 @@
+/// Text and JSON read the way the Rust version reads them, where `std` differs: trimming and
+/// splitting take every Unicode blank, and an I/O error names its number.
+namespace ward.guard
+
+/// `s` without the blanks around it.
+priv fn trimmed(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let next = at + c.len
+        if !std.text.is_whitespace(c.c) {
+            if from == s.len() { from = at }
+            to = next
+        }
+        at = next
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+/// The words of `s`, split at any blank.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if std.text.is_whitespace(c.c) {
+            if at > from { out.push(s[from..at].clone()) }
+            from = at + c.len
+        }
+        at += c.len
+    }
+    if at > from { out.push(s[from..at].clone()) }
+    out
+}
+
+/// The lines of `s`, each without its `\n` or `\r\n`.
+priv fn lines(s: str) -> Vec<str> {
+    let out = s.split("\n")
+    if !out.is_empty() && out[out.len() - 1].is_empty() { let _ = try out.pop() }
+    let last = out.len()
+    for i in 0..out.len() {
+        // A `\r` that ends the text, with no `\n` after it, is part of its line.
+        if (i + 1 < last || s.ends_with("\n")) && out[i].ends_with("\r") {
+            let cut: str = out[i][..out[i].len() - 1].clone()
+            out[i] = cut
+        }
+    }
+    out
+}
+
+/// `text` when it is not blank, trimmed.
+priv fn filled(text: Option<str>) -> Option<str> {
+    let .Some(t) = text else { return .None }
+    let cut = trimmed(t)
+    if cut.is_empty() { .None } else { .Some(cut) }
+}
+
+/// The text after the last `/`.
+priv fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// `c` is a control character (Unicode's `Cc`).
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+priv fn starts_any(s: str, set: str) -> bool { !s.is_empty() && ward.core.one_of(s.byte(0), set) }
+
+/// `s` without the leading characters that are in `set` (ASCII).
+priv fn skip_any(s: str, set: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && ward.core.one_of(s.byte(i), set) { i += 1 }
+    s[i..].clone()
+}
+
+/// `e` as Rust prints it: `No such file or directory (os error 2)`.
+priv fn io_text(e: std.sys.IoError) -> str {
+    let mac = std.os.target() is .MacOs
+    let code: i32 = match e.kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .NotEmpty => if mac { 66 } else { 39 }
+        .TimedOut => if mac { 60 } else { 110 }
+        .BrokenPipe => 32
+        .WouldBlock => if mac { 35 } else { 11 }
+        .UnexpectedEof => 0
+        .Other { code } => code
+    }
+    "${e.kind.message()} (os error $code)"
+}
+
+// ---- Files ------------------------------------------------------------------------------------
+
+/// What stands at `path` itself, never what a link points to.
+priv fn look(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok()
+    if st is .Some(s) { .Some(s.kind) } else { .None }
+}
+
+/// What `path` reaches through its links.
+priv fn look_through(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if look_through(path) is .Some(s) { s.kind is .File } else { false }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if look_through(path) is .Some(s) { s.kind is .Dir } else { false }
+}
+
+/// The folder the program runs in.
+pub fn here() -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(".")? }
+
+/// A name no other run or call uses: the process, the time and a counter's worth of randomness.
+priv fn unique(prefix: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    "$prefix-${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}-${std.sys.Clock.now() % 1_000_000}"
+}
+
+/// Milliseconds since 1970.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+// ---- JSON -------------------------------------------------------------------------------------
+
+/// `text` as a JSON string literal.
+priv fn js(text: str) -> str { std.json.encode<str>(text) }
+
+/// The text at `v[key]`.
+priv fn field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+/// JSON the program itself wrote, as a value.
+priv fn known(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
