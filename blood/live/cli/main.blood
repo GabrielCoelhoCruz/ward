@@ -21,8 +21,7 @@ bundle App = { ward.live.Host, std.sys.Env }
 
 pub fn main() -> u8 {
     provide {
-        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemStdio
-        std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, ward.live.ModeSys, ward.live.Sock.Live, ward.live.KeySys, ward.live.Wake.Never
+        ward.live.OnMac, ward.live.Wake.Never
         ward.live.KeyStore.Login(ward.live.KEY_SERVICE), ward.guard.Rules.Missing
     } {
         let args = std.os.args()
@@ -85,7 +84,8 @@ priv fn this_binary() -> str needs { std.sys.Fs, std.sys.Process } fails { ward.
 
 priv fn stdin() -> str needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
-    try { while std.sys.Stdio.read_in(mut b)? > 0 {} } catch { std.sys.IoError { .. } => {} }
+    // Input cut short is read as far as it goes.
+    while ((try std.sys.Stdio.read_in(mut b)).ok() ?? 0) > 0 {}
     std.text.from_utf8_lossy(b)
 }
 

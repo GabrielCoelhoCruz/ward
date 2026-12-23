@@ -8,10 +8,7 @@ namespace ward.live
 bundle Live = { Host, std.sys.Env, std.sys.Random }
 
 /// The real machine, with an environment that workers may read.
-pub bundle Machine = {
-    std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemStdio,
-    std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, ModeSys, Sock.Live, Wake.Never, KeyStore.Empty, ward.guard.Rules.Missing
-}
+pub bundle Machine = { OnMac, Wake.Never, KeyStore.Empty, ward.guard.Rules.Missing }
 
 /// The app in a test: a board, and the link that fills it.
 struct App { board: ward.feeds.Board, news: Vec<News> = [] }

@@ -81,6 +81,9 @@ fn claude_dirs(p: Places) -> Vec<Option<str>> needs { std.sys.Fs } {
     ward.feeds.claude_config_dirs(p.home, p.claude_config, found)
 }
 
+/// ward's own environment with `config` as its `CLAUDE_CONFIG_DIR`.
+priv fn claude_env(p: Places, config: Option<str>) -> Vec<str> { provide { std.sys.Env.Fixed(p.env.clone()) } { env_with("CLAUDE_CONFIG_DIR", config) } }
+
 /// Looks at every config dir and runs `claude agents` for each that is due, as if from a shell with
 /// that `CLAUDE_CONFIG_DIR`. `.None` when none is.
 fn claude_look(p: Places, mut last: Map<str, LastRead>, now: u64) -> Option<Event> needs { std.sys.Fs, std.sys.Process } fails { Stuck } {
@@ -102,7 +105,7 @@ fn claude_look(p: Places, mut last: Map<str, LastRead>, now: u64) -> Option<Even
         let l = last.remove(d.1) ?? LastRead {}
         if l.due(d.2, now) {
             let cmd = program(bin, ["agents", "--json", "--all"])
-            cmd.env = .Some(provide { std.sys.Env.Fixed(p.env.clone()) } { env_with("CLAUDE_CONFIG_DIR", d.0) })
+            cmd.env = .Some(claude_env(p, d.0))
             let out: Result<str, str> = try {
                 let done = run_within(cmd, CLAUDE_WITHIN, OUTPUT_CAP)?
                 if done.ok() { .Ok(done.out) } else { .Err("claude agents: exited with ${done.status()}") }

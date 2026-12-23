@@ -117,10 +117,11 @@ fn OpenCode.read_all(s: OpenCode) -> (std.json.Value, Vec<ward.feeds.OpenCodeDet
     for id in s.idle_with_asks()? { if !ids.contains(id) { ids.push(id.clone()) } }
     let details: Vec<ward.feeds.OpenCodeDetail> = []
     for id in ids {
-        try { details.push(s.detail(id)?) } catch {
-            GetFailed.NotFound => {}
+        let d: Option<ward.feeds.OpenCodeDetail> = try { .Some(s.detail(id)?) } catch {
+            GetFailed.NotFound => .None
             GetFailed.Other(problem) => fail Stuck { problem }
         }
+        if move d is .Some(x) { details.push(move x) }
     }
     (active.clone(), details)
 }

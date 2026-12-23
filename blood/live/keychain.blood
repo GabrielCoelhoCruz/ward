@@ -18,16 +18,14 @@ pub layer KeyStore.Empty: KeyStore {
 @derive(Copy, Eq) @repr(transparent)
 pub struct CfRef { priv raw: u64 }
 
-@derive(Copy) @repr(C)
-pub struct CfRange { priv at: i64, priv len: i64 }
-
 /// A query is a property list, so its keys are the values of `kSecClass` and the like, and no address
 /// of a C constant is needed.
 pub shareable extern service KeySys {
     fn data(alloc: Option<CfRef>, bytes: [u8]) -> Option<CfRef> = "CFDataCreate"
     fn plist(alloc: Option<CfRef>, data: CfRef, options: u64, format: Option<CfRef>, error: Option<CfRef>) -> Option<CfRef> = "CFPropertyListCreateWithData"
     fn len(data: CfRef) -> i64 = "CFDataGetLength"
-    fn bytes(data: CfRef, range: CfRange, @ptr mut to: [u8]) = "CFDataGetBytes"
+    fn start(data: CfRef) -> CfRef = "CFDataGetBytePtr"
+    fn copy(@ptr mut to: [u8], from: CfRef, n: u64) -> CfRef = "memcpy"
     fn release(o: CfRef) = "CFRelease"
     fn find(query: CfRef, @ptr mut out: [u64]) -> i32 = "SecItemCopyMatching"
     fn add(item: CfRef, result: Option<CfRef>) -> i32 = "SecItemAdd"
@@ -54,7 +52,7 @@ pub layer KeyStore.Login(service: str): KeyStore needs { KeySys } {
         let n = KeySys.len(data)
         if n <= 0 || n > 4_096 { return .None }
         let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0)
-        KeySys.bytes(data, CfRange { at: 0, len: n }, mut bytes.items.slice_mut(0, n.to_u64()))
+        let _ = KeySys.copy(mut bytes.items.slice_mut(0, n.to_u64()), KeySys.start(data), n.to_u64())
         (try ward.feeds.ApiKey.parse(std.text.from_utf8_lossy(bytes))).ok()
     }
     fn store(key: ward.feeds.ApiKey) fails { Failed } {

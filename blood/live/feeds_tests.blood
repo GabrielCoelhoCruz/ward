@@ -119,7 +119,7 @@ test "a Capy poll reads every page, a transcript once and only when needed, and 
     provide { Machine } {
         let log = with_fake([], { _ => {} }, { mut _app, _l, p, f =>
             let log: Vec<str> = []
-            let key = try { ward.feeds.ApiKey.parse(KEY)? } catch { _ => return ["bad key"] }
+            let key = try { ward.feeds.ApiKey.parse(KEY)? } catch { e => return [e.text()] }
             let api = Capy { base: p.capy.clone(), key }
             let page = capy_fixture("capy-threads-page1.json")
             f.route("/api/v1/threads?limit=50*", 200, page)

@@ -14,6 +14,9 @@
 ///     }
 ///     link.close()
 ///
+/// Provide `OnMac`, `KeyStore.Login(KEY_SERVICE)`, the policy's `ward.guard.Rules` and the app's own
+/// `Wake`. `live/cli/main.blood` (`watch`) is a whole small app on this interface.
+///
 /// - The board belongs to the thread that calls `take`. No other thread sees it: the feeds queue
 ///   `Event`s, and `take` applies them.
 /// - `send`, `open` and `explain` return at once. What came of them is a `News` from a later `take`:
@@ -200,6 +203,13 @@ pub fn Feeds.none() -> Feeds { Feeds { tools: [] } }
 
 /// What `run` may use.
 pub bundle Host = { HookHost, Socket, std.sys.Fs, std.sys.Process, std.sys.Stdio, ward.guard.Rules, KeyStore, std.tasks.Tasks }
+
+/// The real layers of `Host` and of the commands, but for three the program picks: `Wake`,
+/// `KeyStore` (`KeyStore.Login(KEY_SERVICE)`) and `ward.guard.Rules`.
+pub bundle OnMac = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemStdio,
+    std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, ModeSys, Sock.Live, KeySys
+}
 
 /// Lines are judged on this many threads: a turn can ask several times at once, and each look runs
 /// `git` for its folder.
