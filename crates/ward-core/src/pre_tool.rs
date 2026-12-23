@@ -142,7 +142,7 @@ pub fn parse_codex(stdin: &str) -> Option<PreToolRequest> {
 /// A request from `agent`'s hook input. `None` for input that is not a JSON object, that names no
 /// session or tool, or that comes from a hook on an event other than a tool call.
 fn parse(stdin: &str, agent: PreToolAgent) -> Option<PreToolRequest> {
-    let mut req: PreToolRequest = serde_json::from_str(stdin).ok()?;
+    let mut req: PreToolRequest = serde_json::from_str(&mended(stdin)).ok()?;
     if req.session_id.is_empty() || req.tool_name.is_empty() {
         return None;
     }
@@ -151,6 +151,44 @@ fn parse(stdin: &str, agent: PreToolAgent) -> Option<PreToolRequest> {
     }
     req.agent = agent;
     Some(req)
+}
+
+/// `json` with each `\u` escape that is half of a surrogate pair replaced by `\ufffd`. Agents write
+/// such halves when they cut an emoji, and the JSON parser refuses the whole input for one.
+fn mended(json: &str) -> std::borrow::Cow<'_, str> {
+    if !json.contains("\\u") {
+        return json.into();
+    }
+    let unit = |at: usize| json.get(at..at + 6).and_then(|e| e.strip_prefix("\\u")).and_then(|h| u16::from_str_radix(h, 16).ok());
+    let (mut out, mut from, mut at) = (String::with_capacity(json.len()), 0, 0);
+    while let Some(found) = json[at..].find('\\') {
+        at += found;
+        match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => at += 12,
+            Some(0xD800..=0xDFFF) => {
+                out.push_str(&json[from..at]);
+                out.push_str("\\ufffd");
+                at += 6;
+                from = at;
+            }
+            // Past the escaped character, which may be a backslash.
+            _ => at += 1 + json[at + 1..].chars().next().map_or(0, char::len_utf8),
+        }
+    }
+    out.push_str(&json[from..]);
+    out.into()
+}
+
+/// True when hook input that [`parse_claude`] or [`parse_codex`] could not read may be a tool call
+/// its session runs without asking, so the hook must refuse it. False for a hook on another event,
+/// and for a Claude session whose mode asks on its own.
+pub fn unreadable_may_run_unseen(stdin: &str, agent: PreToolAgent) -> bool {
+    let Ok(input) = serde_json::from_str::<Value>(&mended(stdin)) else { return true };
+    let field = |key: &str| input.get(key).and_then(Value::as_str);
+    if field("hook_event_name").is_some_and(|e| !matches!(e, "PreToolUse" | "PermissionRequest")) {
+        return false;
+    }
+    agent == PreToolAgent::Codex || !field("permission_mode").is_some_and(|m| matches!(PermissionMode::parse(m), PermissionMode::Default | PermissionMode::Plan))
 }
 
 /// What the rail decides about a tool call before it runs.
