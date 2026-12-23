@@ -1065,7 +1065,7 @@ impl Parser<'_> {
                 let n = if u == 'u' { 4 } else { 8 };
                 let hex = self.s.get(self.i..self.i + n).ok_or_else(|| self.err(start, "bad unicode escape"))?;
                 self.i += n;
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).ok_or_else(|| self.err(start, "bad unicode escape"))?
+                Some(hex).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32).ok_or_else(|| self.err(start, "bad unicode escape"))?
             }
             _ => return Err(self.err(start, "bad escape")),
         })

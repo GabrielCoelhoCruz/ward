@@ -898,3 +898,9 @@ fn a_path_rule_with_many_double_stars_is_judged_at_once() {
     allowed(&verdict(&config, "Edit", json!({ "file_path": path })));
     assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
 }
+
+#[test]
+fn a_unicode_escape_takes_only_hex_digits() {
+    let err = PolicyConfig::parse_toml(r#"deny_commands = ["\u+041"]"#).unwrap_err();
+    assert!(err.contains("bad unicode escape"), "{err}");
+}
