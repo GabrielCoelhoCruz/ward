@@ -60,7 +60,6 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Cli } fails { Stop, std.sys.IoErr
     else if command == "checkpoints" { checkpoints(rest)? }
     else if command == "undo" { undo(rest)? }
     else if command == "diff" { diff(rest)? }
-    else if command == "audit" { fail Stop { why: "ward-cli audit: not in the Blood version yet", code: 1 } }
     else if args.len() == 1 && (command == "--version" || command == "-V") { say("ward-cli $VERSION")? }
     else if args.len() == 1 && (command == "--help" || command == "-h" || command == "help") { std.sys.Stdio.write_out(USAGE)? }
     else {

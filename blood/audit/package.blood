@@ -1,0 +1,7 @@
+/// `ward.audit`: the `ward audit` command, ported from `crates/ward-cli/src/audit.rs`. It reads the
+/// history Claude Code, Codex and OpenCode keep on this Mac, and has no network.
+Package {
+    name: "ward.audit"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "ward.feeds", caps: [.Fs] }]
+}

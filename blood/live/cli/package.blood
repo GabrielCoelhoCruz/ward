@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "ward.live", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }
+        Dep { name: "ward.audit", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
         Dep { name: "ward.feeds", caps: [.Fs] }
     ]
 }

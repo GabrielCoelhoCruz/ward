@@ -1,0 +1,21 @@
+/// The arguments of `ward audit` and OpenCode's rows. The report itself is tested in
+/// `ward.feeds`, and `scripts/audit-parity` compares the whole command with the Rust one.
+namespace ward.audit
+
+test "options are read, and a bad one says why" {
+    assert options([])? == Options {}
+    assert options(["--json", "--days", "7", "--examples"])? == Options { days: 7, json: true, examples: true }
+    let bad: Vec<Vec<str>> = [["--days"], ["--days", "0"], ["--days", "3651"], ["--days", "x"]]
+    for b in bad {
+        assert (try options(b)).err() is .Some(BadOption { why }) && why == "--days needs a number of days from 1 to 3650"
+    }
+    assert (try options(["--what"])).err() is .Some(BadOption { why }) && why == "unknown option `--what`"
+}
+
+test "a database row without a session or a tool is left out, and other output is no database" {
+    let rows = records("[{\"session\":\"s\",\"time_ms\":5,\"tool\":\"bash\",\"input\":\"{\\\"command\\\":\\\"ls\\\"}\"},{\"session\":null,\"tool\":\"bash\"},{\"session\":\"s\"}]")?
+    assert rows.len() == 1
+    assert rows[0].time_ms == 5 && rows[0].input.get("command")? == .Str("ls")
+    assert records(" \n")?.is_empty()
+    assert (try records("{}")).err() is .Some(NotRead { why }) && why == "unknown format"
+}

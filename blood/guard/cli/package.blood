@@ -2,5 +2,8 @@
 Package {
     name: "ward.cli"
     entry: "ward.cli.main"
-    deps: [Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }]
+    deps: [
+        Dep { name: "ward.guard", caps: [.Fs, .Process, .Env, .Stdio, .Clock] }
+        Dep { name: "ward.audit", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+    ]
 }

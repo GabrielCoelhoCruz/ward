@@ -1,0 +1,219 @@
+/// `ward audit [--days N] [--json] [--examples]`: finds each tool's history, streams it through the
+/// scanners in `ward.feeds` on every core, and prints the report. `sqlite3 -readonly` reads
+/// OpenCode's. No path, secret or history text leaves in an error.
+namespace ward.audit
+
+const USAGE: str = "usage: ward audit [--days N] [--json] [--examples]"
+/// A transcript larger than this is skipped with a note: no real session comes near it.
+const FILE_CAP: u64 = 1_073_741_824
+/// How much of a file is read at a time.
+const READ_BYTES: u64 = 1_048_576
+/// How long `sqlite3` may take, and how much it may print: checked once it has ended.
+const SQLITE_NS: u64 = 120_000_000_000
+const SQLITE_CAP: u64 = 536_870_912
+const DAY_MS: u64 = 86_400_000
+
+pub bundle Reading = { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+
+@derive(Eq, Show)
+struct Options { days: u64 = 30, json: bool = false, examples: bool = false }
+
+/// Why the arguments can't be used.
+struct BadOption { why: str }
+
+fn options(args: Vec<str>) -> Options fails { BadOption } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--json" => o.json = true
+            "--examples" => o.examples = true
+            "--days" => {
+                i += 1
+                let n = std.num.parse_u64(args.get_cloned(i) ?? "") ?? 0
+                if n < 1 || n > 3650 { fail BadOption { why: "--days needs a number of days from 1 to 3650" } }
+                o.days = n
+            }
+            other => fail BadOption { why: "unknown option `${other}`" }
+        }
+        i += 1
+    }
+    o
+}
+
+/// Where each tool keeps its history.
+pub struct Sources {
+    /// Claude Code's config folders; each holds `projects/<project>/<session>.jsonl`.
+    pub claude: Vec<str> = []
+    pub codex: str = ""
+    pub opencode_db: str = ""
+}
+
+priv fn set(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { .Some(v.clone()) } else { .None }
+}
+
+pub fn Sources.on_this_machine() -> Sources needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let found: Vec<ward.feeds.HomeEntry> = []
+    for e in std.sys.Fs.list(home) ?? [] {
+        if e.name.starts_with(".claude") { found.push(ward.feeds.HomeEntry { name: e.name.clone(), sessions: is_dir("${home}/${e.name}/sessions") }) }
+    }
+    Sources {
+        claude: [d.clone() ?? std.path.join(home, ".claude") for d in ward.feeds.claude_config_dirs(home, set("CLAUDE_CONFIG_DIR"), found)]
+        codex: std.path.join(set("CODEX_HOME") ?? std.path.join(home, ".codex"), "sessions")
+        opencode_db: std.path.join(set("XDG_DATA_HOME") ?? std.path.join(home, ".local/share"), "opencode/opencode.db")
+    }
+}
+
+/// Runs the command. 0 for a whole report, 1 when some files were not scanned, 2 for bad arguments.
+pub fn run(args: Vec<str>) -> u8 needs { Reading, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let o = try { options(args)? } catch { BadOption { why } => {
+        std.sys.Stdio.eprintln("ward audit: ${why}\n${USAGE}")
+        return 2
+    } }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let report = collect(Sources.on_this_machine(), o.days, now)
+    let home = set("HOME")
+    let text = if o.json { "${report.render_json(o.examples, home)}\n" } else { report.render_text(o.examples, home) }
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+    if report.complete() { 0 } else { 1 }
+}
+
+/// Reads every source for the `days` before `now`.
+pub fn collect(s: Sources, days: u64, now: u64) -> ward.feeds.AuditReport needs { Reading } {
+    let since = now.saturating_sub(days * DAY_MS)
+    let report = ward.feeds.AuditReport { days }
+    let claude: Vec<str> = []
+    for dir in s.claude { transcripts(std.path.join(dir, "projects"), since, mut claude) }
+    add(mut report, mut claude, .ClaudeCode, since, "transcripts")
+    let codex: Vec<str> = []
+    transcripts(s.codex, since, mut codex)
+    add(mut report, mut codex, .Codex, since, "rollouts")
+    if is_file(s.opencode_db) {
+        try {
+            let tally = ward.feeds.AuditTally.new(.OpenCode)
+            ward.feeds.scan_opencode_records(records(opencode(s.opencode_db, since)?)?, since, mut tally)
+            report.tallies.push(tally)
+        } catch { NotRead { why } => report.notes.push("OpenCode: database not read (${why})") }
+    }
+    report
+}
+
+/// What came of one file.
+enum Scanned { Read(ward.feeds.AuditTally), TooBig, Unreadable }
+
+/// Scans `files` on every core and adds them to `report` in their order, so the report is the same
+/// each time.
+priv fn add(mut report: ward.feeds.AuditReport, mut files: Vec<str>, source: ward.feeds.AuditSource, since: u64, what: str) needs { Reading } {
+    if files.is_empty() { return }
+    // Folder by folder, as Rust orders paths: `.claude/` comes before `.claude-work/`. A path holds no NUL.
+    files.sort_by({ a, b => a.replace("/", "\0").cmp(b.replace("/", "\0")) })
+    let tally = ward.feeds.AuditTally.new(source)
+    let big: u64 = 0
+    for one in std.tasks.par_map_dynamic(files, 1, { f => scan(f, source, since) }) {
+        match one {
+            .Read(t) => tally.merge(t)
+            .TooBig => big += 1
+            .Unreadable => {}
+        }
+    }
+    if big > 0 { report.notes.push("${source.label()}: skipped ${big} ${what} over 1 GB") }
+    report.tallies.push(tally)
+}
+
+/// The scanner of one file: `codex` says which of the two reads it.
+priv struct Scanner { codex: bool, rollout: ward.feeds.CodexScanner, transcript: ward.feeds.ClaudeScanner }
+
+priv fn Scanner.line(mut s: Scanner, raw: [u8], mut tally: ward.feeds.AuditTally) {
+    // A stray invalid byte (output cut mid-character) costs only that character.
+    let text = std.text.from_utf8_lossy(raw)
+    if s.codex { s.rollout.line(text, mut tally) } else { s.transcript.line(text, mut tally) }
+}
+
+fn scan(path: str, source: ward.feeds.AuditSource, since: u64) -> Scanned needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() ?? return .Unreadable
+    if stat.len > FILE_CAP { return .TooBig }
+    let name = std.path.file_name_view(path) ?? path
+    let session = if name.ends_with(".jsonl") { name[..name.len() - 6].clone() } else { "$name" }
+    let tally = ward.feeds.AuditTally.new(source)
+    let scanner = Scanner { codex: source is .Codex, rollout: ward.feeds.CodexScanner.new(session, since), transcript: ward.feeds.ClaudeScanner.new(session, since) }
+    let fd = (try std.sys.Fs.open(path, .Read)).ok() ?? return .Unreadable
+    defer close_quiet(move fd)
+    let at: u64 = 0
+    let held = std.bytes.Bytes.new()
+    loop {
+        // A read that fails part-way keeps what came before it.
+        let n = std.sys.Fs.read_at(fd, at, READ_BYTES, mut held) ?? 0
+        if n == 0 { break }
+        at += n
+        let from: u64 = 0
+        let bytes = held.view_of()
+        for i in bytes.len() - n..bytes.len() {
+            if bytes[i] == '\n' {
+                scanner.line(bytes[from..i], mut tally)
+                from = i + 1
+            }
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[from..])
+        held = rest
+    }
+    if held.len() > 0 { scanner.line(held.view_of(), mut tally) }
+    if !scanner.codex { scanner.transcript.finish(mut tally) }
+    .Read(tally)
+}
+
+priv fn close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.close(move fd) }
+
+/// Adds every `.jsonl` under `dir` (subagents' transcripts included) changed since `since`: an older
+/// file holds no call inside the window. Links are not followed.
+fn transcripts(dir: str, since: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = [dir.clone()]
+    while (try dirs.pop()).ok() is .Some(at) {
+        for e in std.sys.Fs.list(at) ?? [] {
+            let path = std.path.join(at, e.name)
+            let stat = (try std.sys.Fs.stat(path)).ok() ?? continue
+            if stat.kind is .Dir { dirs.push(path) }
+            else if stat.kind is .File && e.name.ends_with(".jsonl") && stat.modified.ns.to_u64() / 1_000_000 >= since { out.push(path) }
+        }
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(s) { s.kind is .Dir } else { false } }
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(s) { s.kind is .File } else { false } }
+
+/// Why OpenCode's database gave nothing: fixed words, so its path never reaches the report.
+struct NotRead { why: str }
+
+/// OpenCode 2.x keeps each message as JSON in `session_message.data`; this reads the tracked calls.
+priv fn opencode(db: str, since: u64) -> str needs { std.sys.Process } fails { NotRead } {
+    let query = "select m.session_id as session, m.time_created as time_ms, json_extract(c.value, '$$.name') as tool, json_extract(c.value, '$$.state.input') as input from session_message m, json_each(m.data, '$$.content') c where m.type = 'assistant' and m.time_created >= ${since} and json_extract(c.value, '$$.type') = 'tool' and json_extract(c.value, '$$.name') in ('shell', 'bash', 'read', 'edit', 'write', 'patch', 'glob', 'grep', 'list')"
+    let cmd = std.sys.command("sqlite3")
+    cmd.args = ["-readonly", "-json", db.clone(), query]
+    cmd.timeout_ns = SQLITE_NS
+    cmd.stderr = .Null
+    let done = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail NotRead { why: if kind is .TimedOut { "sqlite3 did not run to the end" } else { "sqlite3 could not read it" } }
+        std.sys.Nonzero { .. } => fail NotRead { why: "sqlite3 could not read it" }
+    }
+    if done.stdout.len() > SQLITE_CAP { fail NotRead { why: "sqlite3 output too large" } }
+    std.text.from_utf8_lossy(done.stdout)
+}
+
+fn records(text: str) -> Vec<ward.feeds.OpenCodeRecord> fails { NotRead } {
+    if text.trim().is_empty() { return [] }
+    let .List(rows) = std.json.Value.parse(text) ?? .Null else { fail NotRead { why: "unknown format" } }
+    let out: Vec<ward.feeds.OpenCodeRecord> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let session_id = row.get("session") ?? .Null
+        let tool = row.get("tool") ?? .Null
+        if session_id is .Str(s) && tool is .Str(t) {
+            let input = match row.get("input") ?? .Null { .Str(j) => std.json.Value.parse(j) ?? .Null, other => other.clone() }
+            let time_ms = if row.get_view("time_ms") is .Some(.Number(n)) { std.num.parse_u64(n.text) ?? 0 } else { 0 }
+            out.push(ward.feeds.OpenCodeRecord { session_id: s.clone(), tool: t.clone(), input, cwd: "", time_ms, decision: .Unknown })
+        }
+    }
+    out
+}

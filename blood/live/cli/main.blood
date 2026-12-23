@@ -11,6 +11,7 @@ priv const USAGE: str = """
       ward-blood codex-hook install|uninstall [--config DIR]
       ward-blood login-item on|off                         open ward at login
       ward-blood capy login|logout                         Capy's API key, on stdin
+      ward-blood audit [--days N] [--json] [--examples]    what your agents ran without asking
       ward-blood hook claude|codex [--pre-tool]            what the tools run; not for you
       ward-blood watch                                     a ward with no window, for tests
 
@@ -49,6 +50,7 @@ priv fn command(args: Vec<str>) -> u8 needs { App } fails { ward.live.Failed } {
     if line == "hook claude --pre-tool" || line == "hook codex --pre-tool" {
         return provide { ward.live.RailAt(p.socket, ward.live.HOLD) } { ward.guard.hook_pre_tool(if args[1] == "codex" { .Codex } else { .Claude }) }
     }
+    if args.len() > 0 && args[0] == "audit" { return ward.audit.run(args.slice(1, args.len())) }
     if line == "try" {
         ward.live.try_demo(p.socket)?
         return 0
