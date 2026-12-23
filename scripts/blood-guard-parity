@@ -396,7 +396,7 @@ def hooks(s):
     broken += [f'{{{ok}}}'.replace('"bypassPermissions"', "7").encode(), f'{{{ok},"x":{"[" * 200}{"]" * 200}}}'.encode(), f'{{{ok},"x":"'.encode() + b'\xff"}', b'{"session_id":"\xff"}']
     for agent in ["claude", "codex"]:
         for i, text in enumerate(broken):
-            yield f"broken {i} {agent}", s.ward("hook", agent, "--pre-tool", stdin=text)
+            yield f"broken {i}{' ignored-deep' if b'[' * 200 in text else ''} {agent}", s.ward("hook", agent, "--pre-tool", stdin=text)
     config = s.home / ".config/ward"
     config.mkdir(parents=True)
     for toml in ['mode = "strict"\n', "checkpoint = false\n", 'mode = "yolo"\n', 'deny_commands = ["touch *"]\n', 'allow_commands = ["git reset --hard"]\n']:
@@ -488,6 +488,10 @@ def explained(name, label, what, r, b):
         split = lambda t: re.match(r"(?s)(.*?\n)(\{\n.*\n\}\n)?$", t).groups()
         (rh, rj), (bh, bj) = split(r["out"]), split(b["out"])
         return rh == bh and rj and bj and json.loads(rj) == json.loads(bj)
+    # Rust skips a field it ignores however deep it nests; Blood reads it, gives up and denies. Only a
+    # denial by both passes, so Blood can be stricter here and never looser.
+    if name == "hooks" and "ignored-deep" in label:
+        return "could not read this call" in b["out"] and all("deny" in x["out"] or "block" in x["out"] for x in (r, b))
     return False
 
 
