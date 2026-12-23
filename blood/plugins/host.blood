@@ -1,0 +1,87 @@
+/// Every plugin's sandbox, one job at a time. A job can take a fifth of a second for each plugin, and a
+/// hostile one a little more, so run it off the UI thread. It reads plugin folders and nothing else.
+namespace ward.plugins
+
+/// What the app asks. None of it carries an ask's id.
+pub enum Job {
+    /// Starts every plugin in `folders`, in place of those that ran before.
+    Load { folders: Vec<str> }
+    /// Asks each plugin what it shows now.
+    Render { grants: Map<str, Vec<Permission>>, facts: Facts }
+    Run { plugin: str, command: str, grants: Map<str, Vec<Permission>>, facts: Facts }
+}
+
+/// What came of it.
+@derive(Eq)
+pub enum News {
+    Started { manifest: Manifest }
+    Shown { plugin: str, section: Section }
+    Said { plugin: str, said: Said }
+    /// It couldn't start, or it broke; it stays stopped until the next load.
+    Broke { plugin: str, why: str }
+}
+
+priv struct Running { manifest: Manifest, box: Sandbox }
+
+pub struct Host { priv up: Vec<Running> }
+
+pub fn Host.new() -> Host { Host { up: [] } }
+
+pub fn Host.perform(mut h: Host, move job: Job, tell: (move News) -> ()) needs { std.sys.Clock, std.sys.Fs } {
+    match move job {
+        .Load { folders } => {
+            h.up = []
+            let seen: Vec<str> = []
+            for dir in folders {
+                for name in names_in(dir) {
+                    // A user's plugin never replaces one that came with ward.
+                    if seen.contains(name) { continue }
+                    seen.push(name.clone())
+                    try {
+                        let one = started("$dir/$name", name)?
+                        tell(.Started { manifest: one.manifest.clone() })
+                        h.up.push(move one)
+                    } catch { BadPlugin { why } => tell(.Broke { plugin: name.clone(), why }) }
+                }
+            }
+        }
+        .Render { grants, facts } => {
+            let i: u64 = 0
+            while i < h.up.len() {
+                let id = h.up[i].manifest.id.clone()
+                let board = facts_json(facts, h.up[i].manifest.may(granted(grants, id)))
+                try {
+                    let section = h.up[i].box.render(board)?
+                    tell(.Shown { plugin: id, section })
+                    i += 1
+                } catch { BadPlugin { why } => { let _ = h.up.try_remove(i); tell(.Broke { plugin: id.clone(), why }) } }
+            }
+        }
+        .Run { plugin, command, grants, facts } => {
+            let .Some(i) = h.up.find_index({ r => r.manifest.id == plugin }) else { return }
+            let may = h.up[i].manifest.may(granted(grants, plugin))
+            try {
+                let said = h.up[i].box.run(command, facts_json(facts, may), may)?
+                tell(.Said { plugin: plugin.clone(), said })
+            } catch { BadPlugin { why } => { let _ = h.up.try_remove(i); tell(.Broke { plugin: plugin.clone(), why }) } }
+        }
+    }
+}
+
+priv fn granted(all: Map<str, Vec<Permission>>, id: str) -> Vec<Permission> { all.lookup(id) ?? [] }
+
+/// The folders in `dir` that hold a `plugin.toml`, by name.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if std.sys.Fs.exists("$dir/${e.name}/plugin.toml") ?? false { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn started(dir: str, name: str) -> Running needs { std.sys.Clock, std.sys.Fs } fails { BadPlugin } {
+    let manifest = Manifest.read(try { std.sys.Fs.read_text("$dir/plugin.toml")? } catch { _ => fail BadPlugin { why: "plugin.toml can't be read" } })?
+    if manifest.id != name { fail BadPlugin { why: "`id` differs from its folder's name" } }
+    let source = try { std.sys.Fs.read_text("$dir/main.js")? } catch { _ => fail BadPlugin { why: "main.js can't be read" } }
+    let box = Sandbox.start(source)?
+    Running { manifest, box }
+}

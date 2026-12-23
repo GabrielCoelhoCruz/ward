@@ -1,0 +1,126 @@
+/// One plugin's sandbox: a JavaScript engine with no host functions, files, network or randomness.
+/// ward calls `render(board)` and `run(command, board)`; what they return is read as data.
+namespace ward.plugins
+
+/// The longest one call may take, and what one plugin may hold and answer. An overrun ends it.
+priv const CALL_MS: u64 = 200
+priv const HEAP: u64 = 16_000_000
+priv const ANSWER: u64 = 65_536
+priv const SOURCE: u64 = 262_144
+
+/// The room a plugin has in the panel.
+pub const MOST_ROWS: u64 = 5
+pub const MOST_COMMANDS: u64 = 3
+pub const MOST_CHARS: u64 = 80
+
+@derive(Eq, Show)
+pub struct Row { pub title: str, pub detail: str = "" }
+
+@derive(Eq, Show)
+pub struct Command { pub id: str, pub title: str }
+
+/// Everything a plugin can put in the panel.
+@derive(Eq, Show)
+pub struct Section { pub rows: Vec<Row> = [], pub commands: Vec<Command> = [] }
+
+/// What came of running a command: words for its section, and a notification it may send.
+@derive(Eq, Show)
+pub struct Said { pub say: str = "", pub notify: Option<str> = .None }
+
+/// A waiting ask as a plugin may read it. It has no id: nothing a plugin holds points back at an ask.
+@derive(Eq)
+pub struct Fact { pub tool: str, pub title: str, pub place: str, pub command: str, pub destructive: bool, pub waited_ms: u64 }
+
+@derive(Eq)
+pub struct Facts { pub waiting: u64 = 0, pub destructive: u64 = 0, pub longest_ms: u64 = 0, pub asks: Vec<Fact> = [] }
+
+/// The part of the board that `may` allows, as the JSON a plugin is handed.
+pub fn facts_json(f: Facts, may: [Permission]) -> str {
+    let o = std.json.object()
+    if has(may, .Counts) {
+        o.push("waiting", std.json.Value.from_u64(f.waiting))
+        o.push("destructive", std.json.Value.from_u64(f.destructive))
+        o.push("longestMs", std.json.Value.from_u64(f.longest_ms))
+    }
+    if has(may, .Asks) {
+        let all = std.buf.new<std.json.Value>()
+        for a in f.asks {
+            let one = std.json.object()
+            one.push("tool", .Str(a.tool.clone()))
+            one.push("title", .Str(a.title.clone()))
+            one.push("place", .Str(a.place.clone()))
+            one.push("command", .Str(a.command.clone()))
+            one.push("destructive", .Bool(a.destructive))
+            one.push("waitedMs", std.json.Value.from_u64(a.waited_ms))
+            all.push(std.json.ObjectBuilder.finish(move one))
+        }
+        o.push("asks", .List(all))
+    }
+    std.json.encode<std.json.Value>(std.json.ObjectBuilder.finish(move o))
+}
+
+pub struct Sandbox { priv engine: ps.Runtime }
+
+/// Runs the plugin's `main.js`, which sets `module.exports`.
+pub fn Sandbox.start(source: str) -> Sandbox needs { std.sys.Clock } fails { BadPlugin } {
+    let engine = ps.rt_new()
+    let limits = ps.diag_limits_default()
+    limits.has_timeout_ms = true
+    limits.timeout_ms = CALL_MS
+    limits.has_max_heap_bytes = true
+    limits.max_heap_bytes = HEAP
+    limits.has_max_result_bytes = true
+    limits.max_result_bytes = ANSWER
+    limits.max_source_bytes = SOURCE
+    limits.max_array_length = 100_000
+    if ps.rt_set_limits(mut engine, limits) is .Some(why) { fail BadPlugin { why } }
+    // On the first line, so an error's line number is the plugin's own.
+    let program = "const module = { exports: {} }; (function (module, exports) {${source}\n})(module, module.exports); module.exports"
+    let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } { ps.rt_session_start(mut engine, program) }
+    if !out.ok { fail BadPlugin { why: told(out.error.message) } }
+    Sandbox { engine: move engine }
+}
+
+/// What the plugin shows for `board` (`facts_json`).
+pub fn Sandbox.render(mut b: Sandbox, board: str) -> Section needs { std.sys.Clock } fails { BadPlugin } {
+    let answer = b.call("render", "[${board}]")?
+    if !answer.is_object() { fail BadPlugin { why: "`render` must return an object" } }
+    let out = Section {}
+    for r in listed(answer, "rows", MOST_ROWS) { out.rows.push(Row { title: words(r, "title"), detail: words(r, "detail") }) }
+    for c in listed(answer, "commands", MOST_COMMANDS) {
+        let id = text(c, "id")
+        if !id.is_empty() && id.len() <= 64 { out.commands.push(Command { id, title: tidy(text(c, "title"), 24) }) }
+    }
+    out
+}
+
+/// Runs one of the plugin's commands.
+pub fn Sandbox.run(mut b: Sandbox, command: str, board: str, may: [Permission]) -> Said needs { std.sys.Clock } fails { BadPlugin } {
+    let answer = b.call("run", "[${std.json.encode<str>(command)},${board}]")?
+    let notify = words(answer, "notify")
+    Said { say: words(answer, "say"), notify: if has(may, .Notify) && !notify.is_empty() { .Some(notify) } else { .None } }
+}
+
+priv fn Sandbox.call(mut b: Sandbox, name: str, args: str) -> std.json.Value needs { std.sys.Clock } fails { BadPlugin } {
+    let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } { ps.rt_session_call(mut b.engine, name, args) }
+    if !out.ok { fail BadPlugin { why: told(out.error.message) } }
+    try { std.json.Value.parse(out.value_json)? } catch { _ => fail BadPlugin { why: "its answer didn't read" } }
+}
+
+/// The engine's message, in this contract's words.
+priv fn told(message: str) -> str {
+    if message.contains("timeoutMs") { return "took longer than ${CALL_MS} ms" }
+    if message.contains("memory limit") { return "used more than ${HEAP / 1_000_000} MB" }
+    if message.contains("max_result_bytes") { return "answered more than ${ANSWER / 1024} KB" }
+    tidy(message, 160)
+}
+
+priv fn text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(.Str(s)) { s.clone() } else { "" } }
+priv fn words(v: std.json.Value, key: str) -> str { tidy(text(v, key), MOST_CHARS) }
+
+/// The first `most` of the list under `key`.
+priv fn listed(v: std.json.Value, key: str, most: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(.List(items)) { for i in 0..std.num.min(items.len(), most) { out.push(items[i].clone()) } }
+    out
+}

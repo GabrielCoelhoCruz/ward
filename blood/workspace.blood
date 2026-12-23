@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "oracle", "os", "pkg/**"]
-    default: ["core", "oracle", "os"]
+    members: ["core", "oracle", "os", "plugins", "pkg/**"]
+    default: ["core", "oracle", "os", "plugins"]
 }
