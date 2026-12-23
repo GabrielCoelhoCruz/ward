@@ -1,0 +1,15 @@
+/// `ward.app`: the menu bar app. The rail (`rail.blood`) and the plugins' place in it
+/// (`plugin_state.blood`) are state machines without a window; `main` joins them to macOS.
+Package {
+    name: "ward.app"
+    entry: "ward.app.main"
+    ffi: .Some { value: Ffi {} }
+    test_caps: [.Clock]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "ward.os", allow_ffi: true }
+        Dep { name: "ward.plugins" }
+    ]
+}

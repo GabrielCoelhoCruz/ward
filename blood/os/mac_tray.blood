@@ -1,0 +1,193 @@
+/// The menu bar icon: an `NSStatusItem` whose button and menu items call a method of one object of a
+/// class made here. The object's memory holds the pipe to write to, the item and its menu.
+namespace ward.os
+
+pub extern service TraySys {
+    fn find_class(name: std.ffi.CStr) -> Option<Ref> = "objc_lookUpClass"
+    fn new_class(super: Ref, name: std.ffi.CStr, extra: u64) -> Option<Ref> = "objc_allocateClassPair"
+    fn add_method(class: Ref, selector: Ref, work: std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn register(class: Ref) = "objc_registerClassPair"
+    fn create(class: Ref, extra: u64) -> Option<Ref> = "class_createInstance"
+    fn memory(object: Ref) -> Ref = "object_getIndexedIvars"
+    fn selector(name: std.ffi.CStr) -> Ref = "sel_registerName"
+    @c_symbol("ward_os_pressed") fn pressed_work() -> std.ffi.CFn<fn(Option<Ref>, Option<Ref>, Option<Ref>) -> ()>
+    @objc_class("NSObject") fn object_class() -> Ref
+
+    @objc_class("NSStatusBar") fn bar_class() -> Ref
+    @objc("systemStatusBar") fn system_bar(class: Ref) -> Ref
+    @objc("statusItemWithLength:") fn add_item(bar: Ref, length: f64) -> Ref
+    @objc("removeStatusItem:") fn remove_item(bar: Ref, item: Ref)
+    @objc("button") fn button(item: Ref) -> Option<Ref>
+    @objc("setMenu:") fn set_menu(item: Ref, menu: Option<Ref>)
+    @objc("setImage:") fn set_image(button: Ref, image: Ref)
+    @objc("setImagePosition:") fn set_image_position(button: Ref, position: u64)
+    @objc("setTitle:") fn set_title(o: Ref, title: Ref)
+    @objc("setTarget:") fn set_target(o: Ref, target: Ref)
+    @objc("setAction:") fn set_action(o: Ref, action: Ref)
+    @objc("sendActionOn:") fn send_action_on(button: Ref, mask: u64) -> i64
+    @objc("setTag:") fn set_tag(o: Ref, tag: i64)
+    @objc("tag") fn tag(o: Ref) -> i64
+    @objc("performClick:") fn click(button: Ref, sender: Option<Ref>)
+    @objc("setAccessibilityLabel:") fn set_label(button: Ref, label: Ref)
+    @objc("window") fn window(button: Ref) -> Option<Ref>
+    @objc("screen") fn screen(window: Ref) -> Option<Ref>
+    @objc("frame") fn frame(o: Ref) -> CgRect
+    @objc("visibleFrame") fn visible(screen: Ref) -> CgRect
+
+    @objc_class("NSMenu") fn menu_class() -> Ref
+    @objc_class("NSMenuItem") fn menu_item_class() -> Ref
+    @objc("new") fn new(class: Ref) -> Ref
+    @objc("separatorItem") fn separator(class: Ref) -> Ref
+    @objc("addItem:") fn add_line(menu: Ref, line: Ref)
+    @objc("removeAllItems") fn clear(menu: Ref)
+    @objc("setAutoenablesItems:") fn set_autoenables(menu: Ref, on: u8)
+    @objc("setState:") fn set_state(line: Ref, state: i64)
+
+    @objc_class("NSImage") fn image_class() -> Ref
+    @objc("alloc") fn alloc(class: Ref) -> Ref
+    @objc("initWithContentsOfFile:") fn image_from(image: Ref, path: Ref) -> Option<Ref>
+    @objc("setSize:") fn set_size(image: Ref, move size: CgSize)
+    @objc("setTemplate:") fn set_template(image: Ref, on: u8)
+
+    @objc_class("NSApplication") fn app_class() -> Ref
+    @objc("sharedApplication") fn app(class: Ref) -> Ref
+    @objc("effectiveAppearance") fn appearance(app: Ref) -> Ref
+    @objc("name") fn name(appearance: Ref) -> Option<Ref>
+    @objc("currentEvent") fn event(app: Ref) -> Option<Ref>
+    @objc("type") fn event_type(event: Ref) -> u64
+    @objc("modifierFlags") fn event_mods(event: Ref) -> u64
+}
+
+/// The object's memory.
+priv const AT_FD: u64 = 0
+priv const AT_ITEM: u64 = 8
+priv const AT_MENU: u64 = 16
+priv const MEMORY: u64 = 24
+
+/// The button's tag; a menu line's is its id, from 1.
+priv const ICON_TAG: i64 = -7
+/// `NSVariableStatusItemLength`, `NSImageLeft`.
+priv const FITS: f64 = -1.0
+priv const IMAGE_LEFT: u64 = 2
+/// `NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp`, and the event types behind them.
+priv const ON_UP: u64 = 0x14
+priv const LEFT_UP: u64 = 2
+priv const RIGHT_UP: u64 = 4
+priv const CONTROL: u64 = 0x4_0000
+
+priv fn target_class() -> Option<Ref> needs { TraySys } {
+    if TraySys.find_class(c"WardMenuTarget") is .Some(made) { return .Some(made) }
+    let .Some(class) = TraySys.new_class(TraySys.object_class(), c"WardMenuTarget", 0) else { return .None }
+    // Nothing back; itself, the selector and the sender in.
+    let _ = TraySys.add_method(class, TraySys.selector(c"wardPressed:"), TraySys.pressed_work(), c"v@:@")
+    TraySys.register(class)
+    .Some(class)
+}
+
+fn tray_open(pipe: Pipe, icon: str) -> Ref needs { Cf, TraySys } fails { Refused } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let .Some(class) = target_class() else { fail Refused { why: "macOS wouldn't make the menu bar icon" } }
+    let .Some(object) = TraySys.create(class, MEMORY) else { fail Refused { why: "macOS wouldn't make the menu bar icon" } }
+    let item = Cf.retain(TraySys.add_item(TraySys.system_bar(TraySys.bar_class()), FITS))
+    let menu = TraySys.new(TraySys.menu_class())
+    TraySys.set_autoenables(menu, 0)
+    let memory = TraySys.memory(object)
+    poke(memory, AT_FD, pipe.write.to_u64())
+    poke(memory, AT_ITEM, item.raw)
+    poke(memory, AT_MENU, menu.raw)
+    let .Some(button) = TraySys.button(item) else { fail Refused { why: "the menu bar icon has no button" } }
+    if TraySys.image_from(TraySys.alloc(TraySys.image_class()), ns(icon)) is .Some(image) {
+        TraySys.set_size(image, CgSize { w: 18.0, h: 18.0 })
+        // The menu bar tints a template for its own light or dark.
+        TraySys.set_template(image, 1)
+        TraySys.set_image(button, image)
+        TraySys.set_image_position(button, IMAGE_LEFT)
+        Cf.release(image)
+    } else { TraySys.set_title(button, ns("ward")) }
+    TraySys.set_tag(button, ICON_TAG)
+    TraySys.set_target(button, object)
+    TraySys.set_action(button, TraySys.selector(c"wardPressed:"))
+    let _ = TraySys.send_action_on(button, ON_UP)
+    TraySys.set_label(button, ns("ward"))
+    object
+}
+
+fn tray_close(object: Ref) needs { Cf, TraySys } {
+    let memory = TraySys.memory(object)
+    let item = Ref { raw: peek(memory, AT_ITEM) }
+    TraySys.remove_item(TraySys.system_bar(TraySys.bar_class()), item)
+    for o in [item, Ref { raw: peek(memory, AT_MENU) }, object] { Cf.release(o) }
+}
+
+fn tray_count(object: Ref, n: u64) needs { Cf, TraySys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let .Some(button) = TraySys.button(Ref { raw: peek(TraySys.memory(object), AT_ITEM) }) else { return }
+    TraySys.set_title(button, ns(if n == 0 { "" } else { " $n" }))
+    TraySys.set_label(button, ns(if n == 0 { "ward, nothing waits" } else if n == 1 { "ward, 1 needs you" } else { "ward, $n need you" }))
+}
+
+fn tray_menu(object: Ref, lines: [MenuLine]) needs { Cf, TraySys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let menu = Ref { raw: peek(TraySys.memory(object), AT_MENU) }
+    TraySys.clear(menu)
+    for line in lines {
+        match line {
+            .Separator => TraySys.add_line(menu, TraySys.separator(TraySys.menu_item_class()))
+            .Item { id, title, checked } => {
+                let made = TraySys.new(TraySys.menu_item_class())
+                TraySys.set_title(made, ns(title))
+                TraySys.set_tag(made, id.to_i64())
+                TraySys.set_target(made, object)
+                TraySys.set_action(made, TraySys.selector(c"wardPressed:"))
+                TraySys.set_state(made, if checked { 1 } else { 0 })
+                TraySys.add_line(menu, made)
+                Cf.release(made)
+            }
+        }
+    }
+}
+
+fn tray_anchor(object: Ref) -> Option<Anchor> needs { Cf, TraySys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let .Some(button) = TraySys.button(Ref { raw: peek(TraySys.memory(object), AT_ITEM) }) else { return .None }
+    let .Some(window) = TraySys.window(button) else { return .None }
+    let .Some(screen) = TraySys.screen(window) else { return .None }
+    let icon = TraySys.frame(window)
+    let room = TraySys.visible(screen)
+    .Some(Anchor { x: (icon.x + icon.w / 2.0).to_f32(), y: icon.y.to_f32(), left: room.x.to_f32(), right: (room.x + room.w).to_f32(), bottom: room.y.to_f32() })
+}
+
+fn tray_dark() -> bool needs { Cf, TraySys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    (text_of(TraySys.name(TraySys.appearance(TraySys.app(TraySys.app_class())))) ?? "").contains("Dark")
+}
+
+/// AppKit calls this on the main thread for the icon and for every menu line.
+@c_fn("ward_os_pressed")
+pub fn on_pressed(object: Option<Ref>, _selector: Option<Ref>, sender: Option<Ref>) {
+    let (.Some(me), .Some(from)) = (object, sender) else { return }
+    provide { Cf, TraySys, std.os.Libc } {
+        let memory = TraySys.memory(me)
+        let fd = peek(memory, AT_FD).to_i32()
+        let tag = TraySys.tag(from)
+        if tag != ICON_TAG { pipe_send(fd, MENU, tag.to_u32()); return }
+        if !wants_menu() { pipe_send(fd, ICON, 0); return }
+        // An item with a menu opens it on every click, so it has one only for this one.
+        let item = Ref { raw: peek(memory, AT_ITEM) }
+        TraySys.set_menu(item, .Some(Ref { raw: peek(memory, AT_MENU) }))
+        TraySys.click(from, .None)
+        TraySys.set_menu(item, .None)
+    }
+}
+
+/// The click being handled is a right one, or a left one with Control.
+priv fn wants_menu() -> bool needs { TraySys } {
+    let .Some(event) = TraySys.event(TraySys.app(TraySys.app_class())) else { return false }
+    let kind = TraySys.event_type(event)
+    kind == RIGHT_UP || kind == LEFT_UP && TraySys.event_mods(event) & CONTROL != 0
+}

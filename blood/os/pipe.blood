@@ -1,0 +1,42 @@
+/// Small messages from macOS's callbacks to the app's loop. A C callback can hold a descriptor but no
+/// Blood value, and the loop wakes when the other end can be read.
+namespace ward.os
+
+@derive(Copy, Eq)
+pub struct Pipe { pub read: i32, priv write: i32 }
+
+/// Every message is this long, so one write never mixes with another.
+priv const MESSAGE: u64 = 8
+
+fn pipe_open() -> Pipe needs { std.os.Libc } fails { Refused } {
+    try {
+        let (read, write) = std.os.unix_pair()?
+        let pipe = Pipe { read: std.os.into_raw(move read), write: std.os.into_raw(move write) }
+        std.os.fcntl_nonblocking(pipe.read, true)?
+        std.os.fcntl_nonblocking(pipe.write, true)?
+        pipe
+    } catch { std.os.Errno { .. } => fail Refused { why: "too many files are open" } }
+}
+
+/// A message nobody can take is lost: the reader is gone, or a thousand are waiting.
+fn pipe_send(write: i32, kind: u32, n: u32) needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(kind)
+    out.push_u32_le(n)
+    let _ = try { std.os.Libc.write(write, out.view_of())?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Everything sent so far, without waiting.
+fn pipe_drain(p: Pipe) -> Vec<(u32, u32)> needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(p.read)
+    while (try { std.sys.Net.recv_upto(fd, mut into, 512)? } catch { std.sys.IoError { .. } => 0 }) == 512 {}
+    // Only borrowed: `Desk.close` closes it.
+    let _ = std.os.into_raw(move fd)
+    let all = into.view_of()
+    [(number_le(all[i * MESSAGE..i * MESSAGE + 4]).to_u32(), number_le(all[i * MESSAGE + 4..i * MESSAGE + 8]).to_u32()) for i in 0..all.len() / MESSAGE]
+}
+
+fn pipe_close(p: Pipe) needs { std.os.Libc } {
+    for raw in [p.read, p.write] { let _ = try { std.os.close(std.os.from_raw(raw))?; true } catch { std.os.Errno { .. } => false } }
+}

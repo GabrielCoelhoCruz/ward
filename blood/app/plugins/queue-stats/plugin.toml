@@ -1,0 +1,5 @@
+id = "queue-stats"
+name = "Queue stats"
+version = "1"
+contract = "0.1"
+permissions = ["board.counts", "asks.read"]

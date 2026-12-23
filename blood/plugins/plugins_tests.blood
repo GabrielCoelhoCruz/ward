@@ -1,0 +1,160 @@
+/// Failure modes: a plugin loops, floods memory or its answer, never settles, throws, or answers
+/// nonsense; it reads what it wasn't granted; its text hides characters or floods the panel; a
+/// manifest asks for a permission that doesn't exist.
+namespace ward.plugins
+
+priv const HEAD: str = "id = \"demo\"\nname = \"Demo\"\nversion = \"1\"\ncontract = \"0.1\"\n"
+
+priv fn manifest(permissions: str = "") -> Manifest fails { BadPlugin } { Manifest.read("${HEAD}permissions = [${permissions}]")? }
+
+priv fn waiting() -> Facts {
+    Facts { waiting: 2, destructive: 1, longest_ms: 5000, asks: [
+        Fact { tool: "Codex", title: "Clean up", place: "site", command: "rm -rf target", destructive: true, waited_ms: 5000 }
+        Fact { tool: "Claude Code", title: "Test", place: "ward", command: "cargo test", destructive: false, waited_ms: 10 }
+    ] }
+}
+
+/// What `render` of a plugin with this body shows.
+priv fn shown(body: str, permissions: str = "", granted: Vec<Permission> = []) -> Section needs { std.sys.Clock } fails { BadPlugin } {
+    let m = manifest(permissions)?
+    let box = Sandbox.start("module.exports = { render(board) { ${body} } }")?
+    box.render(facts_json(waiting(), m.may(granted)))?
+}
+
+priv fn trouble(body: str) -> str needs { std.sys.Clock } { try { let _ = shown(body)?; "" } catch { BadPlugin { why } => why } }
+
+test "a manifest names its permissions, and an unknown one is refused" {
+    let m = manifest("\"board.counts\", \"notify\"")?
+    assert m.permissions == [Permission.Counts, Permission.Notify]
+    let why = try { let _ = manifest("\"asks.answer\"")?; "" } catch { BadPlugin { why } => why }
+    assert why == "unknown permission `asks.answer`"
+    let other = try { let _ = Manifest.read(HEAD.replace("0.1", "0.2"))?; "" } catch { BadPlugin { why } => why }
+    assert other == "written for contract 0.2; this ward has 0.1"
+}
+
+test "an id can't leave the plugins folder" {
+    for id in ["../x", "a/b", "", "A", ".hidden"] {
+        let refused = try { let _ = Manifest.read(HEAD.replace("\"demo\"", "\"$id\""))?; false } catch { BadPlugin { .. } => true }
+        assert refused
+    }
+}
+
+test "a permission works only when the plugin declared it and the user granted it" {
+    let all = [Permission.Counts, Permission.Asks, Permission.Notify]
+    let m = manifest("\"board.counts\"")?
+    assert m.may([]).is_empty()
+    assert m.may(all) == [Permission.Counts]
+    assert m.wants([]) == [Permission.Counts]
+    assert m.wants(all).is_empty()
+}
+
+test "a plugin sees only the part of the board it may read, and never an ask's id" {
+    provide { std.sys.Clock.Live } {
+        let seen = "return { rows: [{ title: JSON.stringify(board) }] }"
+        assert shown(seen)?.rows[0].title == "{}"
+        assert shown(seen, "\"asks.read\"")?.rows[0].title == "{}"
+        assert shown(seen, "\"board.counts\"", [.Counts])?.rows[0].title == "{\"waiting\":2,\"destructive\":1,\"longestMs\":5000}"
+        let asks = facts_json(waiting(), [.Asks])
+        assert asks.contains("rm -rf target") && !asks.contains("\"id\"")
+    }
+}
+
+test "the sandbox holds nothing that reaches out" {
+    provide { std.sys.Clock.Live } {
+        let s = shown("return { rows: [{ title: [typeof fetch, typeof fs, typeof process, typeof WebAssembly].join() }] }")?
+        assert s.rows[0].title == "undefined,undefined,undefined,undefined"
+        // The engine names these two, and with no host behind them they find nothing.
+        for call in ["require('fs')", "require('node:child_process')", "require('./other.js')", "__ps_module('fs')"] {
+            let why = trouble("return { rows: [{ title: typeof ${call} }] }")
+            assert why != ""
+        }
+    }
+}
+
+test "a plugin that loops, floods memory or never settles is stopped" {
+    provide { std.sys.Clock.Live } {
+        let at = std.sys.Clock.now()
+        assert trouble("while (true) {}") == "took longer than 200 ms"
+        assert trouble("let s = 'x'; while (true) s += s") == "used more than 16 MB"
+        assert trouble("return new Promise(() => {})").contains("never settled")
+        assert trouble("return { rows: [{ title: 'x'.repeat(200000) }] }") == "answered more than 64 KB"
+        assert trouble("null.x").contains("TypeError")
+        assert trouble("return 5") == "`render` must return an object"
+        assert std.sys.Clock.now() - at < 5_000_000_000
+    }
+}
+
+test "what a plugin shows is cut to its room and can't hide characters" {
+    provide { std.sys.Clock.Live } {
+        let s = shown("return { rows: Array.from({ length: 50 }, (_, i) => ({ title: 'a\\u202Eb\\n' + 'x'.repeat(500) })), commands: Array.from({ length: 9 }, (_, i) => ({ id: 'c' + i, title: 'Allow once' })) }")?
+        assert s.rows.len() == MOST_ROWS
+        assert s.commands.len() == MOST_COMMANDS
+        assert s.rows[0].title.starts_with("a b ")
+        assert s.rows[0].title.len() <= MOST_CHARS + 3
+    }
+}
+
+test "a command answers with words, and notifies only with permission" {
+    provide { std.sys.Clock.Live } {
+        let m = manifest("\"notify\"")?
+        let box = Sandbox.start("let n = 0; module.exports = { render() { return {} }, run(id) { n += 1; return { say: id + ' ' + n, notify: 'done' } } }")?
+        let first = box.run("go", "{}", m.may([]))?
+        assert first.say == "go 1"
+        assert first.notify is .None
+        let second = box.run("go", "{}", m.may([.Notify]))?
+        assert second.say == "go 2"
+        assert second.notify == .Some("done")
+    }
+}
+
+test "a source that breaks out of its wrapper is still only a plugin" {
+    provide { std.sys.Clock.Live } {
+        let why = try { let _ = Sandbox.start("}); fetch('https://example.com'); (function () {")?; "" } catch { BadPlugin { why } => why }
+        assert !why.is_empty()
+    }
+}
+
+priv const TALLY: str = "module.exports = { render(b) { if (b.waiting === 3) throw new Error('three'); return { rows: [{ title: 'w' + b.waiting }] } }, run() { return { say: 'hi' } } }"
+
+priv fn folder(id: str, permissions: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p/$id")?
+    std.sys.write_text("/p/$id/plugin.toml", "${HEAD.replace("demo", id)}permissions = [$permissions]")?
+    std.sys.write_text("/p/$id/main.js", source)?
+}
+
+priv fn asked(mut h: Host, move job: Job) -> Vec<News> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<News> = []
+    h.perform(move job, { move n => out.push(move n) })
+    out
+}
+
+test "the host loads a folder, shows each plugin, and stops only the one that breaks" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        folder("tally", "\"board.counts\"", TALLY)?
+        folder("stuck", "", "module.exports = { render() { while (true) {} } }")?
+        folder("odd", "\"asks.answer\"", TALLY)?
+        let h = Host.new()
+        let found = asked(mut h, .Load { folders: ["/p", "/missing"] })
+        assert found.len() == 3
+        let failed = found.filter({ n => n is .Broke { .. } })
+        assert failed.len() == 1 && failed[0] == .Broke { plugin: "odd", why: "unknown permission `asks.answer`" }
+        let grants: Map<str, Vec<Permission>> = Map.new()
+        grants.insert("tally", [.Counts])
+        let shown = asked(mut h, .Render { grants: grants.clone(), facts: waiting() })
+        assert shown.contains(.Shown { plugin: "tally", section: Section { rows: [Row { title: "w2" }] } })
+        assert shown.contains(.Broke { plugin: "stuck", why: "took longer than 200 ms" })
+        // It stays stopped, and the other goes on.
+        let again = asked(mut h, .Render { grants: grants.clone(), facts: waiting() })
+        assert again == [News.Shown { plugin: "tally", section: Section { rows: [Row { title: "w2" }] } }]
+        assert asked(mut h, .Run { plugin: "tally", command: "x", grants, facts: waiting() }) == [News.Said { plugin: "tally", said: Said { say: "hi" } }]
+    }
+}
+
+test "a second folder can't replace a plugin of the first" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        folder("tally", "", TALLY)?
+        let h = Host.new()
+        let found = asked(mut h, .Load { folders: ["/p", "/p"] })
+        assert found.len() == 1
+    }
+}

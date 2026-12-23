@@ -1,0 +1,192 @@
+/// Draws the panel. Heights come from `layout.blood`; a button carries what it was drawn for.
+namespace ward.app
+
+priv fn text(mut v: ui.View<Msg>, key: str, words: str, font: ui.Font, ink: ui.Color, h: f32, w: ui.Sizing = .Hug) {
+    v.text_box(key, words, w, .Fixed(h), v.style(ui.Style { font, color: .Some(ink) }))
+}
+
+priv fn rule(mut v: ui.View<Msg>, p: Palette) { v.rect("rule", ui.Box { h: .Fixed(RULE), style: v.style(ui.Style { bg: .Some(p.line) }) }) }
+
+/// "45s", "3m", "2h".
+pub fn age(ms: u64) -> str {
+    let s = ms / 1_000
+    if s < 60 { "${s}s" } else if s < 3_600 { "${s / 60}m" } else { "${s / 3_600}h" }
+}
+
+pub fn draw_panel(s: State, mut v: ui.View<Msg>, now: u64) {
+    let p = Palette.of(s.dark)
+    let shell = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.edge), border_w: 1.0, radius: 10.0, clip_children: true })
+    v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(panel_height(s.rail, s.plugins)), style: shell }) { mut v =>
+        draw_header(s, mut v, p)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.rail.asks.is_empty() {
+                v.row("empty", ui.Box { h: .Fixed(EMPTY_H), align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v => text(mut v, "words", "Asks from your agents show here.", META, p.muted, 16.0) }
+            }
+            let (asks, plugins) = (s.rail.asks.len(), s.plugins.all.len())
+            // The footer has its own rule, so the last row draws none.
+            for i in 0..asks { draw_ask(s.rail, s.rail.asks[i], i, i + 1 == asks && plugins == 0, mut v, p, now) }
+            for i in 0..plugins { draw_plugin(s.plugins, s.plugins.all[i], i, i + 1 == plugins, mut v, p) }
+        }
+        draw_footer(mut v, p)
+    }
+}
+
+priv fn draw_header(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.rail.asks.len()
+    v.row("header", ui.Box { h: .Fixed(HEADER_H - RULE), gap: 7.0, align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        if n > 0 { text(mut v, "count", "$n", HEAD, p.accent, 20.0) }
+        text(mut v, "words", if n == 0 { "Nothing waits" } else if n == 1 { "needs you" } else { "need you" }, HEAD, p.ink, 20.0)
+    }
+    rule(mut v, p)
+}
+
+priv fn draw_footer(mut v: ui.View<Msg>, p: Palette) {
+    v.rect("foot-rule", ui.Box { h: .Fixed(RULE), style: v.style(ui.Style { bg: .Some(p.line) }) })
+    v.row("footer", ui.Box { h: .Fixed(FOOTER_H - RULE), gap: 7.0, align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        let cap = v.style(ui.Style { bg: .Some(p.raised), radius: 3.0, pad: ui.Insets.xy(6.0, 0.0) })
+        v.row("keys", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: cap }) { mut v => text(mut v, "caps", "⌥ ⇧ Space", SMALL, p.muted, 14.0) }
+        text(mut v, "words", "Show or hide", META, p.muted, 16.0)
+    }
+}
+
+priv fn draw_ask(r: Rail, a: Ask, ix: u64, last: bool, mut v: ui.View<Msg>, p: Palette, now: u64) {
+    let danger = a.is_destructive()
+    v.col_at("ask", ix, ui.Box { h: .Fixed(r.height(a)) }) { mut v =>
+        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(SIDE, ROW_PAD) }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(TITLE_H), gap: 8.0, align: .Center }) { mut v =>
+                v.row("words", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => text(mut v, "text", ward.plugins.tidy(a.title, 60), TITLE, p.ink, TITLE_H, .Fill) }
+                text(mut v, "age", age(now.saturating_sub(a.since_ms)), AGE, p.muted, 14.0)
+                mark(mut v, if danger { DESTRUCTIVE } else { APPROVAL }, if danger { p.danger } else { p.accent })
+            }
+            v.row("meta", ui.Box { h: .Fixed(META_H), align: .Center }) { mut v => text(mut v, "text", "${a.tool} · ${ward.plugins.tidy(a.place, 30)}", META, p.muted, 16.0, .Fill) }
+            if danger { note(mut v, "danger", "Destructive · ${a.danger}", p.danger) }
+            if !a.shows_as_is() { note(mut v, "odd", "Has hidden characters. Allow it in the session.", p.danger) }
+            if !r.trouble(a.id).is_empty() { note(mut v, "trouble", "Not sent: ${r.trouble(a.id)}", p.danger) }
+            v.spacer("above", .Fill, .Fixed(GAP))
+            draw_command(r, a, mut v, p)
+            v.spacer("below", .Fill, .Fixed(GAP))
+            draw_buttons(r, a, mut v, p, now)
+        }
+        if !last { rule(mut v, p) }
+    }
+}
+
+priv fn note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) {
+    v.row(key, ui.Box { h: .Fixed(NOTE_H), align: .Center }) { mut v => text(mut v, "text", words, SMALL, ink, 14.0, .Fill) }
+}
+
+/// The command as it was asked, every line of it, after a `$`. A hidden character shows as its code.
+priv fn draw_command(r: Rail, a: Ask, mut v: ui.View<Msg>, p: Palette) {
+    let lines = r.lines(a)
+    let danger = a.is_destructive()
+    let box = v.style(ui.Style { bg: .Some(p.raised), radius: 3.0, border_w: if danger { 1.0 } else { 0.0 }, border: .Some(p.danger_edge), pad: ui.Insets.xy(8.0, CODE_PAD) })
+    v.col("command", ui.Box { h: .Fixed(2.0 * CODE_PAD + lines.len().to_f32() * CODE_LINE_H), style: box }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(CODE_LINE_H), align: .Center }) { mut v =>
+                v.col("prompt", ui.Box { w: .Fixed(16.0) }) { mut v => text(mut v, "text", if i == 0 { "$$" } else { "" }, CODE, p.muted, CODE_LINE_H) }
+                text(mut v, "text", spelled(lines[i]), CODE, p.ink, CODE_LINE_H, .Fill)
+            }
+        }
+    }
+}
+
+/// `line` with each hidden character written out as a replacement mark.
+priv fn spelled(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let d = std.text.decode_char(line, at)
+        out.push(if ward.plugins.is_hidden(d.c) { "\u{FFFD}" } else { line[at..at + d.len] })
+        at += d.len
+    }
+    out
+}
+
+/// The Allow button fits its longest face, so Deny never moves.
+priv const ALLOW_W: f32 = 84.0
+priv const DENY_W: f32 = 50.0
+
+priv fn draw_buttons(r: Rail, a: Ask, mut v: ui.View<Msg>, p: Palette, now: u64) {
+    let face = r.face(a, now)
+    let content = a.content()
+    v.row("buttons", ui.Box { h: .Fixed(BUTTON_H), gap: 5.0 }) { mut v =>
+        match face {
+            .Unreadable => {}
+            .Sending => { text(mut v, "sending", "Sending…", META, p.muted, BUTTON_H); return }
+            _ => button(mut v, "allow", match face { .Confirm => "Yes, allow", .Review => "Review", _ => "Allow once" }, ALLOW_W, p, face is .Confirm, .Press(Press { ask: a.id.clone(), content: content.clone(), answer: .Allow }))
+        }
+        button(mut v, "deny", "Deny", DENY_W, p, false, .Press(Press { ask: a.id.clone(), content, answer: .Deny }))
+    }
+}
+
+/// ward's button. `armed` fills it with the danger colour.
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, w: f32, p: Palette, armed: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: BUTTON, radius: 3.0, border_w: 1.0
+        bg: .Some(if armed { p.danger } else { p.raised })
+        hover_bg: .Some(if armed { p.danger } else { p.hover })
+        pressed_bg: .Some(if armed { p.danger } else { p.hover })
+        border: .Some(if armed { p.danger } else { p.button })
+        color: .Some(if armed { p.surface } else { p.ink })
+    })
+    v.button_box(key, label, .Fixed(w), .Fixed(BUTTON_H), style, move msg)
+}
+
+/// A plugin's section: on its own ground, under every ask, headed by ward with "PLUGIN" and its name. Its
+/// commands are plain words that start with "Run", never ward's buttons.
+priv fn draw_plugin(all: Plugins, e: Extension, ix: u64, last: bool, mut v: ui.View<Msg>, p: Palette) {
+    let wants = e.wants(all.grants)
+    let ground = v.style(ui.Style { bg: .Some(p.foreign), pad: ui.Insets.xy(SIDE, PLUGIN_PAD) })
+    v.col_at("plugin", ix, ui.Box { h: .Fixed(e.height(all.grants)) }) { mut v =>
+        v.col("body", ui.Box { h: .Fill, style: ground }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(PLUGIN_HEAD_H), gap: 7.0, align: .Center }) { mut v =>
+                let tag = v.style(ui.Style { radius: 2.0, border_w: 1.0, border: .Some(p.edge), pad: ui.Insets.xy(4.0, 0.0) })
+                v.row("tag", ui.Box { w: .Hug, h: .Fixed(14.0), align: .Center, style: tag }) { mut v => text(mut v, "text", "PLUGIN", TAG, p.muted, 11.0) }
+                text(mut v, "name", e.name, SMALL, p.muted, 14.0)
+            }
+            if !e.trouble.is_empty() { plugin_line(mut v, "trouble", "Stopped: ${e.trouble}", "", p.danger, p) }
+            if !wants.is_empty() {
+                v.row("wants", ui.Box { h: .Fixed(PLUGIN_BUTTON_H + 4.0), gap: 8.0, align: .Center }) { mut v =>
+                    text(mut v, "words", "Wants to ${std.text.join([w.says() for w in wants], ", ")}", SMALL, p.ink, 14.0, .Fill)
+                    button(mut v, "grant", "Grant", DENY_W, p, false, .Grant(Grant { plugin: e.id.clone(), asked: wants.clone() }))
+                }
+            }
+            for i in 0..e.section.rows.len() { v.col_at("line", i, ui.Box { h: .Fixed(PLUGIN_LINE_H) }) { mut v => plugin_line(mut v, "row", e.section.rows[i].title, e.section.rows[i].detail, p.ink, p) } }
+            if !e.said.is_empty() { plugin_line(mut v, "said", e.said, "", p.muted, p) }
+            if !e.section.commands.is_empty() {
+                v.row("commands", ui.Box { h: .Fixed(PLUGIN_BUTTON_H + 4.0), gap: 12.0, align: .Center }) { mut v =>
+                    for i in 0..e.section.commands.len() {
+                        let c = e.section.commands[i]
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(PLUGIN_BUTTON_H), align: .Center }) { mut v =>
+                            let link = v.style(ui.Style { font: SMALL, color: .Some(p.accent), bg: .Some(p.foreign), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), radius: 3.0, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 3.0, specified: true } })
+                            v.button_styled("run", "Run: ${c.title}", link, .Command { plugin: e.id.clone(), command: c.id.clone() })
+                        }
+                    }
+                }
+            }
+        }
+        if !last { rule(mut v, p) }
+    }
+}
+
+priv fn plugin_line(mut v: ui.View<Msg>, key: str, left: str, right: str, ink: ui.Color, p: Palette) {
+    v.row(key, ui.Box { h: .Fixed(PLUGIN_LINE_H), gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        text(mut v, "left", left, SMALL, ink, 14.0, .Fill)
+        if !right.is_empty() { text(mut v, "right", right, AGE, p.muted, 14.0) }
+    }
+}
+
+/// A 5 by 5 mark, as the shipped app draws them.
+const APPROVAL: [str; 5] = [".###.", ".#.#.", "#####", "##.##", "#####"]
+const DESTRUCTIVE: [str; 5] = ["#...#", "##.##", ".###.", "##.##", "#...#"]
+
+priv fn mark(mut v: ui.View<Msg>, rows: [str], ink: ui.Color) {
+    let dot = v.style(ui.Style { bg: .Some(ink) })
+    v.col("mark", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) }) { mut v =>
+        for y in 0..rows.len() {
+            v.row_ix(y, ui.Box { h: .Fixed(2.0) }) { mut v =>
+                for x in 0..rows[y].len() { v.rect(if x == 0 { "a" } else if x == 1 { "b" } else if x == 2 { "c" } else if x == 3 { "d" } else { "e" }, ui.Box { w: .Fixed(2.0), h: .Fixed(2.0), style: if rows[y].byte(x) == '#' { dot } else { ui.StyleId.none() } }) }
+            }
+        }
+    }
+}

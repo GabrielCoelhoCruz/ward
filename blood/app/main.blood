@@ -1,0 +1,239 @@
+/// Starts ward: the menu bar app, or one picture of a scene.
+///
+///   ward-blood                                              the menu bar app
+///   ward-blood --scene NAME --snap FILE [--light]           draws a scene without a window
+namespace ward.app
+
+@derive(Copy, Eq)
+pub enum Win { Panel }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The panel's window. It never takes the keyboard, and hidden it draws nothing and sets no timer.
+priv fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>, port: Option<ward.os.Port>, now: u64) {
+    let tall = panel_height(s.rail, s.plugins)
+    let origin: Option<ui.app.Point> = if s.anchor is .Some(a) { .Some(hang(a, tall)) } else { .None }
+    sh.window_with(.Panel, "ward", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.app.Size { w: PANEL_W, h: tall }, origin, focus: .NoKey, visible: s.rail.is_open }
+        theme: if s.dark { .Dark } else { .Light }
+        capacity: 2048
+    })
+    if port is .Some(p) { sh.fd(p.wake, .Wake) }
+    if !s.rail.is_open { return }
+    // Ages count up while they can be seen.
+    if !s.rail.asks.is_empty() { sh.every("ages", std.time.millis(1_000), .Tick) }
+    if s.rail.next_change(now) is .Some(at) { sh.at("confirm", at * 1_000_000, .Tick) }
+}
+
+priv fn menu(s: State, has_hotkey: bool) -> Vec<ward.os.MenuLine> {
+    [
+        .Item { id: SHOW, title: if has_hotkey { "Show or hide panel  ⌥⇧Space" } else { "Show or hide panel  (another app has ⌥⇧Space)" } }
+        .Item { id: DEMO, title: "Show a demo ask" }
+        .Item { id: ALERT, title: "Alert on new ask", checked: s.alert }
+        .Separator
+        .Item { id: RELOAD, title: "Reload plugins" }
+        .Item { id: FORGET, title: "Take back plugin permissions" }
+        .Separator
+        .Item { id: QUIT, title: "Quit Ward Blood" }
+    ]
+}
+
+priv const SHOW: u32 = 1
+priv const DEMO: u32 = 2
+priv const ALERT: u32 = 3
+priv const RELOAD: u32 = 4
+priv const FORGET: u32 = 5
+priv const QUIT: u32 = 6
+
+priv fn chosen(id: u32) -> Option<Msg> {
+    match id {
+        SHOW => .Some(.Toggle)
+        DEMO => .Some(.Demo)
+        ALERT => .Some(.ToggleAlert)
+        RELOAD => .Some(.Reload)
+        FORGET => .Some(.ForgetGrants)
+        QUIT => .Some(.Quit)
+        _ => .None
+    }
+}
+
+/// `~/Library/Application Support/ward-blood`: never the shipped app's `ward`.
+priv fn data_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Application Support/ward-blood" }
+
+/// The bundle's `Contents/Resources`, or `build/resources` when run bare.
+priv fn resources() -> str needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let cut = try { exe.find("/Contents/MacOS/")? } catch { NotFound { .. } => return "build/resources" }
+    "${exe[0..cut]}/Contents/Resources"
+}
+
+/// Runs the plugins until the app closes the channel.
+priv fn work(jobs: std.sync.Channel<ward.plugins.Job>, done: std.sync.Sink<Msg>, port: ward.os.Port) needs { std.sys.Fs, std.sys.Clock, ward.os.Bell } {
+    let host = ward.plugins.Host.new()
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        host.perform(move job, { move n => let _ = done.send(.News(move n)) })
+        let _ = done.send(.Idle)
+        ward.os.Bell.ring(port)
+    }
+}
+
+priv fn save(s: State, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let text: [u8] = s.saved().text()
+        std.sys.Fs.write_atomic("$dir/settings.json", text)?
+    } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("ward: can't write $path") }
+}
+
+/// The menu bar app.
+priv fn live() -> u8 needs { ui.WindowHost, ward.os.Desk, ward.os.Bell, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let dir = data_dir()
+    let res = resources()
+    let kept: Option<str> = try { .Some(std.sys.Fs.read_text("$dir/settings.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let saved = Saved.read(kept ?? "")
+    let s = State.new(saved, ["$res/plugins", "$dir/plugins"])
+    // AppKit starts with the first window, and the icon needs AppKit.
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.wake_now()
+    let _ = r.next(mut s, { s, sh => declare(s, mut sh, .None, 0) }, { _, s, mut v => draw_panel(s, mut v, 0) }, { mut _s, move _m, mut _c => {} })
+    let port = try { ward.os.Desk.open("$res/MenuTemplate@2x.png")? } catch { ward.os.Refused { why } => { std.sys.Stdio.eprintln("ward: $why"); return 1 } }
+    let _ = r.with_window(.Panel) { mut w => install_faces(mut w, "$res/fonts") }
+    ward.os.Desk.ask_notices(port)
+    let notices = false
+    s.load(demo_asks(now_ms()), now_ms())
+
+    let jobs = std.sync.Channel.new<ward.plugins.Job>(64)
+    let done = std.sync.Channel.new<Msg>(256)
+    let tell = done.sink()
+    scope(max_concurrency = 1) {
+        let worker = fork { work(jobs, tell, port) }
+        let (counted, checked): (Option<u64>, Option<bool>) = (.None, .None)
+        loop {
+            // What the last turn left to do.
+            let now = now_ms()
+            for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
+            if s.demo_feeds(now) { r.invalidate_all(); continue }
+            for a in move std.mem.replace(mut s.alerts, []) {
+                if !(notices && ward.os.Desk.notify(port, "ward-blood-${std.sys.Clock.now()}", a.title, a.body)) { ward.os.Desk.sound() }
+            }
+            if s.unsaved { s.unsaved = false; save(s, dir) }
+            if counted != .Some(s.rail.asks.len()) { counted = .Some(s.rail.asks.len()); ward.os.Desk.count(port, s.rail.asks.len()) }
+            if checked != .Some(s.alert) { checked = .Some(s.alert); ward.os.Desk.menu(port, menu(s, port.has_hotkey())) }
+            if s.quits { break }
+
+            if !r.next(mut s,
+                { s, sh => declare(s, mut sh, .Some(port), now_ms()) },
+                { _, s, mut v => draw_panel(s, mut v, now_ms()) },
+                { mut s, move m, mut _c => update(mut s, move m, now_ms()) }) { break }
+
+            let heard: Vec<Msg> = []
+            for e in ward.os.Desk.events(port) {
+                match e {
+                    .Icon | .Hotkey => heard.push(.Toggle)
+                    .Menu(id) => if chosen(id) is .Some(m) { heard.push(m) }
+                    .Notices(yes) => notices = yes
+                }
+            }
+            let _ = done.drain(mut heard)
+            if heard.is_empty() { continue }
+            for m in move heard {
+                if m is .Toggle && !s.rail.is_open { s.anchor = ward.os.Desk.anchor(port); s.dark = ward.os.Desk.dark() }
+                update(mut s, move m, now_ms())
+            }
+            r.invalidate_all()
+            // Shows it this turn instead of waiting for the next event.
+            r.wake_now()
+        }
+        jobs.close()
+        let _ = worker.join()
+    }
+    ward.os.Desk.close(port)
+    tell.release()
+    let _ = std.sync.Channel.into_vec(move jobs)
+    let _ = std.sync.Channel.into_vec(move done)
+    0
+}
+
+/// Plays `name` on a fresh state; `.None` for a scene there isn't.
+priv fn scene(name: str, dir: str, now: u64) -> Option<State> needs { std.sys.Clock, std.sys.Fs } {
+    let grants: Map<str, Vec<str>> = []
+    if name == "plugin" { grants.insert("queue-stats", ["board.counts", "asks.read"]) }
+    let plugins = name.starts_with("plugin")
+    let s = State.new(Saved { grants }, if plugins { [dir.clone()] } else { [] })
+    let host = ward.plugins.Host.new()
+    let start = now - 10_000
+    let all = demo_asks(now)
+    match name {
+        "ask" => s.load([all[0].clone()], start)
+        "destructive" | "armed" => s.load([all[1].clone()], start)
+        "asks" | "plugin" | "plugin-wants" | "plugin-broken" => s.load(move all, start)
+        "empty" => {}
+        "long" => {
+            let long = all[1].clone()
+            long.command = "for d in api web worker docs; do\n\trm -rf \"$$d/dist\" \"$$d/node_modules\" \"$$d/.cache\"\ndone && git clean -fdx packages/ && git reset --hard origin/main && echo cleaned\nrm -rf ~/.cache/ward-demo"
+            s.load([long], start)
+        }
+        "odd" => { let odd = all[0].clone(); odd.command = "echo safe \u{202E}fr- mr"; s.load([odd], start) }
+        _ => return .None
+    }
+    update(mut s, .Toggle, start)
+    if name == "armed" { update(mut s, .Press(Press { ask: s.rail.asks[0].id.clone(), content: s.rail.asks[0].content(), answer: .Allow }), now) }
+    played(mut s, mut host, start)
+    if name == "plugin" {
+        s.load(s.rail.asks.clone(), now)
+        played(mut s, mut host, now)
+        update(mut s, .Command { plugin: "queue-stats", command: "tools" }, now)
+        played(mut s, mut host, now)
+    }
+    if name == "plugin-broken" { update(mut s, .News(.Broke { plugin: "queue-stats", why: "took longer than 200 ms" }), now) }
+    .Some(s)
+}
+
+/// Does the plugins' work here and now.
+priv fn played(mut s: State, mut host: ward.plugins.Host, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    for job in move std.mem.replace(mut s.jobs, []) { host.perform(move job, { move n => update(mut s, .News(move n), now) }) }
+    update(mut s, .Idle, now)
+    if !s.jobs.is_empty() { for job in move std.mem.replace(mut s.jobs, []) { host.perform(move job, { move n => update(mut s, .News(move n), now) }) } }
+}
+
+priv fn snap(name: str, path: str, dark: bool) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let res = resources()
+    let now = now_ms()
+    let .Some(s) = scene(name, "$res/plugins", now) else { std.sys.Stdio.eprintln("ward: no scene `$name`"); return 2 }
+    s.dark = dark
+    let r = ui.app.Runner.open_headless<Win, Msg>(.Retina2x)
+    defer r.close()
+    for turn in 0..4u64 {
+        r.wake_now()
+        let _ = r.next(mut s, { s, sh => declare(s, mut sh, .None, now) }, { _, s, mut v => draw_panel(s, mut v, now) }, { mut _s, move _m, mut _c => {} })
+        if turn == 0 { let _ = r.with_window(.Panel) { mut w => install_faces(mut w, "$res/fonts") } }
+        r.invalidate_all()
+    }
+    let saved = false
+    let _ = r.with_window(.Panel) { mut w => saved = w.screenshot(path) }
+    if !saved { std.sys.Stdio.eprintln("ward: can't write $path") }
+    if saved { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, ward.os.Native } {
+        let (name, path, dark): (str, str, bool) = ("", "", true)
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--scene" if i + 1 < args.len() => { name = args[i + 1].clone(); i += 1 }
+                "--snap" if i + 1 < args.len() => { path = args[i + 1].clone(); i += 1 }
+                "--light" => dark = false
+                other => { std.sys.Stdio.eprintln("ward: unknown option `$other`\nusage: ward-blood [--scene NAME --snap FILE [--light]]"); return 2 }
+            }
+            i += 1
+        }
+        if name.is_empty() && path.is_empty() { return live() }
+        if name.is_empty() || path.is_empty() { std.sys.Stdio.eprintln("ward: --scene and --snap go together"); return 2 }
+        snap(name, path, dark)
+    }
+}

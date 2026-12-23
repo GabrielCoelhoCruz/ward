@@ -1,0 +1,66 @@
+/// Failure modes: a plugin gets a permission it didn't show the user; a press meant for what was there
+/// before grants one; a broken plugin's old content stays; a reload keeps what a plugin showed.
+namespace ward.app
+
+priv const PT: u64 = 100_000
+
+priv fn started(id: str, move permissions: Vec<ward.plugins.Permission>) -> ward.plugins.News {
+    .Started(ward.plugins.Manifest { id: id.clone(), name: id.clone(), permissions })
+}
+
+priv fn tally() -> Plugins {
+    let p = Plugins.new(Map.new())
+    p.news(started("tally", [.Counts, .Notify]))
+    p.settle(0.0, PT - 5_000, true)
+    p
+}
+
+test "a plugin has nothing until the user grants what it asks" {
+    let p = tally()
+    assert p.all[0].wants(p.grants) == [ward.plugins.Permission.Counts, .Notify]
+    assert !p.grant(Grant { plugin: "tally", asked: [.Counts] }, PT)
+    assert p.grants.is_empty()
+    assert p.grant(Grant { plugin: "tally", asked: [.Counts, .Notify] }, PT)
+    assert p.all[0].wants(p.grants).is_empty()
+}
+
+test "a grant pressed as the section moves does nothing" {
+    let p = tally()
+    p.settle(40.0, PT, false)
+    assert !p.grant(Grant { plugin: "tally", asked: [.Counts, .Notify] }, PT + 100)
+    assert p.grant(Grant { plugin: "tally", asked: [.Counts, .Notify] }, PT + SETTLE_MS)
+}
+
+test "a broken plugin shows why and none of what it showed" {
+    let p = tally()
+    p.news(.Shown { plugin: "tally", section: ward.plugins.Section { rows: [ward.plugins.Row { title: "x" }] } })
+    assert p.all[0].section.rows.len() == 1
+    p.news(.Broke { plugin: "tally", why: "took longer than 200 ms" })
+    assert p.all[0].section.rows.is_empty()
+    assert p.all[0].trouble == "took longer than 200 ms"
+}
+
+test "one that never started still says why" {
+    let p = Plugins.new(Map.new())
+    p.news(.Broke { plugin: "odd", why: "unknown permission `asks.answer`" })
+    assert p.all[0].name == "odd" && p.all[0].trouble.contains("asks.answer")
+}
+
+test "grants outlive a restart, and only known ones" {
+    let p = tally()
+    let _ = p.grant(Grant { plugin: "tally", asked: [.Counts, .Notify] }, PT)
+    let saved = Saved { alert: true, grants: names_of(p.grants) }
+    let read = Saved.read(saved.text())
+    assert grants_of(read.grants).lookup("tally") == .Some([ward.plugins.Permission.Counts, .Notify])
+    assert Saved.read("{broken").alert
+    assert grants_of(Saved.read("{\"alert\":false,\"grants\":{\"x\":[\"asks.answer\"]}}").grants).lookup("x") == .Some([])
+}
+
+test "the panel hangs under the icon and stays on its screen" {
+    let a = ward.os.Anchor { x: 1000.0, y: 1410.0, left: 0.0, right: 1440.0, bottom: 0.0 }
+    assert hang(a, 200.0) == ui.app.Point { x: 1000.0 - PANEL_W / 2.0, y: 1206.0 }
+    a.x = 1430.0
+    assert hang(a, 200.0).x + PANEL_W <= 1440.0
+    a.x = 5.0
+    assert hang(a, 200.0).x >= 0.0
+}

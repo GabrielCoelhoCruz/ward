@@ -1,0 +1,12 @@
+/// `ward.plugins`: JavaScript plugins, each in a sandbox that reaches nothing. ward hands a plugin
+/// the parts of the board the user granted it and reads back rows and commands as data. Nothing here
+/// can name an ask, answer one, change policy or touch hooks: the types have no such value.
+Package {
+    name: "ward.plugins"
+    caps: []
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "toml", caps: [] }
+    ]
+    test_caps: [.Clock]
+}

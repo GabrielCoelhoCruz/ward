@@ -1,0 +1,27 @@
+/// `ward.os`: what ward's app asks macOS for: the menu bar icon and its menu, the global hotkey, and
+/// alerts. The app sees one service, `Desk`, so tests and pictures run without a Mac's screen.
+/// It holds no permission that macOS asks the user for but notifications.
+///
+/// The Objective-C groundwork (`mac_core`, and the shape of the hotkey, block and class code) comes
+/// from ryanmiville/bloodtype, MIT: see `patches/LICENSE`.
+Package {
+    name: "ward.os"
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "CF*", "objc_*", "ward_os_*", "calloc", "free", "memcpy", "class_addMethod", "class_createInstance"
+            "object_getIndexedIvars", "sel_registerName", "_NSConcreteGlobalBlock"
+            "GetApplicationEventTarget", "InstallEventHandler", "RegisterEventHotKey", "UnregisterEventHotKey"
+            "NSObject", "NSStatusBar", "NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSSound", "NSBundle"
+            "NSScreen", "UNUserNotificationCenter", "UNMutableNotificationContent", "UNNotificationRequest", "UNNotificationSound"
+            "UTF8String", "new", "alloc", "sharedApplication", "currentEvent", "type", "modifierFlags"
+            "systemStatusBar", "statusItemWithLength:", "removeStatusItem:", "button", "setImage:", "setTitle:", "setImagePosition:"
+            "setTarget:", "setAction:", "sendActionOn:", "setTag:", "tag", "setMenu:", "performClick:", "window", "frame", "screen"
+            "visibleFrame", "setAccessibilityLabel:", "addItem:", "removeAllItems", "separatorItem", "setState:", "effectiveAppearance", "name"
+            "setAutoenablesItems:", "initWithContentsOfFile:", "setSize:", "setTemplate:", "soundNamed:", "play"
+            "mainBundle", "bundlePath", "currentNotificationCenter", "requestAuthorizationWithOptions:completionHandler:"
+            "addNotificationRequest:withCompletionHandler:", "setBody:", "setSound:", "defaultSound"
+            "requestWithIdentifier:content:trigger:"
+        ]
+        macos: Link { frameworks: ["AppKit", "Carbon", "UserNotifications"] }
+    } }
+}

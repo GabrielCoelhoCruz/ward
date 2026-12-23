@@ -1,0 +1,47 @@
+/// The board as the panel sees it: a stand-in until the feeds and `ward.core`'s model are ported.
+/// Swapping it means building `Ask`s from the real board and sending `Rail.sent` to the feeds; nothing
+/// else in the app reads where an ask came from.
+namespace ward.app
+
+/// A permission a tool waits on.
+@derive(Eq, Show)
+pub struct Ask {
+    /// The tool's own id for the request.
+    pub id: str
+    pub tool: str
+    pub title: str
+    /// The repo or folder.
+    pub place: str
+    pub command: str
+    /// What it destroys (`rm -r`), from the firewall; empty when it destroys nothing.
+    pub danger: str = ""
+    pub since_ms: u64 = 0
+}
+
+pub fn Ask.is_destructive(a: Ask) -> bool { !a.danger.is_empty() }
+
+/// All a press on this ask agrees to. A press counts only for the content its button was drawn with.
+pub fn Ask.content(a: Ask) -> str { std.json.encode<Vec<str>>([a.tool.clone(), a.title.clone(), a.place.clone(), a.command.clone(), a.danger.clone()]) }
+
+/// Whether the command draws as it reads: no hidden or direction-changing character. The title and
+/// place are drawn tidied instead (`ward.plugins.tidy`).
+pub fn Ask.shows_as_is(a: Ask) -> bool {
+    for c in a.command.chars() { if c != '\n' && c != '\t' && ward.plugins.is_hidden(c) { return false } }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Allow, Deny }
+
+/// The demo's asks, oldest first.
+pub fn demo_asks(now: u64) -> Vec<Ask> {
+    [
+        Ask { id: "demo-1", tool: "Claude Code", title: "Fix the hook timeout", place: "ward", command: "cargo test -p ward-core", since_ms: now.saturating_sub(64_000) }
+        Ask { id: "demo-2", tool: "Codex", title: "Release from a clean tree", place: "site", command: "rm -rf target && git reset --hard", danger: "rm -r, git reset --hard", since_ms: now.saturating_sub(18_000) }
+    ]
+}
+
+/// One more, for "Show a demo ask". `n` makes its id new.
+pub fn demo_ask(n: u64, now: u64) -> Ask {
+    Ask { id: "demo-more-$n", tool: "OpenCode", title: "TUI scrollback jumps on resize", place: "opencode", command: "bun test packages/tui", since_ms: now }
+}
