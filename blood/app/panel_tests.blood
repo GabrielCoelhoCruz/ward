@@ -311,10 +311,19 @@ test "a long run that stops alerts once and asks what it changed since it starte
     r.board.upsert(sess(.OpenCode, "run", "Port the feed", "~/code/ward", .Running, 200))
     let g = edge(move r)
     g.s.alerts.clear()
-    if g.s.rail.board.find(key("run")) is .Some(i) { g.s.rail.board.sessions[i].set_base(.Done, SCENE_NOW) }
+    if g.s.rail.board.find(key("run")) is .Some(i) {
+        g.s.rail.board.sessions[i].set_base(.Done, SCENE_NOW)
+        g.s.rail.board.sessions[i].summary = .Some("From the feed.")
+    }
     g.wait(10)
     g.wait(10)
-    assert [a.title.clone() for a in g.s.alerts] == ["Port the feed finished"]
+    assert g.s.alerts.is_empty() && g.s.rail.orders.filter({ o => o is .LastWords { session } && session.key.id == "run" }).len() == 1
+    let .Some(ended) = g.s.rail.session(key("run")) else { assert false; return }
+    g.tell(.Heard(.LastWords { session: ended.clone(), said: .Some("Looking.\n\nThe feed is ported.") }))
+    assert [(a.title.clone(), a.body.clone()) for a in g.s.alerts] == [("Port the feed finished", "The feed is ported.")]
+    g.s.alerts.clear()
+    g.tell(.Heard(.LastWords { session: ended, said: .None }))
+    assert [a.body.clone() for a in g.s.alerts] == ["From the feed."]
     assert g.s.rail.orders.any({ o => o is .Changes { key: k, started, .. } && k.id == "run" && started == SCENE_NOW - 200_000 })
 }
 

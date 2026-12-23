@@ -173,11 +173,15 @@ priv fn shown_at(v: std.json.Value, key: str) -> Option<str> {
     if is_blank(s) { .None } else { .Some(s) }
 }
 
-/// What a form asks: its first field's description (the question tool puts the question there),
-/// else that field's title, else the form's title. The question tool titles every form "Questions".
+/// What a form asks: its first visible field's description (the question tool puts the question
+/// there), else that field's title, else the form's title. The question tool titles every form
+/// "Questions".
 priv fn form_summary(form: std.json.Value) -> str {
-    if item_at(form, "fields", 0) is .Some(f) {
+    for i in 0..count_at(form, "fields") {
+        let .Some(f) = item_at(form, "fields", i) else { break }
+        if is_true(f, "hidden") { continue }
         if either(shown_at(f, "description"), shown_at(f, "title")) is .Some(q) { return q.clone() }
+        break
     }
     shown_at(form, "title") ?? "question"
 }

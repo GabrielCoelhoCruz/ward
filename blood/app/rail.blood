@@ -556,6 +556,8 @@ pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
         })
         .RepoSaved { key, result } => r.repo_lines.insert(key.clone(), match result { .Ok(rule) => repo_saved_line(rule), .Err(why) => repo_failed_line(why) })
         .ShowDemo => r.show_demo(clock)
+        // An alert, which `State` raises.
+        .LastWords { .. } => {}
     }
 }
 

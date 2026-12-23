@@ -154,7 +154,7 @@ pub fn State.settle(mut s: State, at: At) {
     if !asks.is_empty() { s.alerts.push(Alert { title: "Needs you", body: if asks.len() == 1 { asks[0].clone() } else { "${asks[0]} (+${asks.len() - 1} more)" } }) }
     for f in s.rail.take_finished() {
         s.rail.orders.push(.Changes { key: f.session.key.clone(), dir: f.session.dir.clone(), started: f.started })
-        if f.rings { s.alerts.push(Alert { title: "${ward.plugins.tidy(f.session.title, 60)} finished", body: finished_body(f.session.summary, f.session.dir), session: .Some(f.session.key.clone()) }) }
+        if f.rings { s.rail.orders.push(.LastWords { session: f.session.clone() }) }
     }
 }
 
@@ -216,6 +216,7 @@ pub fn update(mut s: State, move msg: Msg, at: At) {
             if s.plugins.news(news) is .Some(words) { s.alerts.push(Alert { title: "Plugin ${s.plugins.name(from)}", body: words }) }
         }
         .Idle => { s.rendering = false; if s.stale && s.rail.is_open { s.render() } }
+        .Heard(.LastWords { session, said }) => s.alerts.push(Alert { title: "${ward.plugins.tidy(session.title, 60)} finished", body: finished_body(ward.feeds.either(said, session.summary), session.dir), session: .Some(session.key.clone()) })
         .Heard(h) => s.rail.hear(h, clock)
         .Tick => {}
     }

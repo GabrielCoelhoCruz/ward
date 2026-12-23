@@ -169,6 +169,8 @@ test "a one-question form shows its question, its field and its choices" {
 test "a custom field or one with no options takes typed text, and a hidden field does not count" {
     assert oc_form_shape("Questions", "[{$OC_FIELD,'custom':true}]") == .Some(oc_edge_shape(true))
     assert oc_form_shape("Questions", "[{'key':'token','type':'string','hidden':true},{$OC_FIELD}]") is .Some(.Question { field, .. }) && field == "q0"
+    assert oc_form_ask("Questions", "[{'key':'token','title':'Token','type':'string','hidden':true},{$OC_FIELD}]").summary == "Left or right edge?"
+    assert oc_form_ask("Pick", "[{'key':'token','title':'Token','type':'string','hidden':true}]").summary == "Pick"
     assert oc_form_shape("Name", "[{'key':'name','type':'string'}]") == .Some(.Question { question: "Name", field: "name", choices: [], custom: false })
 }
 

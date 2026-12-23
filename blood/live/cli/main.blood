@@ -10,7 +10,7 @@ priv const USAGE: str = """
       ward-blood claude-hook install|uninstall [--config DIR]
       ward-blood codex-hook install|uninstall [--config DIR]
       ward-blood login-item on|off                         open ward at login
-      ward-blood capy login|logout                         Capy's API key, on stdin
+      ward-blood capy login|logout                         Capy's API key, typed unseen or on stdin
       ward-blood audit [--days N] [--json] [--examples]    what your agents ran without asking
       ward-blood run claude|codex [args…]                  one session behind ward, no global settings
       ward-blood init | policy | checkpoint | checkpoints | undo | diff    as `ward-cli --help` says
@@ -20,12 +20,12 @@ priv const USAGE: str = """
     """
 
 /// What `watch` and the commands may use.
-bundle App = { ward.live.Host, std.sys.Env, ward.guard.Fault, std.sys.Signals }
+bundle App = { ward.live.Host, std.sys.Env, std.sys.Tty, ward.guard.Fault, std.sys.Signals }
 
 pub fn main() -> u8 {
     provide {
         ward.live.OnMac, ward.live.Wake.Never
-        ward.live.KeyStore.Login(ward.live.KEY_SERVICE), ward.guard.Rules.Core, ward.guard.Fault.Never, std.sys.Signals.Live
+        ward.live.KeyStore.Login(ward.live.KEY_SERVICE), ward.guard.Rules.Core, ward.guard.Fault.Never, std.sys.Signals.Live, std.sys.Tty.Live
     } {
         let args = std.os.args()
         try {
@@ -70,7 +70,7 @@ priv fn command(args: Vec<str>) -> u8 needs { App } fails { ward.live.Failed } {
         return 0
     }
     if line == "watch" { return watch(p)? }
-    if line == "capy login" { say("${ward.live.capy_login(p, stdin())?}\n") }
+    if line == "capy login" { say("${ward.live.capy_login(p, secret()?)?}\n") }
     else if line == "capy logout" { say("${ward.live.capy_logout()?}\n") }
     else if line == "doctor" {
         let checks = ward.live.doctor(p, VERSION, this_binary()?, .NoApp)
@@ -106,6 +106,47 @@ priv fn stdin() -> str needs { std.sys.Stdio } {
     // Input cut short is read as far as it goes.
     while ((try std.sys.Stdio.read_in(mut b)).ok() ?? 0) > 0 {}
     std.text.from_utf8_lossy(b)
+}
+
+/// A secret from stdin: one line that does not show at a terminal, else all of the input.
+priv fn secret() -> str needs { std.sys.Stdio, std.sys.Tty } fails { ward.live.Failed } {
+    if !std.sys.Stdio.is_tty(0) { return stdin() }
+    let fd: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let _ = try std.sys.Stdio.write_err_bytes("Paste your Capy API key (capy.ai/settings/api); it will not show: ")
+    // Never read a key the terminal would show.
+    let shown = try { std.sys.Tty.raw_mode(fd)? } catch { std.sys.IoError { .. } => fail ward.live.Failed { why: "this terminal cannot hide the key; pipe it in instead" } }
+    defer {
+        let _ = try std.sys.Tty.restore(fd, shown)
+        std.sys.Stdio.eprintln("")
+    }
+    let b = std.bytes.Bytes.new()
+    loop {
+        match typed_line(std.text.from_utf8_lossy(b)) {
+            .Line(line) => return line
+            .Stopped => fail ward.live.Failed { why: "stopped. Nothing was stored." }
+            .More => if ((try std.sys.Stdio.read_in(mut b)).ok() ?? 0) == 0 { fail ward.live.Failed { why: "stopped. Nothing was stored." } }
+        }
+    }
+}
+
+@derive(Eq, Show)
+enum Typed { More, Line(str), Stopped }
+
+/// What `keys` typed at a raw terminal come to: Enter ends the line, Backspace takes a character
+/// back, Ctrl-U all of them, and Ctrl-C or Ctrl-D stops.
+fn typed_line(keys: str) -> Typed {
+    let line: Vec<std.text.Char> = []
+    for c in keys.chars() {
+        match c {
+            10 | 13 => return .Line(std.text.join([std.text.from_scalar(ch) for ch in line], ""))
+            3 | 4 => return .Stopped
+            8 | 127 => { let _ = try line.pop() }
+            21 => line.clear()
+            _ => line.push(c)
+        }
+    }
+    .More
 }
 
 priv fn hook(p: ward.live.Places, codex: bool) -> Option<str> needs { App } {

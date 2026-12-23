@@ -1,0 +1,12 @@
+/// The key typed at a terminal. Failure modes: the line ends early or late; a key taken back is
+/// kept; Ctrl-C stores what was typed so far.
+namespace ward.live.cli
+
+test "a typed secret ends at Enter, gives back what Backspace took, and stops at Ctrl-C" {
+    assert typed_line("capy_ab") == .More
+    assert typed_line("capy_ab\r") == .Line("capy_ab")
+    assert typed_line("capy_abx\u{7f}c\nrest") == .Line("capy_abc")
+    assert typed_line("wrong\u{15}capy_a\r") == .Line("capy_a")
+    assert typed_line("\u{7f}capy_a\r") == .Line("capy_a")
+    assert typed_line("capy_ab\u{3}") == .Stopped && typed_line("\u{4}") == .Stopped
+}

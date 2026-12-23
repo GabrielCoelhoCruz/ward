@@ -158,3 +158,37 @@ test "a finished run offers what it changed, Undo puts it back, and Allow repo s
         }
     }
 }
+
+test "the alert of a finished run quotes the agent's transcript, and a tool with none still answers" {
+    provide { Real } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        let places = ward.live.Places.under(top)
+        std.sys.Fs.make_dir_all("${places.home}/.claude/projects/-w-app")?
+        put("${places.home}/.claude/projects/-w-app/cc-1.jsonl", "{\"type\":\"user\",\"message\":{\"content\":\"ship it\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"It is shipped.\"}]}}\n")?
+        let tools = Tools.new(places, ward.live.Feeds.none())
+        let bodies = alerted(tools)
+        tools.close()
+        assert bodies == ["cc-1 finished: It is shipped.", "rex-1 finished: From the feed."]
+    }
+}
+
+/// The alerts of two runs that ended, one whose tool keeps a transcript and one whose tool keeps none.
+priv fn alerted(tools: Tools) -> Vec<str> needs { Outside, std.os.Libc } {
+    provide { ward.live.Wake.Never, Link.Live(tools) } {
+        scope {
+            let running = fork { (try ward.live.run(tools.link, tools.places, tools.feeds)).is_ok() }
+            let g = real_rig()
+            for one in [(ward.feeds.Tool.Claude, "cc-1"), (.Rex, "rex-1")] {
+                let s = ward.feeds.Session { key: ward.feeds.Key.new(one.0, one.1.clone()), title: one.1.clone(), dir: "/w/app", base: .Done, since: 0, summary: .Some("From the feed.") }
+                g.s.rail.orders.push(.LastWords { session: s })
+            }
+            let _ = g.until({ g => g.s.alerts.len() == 2 })
+            Link.stop()
+            let _ = running.join()
+            let out = ["${a.title}: ${a.body}" for a in g.s.alerts]
+            out.sort()
+            out
+        }
+    }
+}

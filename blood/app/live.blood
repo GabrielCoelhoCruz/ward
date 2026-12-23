@@ -9,6 +9,8 @@ pub struct Tools {
     feeds: ward.live.Feeds
     /// Each send on its way, by the ticket its news will carry.
     sent: std.sync.Mutex<Map<u64, ward.feeds.Outgoing>>
+    /// The finished sessions whose last words are being read.
+    ended: std.sync.Mutex<Map<ward.feeds.Key, ward.feeds.Session>>
     /// Work on a repo: one at a time, so an undo never crosses a read of the same tree.
     repo: std.sync.Channel<Order>
     heard: std.sync.Channel<Heard>
@@ -16,15 +18,16 @@ pub struct Tools {
 
 pub fn Tools.new(places: ward.live.Places, feeds: ward.live.Feeds) -> Tools {
     Tools {
-        link: ward.live.Link.new(), places: places.clone(), feeds: feeds.clone(), sent: std.sync.Mutex.new(Map.new())
+        link: ward.live.Link.new(), places: places.clone(), feeds: feeds.clone(), sent: std.sync.Mutex.new(Map.new()), ended: std.sync.Mutex.new(Map.new())
         repo: std.sync.Channel.unbounded(), heard: std.sync.Channel.unbounded()
     }
 }
 
 pub fn Tools.close(move t: Tools) {
-    let Tools { link, sent, repo, heard, .. } = move t
+    let Tools { link, sent, ended, repo, heard, .. } = move t
     link.close()
     let _ = std.sync.Mutex.into_inner(move sent)
+    let _ = std.sync.Mutex.into_inner(move ended)
     let _ = std.sync.Channel.into_vec(move repo)
     let _ = std.sync.Channel.into_vec(move heard)
 }
@@ -44,6 +47,10 @@ pub layer Link.Live(tools: Tools): Link needs { Outside } {
             }
             .Open { jump, title } => tools.link.open(jump, title)
             .Context { session, .. } => tools.link.explain(session)
+            .LastWords { session } => {
+                tools.ended.with { mut all => all.insert(session.key.clone(), session.clone()) }
+                tools.link.explain(session)
+            }
             .Changes { .. } | .Undo { .. } | .AllowRepo { .. } => { let _ = tools.repo.send(order.clone()) }
         }
     }
@@ -59,7 +66,10 @@ pub layer Link.Live(tools: Tools): Link needs { Outside } {
                 }
                 .Demo => out.push(.ShowDemo)
                 .JumpFailed { jump, why } => out.push(.JumpFailed { jump: jump.clone(), why: why.clone() })
-                .Why { ask, context, .. } => if ask is .Some(id) { out.push(.Context { ask: id.clone(), context: context.clone() }) }
+                .Why { key, ask, context } => {
+                    if tools.ended.with({ mut all => all.remove(key) }) is .Some(session) { out.push(.LastWords { session, said: if context is .Some(c) { c.said.clone() } else { .None } }) }
+                    if ask is .Some(id) { out.push(.Context { ask: id.clone(), context: context.clone() }) }
+                }
             }
         }
         let _ = tools.heard.drain(mut out)
@@ -116,7 +126,7 @@ fn repo_work(order: Order, now: u64) -> Option<Heard> needs { ward.guard.Machine
             }
             .Some(.RepoSaved { key: key.clone(), result })
         }
-        .Send(_) | .Open { .. } | .Context { .. } => .None
+        .Send(_) | .Open { .. } | .Context { .. } | .LastWords { .. } => .None
     }
 }
 
