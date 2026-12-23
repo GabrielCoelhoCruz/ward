@@ -286,8 +286,14 @@ impl PolicyConfig {
                 }
             }
         }
-        if budget.exhausted() && !deny.is_empty() {
-            return too_large(true, self.checkpoint);
+        if !deny.is_empty() {
+            if budget.exhausted() {
+                return too_large(true, self.checkpoint);
+            }
+            let found = pipes.iter().flat_map(|p| p.commands.iter().flat_map(|c| &c.findings).chain(&p.findings));
+            if let Some(f) = found.into_iter().find(|f| f.kind == risk::TOO_DEEP) {
+                return Verdict::Deny { category: f.category, reason: format!("{}: {}, so a deny rule may match it", f.kind, f.detail) };
+            }
         }
 
         // Only the user's own exact rule waives the red zone; any rule covers what is left.
@@ -543,7 +549,7 @@ fn worst(findings: &[RiskFinding]) -> Option<&RiskFinding> {
 /// and writes outside the repo are never covered (`allow_paths` opens a folder instead), nor is what
 /// ward did not read to its end, which could be any of them.
 fn waivable(f: &RiskFinding) -> bool {
-    !matches!(f.category, RiskCategory::SecretAccess | RiskCategory::ScopeEscape) && !matches!(f.kind, "mkfs" | "dd of=" | "too large to inspect" | "nested too deep")
+    !matches!(f.category, RiskCategory::SecretAccess | RiskCategory::ScopeEscape) && !matches!(f.kind, "mkfs" | "dd of=" | "too large to inspect" | risk::TOO_DEEP)
 }
 
 /// The deny rule one simple command (`words`, its program at `start`) matches: as written,
@@ -580,7 +586,9 @@ fn deny_rule<'a>(rules: &[(&'a String, Rule)], words: &[String], start: usize, d
         return None;
     }
     let args = bare.get(1..).unwrap_or_default();
+    let split = if program.is_empty() { risk::split_line(words) } else { None };
     let inner: Vec<String> = match plain.first().map(String::as_str) {
+        _ if split.is_some() => split.into_iter().collect(),
         Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash") => {
             let flag = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
             flag.and_then(|i| args[i + 1..].iter().find(|a| !a.starts_with('-'))).cloned().into_iter().collect()
@@ -678,6 +686,10 @@ fn suggest(c: &risk::Command) -> Option<String> {
 fn guard_safe(c: &risk::Command) -> bool {
     let (wrappers, words) = c.words.split_at(c.start.min(c.words.len()));
     if risk::new_wrapper(&wrappers.iter().map(String::as_str).collect::<Vec<_>>()) || wrappers.iter().any(|w| matches!(w.rsplit('/').next(), Some("sudo" | "doas")) || (w.contains('=') && !w.starts_with('-'))) {
+        return false;
+    }
+    // What `env -S 'python3 x.py'` runs is in its text, not in the words after it.
+    if risk::split_line(wrappers).is_some() {
         return false;
     }
     let Some((program, args)) = words.split_first() else { return true };
