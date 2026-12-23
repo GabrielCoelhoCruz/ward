@@ -4,7 +4,7 @@
 namespace ward.parity
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
-    provide { Oracle, ward.guard.Rail.Absent } { ward.guard.cli(std.os.args()) }
+    provide { Oracle(std.sys.Env.var("WARD_ORACLE") ?? ""), ward.guard.Rail.Absent } { ward.guard.cli(std.os.args()) }
 }
 
 priv fn js(text: str) -> str { std.json.encode<str>(text) }
@@ -15,8 +15,7 @@ priv fn field(v: std.json.Value, key: str) -> Option<str> {
 }
 
 /// Asks the Rust oracle one case; its answer.
-priv fn oracle(case: str) -> std.json.Value needs { std.sys.Process, std.sys.Env } {
-    let program = std.sys.Env.var("WARD_ORACLE") ?? ""
+priv fn oracle(program: str, case: str) -> std.json.Value needs { std.sys.Process } {
     let answer = try {
         let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions.piped())?
         let _ = try child.write_all("$case\n")
@@ -54,10 +53,11 @@ priv fn category(label: str) -> ward.guard.Category {
     ward.guard.Category { name: "?", label: label.clone() }
 }
 
-pub layer Oracle: ward.guard.Rules needs { std.sys.Process, std.sys.Env } {
+/// `program`: the Rust oracle.
+pub layer Oracle(program: str): ward.guard.Rules needs { std.sys.Process } {
     fn defaults() -> ward.guard.Policy { ward.guard.Policy { protected_branches: ["main", "master"] } }
     fn parse(text: str) -> ward.guard.Policy fails { ward.guard.BadPolicy } {
-        let v = oracle("{\"command\":\"ls\",\"policy\":${js(text)}}")
+        let v = oracle(program, "{\"command\":\"ls\",\"policy\":${js(text)}}")
         if v.get_view("policy") is .Some(p) && field(p, "verdict") == .Some("bad policy") { fail ward.guard.BadPolicy { why: field(p, "reason") ?? "" } }
         ward.guard.Policy {
             strict: text.contains("mode = \"strict\""), checkpoint: !text.contains("checkpoint = false")
@@ -73,7 +73,7 @@ pub layer Oracle: ward.guard.Rules needs { std.sys.Process, std.sys.Env } {
     }
     fn judge(policy: ward.guard.Policy, call: ward.guard.ToolCall) -> ward.guard.Verdict {
         let root = if call.root is .Some(r) { ",\"root\":${js(r)}" } else { "" }
-        let v = oracle("{\"tool\":${js(call.tool)},\"input\":${call.input.encode()},\"cwd\":${js(call.cwd)}$root,\"policy\":${js(toml(policy))}}")
+        let v = oracle(program, "{\"tool\":${js(call.tool)},\"input\":${call.input.encode()},\"cwd\":${js(call.cwd)}$root,\"policy\":${js(toml(policy))}}")
         let p = v.get("policy") ?? .Null
         let verdict = field(p, "verdict") ?? ""
         let reason = field(p, "reason") ?? "the oracle did not answer"
@@ -100,8 +100,8 @@ pub layer Oracle: ward.guard.Rules needs { std.sys.Process, std.sys.Env } {
         if args.len() >= 3 && args[0].ends_with("sh") && args[1].starts_with("-") && args[1].contains("c") { return .Some(args[2].clone()) }
         .Some(std.text.join([ward.core.quote(a) for a in args], " "))
     }
-    fn read_only(command: str) -> bool { oracle("{\"command\":${js(command)}}").get_view("read_only") is .Some(.Bool(true)) }
-    fn destructive(command: str) -> bool { if oracle("{\"command\":${js(command)}}").get_view("kinds") is .Some(k) { k.len() > 0 } else { true } }
+    fn read_only(command: str) -> bool { oracle(program, "{\"command\":${js(command)}}").get_view("read_only") is .Some(.Bool(true)) }
+    fn destructive(command: str) -> bool { if oracle(program, "{\"command\":${js(command)}}").get_view("kinds") is .Some(k) { k.len() > 0 } else { true } }
     fn only_wildcards(rule: str) -> bool { rule.replace("*", "").replace(" ", "").is_empty() }
     fn repo_rule_problem(_rule: str) -> Option<str> { .None }
     fn add_repo_allow(text: str, _rule: str) -> str { text.clone() }
