@@ -835,11 +835,16 @@ struct Doc {
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    /// How many lists the value being read sits in.
+    depth: usize,
 }
+
+/// Lists nested deeper than this are an error: each level takes stack, and a policy needs one.
+const MAX_LISTS: usize = 64;
 
 fn parse_doc(s: &str) -> Result<Doc, String> {
     // An editor may start the file with a byte order mark.
-    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 } };
+    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 }, depth: 0 };
     let mut doc = Doc::default();
     let mut table = false;
     loop {
@@ -965,7 +970,13 @@ impl Parser<'_> {
             Some('\'') if rest.starts_with("'''") => self.multiline("'''").map(Toml::Str),
             Some('"') => self.basic().map(Toml::Str),
             Some('\'') => self.literal().map(Toml::Str),
-            Some('[') => self.array(),
+            Some('[') if self.depth >= MAX_LISTS => Err(self.err(self.i, "list nested too deep")),
+            Some('[') => {
+                self.depth += 1;
+                let list = self.array();
+                self.depth -= 1;
+                list
+            }
             Some('{') => {
                 let start = self.i;
                 let mut depth = 0;
@@ -1166,7 +1177,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
 /// For the list that starts at `at` in `text`: the offset just past its last item, and whether a
 /// comma follows that item. `None` for an empty list.
 fn list_tail(text: &str, at: usize) -> Option<(usize, bool)> {
-    let mut p = Parser { s: text, i: at + 1 };
+    let mut p = Parser { s: text, i: at + 1, depth: 0 };
     let mut last = None;
     loop {
         p.blank();
