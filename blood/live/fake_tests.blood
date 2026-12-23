@@ -172,6 +172,25 @@ priv const FAKE_T3: str = """
     case "$$*" in *issue*) N=$$(grep -c issue "$$0.log"); echo "{\\"sessionId\\":\\"s-$$N\\",\\"token\\":\\"tok-$$N\\"}" ;; esac
     """
 
+/// `claude` that prints `agents.json`, and `rex` that is up while `rex.up` exists and follows
+/// `rex.events`. Each logs how it was called.
+priv const FAKE_CLAUDE: str = """
+    #!/bin/sh
+    TOP=$$(dirname "$$(dirname "$$0")")
+    echo "$${CLAUDE_CONFIG_DIR:-default} $$*" >> "$$TOP/claude.log"
+    cat "$$TOP/agents.json"
+    """
+priv const FAKE_REX: str = """
+    #!/bin/sh
+    TOP=$$(dirname "$$(dirname "$$0")")
+    case "$$*" in
+      *"server status") if [ -e "$$TOP/rex.up" ]; then echo up; else echo "Error: Rex server is not running" >&2; exit 1; fi ;;
+      *events*) exec tail -n +1 -f "$$TOP/rex.events" ;;
+      *"block ls"*) echo '{"blocks":[]}' ;;
+      *" ls --json") echo '{"sessions":[]}' ;;
+    esac
+    """
+
 fn t3_log(p: Places) -> str needs { std.sys.Fs } { text_of("${t3_cli(p)}.log") ?? "" }
 
 /// Runs `body` with a fake server, set up by `set`, and a live ward whose feeds are `tools` and whose
@@ -193,6 +212,15 @@ fn with_fake(tools: Vec<ward.feeds.Tool>, set: Fake -> () from { set }, body: (m
     std.sys.write_text("${places.t3_home}/userdata/server-runtime.json", "{\"origin\":\"$at\"}")?
     std.sys.write_text(t3_cli(places), FAKE_T3)?
     Sock.set_mode(t3_cli(places), 0o755)?
+    std.sys.Fs.make_dir_all("$top/bin")?
+    std.sys.Fs.make_dir_all("$top/.claude/sessions")?
+    places.path = "$top/bin:/usr/bin:/bin"
+    std.sys.write_text("$top/agents.json", "[]")?
+    std.sys.write_text("$top/rex.events", "")?
+    for s in [("claude", FAKE_CLAUDE), ("rex", FAKE_REX)] {
+        std.sys.write_text("$top/bin/${s.0}", s.1)?
+        Sock.set_mode("$top/bin/${s.0}", 0o755)?
+    }
     let f = Fake {
         port, stop: std.sync.Atomic.new(false), seen: std.sync.Mutex.new([]), routes: std.sync.Mutex.new([]), events: std.sync.Mutex.new([])
         lines: std.sync.Mutex.new([]), refused: std.sync.Mutex.new([])

@@ -1,0 +1,199 @@
+/// The Claude Code, Rex and Capy feeds and Claude's context. Failure modes: `claude agents` runs with
+/// nothing changed, or not when something did; a T3 Code session shows twice; Rex closing reads as an
+/// error; the Capy key shows, or a call goes out after a logout; a reply posts twice or brings back an
+/// answered ask; an odd id becomes a path.
+namespace ward.live
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.write_text(path, text) }
+
+priv fn cc_file(p: Places, pid: u64, session: str, status: str, entry: str) needs { std.sys.Fs } {
+    save("${p.home}/.claude/sessions/$pid.json", j("{'pid':$pid,'sessionId':'$session','status':'$status','entrypoint':'$entry','updatedAt':1}"))
+}
+
+priv fn agent_row(id: str) -> str { "{'kind':'interactive','cwd':'/work/app','startedAt':1,'pid':42,'sessionId':'$id','name':'$id','status':'busy'}" }
+
+test "Claude sessions reach the board when their files change, and T3 Code's stay with T3 Code" {
+    provide { Machine } {
+        let log = with_fake([.Claude], { _ => {} }, { mut app, link, p, _f =>
+            let log: Vec<str> = []
+            log.push(came(app.until(link, { a => a.board.health(.Claude) is .Live(_) }, 5 * SECOND), "the first read"))
+            save("${p.home}/agents.json", j("[${agent_row("s1")},${agent_row("t3")}]"))
+            cc_file(p, 1_000_001, "t3", "busy", "t3-code")
+            cc_file(p, 42, "s1", "busy", "cli")
+            log.push(came(app.until(link, { a => a.board.get(ward.feeds.Key.new(.Claude, "s1")).is_some() }, 5 * SECOND), "s1"))
+            log.push("${app.board.sessions.len()} row")
+            // Files that stay the same start nothing.
+            let runs = (text_of("${p.home}/claude.log") ?? "").split("\n").len()
+            let _ = app.until(link, { _ => false }, 1_200_000_000)
+            log.push("again: ${(text_of("${p.home}/claude.log") ?? "").split("\n").len() - runs}")
+            log.push(ward.feeds.lines(text_of("${p.home}/claude.log") ?? "")[0].clone())
+            log
+        })?
+        assert log == ["ok", "ok", "1 row", "again: 0", "default agents --json --all"]
+    }
+}
+
+test "a config dir is read again only when it changed or its interval passed" {
+    provide { Machine } {
+        let busy = Watch { sessions: [WatchedSession { file: "1.json", session: "s1", status: .Some("busy"), alive: true }] }
+        let other = Watch { sessions: busy.sessions.clone(), jobs: [("x", 1)] }
+        let l = LastRead {}
+        assert l.due(busy, 0)
+        l.record(busy.clone(), 0, .Ok("[a]"))
+        assert !l.due(busy, 29_999) && l.due(busy, 30_000) && l.due(other, 1_000)
+        l.record(busy.clone(), 30_000, .Ok("[a]"))
+        assert !l.due(busy, 60_000) && l.due(busy, 330_000) && l.due(other, 31_000)
+        l.record(busy.clone(), 30_000, .Ok("[a, b]"))
+        assert l.due(busy, 60_000)
+        let empty = LastRead {}
+        empty.record(Watch {}, 0, .Ok("[]"))
+        assert !empty.due(Watch {}, 30_000) && empty.due(Watch {}, 300_000)
+        // This process runs, and so does the first one, which another user owns.
+        assert process_runs(std.sys.Process.pid()) && process_runs(1) && !process_runs(999_999)
+    }
+}
+
+test "Rex is quietly off until its server runs, then its reports reach the board" {
+    provide { Machine } {
+        assert rex_off(ward.feeds.rex_missing(), true).fix == .None
+        assert rex_off(ward.feeds.rex_missing(), false) == ward.feeds.rex_missing()
+        let log = with_fake([.Rex], { _ => {} }, { mut app, link, p, _f =>
+            let log: Vec<str> = []
+            log.push(came(app.until(link, { a => a.board.health(.Rex) is .Off(_) }, 5 * SECOND), "off"))
+            save("${p.home}/rex.events", "${j("{'type':'session_event','payload':{'session_id':'session:9','event':{'type':'block_event','payload':{'block_id':'block:1','name':'program_status_changed','payload':{'id':'w','record':{'state':'blocked','kind':'permission','msg':'rm -rf build'},'reason':'report'}}}}}")}\n")
+            save("${p.home}/rex.up", "")
+            log.push(came(app.until(link, { a => a.board.sessions.any({ s => s.asks.len() == 1 }) }, 9 * SECOND), "the ask"))
+            log.push("${app.board.health(.Rex) is .Live(_)}")
+            log
+        })?
+        assert log == ["ok", "ok", "true"]
+    }
+}
+
+priv const KEY: str = "capy_t3stsecretkey42"
+/// 2026-12-14T10:10:00Z, a few minutes after the fixtures' last activity.
+priv const CAPY_THEN: u64 = 1_797_243_000_000
+
+priv fn capy_fixture(name: str) -> str needs { std.sys.Fs } { text_of("../crates/ward-core/tests/fixtures/$name") ?? "no fixture $name" }
+
+priv fn capy_thread_json(needs: bool) -> str { j("{'items':[{'id':'jam_1','projectId':'project_ward','title':'Fix the retry','status':'idle','archived':false,'lastActivityAt':'2099-01-01T00:00:00.000Z','hasUnreads':true,'member':true,'needsYou':$needs,'ask':{'key':'ask_1','kind':'conversation','text':'Bump it?'}}]}") }
+
+test "Capy is off with no key, shows an ask with one, posts a reply once, and a logout stops it" {
+    provide { Machine } {
+        let log = with_fake([.Capy], { f =>
+            f.route("/api/v1/threads*", 200, capy_thread_json(true))
+            f.route("/api/v1/projects", 200, j("{'items':[{'id':'project_ward','name':'ward'}]}"))
+            f.route("/api/v1/threads/jam_1/message", 200, "{}")
+        }, { mut app, link, p, f =>
+            let log: Vec<str> = []
+            log.push(came(app.until(link, { a => a.board.health(.Capy) is .Off(_) }, 5 * SECOND), "off"))
+            log.push("calls with no key: ${f.saw().len()}")
+            provide { KeyStore.InFile("${p.home}/key") } { log.push(try { capy_login(p, "$KEY\n")? } catch { Failed { why } => why.clone() }) }
+            // The feed looks for a key every 30 s; a send makes it look now.
+            let nudge = link.send(.Answer { to: ward.feeds.Reply { route: .Capy { thread: "jam_1", ask: "other" }, shape: capy_box() }, answer: .Text("hi") })
+            log.push(app.outcome(link, nudge))
+            log.push(app.wait_ask(link, .Capy, "jam_1"))
+            for s in app.board.sessions { log.push("${s.title} ${s.dir}: ${std.text.join([a.summary.clone() for a in s.asks], ",")}") }
+            log.push(app.outcome(link, link.send(.Answer { to: app.reply(.Capy, "jam_1") ?? nowhere(), answer: .Text("Yes, bump it.") })))
+            log.push(came(app.until(link, { a => a.asks(.Capy, "jam_1") == 0 }, 5 * SECOND), "the ask to go"))
+            for s in f.saw() { if s.starts_with("POST") && s.contains("bump") { log.push(s.split("\"clientKey\"")[0].split("\r\n\r\n")[1].clone()) } }
+            log.push("bearer: ${f.count("Authorization: Bearer $KEY") == f.saw().len()}")
+
+            let _ = try std.sys.Fs.remove("${p.home}/key")
+            let calls = f.saw().len()
+            log.push(app.outcome(link, link.send(.Answer { to: ward.feeds.Reply { route: .Capy { thread: "jam_1", ask: "x" }, shape: capy_box() }, answer: .Text("late") })))
+            log.push("calls after logout: ${f.saw().len() - calls}")
+            log
+        })?
+        assert log == [
+            "ok", "calls with no key: 0", "Capy key stored in your login Keychain (1 project visible). The rail shows Capy threads that need you within 30 s.", "sent"
+            "ok", "Fix the retry ward: Bump it?", "sent", "ok", "{\"text\":\"Yes, bump it.\",\"delivery\":\"queue\",", "bearer: true"
+            "failed: no Capy key; run ward capy login", "calls after logout: 0"
+        ]
+    }
+}
+
+priv fn capy_box() -> ward.feeds.Shape { .Question { question: "", field: "", choices: [], custom: true } }
+
+test "a Capy poll reads every page, a transcript once and only when needed, and says what failed" {
+    provide { Machine } {
+        let log = with_fake([], { _ => {} }, { mut _app, _l, p, f =>
+            let log: Vec<str> = []
+            let key = try { ward.feeds.ApiKey.parse(KEY)? } catch { _ => return ["bad key"] }
+            let api = Capy { base: p.capy.clone(), key }
+            let page = capy_fixture("capy-threads-page1.json")
+            f.route("/api/v1/threads?limit=50*", 200, page)
+            f.route("/api/v1/threads?limit=50&cursor=*", 200, capy_fixture("capy-threads-page2.json"))
+            f.route("/api/v1/projects", 200, capy_fixture("capy-projects.json"))
+            f.route("/api/v1/threads/jam_01idleunread/messages*", 200, capy_fixture("capy-messages.json"))
+            let read = CapyRead {}
+            log.push(polled(mut read, api))
+            log.push("transcripts: ${f.count("/messages")}, cursor: ${f.count("cursor=1765706400000%3Ajam_05archived")}")
+            // With no text in Capy's ask, the last reply shows, read once.
+            f.route("/api/v1/threads?limit=50*", 200, page.replace("\"text\": \"Should I also bump the timeout?\",", "\"text\": null,"))
+            f.route("/api/v1/threads?limit=50&cursor=*", 200, capy_fixture("capy-threads-page2.json"))
+            log.push(polled(mut read, api))
+            log.push(polled(mut read, api))
+            log.push("transcripts: ${f.count("/messages")}")
+            f.route("/api/v1/threads/jam_01idleunread/messages*", 404, j("{'_tag':'capy/ThreadNotFound'}"))
+            let fresh = CapyRead {}
+            log.push(polled(mut fresh, api))
+            for bad in ["200 <html>", "401 {'_tag':'capy/Unauthorized'}", "429 {'_tag':'capy/RateLimited','retryAfterSeconds':45}", "500 {'_tag':'capy/Internal'}"] {
+                f.route("/api/v1/threads*", std.num.parse_u64(bad[..3]) ?? 0, j(bad[4..].clone()))
+                let said = polled(mut fresh, api)
+                log.push(if bad.starts_with("200") { "${!said.contains("threads")}" } else { said })
+            }
+            log.push(polled(mut fresh, Capy { base: "http://127.0.0.1:1/api/v1", key: api.key.clone() }))
+            log.push("${api.config("/x", .None).contains("proto = \"=http\"")} ${Capy { base: ward.feeds.CAPY_API, key: api.key.clone() }.config("/x", .None).contains("proto = \"=https\"")}")
+            log
+        })?
+        assert log == [
+            "8 threads, reply none", "transcripts: 0, cursor: 1", "8 threads, reply evt_0000000000003", "8 threads, reply evt_0000000000003", "transcripts: 1", "8 threads, reply none"
+            "true", "Capy rejected the API key", "Capy asked the rail to slow down", "Capy answered HTTP 500 capy/Internal", "Capy did not answer: no connection", "true true"
+        ]
+        for l in log { assert !l.contains("t3stsecret") }
+        assert capy_problem(.Unauthorized).fix == .Some("Run ward capy login with a new key from capy.ai/settings/api")
+    }
+}
+
+priv fn polled(mut r: CapyRead, api: Capy) -> str needs { std.sys.Process } {
+    try {
+        let all = r.poll(api, CAPY_THEN)?
+        let reply = "none"
+        for t in all { if t.thread.id == "jam_01idleunread" && t.reply is .Some(m) { reply = m.id.clone() } }
+        "${all.len()} threads, reply $reply"
+    } catch { e => e.text() }
+}
+
+test "a key Capy rejects, or that isn't one, is not stored and not repeated" {
+    provide { Machine } {
+        let log = with_fake([], { f => f.route("/api/v1/projects", 401, j("{'_tag':'capy/Unauthorized'}")) }, { mut _app, _l, p, f =>
+            provide { KeyStore.InFile("${p.home}/key") } {
+                let log: Vec<str> = []
+                for typed in ["sk-ant-abc", KEY] { log.push(try { capy_login(p, typed)? } catch { Failed { why } => why.clone() }) }
+                log.push("${is_file("${p.home}/key")} ${f.saw().len()}")
+                log
+            }
+        })?
+        assert log == ["that is not a Capy API key (they start with capy_)", "Capy rejected this key. Nothing was stored.", "false 1"]
+    }
+}
+
+test "why Claude asks comes from its transcript's tail, and an odd id never becomes a path" {
+    provide { Machine } {
+        assert project_dir("/Users/me/.t3/scratch/a_b") == "-Users-me--t3-scratch-a-b"
+        assert is_rollout("/x/rollout-1.jsonl") && !is_rollout("/etc/passwd")
+        let p = Places.under(short_dir()?)
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        std.sys.Fs.make_dir_all("${p.home}/.claude/projects/-w-app")?
+        let filler = "{\"type\":\"user\",\"message\":{\"content\":\"${"x".repeat(1_000)}\"}}\n"
+        save("${p.home}/.claude/projects/-w-app/cc-1.jsonl", "${filler.repeat(1_100)}${j("{'type':'user','message':{'content':'ship it'}}")}\n${j("{'type':'assistant','message':{'content':[{'type':'text','text':'Cleaning first.'}]}}")}")
+        for dir in ["/w/app", "/moved"] {
+            let s = ward.feeds.Session { key: ward.feeds.Key.new(.Claude, "cc-1"), title: "t", dir: dir.clone(), base: .Running, since: 0 }
+            let c = ward.feeds.context_from_claude(tail(claude_transcript(p, s) ?? "", TAIL_BYTES) ?? "") ?? ward.feeds.demo_context()
+            assert c.asked == .Some("ship it") && c.said == .Some("Cleaning first.")
+        }
+        let odd = ward.feeds.Session { key: ward.feeds.Key.new(.Claude, "../../etc/passwd"), title: "t", dir: "/w/app", base: .Running, since: 0 }
+        assert claude_transcript(p, odd) == .None
+    }
+}
