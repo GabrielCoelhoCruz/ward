@@ -1,0 +1,182 @@
+/// The OpenCode feed and sender against a fake service. Failure modes: an answer doesn't reach
+/// OpenCode, or a raced one reads as a failure; a silent stream looks live; one gone session or a bad
+/// answer drops the asks ward knows; asks on idle sessions never show; the password leaves this Mac;
+/// a steer goes to a tool that can't take one.
+namespace ward.live
+
+priv fn oc_info(id: str, title: str, dir: str) -> str { j("{'data':{'id':'$id','title':'$title','location':{'directory':'$dir'}}}") }
+priv fn oc_ask(id: str, sid: str, command: str) -> str { j("{'id':'$id','sessionID':'$sid','action':'shell','resources':['$command']}") }
+priv fn oc_event(kind: str, data: str) -> str { "data: {\"type\":\"$kind\",\"data\":$data}" }
+
+/// One session, `sid`, that waits on `asks`.
+priv fn oc_session(f: Fake, sid: str, title: str, asks: str) {
+    f.route("/api/session/$sid", 200, oc_info(sid, title, "/w/$sid"))
+    f.route("/api/session/$sid/permission", 200, "{\"data\":[$asks]}")
+    f.route("/api/session/$sid/form", 200, "{\"data\":[]}")
+}
+
+test "an OpenCode ask reaches the board, and Allow, Deny and a message go back" {
+    provide { Machine } {
+        let log = with_fake([.OpenCode], { f =>
+            f.route("/api/session/*", 200, "{}")
+            f.route("/api/session/active", 200, j("{'data':{'ses_a':{}}}"))
+            oc_session(f, "ses_a", "Fix it", oc_ask("per_1", "ses_a", "ls"))
+        }, { mut app, link, _p, f =>
+            let log: Vec<str> = []
+            log.push(app.wait_ask(link, .OpenCode, "ses_a"))
+            for s in app.board.sessions { log.push("${s.title} ${s.dir} ${std.text.join([a.summary.clone() for a in s.asks], ",")}") }
+            log.push("live: ${app.board.health(.OpenCode) is .Live(_)}")
+            let sent = link.send(.Answer { to: app.reply(.OpenCode, "ses_a") ?? nowhere(), answer: .Allow })
+            log.push(app.outcome(link, sent))
+
+            f.say(oc_event("permission.asked", oc_ask("per_2", "ses_b", "rm -rf dist")))
+            log.push(app.wait_ask(link, .OpenCode, "ses_b"))
+            let deny = link.send(.Answer { to: app.reply(.OpenCode, "ses_b") ?? nowhere(), answer: .Deny(.Some("use cargo clean")) })
+            log.push(app.outcome(link, deny))
+            f.route("/api/session/ses_b/permission/*", 409, "{}")
+            log.push(app.outcome(link, link.send(.Answer { to: app.reply(.OpenCode, "ses_b") ?? nowhere(), answer: .Allow })))
+
+            log.push(app.outcome(link, link.send(.Prompt { to: .OpenCode("ses_a"), text: "go on", delivery: .Queue })))
+            log.push(app.outcome(link, link.send(.Prompt { to: .OpenCode("ses_a"), text: "stop", delivery: .Steer("r1") })))
+            let posts: Vec<str> = []
+            for s in f.saw() { if s.starts_with("POST") { posts.push("${s.split(" ")[1]} ${s.split("\r\n\r\n")[1]}") } }
+            for p in posts { log.push(p.clone()) }
+            log.push("password: ${f.count("Basic ${std.enc.base64_str(std.bytes.of_str("opencode:pw-secret"), .Standard)}") > 0}")
+            log
+        })?
+        assert log == [
+            "ok", "Fix it /w/ses_a shell: ls", "live: true", "sent", "ok", "sent", "already answered", "sent", "OpenCode replies are not supported yet"
+            j("/api/session/ses_a/permission/per_1/reply {'decision':'once'}"), j("/api/session/ses_b/permission/per_2/reply {'decision':'reject','message':'use cargo clean'}")
+            j("/api/session/ses_b/permission/per_2/reply {'decision':'once'}"), j("/api/session/ses_a/prompt {'text':'go on'}"), "password: true"
+        ]
+    }
+}
+
+test "a session first seen in the stream gets its title and folder, and a finished one its summary" {
+    provide { Machine } {
+        let log = with_fake([.OpenCode], { f =>
+            f.route("/api/session/active", 200, j("{'data':{}}"))
+            f.route("/api/session/ses_n", 200, oc_info("ses_n", "Clean the build output", "/w/n"))
+            f.route("/api/session/ses_n/message*", 200, j("{'data':[{'type':'assistant','finish':'stop','content':[{'type':'text','text':'All clean.'}]}]}"))
+            f.say(oc_event("permission.asked", oc_ask("per_n", "ses_n", "rm -rf dist")))
+        }, { mut app, link, _p, f =>
+            let log: Vec<str> = []
+            log.push(came(app.until(link, { a => a.board.sessions.any({ s => s.title == "Clean the build output" && s.dir == "/w/n" }) }, 5 * SECOND), "the title"))
+            f.say(oc_event("session.execution.succeeded", j("{'sessionID':'ses_n'}")))
+            let _ = app.until(link, { _ => f.count("GET /api/session/ses_n/message?limit=5&type=assistant") > 0 }, 5 * SECOND)
+            log.push("summary read: ${f.count("GET /api/session/ses_n/message?limit=5&type=assistant")}")
+            log
+        })?
+        assert log == ["ok", "summary read: 1"]
+    }
+}
+
+/// What reading everything from a service set up by `set` gives: the sessions, or the problem.
+priv fn read_from(set: Fake -> () from { set }) -> str needs { Live } fails { std.sys.IoError } {
+    let log = with_fake([], set, { mut _app, _l, p, _f =>
+        try {
+            let (_, details) = opencode_service(p)?.read_all()?
+            ["${details.len()}: ${std.text.join([ward.feeds.str_path(d.info, "/data/id") ?? "?" for d in details], ",")}"]
+        } catch { Stuck { problem } => [problem.what.clone()] }
+    })?
+    std.text.join(log, " / ")
+}
+
+priv const ONE_FOLDER: str = "[{\"directory\":\"/w/idle\"}]"
+
+test "a gone session is skipped, idle asks are found, and any other failure keeps what the board has" {
+    provide { Machine } {
+        assert read_from({ f =>
+            f.route("/api/session/active", 200, j("{'data':{'ses_a':{},'ses_b':{}}}"))
+            oc_session(f, "ses_b", "Still here", oc_ask("per_b", "ses_b", "ls"))
+        })? == "1: ses_b"
+        assert read_from({ f =>
+            f.route("/api/session/active", 200, j("{'data':{}}"))
+            f.route("/api/debug/location", 200, ONE_FOLDER)
+            f.route("/api/permission/request?location%5Bdirectory%5D=%2Fw%2Fidle", 200, "{\"data\":[${oc_ask("per_i", "ses_i", "rm")}]}")
+            f.route("/api/form?location%5Bdirectory%5D=%2Fw%2Fidle", 200, j("{'data':[]}"))
+            oc_session(f, "ses_i", "Waits while idle", oc_ask("per_i", "ses_i", "rm"))
+        })? == "1: ses_i"
+        // A 200 with no list isn't "nothing pending".
+        for active in ["{'data':null}", "{'nope':1}", "not json"] {
+            assert !read_from({ f => f.route("/api/session/active", 200, j(active)) })?.starts_with("0")
+        }
+        assert read_from({ f =>
+            f.route("/api/session/active", 200, j("{'data':{'ses_a':{}}}"))
+            oc_session(f, "ses_a", "x", "")
+            f.route("/api/session/ses_a/permission", 200, j("{'data':null}"))
+        })?.contains("not the expected session")
+        for broken in ["/api/permission/request*", "/api/form*"] {
+            let said = read_from({ f =>
+                f.route("/api/session/active", 200, j("{'data':{}}"))
+                f.route("/api/debug/location", 200, ONE_FOLDER)
+                f.route("/api/permission/request*", 200, j("{'data':[]}"))
+                f.route("/api/form*", 200, j("{'data':[]}"))
+                f.route(broken, 503, "{}")
+            })?
+            assert said.contains("/w/idle")
+        }
+        for folders in ["{}", "null"] {
+            assert !read_from({ f =>
+                f.route("/api/session/active", 200, j("{'data':{}}"))
+                f.route("/api/debug/location", if folders == "{}" { 500 } else { 200 }, folders)
+            })?.starts_with("0")
+        }
+    }
+}
+
+test "a silent stream ends at its deadline, a closed one is followed again, and the backoff starts over" {
+    provide { Machine } {
+        assert next_backoff(15 * SECOND, true) == SECOND
+        assert next_backoff(SECOND, false) == 2 * SECOND
+        assert next_backoff(8 * SECOND, false) == 15 * SECOND
+        let log = with_fake([], { f => f.route("/api/session/active", 200, j("{'data':{}}")) }, { mut _app, link, p, _f =>
+            let h = Hub.new(p, link.events.sink())
+            let from = std.sys.Clock.now()
+            let what = try { opencode_session(h, opencode_service(p)?, 400).problem.what.clone() } catch { Stuck { problem } => problem.what.clone() }
+            let took = std.sys.Clock.now() - from
+            h.stop()
+            h.close()
+            [what, "in time: ${took < 3 * SECOND}"]
+        })?
+        assert log == ["event stream: no event or heartbeat in 0.4 s", "in time: true"]
+
+        let log = with_fake([.OpenCode], { f =>
+            f.route("/api/session/active", 200, j("{'data':{}}"))
+            f.say("CLOSE")
+        }, { mut app, link, _p, f =>
+            let again = app.until(link, { _ => f.count("GET /api/event?") > 1 }, 5 * SECOND)
+            [came(again, "a second connection")]
+        })?
+        assert log == ["ok"]
+    }
+}
+
+test "a missing, broken or remote service file says so, and the password never leaves this Mac" {
+    provide { Machine } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        let p = Places.under(top)
+        assert problem_of(p) == .Some(ward.feeds.opencode_no_service())
+        std.sys.Fs.make_dir_all("$top/.local/state/opencode")?
+        for text in ["not json", "{\"password\":\"pw\"}"] {
+            std.sys.write_text(opencode_file(top), text)?
+            assert problem_of(p) == .Some(ward.feeds.opencode_bad_service_file())
+        }
+        for url in ["http://192.168.1.5:4096", "https://127.0.0.1:4096", "http://evil.com:4096", "http://127.0.0.1.evil.com:80", "http://x@evil.com:1"] {
+            std.sys.write_text(opencode_file(top), j("{'url':'$url','password':'pw'}"))?
+            assert problem_of(p) == .Some(ward.feeds.opencode_not_local(url))
+        }
+        for url in ["http://127.0.0.1:4096", "http://localhost:4096/", "http://[::1]:4096"] {
+            std.sys.write_text(opencode_file(top), j("{'url':'$url','password':'pw'}"))?
+            assert problem_of(p) == .None
+        }
+        std.sys.write_text(opencode_file(top), j("{'url':'http://127.0.0.1:9','password':'pw'}"))?
+        let r = try opencode_service(p)?.need("/api/session/active")
+        assert r.err() is .Some(e) && e.problem == ward.feeds.opencode_unreachable("http://127.0.0.1:9", .Refused)
+    }
+}
+
+priv fn problem_of(p: Places) -> Option<ward.feeds.Problem> needs { std.sys.Fs } {
+    if (try opencode_service(p)).err() is .Some(e) { .Some(e.problem.clone()) } else { .None }
+}

@@ -17,6 +17,8 @@ pub struct Places {
     pub codex_home: str
     /// T3 Code's data folder.
     pub t3_home: str
+    /// Capy's API. Only a test points it at this Mac.
+    pub capy: str = ward.feeds.CAPY_API
     /// The user's policy file.
     pub policy: str
     /// This process's environment, for the workers and the programs they run.

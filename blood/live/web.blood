@@ -22,3 +22,68 @@ pub fn on_this_mac(url: str) -> bool {
     if ward.feeds.rsplit_once(host, ":") is .Some(p) && ward.feeds.skip_chars(p.1, 0, { c => ward.feeds.is_ascii_digit(c) }) == p.1.len() { host = p.0.clone() }
     host == "127.0.0.1" || host == "localhost" || host == "[::1]"
 }
+
+/// Why a call to a tool's own server didn't get an answer.
+@derive(Eq, Show)
+pub enum CallFailed {
+    /// Nothing listens.
+    Refused
+    TimedOut
+    /// It answered with this status instead of 2xx.
+    Status { code: u16 }
+    Broken { why: str }
+}
+
+pub bundle Web = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// The most one answer may hold.
+priv const BODY_CAP: u64 = 67_108_864
+
+/// `url` with this Mac's name as an address: ward resolves no names.
+fn by_address(url: str) -> str { url.replace("http://localhost", "http://127.0.0.1") }
+
+/// The settings of every connection to this Mac.
+fn loopback() -> http.StreamConfig { http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .None } }
+
+/// A request to `url`, whose `auth` goes in its `Authorization` header.
+fn request(url: str, auth: str, body: Option<str>) -> http.ClientRequest fails { CallFailed } {
+    let r = if body is .Some(b) { http.ClientRequest.post(by_address(url)).with_json_body(b) } else { http.ClientRequest.get(by_address(url)) }
+    try { r.with_header("Authorization", auth)? } catch { _ => fail .Broken("the password is not a header value") }
+}
+
+/// GETs `url`, or POSTs `body` there as JSON: the answer's text. Nothing it fails with holds `auth`.
+fn call(url: str, auth: str, body: Option<str>, within_ms: u64) -> str needs { Web } fails { CallFailed } {
+    let r = request(url, auth, body)?.with_timeout(http.ClientTimeout { connect_ms: within_ms, headers_ms: within_ms, total_ms: within_ms, idle_ms: within_ms })
+    provide { http.TlsNone, http.LiteralLookup } {
+        try {
+            let s = http.HttpStream.open(r, http.StreamConfig { max_body_bytes: .Some(BODY_CAP), ..loopback() })?
+            defer s.close()
+            if !s.is_ok() { fail CallFailed.Status(s.status()) }
+            s.read_all_text()?
+        } catch {
+            http.ClientError.Request { kind, .. } => fail failure(kind)
+            http.ClientError.Response { kind, .. } => fail .Broken("$kind")
+            _ => ?
+        }
+    }
+}
+
+fn failure(kind: http.RequestError) -> CallFailed {
+    match kind {
+        .Connect(_) => .Refused
+        .Timeout(_) => .TimedOut
+        .Cancelled => .Broken("ward is closing")
+        .Transport(detail) | .BodyRead(detail) => .Broken(detail.clone())
+        other => .Broken("$other")
+    }
+}
+
+/// Waits `ns`. False when ward is closing.
+fn rest(ns: u64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.nanos(ns))).is_ok() }
+
+/// A feed's problem.
+pub struct Stuck { pub problem: ward.feeds.Problem }
+
+/// The wait before a feed's next try: 1 s after a connection that worked, else double the last, up
+/// to 15 s.
+fn next_backoff(last: u64, synced: bool) -> u64 { if synced { SECOND } else { std.num.min(last * 2, 15 * SECOND) } }

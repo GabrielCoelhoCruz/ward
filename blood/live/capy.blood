@@ -1,0 +1,311 @@
+/// The Capy feed, its sender, and `ward capy login|logout`. Off until the user stores an API key.
+/// The feed reads `GET /threads` every 15 s, newest first and back to a week, reads a thread's last
+/// reply only when Capy's ask has no text, and backs off on 429 and errors.
+///
+/// Calls go to `Places.capy` through the system's `curl`, HTTPS only: Blood's own TLS isn't audited.
+/// The key goes to `curl` on stdin, never in its arguments, and lives in the login Keychain and in
+/// this process's memory; no log, error or file holds it.
+namespace ward.live
+
+priv const CAPY_POLL: u64 = 15 * SECOND
+/// The longest wait after errors.
+priv const CAPY_MAX_WAIT: u64 = 300 * SECOND
+/// How often to look for a key while the feed is off, and at most between two reads of it: a logout
+/// in another process stops the feed within this.
+priv const CAPY_KEY_LOOK: u64 = 30 * SECOND
+/// Pages read per poll at most.
+priv const CAPY_PAGES: u64 = 10
+priv const MESSAGE_PAGE: u64 = 100
+
+/// How a call failed. No variant holds the key.
+@derive(Eq, Show)
+pub enum CapyFailed {
+    Unauthorized
+    RateLimited { retry_after_s: Option<u64> }
+    /// Not reached: offline, DNS, TLS, a timeout.
+    Offline { why: str }
+    /// Reached, and refused with this status and tag.
+    Refused { status: u64, tag: str }
+    Unreadable { why: str }
+}
+
+pub fn CapyFailed.text(e: CapyFailed) -> str {
+    match e {
+        .Unauthorized => "Capy rejected the API key"
+        .RateLimited(_) => "Capy asked the rail to slow down"
+        .Offline(why) => "Capy did not answer: $why"
+        .Refused { status, tag } => "Capy answered HTTP $status $tag"
+        .Unreadable(why) => why.clone()
+    }
+}
+
+/// Capy's API, called with `key`.
+struct Capy { base: str, key: ward.feeds.ApiKey }
+
+/// What the feed and the sender share.
+struct CapyMemory {
+    /// The key last read from the Keychain, for when it can't be read.
+    key: Option<ward.feeds.ApiKey> = .None
+    /// Asks ward replied to, which stay off the board until the thread moves on.
+    answered: Set<str> = Set.new()
+}
+
+/// `s` inside a quoted value of curl's config.
+priv fn curl_quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") }
+
+/// What curl reads on stdin for one call.
+fn Capy.config(c: Capy, path: str, body: Option<str>) -> str {
+    // Only a fake server on this Mac is reached without TLS.
+    let proto = if on_this_mac(c.base) { "=http" } else { "=https" }
+    let out = "url = \"${curl_quoted("${c.base}$path")}\"\nproto = \"$proto\"\nheader = \"Authorization: ${curl_quoted(c.key.bearer())}\"\nmax-time = 10\nsilent\nmax-filesize = $OUTPUT_CAP\nwrite-out = \"\\n%{http_code}\"\n"
+    if body is .Some(b) { out.push("header = \"Content-Type: application/json\"\ndata-raw = \"${curl_quoted(b)}\"\n") }
+    out
+}
+
+/// GETs `path`, or POSTs `body` there: the answer's text.
+fn Capy.call(c: Capy, path: str, body: Option<str>) -> str needs { std.sys.Process } fails { CapyFailed } {
+    // `-q` first: the user's own curl settings could log headers.
+    let done = try { run_fed(program("/usr/bin/curl", ["-q", "--config", "-"]), c.config(path, body), 12 * SECOND, OUTPUT_CAP)? } catch { Failed { why } => fail .Offline(why.clone()) }
+    if !done.ok() { fail .Offline(curl_words(done.code)) }
+    let (text, code) = ward.feeds.rsplit_once(done.out, "\n") ?? fail .Offline("no answer")
+    let status = std.num.parse_u64(code) ?? 0
+    if status >= 200 && status < 300 { return text.clone() }
+    match ward.feeds.capy_error(text) {
+        .Unauthorized => fail .Unauthorized
+        .RateLimited(after) => fail .RateLimited(after)
+        .Other(tag) => if status == 401 { fail .Unauthorized } else if status == 429 { fail .RateLimited(.None) } else { fail .Refused { status, tag } }
+    }
+}
+
+priv fn curl_words(code: Option<u8>) -> str {
+    match code {
+        .Some(5) | .Some(6) => "the name can't be looked up"
+        .Some(7) => "no connection"
+        .Some(28) => "timed out"
+        .Some(35) | .Some(60) => "no secure connection"
+        .Some(63) => "the answer is too long"
+        .Some(c) => "curl error $c"
+        .None => "curl was stopped"
+    }
+}
+
+/// Runs `cmd` as `run_within` does, with `text` on its stdin.
+fn run_fed(cmd: std.sys.Command, text: str, deadline: u64, cap: u64) -> Done needs { std.sys.Process } fails { Failed } {
+    let timed = cmd.clone()
+    timed.timeout_ns = deadline
+    try {
+        let child = std.sys.spawn_io(timed, std.sys.SpawnOptions.piped())?
+        try { child.write_all(std.bytes.of_str(text))? } catch { e => {
+            child.abort()
+            fail e
+        } }
+        let out = child.close()?
+        if out.stdout.len() > cap { fail Failed { why: "printed more than $cap bytes" } }
+        Done { code: if out.status is .Code(c) { .Some(c) } else { .None }, out: out.stdout.clone(), err: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: if kind is .TimedOut { "timed out" } else { io_words(kind) } }
+        _ => ?
+    }
+}
+
+// ---------------------------------------------------------------- one poll
+
+/// One thread's transcript so far, read on only when the thread's activity changes.
+struct CapyTail { activity: Option<str> = .None, cursor: Option<str> = .None, reply: Option<ward.feeds.CapyMessage> = .None }
+
+/// What the feed keeps between polls.
+struct CapyRead {
+    tails: Map<str, CapyTail> = Map.new()
+    projects: Map<str, str> = Map.new()
+}
+
+/// Reads every thread the key sees and each needed last reply.
+fn CapyRead.poll(mut r: CapyRead, c: Capy, now: u64) -> Vec<ward.feeds.Fetched> needs { std.sys.Process } fails { CapyFailed } {
+    let threads = r.threads(c, now)?
+    if threads.any({ t => t.project_id is .Some(p) && !r.projects.contains(p) }) { r.read_projects(c)? }
+    let out: Vec<ward.feeds.Fetched> = []
+    let live: Set<str> = Set.new()
+    for t in threads {
+        let reply: Option<ward.feeds.CapyMessage> = .None
+        if ward.feeds.capy_wants_reply(t, now) {
+            let _ = live.insert(t.id.clone())
+            // A thread gone between the two calls, or an odd transcript, costs only its reply text.
+            reply = try { r.reply(c, t)? } catch {
+                CapyFailed.Refused { .. } => .None
+                CapyFailed.Unreadable(_) => .None
+                e => fail e
+            }
+        }
+        out.push(ward.feeds.Fetched { thread: t.clone(), reply })
+    }
+    for id in r.tails.keys() { if !live.contains(id) { let _ = r.tails.remove(id) } }
+    out
+}
+
+priv fn CapyRead.read_projects(mut r: CapyRead, c: Capy) needs { std.sys.Process } fails { CapyFailed } {
+    r.projects = try { ward.feeds.capy_projects(c.call("/projects", .None)?)? } catch { ward.feeds.JsonError { why } => fail .Unreadable(why.clone()), _ => ? }
+}
+
+/// `GET /threads` with no project lists every thread the key sees; if Capy refuses that, each
+/// project's.
+fn CapyRead.threads(mut r: CapyRead, c: Capy, now: u64) -> Vec<ward.feeds.CapyThread> needs { std.sys.Process } fails { CapyFailed } {
+    try { return capy_pages(c, "", now)? } catch {
+        CapyFailed.Refused { status, tag } => if status != 400 && status != 404 { fail .Refused { status, tag: tag.clone() } }
+        e => fail e
+    }
+    r.read_projects(c)?
+    let all: Vec<ward.feeds.CapyThread> = []
+    for id in r.projects.keys() { for t in capy_pages(c, "&projectId=${url_piece(id)}", now)? { all.push(t.clone()) } }
+    all
+}
+
+/// The newest assistant reply of `t`, read on from where the last read ended.
+priv fn CapyRead.reply(mut r: CapyRead, c: Capy, t: ward.feeds.CapyThread) -> Option<ward.feeds.CapyMessage> needs { std.sys.Process } fails { CapyFailed } {
+    let tail = r.tails.remove(t.id) ?? CapyTail {}
+    if tail.activity.is_none() || tail.activity != t.last_activity_at {
+        for _ in 0..CAPY_PAGES {
+            let after = if tail.cursor is .Some(at) { "&after=${url_piece(at)}" } else { "" }
+            let page = try { ward.feeds.capy_messages(c.call("/threads/${url_piece(t.id)}/messages?limit=$MESSAGE_PAGE$after", .None)?)? } catch { ward.feeds.JsonError { why } => fail .Unreadable(why.clone()), _ => ? }
+            if ward.feeds.capy_last_reply(page.items) is .Some(m) { tail.reply = .Some(m.clone()) }
+            let more = page.items.len() >= MESSAGE_PAGE && page.cursor.is_some() && page.cursor != tail.cursor
+            if page.cursor.is_some() { tail.cursor = page.cursor.clone() }
+            if !more { break }
+        }
+        tail.activity = t.last_activity_at.clone()
+    }
+    let reply = tail.reply.clone()
+    r.tails.insert(t.id.clone(), move tail)
+    reply
+}
+
+/// The threads `filter` leaves, newest activity first, up to the first page that reaches past a week.
+priv fn capy_pages(c: Capy, filter: str, now: u64) -> Vec<ward.feeds.CapyThread> needs { std.sys.Process } fails { CapyFailed } {
+    let all: Vec<ward.feeds.CapyThread> = []
+    let cursor: Option<str> = .None
+    for _ in 0..CAPY_PAGES {
+        let at = if cursor is .Some(x) { "&cursor=${url_piece(x)}" } else { "" }
+        let page = try { ward.feeds.capy_threads(c.call("/threads?limit=50$filter$at", .None)?)? } catch { ward.feeds.JsonError { why } => fail .Unreadable(why.clone()), _ => ? }
+        for t in page.items { all.push(t.clone()) }
+        if !all.is_empty() && all.get_view(all.len() - 1) is .Some(t) && t.last_activity_at is .Some(when) && ward.feeds.capy_older_than_window(when, now) { break }
+        if page.cursor.is_none() || page.cursor == cursor { break }
+        cursor = page.cursor.clone()
+    }
+    all
+}
+
+// ---------------------------------------------------------------- the feed
+
+/// When the feed polls next, and how it backs off.
+struct CapyPace { backoff: u64 = CAPY_POLL, first: bool = true, due: u64 = 0 }
+
+/// The key to call with: the one the Keychain has now. `.None` once it is gone, which also drops the
+/// copy in memory; the copy when the Keychain can't be read.
+fn capy_key(h: Hub) -> Option<ward.feeds.ApiKey> needs { KeyStore } {
+    let found: Result<Option<ward.feeds.ApiKey>, Failed> = try KeyStore.load()
+    h.capy.with { mut m => {
+        if found is .Ok(k) { m.key = k.clone() }
+        m.key.clone()
+    } }
+}
+
+/// The feed: off with no key, else polls until ward closes.
+fn capy_feed(h: Hub) needs { Wake, std.sys.Process, std.sys.Clock, KeyStore } {
+    let read = CapyRead {}
+    let pace = CapyPace {}
+    loop {
+        let wait = capy_cycle(h, mut read, mut pace, std.sys.Clock.now())
+        match h.capy_poke.recv_timeout(wait) {
+            .Ok(_) => pace.due = 0
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+    }
+}
+
+/// One look: off with no key, else a poll when one is due. How long to wait, never more than
+/// `CAPY_KEY_LOOK`.
+fn capy_cycle(h: Hub, mut read: CapyRead, mut pace: CapyPace, now: u64) -> u64 needs { Wake, std.sys.Process, std.sys.Clock, KeyStore } {
+    let .Some(key) = capy_key(h) else {
+        h.tell(.Off { tool: .Capy, reason: ward.feeds.Problem.plain("Capy is off: run ward capy login to turn it on") })
+        pace = CapyPace {}
+        return CAPY_KEY_LOOK
+    }
+    if now < pace.due { return std.num.min(pace.due - now, CAPY_KEY_LOOK) }
+    let wait = try {
+        let threads = read.poll(Capy { base: h.places.capy.clone(), key }, wall_ms())?
+        // An ask ward answered stays off while Capy still says it needs you.
+        let open: Set<str> = Set.new()
+        for f in threads { if ward.feeds.capy_needs_you(f.thread, wall_ms()) { let _ = open.insert(ward.feeds.capy_ask_id(f)) } }
+        let answered = h.capy.with { mut m => {
+            let kept: Set<str> = Set.new()
+            for id in m.answered.items_view() { if open.contains(id) { let _ = kept.insert(id.clone()) } }
+            m.answered = kept.clone()
+            kept
+        } }
+        h.tell(.Capy { threads, projects: read.projects.clone(), answered, live: !pace.first })
+        pace.backoff = CAPY_POLL
+        pace.first = false
+        CAPY_POLL
+    } catch {
+        CapyFailed.RateLimited(after) => {
+            pace.backoff = std.num.min(pace.backoff * 2, CAPY_MAX_WAIT)
+            if after is .Some(s) { std.num.clamp(std.num.min(s, 3_600) * SECOND, CAPY_POLL, CAPY_MAX_WAIT) } else { pace.backoff }
+        }
+        e => {
+            // A new login stores another key; the next look reads it.
+            if e is .Unauthorized { h.capy.with { mut m => m.key = .None } }
+            h.tell(.Health { tool: .Capy, problem: .Some(capy_problem(e)) })
+            pace.backoff = std.num.min(pace.backoff * 2, CAPY_MAX_WAIT)
+            pace.backoff
+        }
+    }
+    pace.due = now + wait
+    std.num.min(wait, CAPY_KEY_LOOK)
+}
+
+fn capy_problem(e: CapyFailed) -> ward.feeds.Problem {
+    if e is .Unauthorized {
+        ward.feeds.Problem { what: "Capy rejected the API key", fix: .Some("Run ward capy login with a new key from capy.ai/settings/api"), state: .Some("key rejected") }
+    } else { ward.feeds.Problem.plain(e.text()) }
+}
+
+/// Sends a typed reply to an idle thread, queued behind any work that started meanwhile. It uses the
+/// key the Keychain has now, so nothing goes out after a logout.
+fn capy_send(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { std.sys.Process, std.sys.Random, KeyStore } {
+    let key = capy_key(h) ?? return .Some(.Failed("no Capy key; run ward capy login"))
+    try {
+        // Makes a retried send post once.
+        let call = ward.feeds.capy_message(out, "ward-${std.enc.hex_str(std.sys.Random.bytes(16)?)}")?
+        let _ = Capy { base: h.places.capy.clone(), key }.call(call.path, .Some(call.body.encode()))?
+        if out is .Answer { to: ward.feeds.Reply { route: .Capy { ask, .. }, .. }, .. } { h.capy.with { mut m => { let _ = m.answered.insert(ask.clone()) } } }
+        let _ = h.capy_poke.send(true)
+        .None
+    } catch {
+        CapyFailed.Refused { status, tag } => .Some(.Failed(if status == 404 { "the thread is gone" } else { CapyFailed.Refused { status, tag: tag.clone() }.text() }))
+        std.os.Errno { .. } => .Some(.Failed("no random bytes"))
+        CapyFailed.Unauthorized => .Some(.Failed(CapyFailed.Unauthorized.text()))
+        CapyFailed.RateLimited(n) => .Some(.Failed(CapyFailed.RateLimited(n).text()))
+        CapyFailed.Offline(why) => .Some(.Failed(CapyFailed.Offline(why.clone()).text()))
+        CapyFailed.Unreadable(why) => .Some(.Failed(why.clone()))
+        refused => .Some(.Failed(refused.text()))
+    }
+}
+
+// ---------------------------------------------------------------- ward capy login|logout
+
+/// Checks the typed key with a read call and stores it only if Capy takes it. What to tell the user.
+pub fn capy_login(p: Places, typed: str) -> str needs { std.sys.Process, KeyStore } fails { Failed } {
+    let key = try { ward.feeds.ApiKey.parse(typed)? } catch { e => fail Failed { why: e.text() } }
+    let n = try { ward.feeds.capy_projects(Capy { base: p.capy.clone(), key: key.clone() }.call("/projects", .None)?)?.len() } catch {
+        ward.feeds.JsonError { why } => fail Failed { why: "$why. Nothing was stored." }
+        CapyFailed.Unauthorized => fail Failed { why: "Capy rejected this key. Nothing was stored." }
+        e => fail Failed { why: "${e.text()}. Nothing was stored." }
+    }
+    KeyStore.store(key)?
+    "Capy key stored in your login Keychain ($n project${if n == 1 { "" } else { "s" }} visible). The rail shows Capy threads that need you within 30 s."
+}
+
+pub fn capy_logout() -> str needs { KeyStore } fails { Failed } {
+    KeyStore.delete()?
+    "Capy key removed from your login Keychain. The rail turns Capy off within 30 s."
+}

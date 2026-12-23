@@ -1,0 +1,136 @@
+/// The Claude Code feed. It looks at each config dir's session and job files twice a second, which
+/// starts no process, and runs `claude agents` for a dir only when those files say its answer changed
+/// or a safety interval passed: each run costs about 0.1 s of CPU and 130 MB.
+namespace ward.live
+
+priv const LOOK: u64 = SECOND / 2
+/// A dir whose files didn't change is still read this often, for anything its files miss.
+priv const SAFETY_MS: u64 = 30_000
+/// The same for a quiet dir: no session or job file, or whose last safety read said nothing new.
+priv const SAFETY_QUIET_MS: u64 = 300_000
+/// A hung `claude agents` must not freeze the feed.
+priv const CLAUDE_WITHIN: u64 = 10 * SECOND
+
+/// One `sessions/<pid>.json`, as far as `claude agents` reports it. A session that crashed leaves its
+/// file behind, so `alive` says whether its process runs.
+@derive(Eq)
+struct WatchedSession { file: str, session: str, status: Option<str>, alive: bool }
+
+/// What ward watches in one config dir. Sessions T3 Code runs are only listed: T3 Code shows them.
+@derive(Eq)
+struct Watch {
+    sessions: Vec<WatchedSession> = []
+    /// Each background job's `state.json`, and the daemon's `roster.json`, with when it changed.
+    jobs: Vec<(str, i64)> = []
+    t3: Vec<str> = []
+}
+
+fn watch_dir(dir: str) -> Watch needs { std.sys.Fs, std.sys.Process } {
+    let w = Watch {}
+    for name in names_in(std.path.join(dir, "sessions")) {
+        if !name.ends_with(".json") { continue }
+        let file: Option<ward.feeds.SessionFile> = if text_of(std.path.join(dir, "sessions/$name")) is .Some(t) { ward.feeds.claude_session_file(t) } else { .None }
+        if file is .Some(f) && f.entrypoint == .Some("t3-code") {
+            w.t3.push(f.session_id.clone())
+            continue
+        }
+        let alive = if pid_in(name[..name.len() - 5].clone()) is .Some(pid) { process_runs(pid) } else { false }
+        w.sessions.push(match file { .Some(f) => WatchedSession { file: name.clone(), session: f.session_id.clone(), status: f.status.clone(), alive }, .None => WatchedSession { file: name.clone(), session: "", status: .None, alive } })
+    }
+    let paths: Vec<str> = [std.path.join(dir, "jobs/$name/state.json") for name in names_in(std.path.join(dir, "jobs"))]
+    paths.push(std.path.join(dir, "daemon/roster.json"))
+    for path in paths { if (try std.sys.Fs.stat(path)).ok() is .Some(st) { w.jobs.push((path.clone(), st.modified.ns)) } }
+    w
+}
+
+/// `pid` runs, perhaps as another user.
+fn process_runs(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+}
+
+/// One config dir's last read.
+struct LastRead {
+    watch: Option<Watch> = .None
+    at: u64 = 0
+    out: Result<str, str> = .Err("not read yet")
+    /// The last read of unchanged files printed what the read before it printed.
+    steady: bool = false
+}
+
+fn LastRead.due(l: LastRead, w: Watch, now: u64) -> bool {
+    let quiet = l.steady || (w.sessions.is_empty() && w.jobs.is_empty())
+    let .Some(last) = l.watch else { return true }
+    last != w || ward.feeds.since(now, l.at) >= (if quiet { SAFETY_QUIET_MS } else { SAFETY_MS })
+}
+
+fn LastRead.record(mut l: LastRead, move w: Watch, at: u64, move out: Result<str, str>) {
+    l.steady = (if l.watch is .Some(last) { last == w } else { false }) && l.out == out
+    l.watch = .Some(move w)
+    l.at = at
+    l.out = move out
+}
+
+/// The config dirs on this Mac: `~/.claude`, ward's own `CLAUDE_CONFIG_DIR`, and each `~/.claude-*`
+/// that holds running sessions. `.None` is `~/.claude`.
+fn claude_dirs(p: Places) -> Vec<Option<str>> needs { std.sys.Fs } {
+    let found: Vec<ward.feeds.HomeEntry> = []
+    for name in names_in(p.home) {
+        if name.starts_with(".claude") { found.push(ward.feeds.HomeEntry { name: name.clone(), sessions: is_dir(std.path.join(p.home, "$name/sessions")) }) }
+    }
+    ward.feeds.claude_config_dirs(p.home, p.claude_config, found)
+}
+
+/// Looks at every config dir and runs `claude agents` for each that is due, as if from a shell with
+/// that `CLAUDE_CONFIG_DIR`. `.None` when none is.
+fn claude_look(p: Places, mut last: Map<str, LastRead>, now: u64) -> Option<Event> needs { std.sys.Fs, std.sys.Process } fails { Stuck } {
+    let bin = p.find("claude") ?? fail Stuck { problem: ward.feeds.claude_missing() }
+    let dirs: Vec<(Option<str>, str, Watch)> = []
+    let any = false
+    for config in claude_dirs(p) {
+        let dir = config ?? std.path.join(p.home, ".claude")
+        let w = watch_dir(dir)
+        any = any || (if last.get_view(dir) is .Some(l) { l.due(w, now) } else { true })
+        dirs.push((config.clone(), dir.clone(), move w))
+    }
+    for key in last.keys() { if !dirs.any({ d => d.1 == key }) { let _ = last.remove(key) } }
+    if !any { return .None }
+    let hidden: Vec<str> = []
+    let reads: Vec<ward.feeds.ClaudeRead> = []
+    for d in dirs {
+        for id in d.2.t3 { hidden.push(id.clone()) }
+        let l = last.remove(d.1) ?? LastRead {}
+        if l.due(d.2, now) {
+            let cmd = program(bin, ["agents", "--json", "--all"])
+            cmd.env = .Some(provide { std.sys.Env.Fixed(p.env.clone()) } { env_with("CLAUDE_CONFIG_DIR", d.0) })
+            let out: Result<str, str> = try {
+                let done = run_within(cmd, CLAUDE_WITHIN, OUTPUT_CAP)?
+                if done.ok() { .Ok(done.out) } else { .Err("claude agents: exited with ${done.status()}") }
+            } catch { Failed { why } => .Err("claude agents: $why") }
+            l.record(d.2.clone(), now, move out)
+        }
+        reads.push(ward.feeds.ClaudeRead { config: d.0.clone(), out: l.out.clone() })
+        last.insert(d.1.clone(), move l)
+    }
+    .Some(.ClaudeRead { reads, hidden, taken: now })
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+fn claude_feed(h: Hub) needs { Wake, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let last: Map<str, LastRead> = Map.new()
+    loop {
+        let wait = LOOK
+        try {
+            let read = claude_look(h.places, mut last, wall_ms())?
+            if std.tasks.scope_cancelled() { return }
+            if move read is .Some(e) { h.tell(move e) }
+        } catch {
+            Stuck { problem } => {
+                h.tell(.Health { tool: .Claude, problem: .Some(problem.clone()) })
+                wait = 30 * SECOND
+            }
+        }
+        if !rest(wait) { return }
+    }
+}

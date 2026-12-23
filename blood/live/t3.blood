@@ -1,0 +1,403 @@
+/// The T3 Code feed and sender. The feed holds one WebSocket to the T3 Code server on this Mac,
+/// subscribes to its shell stream, acks each chunk, and reads each pending request's card on the
+/// same socket. The sender opens a socket per answer or message.
+///
+/// Both use one bearer token from `t3 auth session issue`, good for one hour. It lives only in this
+/// process's memory: never on disk, in a log or in a problem's text. A 401 drops it and the next
+/// call issues another; `Hub.close` revokes it when ward ends.
+namespace ward.live
+
+/// T3 Code sends a keepalive every 20 s. A stream silent for this long is dead even if its socket is
+/// open.
+priv const T3_SILENCE_MS: u64 = 45_000
+/// How often to look again while T3 Code is closed or not installed.
+priv const T3_OFF_POLL: u64 = 5 * SECOND
+priv const T3_CALL_MS: u64 = 5_000
+priv const T3_CONNECT_MS: u64 = 3_000
+/// ward issues the next token a minute before this one's hour ends.
+priv const TOKEN_LIFE: u64 = 3_540 * SECOND
+/// The first frame is 9.5 MB with 3,000 threads; room for many times that.
+priv const T3_MESSAGE_CAP: u64 = 268_435_456
+
+pub bundle Socket = { Web, std.sys.Random }
+
+/// A bearer token and the session T3 Code keeps for it. It has no `Show`, so it can't print.
+struct T3Token { secret: str, session: str, until: u64 }
+
+/// The token in use, and the sessions of those ward dropped and still has to revoke.
+struct T3Tokens {
+    held: Option<T3Token> = .None
+    old: Vec<str> = []
+}
+
+/// Drops the token in use.
+fn T3Tokens.retire(mut t: T3Tokens) { if std.mem.take(mut t.held) is .Some(old) { t.old.push(old.session) } }
+
+/// Drops `secret` after T3 Code rejected it. A newer token stays.
+fn T3Tokens.reject(mut t: T3Tokens, secret: str) {
+    if t.held is .Some(h) && h.secret == secret { t.retire() }
+}
+
+fn t3_cli(p: Places) -> str { std.path.join(p.t3_home, "bin/t3") }
+
+/// The token, issued now if there is none or it is about to end. The lock is held meanwhile, so two
+/// callers never issue two.
+fn t3_token(h: Hub) -> str needs { std.sys.Process, std.sys.Clock } fails { Stuck } {
+    let stale = false
+    let secret = h.t3.with_try { mut t => {
+        if t.held is .Some(k) && k.until > std.sys.Clock.now() { k.secret.clone() } else {
+            let fresh = t3_issue(h.places)?
+            let s = fresh.secret.clone()
+            stale = t.held.is_some()
+            t.retire()
+            t.held = .Some(move fresh)
+            s
+        }
+    } }
+    if stale { let _ = h.chores.send(.RevokeTokens) }
+    secret
+}
+
+fn t3_reject(h: Hub, secret: str) {
+    h.t3.with { mut t => t.reject(secret) }
+    let _ = h.chores.send(.RevokeTokens)
+}
+
+/// Runs `t3 auth session issue`. Its output holds the token, so no error repeats it.
+priv fn t3_issue(p: Places) -> T3Token needs { std.sys.Process, std.sys.Clock } fails { Stuck } {
+    let cmd = program(t3_cli(p), ["auth", "session", "issue", "--scope", "orchestration:read", "--scope", "orchestration:operate", "--ttl", "1h", "--label", "ward", "--json"])
+    let done = try { run_within(cmd, 20 * SECOND, 65_536)? } catch { Failed { why } => fail Stuck { problem: ward.feeds.t3_no_token(why) } }
+    if !done.ok() { fail Stuck { problem: ward.feeds.t3_no_token("t3 exited with ${done.status()}") } }
+    t3_parse_token(done.out, std.sys.Clock.now()) ?? fail Stuck { problem: ward.feeds.t3_no_token("its answer had no token") }
+}
+
+fn t3_parse_token(text: str, now: u64) -> Option<T3Token> {
+    let .Some(v) = ward.feeds.json_of(text) else { return .None }
+    let .Some(secret) = ward.feeds.str_at(v, "token") else { return .None }
+    let .Some(session) = ward.feeds.str_at(v, "sessionId") else { return .None }
+    // Only what fits a header value.
+    if !is_token(secret) { return .None }
+    .Some(T3Token { secret, session, until: now + TOKEN_LIFE })
+}
+
+/// Only visible ASCII: a line break would add a header.
+fn is_token(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 0x20 || s.byte(i) >= 0x7F { return false } }
+    !s.is_empty()
+}
+
+/// Best effort: a token that stays ends within its hour.
+fn t3_revoke(p: Places, session: str) needs { std.sys.Process } {
+    let _ = try run_within(program(t3_cli(p), ["auth", "session", "revoke", session.clone()]), 10 * SECOND, 65_536)
+}
+
+/// The server's `127.0.0.1:<port>`, from the file it writes when it starts. Only this Mac: ward sends
+/// its token nowhere else.
+fn t3_server(p: Places) -> str needs { std.sys.Fs } fails { Stuck } {
+    let off = Stuck { problem: ward.feeds.t3_not_running() }
+    let v = ward.feeds.json_of(text_of(t3_runtime(p)) ?? fail off) ?? fail off
+    let origin = ward.feeds.str_at(v, "origin") ?? fail off
+    let rest = ward.feeds.past(origin, "http://") ?? fail Stuck { problem: ward.feeds.t3_not_local(origin) }
+    let at = rest.split("/")[0]
+    let cut = (try std.text.rfind(at, ":")).ok() ?? fail Stuck { problem: ward.feeds.t3_not_local(at) }
+    let host = at[..cut].clone()
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" { fail Stuck { problem: ward.feeds.t3_not_local(host) } }
+    let port = std.num.parse_u64(at[cut + 1..]) ?? 0
+    if port == 0 || port > 65_535 { fail Stuck { problem: ward.feeds.t3_not_local(at) } }
+    "127.0.0.1:$port"
+}
+
+priv fn t3_runtime(p: Places) -> str { std.path.join(p.t3_home, "userdata/server-runtime.json") }
+
+/// Why a connection didn't open.
+enum Refusal {
+    /// Nothing listens: T3 Code is closed.
+    Closed
+    /// The token ended or was revoked.
+    Unauthorized
+    Broken { why: str }
+}
+
+priv fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Something listens on `server`. No token is issued for a closed T3 Code.
+fn t3_listens(server: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let port = std.num.parse_u64(server["127.0.0.1:".len()..]) ?? return false
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+        std.sys.Net.close(move fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The WebSocket on `server`, with the token in its header.
+fn t3_dial(server: str, token: str, within_ms: u64) -> http.WsConn needs { Socket } fails { Refusal } {
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: within_ms
+        client: http.WsClientConfig { max_frame_bytes: T3_MESSAGE_CAP, max_message_bytes: T3_MESSAGE_CAP }
+    }
+    provide { http.LiteralLookup } {
+        try { http.WsConn.connect_with_roots("ws://$server/ws?orchestrationProtocol=2", [("Authorization", "Bearer $token")], .None, config, tls.TrustStore.new())? } catch {
+            http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }) => if status == 401 || status == 403 { fail .Unauthorized } else { fail .Broken("HTTP $status") }
+            http.WsConnError.Transport(http.FetchError.Network { err }) => if err.kind is .Other(c) && c == std.os.ECONNREFUSED { fail .Closed } else { fail .Broken(io_words(err.kind)) }
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => fail .Broken("timed out")
+            // Its text could name the header.
+            _ => fail .Broken("the handshake failed")
+        }
+    }
+}
+
+/// Why a socket is done.
+enum SocketEnd { Silent, Over { why: str } }
+
+fn t3_say(mut ws: http.WsConn, text: str) needs { Socket } fails { SocketEnd } {
+    try { ws.send_text(text, after_ms(T3_CALL_MS))? } catch { e => fail .Over(socket_words(e)) }
+}
+
+/// The next text before `deadline`.
+fn t3_hear(mut ws: http.WsConn, deadline: u64) -> str needs { Socket } fails { SocketEnd } {
+    loop {
+        let e = try { ws.next_event(deadline)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => fail .Silent
+            e => fail .Over(socket_words(e))
+        }
+        match move e {
+            .Some(.Message(.Text(s))) => return s
+            .Some(.Closed(_)) | .None => fail .Over("T3 Code closed the connection")
+            .Some(_) => {}
+        }
+    }
+}
+
+priv fn socket_words(e: http.WsConnError) -> str {
+    match e {
+        .Transport(.Network { err }) => io_words(err.kind)
+        .Transport(.Timeout {}) => "timed out"
+        .Transport(.Cancelled {}) => "ward is closing"
+        other => "$other"
+    }
+}
+
+// ---------------------------------------------------------------- the feed
+
+/// How one connection ended.
+enum T3End {
+    /// T3 Code is closed or not installed: nothing to show, and nothing stale.
+    Off { problem: ward.feeds.Problem }
+    Unauthorized
+    /// `synced`: it had put T3 Code's state on the board.
+    Down { problem: ward.feeds.Problem, synced: bool }
+}
+
+/// What outlives a connection.
+struct T3State {
+    /// The newest sequence on the board: a reconnect resumes after it.
+    after: Option<u64> = .None
+    /// Pending requests whose card hasn't come, with their thread. A resumed stream doesn't name a
+    /// request again, so a card lost to a drop is asked for on the next connection.
+    cards: Map<str, str> = Map.new()
+}
+
+/// Forgets the cards of requests that `items` show are no longer pending.
+fn T3State.settle(mut st: T3State, items: Vec<ward.feeds.Item>) {
+    for item in items {
+        let gone: Vec<str> = []
+        match item {
+            .Snapshot { authoritative, .. } => {
+                if !authoritative { continue }
+                let pending = ward.feeds.t3_pending_requests([item.clone()])
+                for r in st.cards.keys() { if !pending.any({ p => p.1 == r }) { gone.push(r.clone()) } }
+            }
+            .Thread { thread, .. } => {
+                let now = if thread.pending is .Some(p) { p.id.clone() } else { "" }
+                for r in st.cards.keys() { if st.cards.lookup(r) == .Some(thread.id.clone()) && r != now { gone.push(r.clone()) } }
+            }
+            .ThreadRemoved { thread, .. } => for r in st.cards.keys() { if st.cards.lookup(r) == .Some(thread.clone()) { gone.push(r.clone()) } }
+            _ => {}
+        }
+        for r in gone { let _ = st.cards.remove(r) }
+    }
+}
+
+/// The feed, until ward closes. `optional`: the user didn't name T3 Code, so a Mac without it hears
+/// nothing about it.
+fn t3_feed(h: Hub, optional: bool) needs { Socket, Wake, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let st = T3State {}
+    let backoff = SECOND
+    let off = false
+    let rejected: u64 = 0
+    loop {
+        let end = t3_connection(h, mut st, T3_SILENCE_MS)
+        if std.tasks.scope_cancelled() { return }
+        match end {
+            .Off(problem) => {
+                if !off { h.tell(.Off { tool: .T3, reason: if optional { ward.feeds.Problem.plain(problem.what) } else { problem.clone() } }) }
+                off = true
+                rejected = 0
+                // The board dropped T3 Code's rows: the next connection needs the whole snapshot.
+                st = T3State {}
+                if !rest(T3_OFF_POLL) { return }
+                continue
+            }
+            .Unauthorized => {
+                rejected += 1
+                off = false
+                // The rejected token is gone, so the first time a new one is worth trying at once.
+                if rejected == 1 { continue }
+                h.tell(.Health { tool: .T3, problem: .Some(ward.feeds.Problem.plain("T3 Code rejected two tokens in a row")) })
+                backoff = next_backoff(backoff, false)
+            }
+            .Down { problem, synced } => {
+                rejected = 0
+                h.tell(.Health { tool: .T3, problem: .Some(problem.clone()) })
+                backoff = next_backoff(backoff, synced)
+            }
+        }
+        off = false
+        if !rest(backoff) { return }
+    }
+}
+
+/// One connection, with a token of ward's own.
+fn t3_connection(h: Hub, mut st: T3State, silence_ms: u64) -> T3End needs { Socket, Wake, std.sys.Fs, std.sys.Process } {
+    if !is_file(t3_cli(h.places)) && !is_file(t3_runtime(h.places)) { return .Off(ward.feeds.t3_missing()) }
+    let server = try { t3_server(h.places)? } catch {
+        Stuck { problem } => return if problem == ward.feeds.t3_not_running() { T3End.Off(problem.clone()) } else { T3End.Down { problem: problem.clone(), synced: false } }
+    }
+    if !t3_listens(server) { return .Off(ward.feeds.t3_not_running()) }
+    let token = try { t3_token(h)? } catch { Stuck { problem } => return .Down { problem: problem.clone(), synced: false } }
+    let end = t3_stream(h, server, token, mut st, silence_ms)
+    if end is .Unauthorized { t3_reject(h, token) }
+    end
+}
+
+/// The stream on an open server: subscribes after the last sequence the board has, applies each chunk
+/// and acks it, and reads each new pending request's card, until the stream ends or goes silent.
+fn t3_stream(h: Hub, server: str, token: str, mut st: T3State, silence_ms: u64) -> T3End needs { Socket, Wake } {
+    let ws = try { t3_dial(server, token, T3_CONNECT_MS)? } catch {
+        Refusal.Closed => return .Off(ward.feeds.t3_not_running())
+        Refusal.Unauthorized => return .Unauthorized
+        Refusal.Broken(why) => return .Down { problem: ward.feeds.Problem.plain("T3 Code's server at $server: $why"), synced: false }
+    }
+    defer ws.abort()
+    let synced = false
+    // Cards asked for on this socket, by request id: their thread and request.
+    let asked: Map<str, (str, str)> = Map.new()
+    let read: Set<str> = Set.new()
+    let next: u64 = 2
+    let why: str = try {
+        t3_say(mut ws, ward.feeds.t3_subscribe(st.after))?
+        for request in st.cards.keys() {
+            let _ = read.insert(request.clone())
+            let thread = st.cards.lookup(request) ?? continue
+            t3_say(mut ws, ward.feeds.t3_detail_request("$next", thread, request))?
+            asked.insert("$next", (thread, request.clone()))
+            next += 1
+        }
+        while true {
+            let text = t3_hear(mut ws, after_ms(silence_ms))?
+            for frame in ward.feeds.t3_message(text)? {
+                match frame {
+                    .Chunk { request, items } => {
+                        if request != ward.feeds.T3_STREAM { continue }
+                        // T3 Code sends the next chunk only after this.
+                        t3_say(mut ws, ward.feeds.t3_ack(ward.feeds.T3_STREAM))?
+                        if ward.feeds.t3_last_sequence(items) is .Some(n) { st.after = .Some(std.num.max(st.after ?? 0, n)) }
+                        st.settle(items)
+                        h.tell(.T3Items { items: items.clone(), first: !synced })
+                        synced = true
+                        for p in ward.feeds.t3_pending_requests(items) {
+                            if !read.insert(p.1.clone()) { continue }
+                            st.cards.insert(p.1.clone(), p.0.clone())
+                            t3_say(mut ws, ward.feeds.t3_detail_request("$next", p.0, p.1))?
+                            asked.insert("$next", p.clone())
+                            next += 1
+                        }
+                    }
+                    .Exit { request, result } => {
+                        if request == ward.feeds.T3_STREAM {
+                            fail SocketEnd.Over(if result is .Err(.Other(m)) { "T3 Code ended the stream: $m" } else { "T3 Code ended the stream" })
+                        }
+                        // A card T3 Code refused is not asked for again.
+                        let .Some(card) = asked.remove(request) else { continue }
+                        let _ = st.cards.remove(card.1)
+                        if result is .Ok(value) { h.tell(.T3Card { thread: card.0.clone(), request: card.1.clone(), value: value.clone() }) }
+                    }
+                    .Pong | .Ping | .Other => {}
+                }
+            }
+        }
+        ""
+    } catch {
+        SocketEnd.Silent => "T3 Code sent nothing in ${seconds(silence_ms * 1_000_000)} s"
+        SocketEnd.Over(why) => why.clone()
+        ward.feeds.JsonError { why } => why.clone()
+    }
+    .Down { problem: ward.feeds.Problem.plain(why), synced }
+}
+
+// ---------------------------------------------------------------- the sender
+
+enum T3CallFailed { Unauthorized, Broken { why: str } }
+
+/// Sends request `frame` (its id is `1`) on its own socket and waits for its result.
+fn t3_call(server: str, token: str, frame: str, within_ms: u64) -> Result<std.json.Value, ward.feeds.Failure> needs { Socket } fails { T3CallFailed } {
+    let deadline = after_ms(within_ms)
+    let ws = try { t3_dial(server, token, std.num.min(within_ms, T3_CONNECT_MS))? } catch {
+        Refusal.Closed => fail .Broken("T3 Code is not running")
+        Refusal.Unauthorized => fail .Unauthorized
+        Refusal.Broken(why) => fail .Broken(why)
+    }
+    defer ws.abort()
+    try {
+        t3_say(mut ws, frame)?
+        loop {
+            for f in ward.feeds.t3_message(t3_hear(mut ws, deadline)?)? {
+                if f is .Exit { request, result } && request == "1" { return result.clone() }
+            }
+        }
+    } catch {
+        SocketEnd.Silent => fail .Broken("timed out")
+        SocketEnd.Over(why) => fail .Broken(why.clone())
+        ward.feeds.JsonError { why } => fail .Broken(why.clone())
+    }
+}
+
+/// One call with ward's token; a rejected one is dropped and the call tried once more with another.
+priv fn t3_ask(h: Hub, frame: str) -> Result<std.json.Value, ward.feeds.Failure> needs { Socket, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let server = try { t3_server(h.places)? } catch { Stuck { problem } => fail Failed { why: problem.what.clone() } }
+    for _ in 0..2 {
+        let token = try { t3_token(h)? } catch { Stuck { problem } => fail Failed { why: problem.what.clone() } }
+        try { return t3_call(server, token, frame, T3_CALL_MS)? } catch {
+            T3CallFailed.Unauthorized => t3_reject(h, token)
+            T3CallFailed.Broken(why) => fail Failed { why }
+        }
+    }
+    fail Failed { why: "T3 Code rejected the rail's token" }
+}
+
+/// Sends an answer or a message to its thread. A steer names the run it was picked for: T3 Code
+/// refuses it once that run ended, and nothing else is tried.
+fn t3_send(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { Socket, std.sys.Fs, std.sys.Process } {
+    try {
+        // An id no other client uses.
+        let id = "ward:${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        let payload = ward.feeds.t3_command(out, id)?
+        match t3_ask(h, ward.feeds.t3_request("1", "orchestration.dispatchCommand", payload))? {
+            .Ok(_) => .None
+            .Err(.AlreadyAnswered) => if out is .Answer { .. } { .Some(.AlreadyAnswered) } else { .Some(.Failed("already answered")) }
+            .Err(.NoThread) => .Some(.Failed("no such thread"))
+            .Err(.Other(why)) => .Some(.Failed(why))
+        }
+    } catch {
+        Failed { why } => .Some(.Failed(why.clone()))
+        std.os.Errno { .. } => .Some(.Failed("no random bytes"))
+        refused => .Some(.Failed(refused.text()))
+    }
+}
+
+/// Why `thread` raised `request`: the turn behind it. `.None` when T3 Code is off or the turn holds no
+/// words.
+fn t3_why(h: Hub, thread: str, request: str) -> Option<ward.feeds.Context> needs { Socket, std.sys.Fs, std.sys.Process } {
+    if (try t3_ask(h, ward.feeds.t3_projection_request("1", thread))).ok() is .Some(.Ok(projection)) { ward.feeds.t3_context(projection, request) } else { .None }
+}

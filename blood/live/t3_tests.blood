@@ -1,0 +1,168 @@
+/// The T3 Code feed and sender against a fake server. Failure modes: without an ack no more news
+/// comes; a card lost to a drop leaves an ask with no buttons; a steer lands in another run or turns
+/// into a queue; the token shows, goes off this Mac, or outlives ward; a stale token loops.
+namespace ward.live
+
+priv fn t3_shell(id: str, pending: str) -> str {
+    j("{'id':'$id','projectId':'p1','title':'Fix the rail','status':'running','pendingRuntimeRequest':$pending,'latestRunStartedAt':'2026-12-06T06:00:00.000Z','updatedAt':'2026-12-06T06:00:00.000Z'}")
+}
+priv fn t3_chunk(values: str) -> str { "{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[$values]}" }
+priv fn t3_snapshot(seq: u64, threads: str) -> str {
+    t3_chunk("${j("{'kind':'snapshot','snapshot':{'schemaVersion':2,'snapshotSequence':$seq,'projects':[{'id':'p1','title':'rail','workspaceRoot':'/w/rail'}],'threads':[")}$threads],\"archivedThreads\":[]}}")
+}
+priv fn t3_waits(id: str) -> str { j("{'id':'$id','kind':'command','createdAt':'2026-12-06T06:01:00.000Z','blocking':true}") }
+priv fn t3_card(request: str, prompt: str) -> str { t3_ok(j("{'item':{'type':'approval_request','requestId':'$request','requestKind':'command','prompt':'$prompt'}}")) }
+priv fn t3_ok(value: str) -> str { "{\"_tag\":\"Exit\",\"requestId\":\"ID\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}" }
+priv fn t3_no(message: str) -> str { j("{'_tag':'Exit','requestId':'ID','exit':{'_tag':'Failure','cause':[{'_tag':'Fail','error':{'message':'$message'}}]}}") }
+
+/// What one dispatched command held, field by field.
+priv fn dispatched(f: Fake, fields: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in f.saw() {
+        if !s.contains("dispatchCommand") { continue }
+        let v = ward.feeds.json_of(s) ?? continue
+        out.push(std.text.join([ward.feeds.str_path(v, "/payload/$x") ?? "-" for x in fields], " "))
+    }
+    std.text.join(out, "; ")
+}
+
+test "a T3 Code ask comes after an ack, gets its card, and Allow and Deny go back" {
+    provide { Machine } {
+        let log = with_fake([.T3], { f =>
+            f.reply("subscribeShell", [t3_snapshot(10, t3_shell("t1", "null"))])
+            f.reply("Ack", [t3_chunk("{\"kind\":\"thread.updated\",\"sequence\":11,\"location\":\"active\",\"thread\":${t3_shell("t1", t3_waits("r1"))}}")])
+            f.reply("getTurnItem", [t3_card("r1", "touch a.txt")])
+            f.reply("dispatchCommand", [t3_ok("{\"sequence\":1}")])
+            f.reply("dispatchCommand", [t3_ok("{\"sequence\":2}")])
+            f.reply("dispatchCommand", [t3_no("Runtime request r1 is resolved.")])
+        }, { mut app, link, p, f =>
+            let log: Vec<str> = []
+            log.push(app.wait_ask(link, .T3, "t1"))
+            for s in app.board.sessions { log.push("${s.state()} ${std.text.join([a.summary.clone() for a in s.asks], ",")} ${app.board.health(.T3) is .Live(_)}") }
+            let to = app.reply(.T3, "t1") ?? nowhere()
+            log.push(app.outcome(link, link.send(.Answer { to: to.clone(), answer: .Allow })))
+            log.push(app.outcome(link, link.send(.Answer { to: to.clone(), answer: .Deny(.Some("write b.txt instead")) })))
+            log.push(app.outcome(link, link.send(.Answer { to: to.clone(), answer: .Allow })))
+            log.push(dispatched(f, ["threadId", "requestId", "decision", "feedback"]))
+            log.push("tokens issued: ${t3_log(p).split("issue").len() - 1}, sent: ${f.count("Authorization: Bearer tok-1") > 0}, others: ${f.count("Bearer tok-2")}")
+            log
+        })?
+        assert log == [
+            "ok", "State.NeedsApproval command: touch a.txt true", "sent", "sent", "already answered"
+            "t1 r1 accept -; t1 r1 decline write b.txt instead; t1 r1 accept -", "tokens issued: 1, sent: true, others: 0", "revoked: true"
+        ]
+    }
+}
+
+test "a queued message and a steer keep their mode, and a steer whose run ended is never queued" {
+    provide { Machine } {
+        let log = with_fake([], { f =>
+            f.reply("dispatchCommand", [t3_ok("{}")])
+            f.reply("dispatchCommand", [t3_ok("{}")])
+            f.reply("dispatchCommand", [t3_no("Run run:t9:4 is not active.")])
+        }, { mut app, link, _p, f =>
+            let log: Vec<str> = []
+            log.push(app.outcome(link, link.send(.Prompt { to: .T3("t9"), text: " go on ", delivery: .Queue })))
+            log.push(app.outcome(link, link.send(.Prompt { to: .T3("t9"), text: "stop", delivery: .Steer("run:t9:4") })))
+            log.push(app.outcome(link, link.send(.Prompt { to: .T3("t9"), text: "stop", delivery: .Steer("run:t9:4") })))
+            log.push(dispatched(f, ["threadId", "text", "dispatchMode/type", "dispatchMode/targetRunId"]))
+            log
+        })?
+        let sent = "t9 go on queue_after_active -; t9 stop steer_active run:t9:4; t9 stop steer_active run:t9:4"
+        assert log == ["sent", "sent", "failed: Run run:t9:4 is not active.", sent]
+    }
+}
+
+test "a card lost to a dropped connection is asked for again, after the newest sequence" {
+    provide { Machine } {
+        let log = with_fake([.T3], { f =>
+            f.reply("subscribeShell", [t3_snapshot(10, t3_shell("t1", t3_waits("r1")))])
+            f.reply("getTurnItem", ["CLOSE"])
+            f.reply("getTurnItem", [t3_card("r1", "touch a.txt")])
+        }, { mut app, link, _p, f =>
+            [app.wait_ask(link, .T3, "t1"), "resumed: ${f.count("\"afterSequence\":10")}"]
+        })?
+        assert log == ["ok", "resumed: 1", "revoked: true"]
+    }
+}
+
+test "a rejected token is dropped, revoked and replaced, by the feed and by a send" {
+    provide { Machine } {
+        let log = with_fake([.T3], { f =>
+            f.refused.with { mut v => v.push("Bearer tok-1") }
+            f.reply("subscribeShell", [t3_snapshot(7, "")])
+        }, { mut app, link, p, f =>
+            let log: Vec<str> = []
+            log.push(came(app.until(link, { a => a.board.health(.T3) is .Live(_) }, 5 * SECOND), "the feed"))
+            f.refused.with { mut v => v.push("Bearer tok-2") }
+            f.reply("dispatchCommand", [t3_ok("{}")])
+            log.push(app.outcome(link, link.send(.Prompt { to: .T3("t9"), text: "hi", delivery: .Queue })))
+            let _ = app.until(link, { _ => t3_log(p).contains("revoke s-1") && t3_log(p).contains("revoke s-2") }, 5 * SECOND)
+            log.push("old revoked: ${t3_log(p).contains("revoke s-1") && t3_log(p).contains("revoke s-2")}")
+            log.push("in its arguments: ${t3_log(p).contains("tok-")}")
+            log
+        })?
+        assert log == ["ok", "sent", "old revoked: true", "in its arguments: false", "revoked: true"]
+    }
+}
+
+test "a silent stream ends at its deadline and keeps its sequence, and a silent server times out" {
+    provide { Machine } {
+        let log = with_fake([], { f => f.reply("subscribeShell", [t3_snapshot(7, "")]) }, { mut _app, link, p, f =>
+            let h = Hub.new(p, link.events.sink())
+            let st = T3State { after: .Some(5) }
+            let server = "127.0.0.1:${f.port.to_u64()}"
+            let from = std.sys.Clock.now()
+            let end = t3_stream(h, server, "tok", mut st, 400)
+            let call = try t3_call(server, "tok", "{}", 300)
+            let took = std.sys.Clock.now() - from
+            h.stop()
+            h.close()
+            let said = if end is .Down { problem, synced } { "${problem.what} $synced" } else { "?" }
+            let failed = if call.err() is .Some(.Broken(why)) { why.clone() } else { "?" }
+            [said, "after ${st.after ?? 0}", failed, "in time: ${took < 3 * SECOND}", "resumed: ${f.count("\"afterSequence\":5")}"]
+        })?
+        assert log == ["T3 Code sent nothing in 0.4 s true", "after 7", "timed out", "in time: true", "resumed: 1"]
+    }
+}
+
+test "T3 Code closed or missing is off, and its server is only ever on this Mac" {
+    provide { Machine } {
+        let top = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        let p = Places.under(top)
+        std.sys.Fs.make_dir_all("${p.t3_home}/userdata")?
+        assert server_said(p) == ward.feeds.t3_not_running().what
+        for o in [("http://127.0.0.1:3773", "127.0.0.1:3773"), ("http://localhost:4100/", "127.0.0.1:4100"), ("http://100.64.0.9:3773", ward.feeds.t3_not_local("100.64.0.9").what)] {
+            std.sys.write_text(t3_runtime(p), j("{'origin':'${o.0}'}"))?
+            assert server_said(p) == o.1
+        }
+        std.sys.write_text(t3_runtime(p), j("{'origin':'https://t3.example.com'}"))?
+        assert server_said(p) == ward.feeds.t3_not_local("https://t3.example.com").what
+        // Nothing listens on port 9, so no token is asked for.
+        std.sys.write_text(t3_runtime(p), j("{'origin':'http://127.0.0.1:9'}"))?
+        assert !t3_listens("127.0.0.1:9")
+        assert t3_parse_token(j("{'sessionId':'s','token':''}"), 0).is_none()
+        assert t3_parse_token(j("{'sessionId':'s','token':'a b'}"), 0).is_none()
+    }
+}
+
+priv fn server_said(p: Places) -> str needs { std.sys.Fs } { try { t3_server(p)? } catch { Stuck { problem } => problem.what.clone() } }
+
+test "why a thread asks comes from its projection" {
+    provide { Machine } {
+        let items = j("{'turnItems':[{'ordinal':1,'type':'user_message','text':'clean up'},{'ordinal':2,'type':'assistant_message','text':'Removing the build folder.'},{'ordinal':3,'type':'approval_request','requestId':'r1','requestKind':'command'}]}")
+        let log = with_fake([.T3], { f =>
+            f.reply("subscribeShell", [t3_snapshot(10, t3_shell("t1", t3_waits("r1")))])
+            f.reply("getTurnItem", [t3_card("r1", "rm -r build")])
+            f.reply("getThreadProjection", [t3_ok(items)])
+        }, { mut app, link, _p, _f =>
+            let log: Vec<str> = [app.wait_ask(link, .T3, "t1")]
+            for s in app.board.sessions { link.explain(s) }
+            let _ = app.until(link, { a => a.news.any({ n => n is .Why { .. } }) }, 5 * SECOND)
+            for n in app.news { if n is .Why { context: .Some(c), ask, .. } { log.push("${ask ?? ""}: ${c.asked ?? ""} / ${c.said ?? ""}") } }
+            log
+        })?
+        assert log == ["ok", "r1: clean up / Removing the build folder.", "revoked: true"]
+    }
+}

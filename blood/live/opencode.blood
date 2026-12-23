@@ -1,0 +1,220 @@
+/// The OpenCode feed and sender: the event stream and the HTTP API of OpenCode's background service,
+/// on this Mac only. The service writes its address and password to a file; the password goes in a
+/// header and nowhere else.
+namespace ward.live
+
+/// OpenCode sends a heartbeat every 15 s. A stream silent for this long is dead even if its socket is
+/// open (a sleep and wake, a hung service): the feed reconnects and reads everything again.
+priv const SILENCE_MS: u64 = 40_000
+priv const CALL_MS: u64 = 5_000
+
+/// The service, with its password in `auth`: it has no `Show`.
+pub struct OpenCode { url: str, auth: str }
+
+fn opencode_file(home: str) -> str { std.path.join(home, ".local/state/opencode/service.json") }
+
+/// The service's address and password. Its text never leaves this function.
+fn opencode_service(p: Places) -> OpenCode needs { std.sys.Fs } fails { Stuck } {
+    let text = text_of(opencode_file(p.home)) ?? fail Stuck { problem: ward.feeds.opencode_no_service() }
+    let v = ward.feeds.json_of(text) ?? fail Stuck { problem: ward.feeds.opencode_bad_service_file() }
+    let url = ward.feeds.trim_end_set(ward.feeds.str_at(v, "url") ?? fail Stuck { problem: ward.feeds.opencode_bad_service_file() }, "/")
+    if !on_this_mac(url) { fail Stuck { problem: ward.feeds.opencode_not_local(url) } }
+    let login = "opencode:${ward.feeds.str_at(v, "password") ?? ""}"
+    OpenCode { url, auth: "Basic ${std.enc.base64_str(std.bytes.of_str(login), .Standard)}" }
+}
+
+/// Why a GET failed.
+enum GetFailed { NotFound, Other { problem: ward.feeds.Problem } }
+
+priv fn trouble(url: str, what: str, e: CallFailed) -> ward.feeds.Problem {
+    match e {
+        .Refused => ward.feeds.opencode_unreachable(url, .Refused)
+        .TimedOut => ward.feeds.opencode_unreachable(url, .TimedOut)
+        .Status(code) => ward.feeds.opencode_unreachable(url, if code == 401 || code == 403 { .Unauthorized } else { .Status(code) })
+        .Broken(why) => ward.feeds.Problem.plain("$what: $why")
+    }
+}
+
+fn OpenCode.get(s: OpenCode, path: str) -> std.json.Value needs { Web } fails { GetFailed } {
+    let text = try { call("${s.url}$path", s.auth, .None, CALL_MS)? } catch {
+        CallFailed.Status(404) => fail .NotFound
+        e => fail .Other(trouble(s.url, path, e))
+    }
+    ward.feeds.json_of(text) ?? fail .Other(ward.feeds.Problem.plain("GET $path: the answer is not JSON"))
+}
+
+/// A GET where a 404 is a failure like any other.
+fn OpenCode.need(s: OpenCode, path: str) -> std.json.Value needs { Web } fails { Stuck } {
+    try { s.get(path)? } catch {
+        GetFailed.NotFound => fail Stuck { problem: ward.feeds.opencode_unreachable(s.url, .Status(404)) }
+        GetFailed.Other(problem) => fail Stuck { problem }
+    }
+}
+
+/// The messages of session `id`, newest first.
+fn opencode_messages(p: Places, id: str, query: str) -> std.json.Value needs { Web, std.sys.Fs } fails { Stuck } {
+    if !ward.feeds.is_plain_id(id) { fail Stuck { problem: ward.feeds.Problem.plain("odd session id") } }
+    opencode_service(p)?.need("/api/session/$id/message?$query")?
+}
+
+fn opencode_read_info(p: Places, id: str) -> std.json.Value needs { Web, std.sys.Fs } fails { Stuck } {
+    if !ward.feeds.is_plain_id(id) { fail Stuck { problem: ward.feeds.Problem.plain("odd session id") } }
+    opencode_service(p)?.need("/api/session/$id")?
+}
+
+/// Permission request `request` of session `id`: it names the tool call that asks.
+fn opencode_ask(p: Places, id: str, request: str) -> std.json.Value needs { Web, std.sys.Fs } fails { Stuck } {
+    if !ward.feeds.is_plain_id(id) || !ward.feeds.is_plain_id(request) { fail Stuck { problem: ward.feeds.Problem.plain("odd id") } }
+    opencode_service(p)?.need("/api/session/$id/permission/$request")?
+}
+
+/// Sends an answer or a message.
+fn opencode_send(p: Places, out: ward.feeds.Outgoing, within_ms: u64) -> Option<NotSent> needs { Web, std.sys.Fs } {
+    try {
+        let s = opencode_service(p)?
+        // An id that would change the path, or an answer that doesn't fit its ask, stops here.
+        let r = ward.feeds.opencode_request(out)?
+        let _ = call("${s.url}${r.path}", s.auth, .Some(r.body.encode()), within_ms)?
+        .None
+    } catch {
+        Stuck { problem } => .Some(.Failed(problem.what.clone()))
+        CallFailed.Status(code) => {
+            let answer = out is .Answer { .. }
+            if answer && (code == 404 || code == 409) { .Some(.AlreadyAnswered) }
+            else if code == 404 { .Some(.Failed("no such session")) }
+            else { .Some(.Failed("HTTP $code")) }
+        }
+        CallFailed.TimedOut => .Some(.Failed("timed out"))
+        CallFailed.Refused => .Some(.Failed("OpenCode's service refused the connection"))
+        CallFailed.Broken(why) => .Some(.Failed(why.clone()))
+        refused => .Some(.Failed(refused.text()))
+    }
+}
+
+/// How a connection to the stream ended. `synced`: it had put the service's state on the board.
+struct Ended { synced: bool, problem: ward.feeds.Problem }
+
+/// The feed: connects, reads everything, then follows the stream; and again, until ward closes.
+fn opencode_feed(h: Hub) needs { Web, Wake, std.sys.Fs, std.tasks.Tasks } {
+    let backoff = SECOND
+    loop {
+        let end = try { opencode_session(h, opencode_service(h.places)?, SILENCE_MS) } catch { Stuck { problem } => Ended { synced: false, problem: problem.clone() } }
+        if std.tasks.scope_cancelled() { return }
+        backoff = next_backoff(backoff, end.synced)
+        h.tell(.Health { tool: .OpenCode, problem: .Some(end.problem) })
+        if !rest(backoff) { return }
+    }
+}
+
+/// Every session to show after a (re)connect: the active ones, then the idle ones with a pending
+/// ask, each with its info, permissions and forms. A session gone since the list is skipped. An answer
+/// of another shape fails, so the board keeps what it had instead of reading it as "nothing pending".
+fn OpenCode.read_all(s: OpenCode) -> (std.json.Value, Vec<ward.feeds.OpenCodeDetail>) needs { Web } fails { Stuck } {
+    let active = s.need("/api/session/active")?
+    let .Some(.Object { keys, .. }) = active.get_view("data") else { fail Stuck { problem: ward.feeds.Problem.plain("GET /api/session/active: no session list in the answer") } }
+    let ids: Vec<str> = []
+    for i in 0..keys.len() { ids.push(keys.get(i).clone()) }
+    for id in s.idle_with_asks()? { if !ids.contains(id) { ids.push(id.clone()) } }
+    let details: Vec<ward.feeds.OpenCodeDetail> = []
+    for id in ids {
+        try { details.push(s.detail(id)?) } catch {
+            GetFailed.NotFound => {}
+            GetFailed.Other(problem) => fail Stuck { problem }
+        }
+    }
+    (active.clone(), details)
+}
+
+/// Sessions with a pending ask, from each folder the service has loaded: an ask on an idle session is
+/// neither in the active list nor in a stream ward missed. A service with no folder list gives none.
+/// Any other failure fails the read, or idle asks that still wait would go.
+priv fn OpenCode.idle_with_asks(s: OpenCode) -> Vec<str> needs { Web } fails { Stuck } {
+    let folders = try { s.get("/api/debug/location")? } catch {
+        GetFailed.NotFound => return []
+        GetFailed.Other(problem) => fail Stuck { problem }
+    }
+    if !folders.is_array() { fail Stuck { problem: ward.feeds.Problem.plain("GET /api/debug/location: no list in the answer") } }
+    let ids: Vec<str> = []
+    for i in 0..folders.len() {
+        let dir = ward.feeds.str_at(folders.at_view(i) ?? break, "directory") ?? continue
+        for list in ["/api/permission/request", "/api/form"] {
+            let pending = try { s.need("$list?location%5Bdirectory%5D=${url_piece(dir)}")? } catch {
+                Stuck { problem } => fail Stuck { problem: ward.feeds.Problem { what: "$list for $dir: ${problem.what}", fix: problem.fix.clone(), state: problem.state.clone() } }
+            }
+            if !(pending.get_view("data") is .Some(.List(_))) { fail Stuck { problem: ward.feeds.Problem.plain("GET $list for $dir: no list in the answer") } }
+            for k in 0..ward.feeds.count_at(pending, "data") {
+                let id = ward.feeds.str_at(ward.feeds.item_at(pending, "data", k) ?? break, "sessionID") ?? continue
+                if ward.feeds.is_plain_id(id) && !ids.contains(id) { ids.push(id) }
+            }
+        }
+    }
+    ids
+}
+
+priv fn OpenCode.detail(s: OpenCode, id: str) -> ward.feeds.OpenCodeDetail needs { Web } fails { GetFailed } {
+    if !ward.feeds.is_plain_id(id) { fail .NotFound }
+    let d = ward.feeds.OpenCodeDetail { info: s.get("/api/session/$id")?, permissions: s.get("/api/session/$id/permission")?, forms: s.get("/api/session/$id/form")? }
+    let named = ward.feeds.str_path(d.info, "/data/id").is_some() || ward.feeds.str_at(d.info, "id").is_some()
+    if !named || !(d.permissions.get_view("data") is .Some(.List(_))) || !(d.forms.get_view("data") is .Some(.List(_))) {
+        fail .Other(ward.feeds.Problem.plain("GET /api/session/$id: not the expected session, permissions and forms"))
+    }
+    d
+}
+
+/// One connection: opens the stream, reads everything, so nothing between the two is lost, then
+/// applies events until the stream ends or stays silent for `silence_ms`.
+fn opencode_session(h: Hub, s: OpenCode, silence_ms: u64) -> Ended needs { Web, Wake } {
+    // OpenCode wants one `types=` pair per type.
+    let types = std.text.join(["types=${url_piece(t)}" for t in ward.feeds.opencode_event_types()], "&")
+    provide { http.TlsNone, http.LiteralLookup } {
+        let synced = false
+        try {
+            let r = (try request("${s.url}/api/event?$types", s.auth, .None)?.with_header("Accept", "text/event-stream")).ok() ?? fail CallFailed.Broken("bad request")
+            let stream = http.HttpStream.open(r.with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: CALL_MS, total_ms: 0, idle_ms: silence_ms }), loopback())?
+            defer stream.close()
+            if !stream.is_ok() { fail CallFailed.Status(stream.status()) }
+            let (active, details) = s.read_all()?
+            // Sessions whose title and folder the board has, or is about to.
+            let known: Set<str> = Set.new()
+            for d in details { if ward.feeds.str_path(d.info, "/data/id") is .Some(id) { let _ = known.insert(id.clone()) } }
+            h.tell(.OpenCodeSync { active, details })
+            synced = true
+            let rx = std.bytes.Bytes.new()
+            while stream.next_chunk()? is .Some(chunk) {
+                let seen = rx.len()
+                rx.push_bytes(chunk)
+                let done: u64 = 0
+                while newline_from(rx, std.num.max(done, seen)) is .Some(end) {
+                    let line = ward.feeds.trim_end(std.text.from_utf8_lossy(rx.view_of()[done..end]))
+                    done = end + 1
+                    seen = done
+                    if line.starts_with("data:") { opencode_event_line(h, line, mut known) }
+                }
+                rx.consume(done)
+                if rx.len() > LINE_CAP { fail CallFailed.Broken("an event is too long") }
+            }
+            Ended { synced, problem: ward.feeds.Problem.plain("event stream closed") }
+        } catch {
+            Stuck { problem } => Ended { synced, problem: problem.clone() }
+            http.ClientError.Request { kind, .. } => {
+                if synced && (kind is .Timeout(_)) { Ended { synced, problem: ward.feeds.Problem.plain("event stream: no event or heartbeat in ${seconds(silence_ms * 1_000_000)} s") } }
+                else { Ended { synced, problem: trouble(s.url, "event stream", failure(kind)) } }
+            }
+            http.ClientError.Response { kind, .. } => Ended { synced, problem: ward.feeds.Problem.plain("event stream: $kind") }
+            e => Ended { synced, problem: trouble(s.url, "event stream", e) }
+        }
+    }
+}
+
+/// Sends one event to the board, and asks for what it leaves out.
+priv fn opencode_event_line(h: Hub, line: str, mut known: Set<str>) needs { Wake } {
+    let event = ward.feeds.json_of(ward.feeds.trim(line[5..].clone())) ?? return
+    let session = ward.feeds.str_path(event, "/data/sessionID")
+    if session.is_none() { session = ward.feeds.str_path(event, "/data/form/sessionID") }
+    h.tell(.OpenCodeLine(line.clone()))
+    let .Some(id) = session else { return }
+    if !ward.feeds.is_plain_id(id) { return }
+    if ward.feeds.is_type(event, "session.execution.succeeded") { let _ = h.chores.send(.OpenCodeSummary(id.clone())) }
+    // A session first seen here is older than ward, or its first event had only a slug.
+    if known.insert(id.clone()) { let _ = h.chores.send(.OpenCodeInfo(id.clone())) }
+}

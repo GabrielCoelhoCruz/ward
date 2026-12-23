@@ -1,0 +1,64 @@
+/// Why a session asks: its last turn, read once per ask and off the app's thread.
+namespace ward.live
+
+/// The newest messages that hold the turn behind an ask.
+priv const TURN_MESSAGES: str = "limit=12"
+/// The transcript's tail that is read: the last turns, not a long session's whole history.
+priv const TAIL_BYTES: u64 = 1_048_576
+
+/// `s`'s last turn, or `.None` when its tool keeps none ward can read.
+fn why(h: Hub, s: ward.feeds.Session) -> Option<ward.feeds.Context> needs { Socket, std.sys.Fs, std.sys.Process } {
+    let ask: Option<str> = if s.top_ask() is .Some(a) { .Some(a.id.clone()) } else { .None }
+    match s.key.tool {
+        .OpenCode => {
+            // The request names its tool call; a form, or a request that is gone, names none.
+            let source: Option<std.json.Value> = .None
+            if ask is .Some(id) && (try opencode_ask(h.places, s.key.id, id)).ok() is .Some(r) && r.get_view("data") is .Some(d) && d.get_view("source") is .Some(v) { source = .Some(v.to_owned()) }
+            let messages = (try opencode_messages(h.places, s.key.id, TURN_MESSAGES)).ok() ?? return .None
+            ward.feeds.context_from_opencode(messages, source, s.dir)
+        }
+        .Claude => ward.feeds.context_from_claude(tail(claude_transcript(h.places, s) ?? return .None, TAIL_BYTES) ?? return .None)
+        .T3 => t3_why(h, s.key.id, ask ?? return .None)
+        .Codex => {
+            let path = s.transcript ?? return .None
+            if is_rollout(path) { ward.feeds.context_from_codex(tail(path, TAIL_BYTES) ?? return .None) } else { .None }
+        }
+        .Demo => .Some(ward.feeds.demo_context())
+        // Rex reports no turns; a Capy row's ask is its last reply already.
+        .Rex | .Capy => .None
+    }
+}
+
+/// The only file a Codex row's transcript may be.
+fn is_rollout(path: str) -> bool {
+    let name = std.path.file_name(path) ?? return false
+    name.starts_with("rollout-") && name.ends_with(".jsonl")
+}
+
+/// Claude Code's folder name for the project at `cwd`: each character but a letter or a digit is `-`.
+fn project_dir(cwd: str) -> str {
+    let out = ""
+    for c in cwd.chars() { if ward.feeds.is_ascii_alnum(c) { out.push(std.text.from_scalar(c)) } else { out.push("-") } }
+    out
+}
+
+/// The transcript of Claude session `s`: under its config dir when known, else under each
+/// `~/.claude*`; in its project's folder, else in any.
+fn claude_transcript(p: Places, s: ward.feeds.Session) -> Option<str> needs { std.sys.Fs } {
+    if !ward.feeds.is_plain_id(s.key.id) { return .None }
+    let known: Option<str> = match s.jump { .ClaudeSession { config, .. } | .ClaudeAttach { config, .. } => config.clone(), _ => .None }
+    if s.prompt is .Some(.Claude { config: .Some(c), .. }) { known = .Some(c.clone()) }
+    let configs: Vec<str> = if known is .Some(c) { [c] } else { [std.path.join(p.home, n) for n in names_in(p.home) if n.starts_with(".claude")] }
+    let file = "${s.key.id}.jsonl"
+    for c in configs {
+        let direct = std.path.join(c, "projects/${project_dir(s.dir)}/$file")
+        if is_file(direct) { return .Some(direct) }
+    }
+    for c in configs {
+        for project in names_in(std.path.join(c, "projects")) {
+            let at = std.path.join(c, "projects/$project/$file")
+            if is_file(at) { return .Some(at) }
+        }
+    }
+    .None
+}

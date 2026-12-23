@@ -20,6 +20,23 @@ pub enum Event {
     Off { tool: ward.feeds.Tool, reason: ward.feeds.Problem }
     /// What a send came to: `.None` when the tool took it.
     Sent { ticket: u64, failed: Option<NotSent> }
+    /// Everything OpenCode runs and waits for, read after a connect.
+    OpenCodeSync { active: std.json.Value, details: Vec<ward.feeds.OpenCodeDetail> }
+    /// One line of OpenCode's event stream.
+    OpenCodeLine { line: str }
+    OpenCodeSummary { session: str, messages: std.json.Value }
+    OpenCodeInfo { info: std.json.Value }
+    /// What `claude agents` said for each config dir as of `taken`. `hidden`: the sessions T3 Code runs.
+    ClaudeRead { reads: Vec<ward.feeds.ClaudeRead>, hidden: Vec<str>, taken: u64 }
+    RexSync { blocks: Vec<ward.feeds.BlockSnapshot> }
+    RexLine { line: str }
+    /// A chunk of T3 Code's stream. `first`: the connection's first, so the feed works.
+    T3Items { items: Vec<ward.feeds.Item>, first: bool }
+    T3Card { thread: str, request: str, value: std.json.Value }
+    /// One read of Capy. `live`: not the feed's first.
+    Capy { threads: Vec<ward.feeds.Fetched>, projects: Map<str, str>, answered: Set<str>, live: bool }
+    JumpFailed { why: str }
+    Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
 }
 
 /// Why an answer or a message didn't go.
