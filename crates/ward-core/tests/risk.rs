@@ -599,3 +599,60 @@ fn a_quoting_expansion_or_operator_difference_is_another_command() {
         assert!(!same_command(b, a), "{b:?} and {a:?} differ");
     }
 }
+
+// ---- Paths with a space ----------------------------------------------------------------------
+
+#[test]
+fn a_write_outside_the_repo_is_red_zone_whatever_characters_its_name_holds() {
+    for path in ["/Users/someone/a b/f", "/Users/someone/a\tb", "../a b", "~/a b/f", "/Users/someone/$f", "/Users/someone/`f`", "a:b/../../../f", "x://../../../../f", "A=1/../../../f"] {
+        for command in [
+            format!("echo x > '{path}'"),
+            format!("echo x >> '{path}'"),
+            format!("echo x | tee '{path}'"),
+            format!("cp a.txt '{path}'"),
+            format!("touch '{path}'"),
+            format!("dd if=a.txt 'of={path}'"),
+            format!("sort -o '{path}' a.txt"),
+        ] {
+            let found = analyze_shell(&command, Some("/Users/me/code/app"), Some("/Users/me/code/app"), &[]);
+            assert!(found.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ScopeEscape), "{command}: {found:?}");
+        }
+    }
+    for command in ["python3 -c \"open('/Users/someone/a b', 'w')\"", "patch <<'E'\n--- /Users/someone/a b\n+++ /Users/someone/a b\nE", "patch -p0 <<'E'\n--- /Users/someone/a b\n+++ /Users/someone/a b\nE"] {
+        let found = analyze_shell(command, Some("/Users/me/code/app"), Some("/Users/me/code/app"), &[]);
+        assert!(found.iter().any(|f| f.category == RiskCategory::ScopeEscape), "{command}: {found:?}");
+    }
+}
+
+#[test]
+fn a_sensitive_write_through_a_folder_with_a_space_is_red_zone() {
+    red_cat("echo x > 'my app/.git/hooks/pre-commit'", RiskCategory::ScopeEscape);
+    red_cat("cp evil 'my app/.envrc'", RiskCategory::ScopeEscape);
+}
+
+#[test]
+fn a_write_inside_the_repo_with_a_space_in_its_name_stays_quiet() {
+    for command in ["echo x > 'my notes.txt'", "cp a.txt 'docs/a b.txt'", "touch 'a:b'", "echo x > '$out'", "echo x > '/tmp/a b'", "rsync a.txt host:dir/a", "rsync a.txt 'host:a b'"] {
+        assert!(!findings(command).iter().any(|f| f.category == RiskCategory::ScopeEscape), "{command}: {:?}", findings(command));
+    }
+}
+
+#[test]
+fn a_read_through_a_link_with_a_space_in_its_name_reaches_the_secret() {
+    let dir = repo("link-with-space", "ref: refs/heads/x\n", "");
+    std::fs::write(format!("{dir}/.env"), "K=1").unwrap();
+    let link = format!("{dir}/my notes");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(".env", &link).unwrap();
+    let found = analyze_shell("cat 'my notes'", Some(&dir), Some(&dir), &[]);
+    assert!(found.iter().any(|f| f.category == RiskCategory::SecretAccess), "{found:?}");
+}
+
+#[test]
+fn a_read_outside_the_repo_with_a_space_in_its_name_is_caution() {
+    let of = |c: &str| analyze_shell(c, Some("/Users/me/code/app"), Some("/Users/me/code/app"), &[]);
+    assert!(of("cat '/Users/someone/a b'").iter().any(|f| f.kind == "read outside repo"));
+    for c in ["awk '/foo bar/ {print}' a.txt", "jq '.. | select(. == 1)' a.json", "rg '/foo bar/' src", "git commit -m '/a b'"] {
+        assert!(of(c).is_empty(), "{c}: {:?}", of(c));
+    }
+}
