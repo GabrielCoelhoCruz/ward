@@ -1,0 +1,668 @@
+/// The panel: its header, its rows and its footer, in points from the panel's top left.
+namespace ward.app
+
+pub const PANEL_W: f32 = 352.0
+pub const STRIP_W: f32 = 24.0
+/// The panel's header, footer and margins, which the list leaves room for.
+const CHROME: f32 = 140.0
+const HEADER_H: f32 = 42.0
+const FOOTER_H: f32 = 36.0
+/// The text column: the list's margin and the row's; then the lane of the status mark.
+const TEXT_X: f32 = 16.0
+const LANE_W: f32 = 12.0
+const LANE_GAP: f32 = 6.0
+const DETAIL_W: f32 = 302.0
+const ROW_PAD: f32 = 9.0
+/// A request's text: the column less its inset and hairline; a diff line's, less its mark.
+const CODE_W: f32 = 284.0
+const DIFF_W: f32 = 276.0
+/// How many lines a request shows at rest, a diff in all, and one diff line at most.
+const REQUEST_LINES: u64 = 2
+pub const DIFF_ROWS: u64 = 12
+const DIFF_WRAP: u64 = 6
+const ACTION_W: f32 = 24.0
+const ICON_BUTTON_W: f32 = 20.0
+const ALLOW_W: f32 = 84.0
+const ALWAYS_W: f32 = 86.0
+pub const FIELD_H: f32 = 28.0
+const CHOICE_H: f32 = 22.0
+const CHOICE_GAP: f32 = 4.0
+const CHOICE_CHARS: u64 = 24
+/// A question shows at most this many buttons.
+const QUESTION_BUTTONS: u64 = 4
+const STRIP_ROWS: u64 = 9
+
+@derive(Copy, Eq, Show)
+pub enum Section { NeedsYou, Working, Recent }
+
+pub fn Section.of(s: ward.feeds.State) -> Option<Section> {
+    match s {
+        .NeedsApproval | .NeedsInput | .Error => .Some(.NeedsYou)
+        .Running => .Some(.Working)
+        .Done => .Some(.Recent)
+        .Idle => .None
+    }
+}
+
+const APPROVAL: [str; 5] = [".###.", ".#.#.", "#####", "##.##", "#####"]
+const QUESTION: [str; 5] = [".###.", "....#", "..##.", ".....", "..#.."]
+const FAILED: [str; 5] = ["..#..", "..#..", "..#..", ".....", "..#.."]
+const RUNNING: [str; 5] = [".#...", "..#..", "...#.", "..#..", ".#..."]
+const DONE: [str; 5] = ["....#", "...#.", "#.#..", ".#...", "....."]
+const STALE: [str; 5] = ["###..", ".....", ".####", ".....", "##..."]
+const IDLE: [str; 5] = [".....", ".....", "..#..", ".....", "....."]
+const DESTRUCTIVE: [str; 5] = ["#...#", "##.##", ".###.", "##.##", "#...#"]
+
+/// Only a wait takes the accent, and only a failure or a destructive ask the danger colour.
+priv fn Rail.glyph_of(r: Rail, s: ward.feeds.Session) -> ([str; 5], Ink) {
+    if s.top_ask() is .Some(a) && r.is_dangerous(a) { return (DESTRUCTIVE, .Danger) }
+    match s.state() {
+        .NeedsApproval => (APPROVAL, .Accent)
+        .NeedsInput => (QUESTION, .Accent)
+        .Error => (FAILED, .Danger)
+        .Running => (RUNNING, .Muted)
+        .Done => (DONE, .Faint)
+        .Idle => (IDLE, .Faint)
+    }
+}
+
+fn state_label(s: ward.feeds.State) -> str {
+    match s {
+        .NeedsApproval => "waiting for permission"
+        .NeedsInput => "waiting for an answer"
+        .Error => "failed"
+        .Running => "running"
+        .Done => "done"
+        .Idle => "idle"
+    }
+}
+
+fn mark_of(tool: ward.feeds.Tool) -> Mark {
+    match tool { .OpenCode => .OpenCode, .Claude => .Claude, .Rex => .Rex, .T3 => .T3, .Codex => .Codex, .Capy => .Capy, .Demo => .Terminal }
+}
+
+fn source_of(s: ward.feeds.Session) -> str { if s.app is .Some(app) { "${s.key.tool.label()} · $app" } else { s.key.tool.label() } }
+
+/// What a permission's inset shows: a shell command after `$ `, and a file inside the session's folder by
+/// its path from there.
+pub fn request_text(summary: str, dir: str) -> str {
+    let .Some(p) = ward.feeds.split_once(summary, ": ") else { return summary.clone() }
+    if p.0 is "shell" | "bash" | "Bash" | "command" { return "$$ ${p.1}" }
+    let home = "${ward.feeds.trim_end_set(dir, "/")}/"
+    if !dir.is_empty() && p.1.starts_with(home) { return "${p.0}: ${p.1[home.len()..]}" }
+    summary.clone()
+}
+
+/// The most the list shows at once.
+pub fn Rail.view_most(r: Rail) -> f32 { std.num.max(r.room - CHROME, 160.0) }
+
+/// The session the next decision is in; one on an offline feed may have moved on.
+fn Rail.next_live(r: Rail) -> Option<ward.feeds.Session> { if r.board.next_decision() is .Some(s) && !s.stale { .Some(s) } else { .None } }
+
+/// The list, as if it weren't scrolled.
+pub fn Rail.list(r: Rail, clock: u64) -> Plan {
+    let p = Plan.new(PANEL_W)
+    let y: f32 = 0.0
+    for one in r.board.problems() { y += problem_card(mut p, one.0, one.1, y) }
+    let rows = r.rows()
+    if rows.is_empty() { y += empty_state(mut p, Empty.of(r.board, r.now), y) }
+    let next: Option<ward.feeds.Key> = if r.next_live() is .Some(s) { .Some(s.key.clone()) } else { .None }
+    // With one tool on screen its name on every row is noise. A Rex row names the program that reported.
+    let is_one_tool = !rows.is_empty() && !(rows[0].key.tool is .Rex | .Demo) && !rows.any({ s => s.key.tool != rows[0].key.tool })
+    let blank: Option<Hold> = if r.hold.clone() is .Some(h) && !rows.any({ s => s.key == h.key && Section.of(s.state()) == .Some(h.section) }) { .Some(h) } else { .None }
+    for section in [Section.NeedsYou, .Working, .Recent] {
+        let of: Vec<ward.feeds.Session> = rows.filter({ s => Section.of(s.state()) == .Some(section) })
+        let gap: Option<u64> = .None
+        if blank is .Some(h) && h.section == section { gap = .Some(if h.next is .Some(k) { of.find_index({ s => s.key == k }) ?? of.len() } else { of.len() }) }
+        if of.is_empty() && gap.is_none() { continue }
+        // The header counts the rows that need you; they sit first, with no title.
+        if !(section is .NeedsYou) && !of.is_empty() {
+            let id = if section is .Working { "working" } else { "recent" }
+            let w = p.line("section-$id", TEXT_X, y + 12.0, if section is .Working { "Working" } else { "Recent" }, .Section, .Muted, 200.0)
+            let _ = p.line("section-count-$id", TEXT_X + w + 6.0, y + 12.0, "${of.len()}", .Mono, .Faint, 60.0)
+            y += 32.0
+        }
+        let is_first = true
+        for i in 0..of.len() + 1 {
+            if gap == .Some(i) && blank is .Some(h) {
+                if !is_first { y += 1.0 }
+                is_first = false
+                p.rows.push(RowAt { key: h.key.clone(), section, y, h: h.h })
+                y += h.h
+            }
+            if i == of.len() { break }
+            if !is_first {
+                p.fill("rule-${of[i].key.id}", Area { x: TEXT_X, y, w: PANEL_W - 2.0 * TEXT_X, h: 1.0 }, .Line, 1.0, 0.0)
+                y += 1.0
+            }
+            is_first = false
+            let h = r.row(mut p, of[i], y, next == .Some(of[i].key.clone()), is_one_tool, clock)
+            p.rows.push(RowAt { key: of[i].key.clone(), section, y, h })
+            y += h
+        }
+    }
+    p.h = y + 8.0
+    p.content_h = p.h + r.tail
+    p
+}
+
+/// Why a feed shows nothing, and the fix.
+priv fn problem_card(mut p: Plan, tool: ward.feeds.Tool, problem: ward.feeds.Problem, y: f32) -> f32 {
+    let what = Type.Meta.wrap(problem.what, 305.0)
+    let fix = if problem.fix is .Some(f) { Type.Meta.wrap(f, 304.0) } else { [] }
+    let h = 18.0 + what.len().to_f32() * 16.0 + (if fix.is_empty() { 0.0 } else { 3.0 + fix.len().to_f32() * 16.0 })
+    p.fill("problem-card-${tool.label()}", Area { x: 6.0, y: y + 6.0, w: 340.0, h }, .Raised, 1.0, 6.0)
+    p.glyph("problem-mark-${tool.label()}", Area { x: 16.0, y: y + 15.0, w: 9.0, h: what.len().to_f32() * 16.0 }, STALE, .Muted, 2.0, 1.0)
+    let used = p.lines("problem-${tool.label()}", 31.0, y + 15.0, what, .Meta, .Ink, 305.0)
+    let _ = p.lines("problem-fix-${tool.label()}", 32.0, y + 18.0 + used, fix, .Meta, .Muted, 304.0)
+    h + 6.0
+}
+
+/// The panel with no rows: what is live and what will show here, or how to connect a tool.
+priv fn empty_state(mut p: Plan, empty: Empty, y: f32) -> f32 {
+    let at = y
+    match empty {
+        .Quiet => return 0.0
+        .Live(tools) => {
+            at += 18.0
+            at += p.middle("empty-live", at, live_line(tools), .Meta, .Ink) + 4.0
+            at += p.middle("empty-asks", at, ASKS_SHOW_HERE, .Meta, .Muted) + 12.0
+        }
+        .Setup => {
+            at += 8.0
+            p.pieces.push(Piece { key: "empty-dots", x: 6.0, y: at, w: 340.0, h: 84.0, look: .Dots })
+            p.fill("empty-hole", Area { x: 164.5, y: at + 30.5, w: 23.0, h: 23.0 }, .Surface, 1.0, 0.0)
+            p.glyph("empty-mark", Area { x: 164.5, y: at + 30.5, w: 23.0, h: 23.0 }, IDLE, .Muted, 3.0, 2.0)
+            at += 94.0
+            let (hint, code) = (Type.Meta.width(SETUP_HINT), Type.Mono.width(DOCTOR) + 10.0)
+            let x = (PANEL_W - hint - code - 5.0) / 2.0
+            let _ = p.line("empty-hint", x, at + 1.0, SETUP_HINT, .Meta, .Muted, 200.0)
+            p.fill("empty-doctor-cap", Area { x: x + hint + 5.0, y: at, w: code, h: 18.0 }, .Raised, 1.0, 4.0)
+            let _ = p.line("empty-doctor", x + hint + 10.0, at + 1.0, DOCTOR, .Mono, .Ink, 120.0)
+            at += 28.0
+        }
+    }
+    let w = button_w(SHOW_DEMO, 0.0)
+    p.pieces.push(Piece { key: "demo-button", x: (PANEL_W - w) / 2.0, y: at, w, h: BUTTON_H, look: .Button { text: SHOW_DEMO, face: .Neutral }, act: .Some(.Demo) })
+    at + BUTTON_H + 14.0 - y
+}
+
+priv fn Plan.middle(mut p: Plan, key: str, y: f32, text: str, font: Type, ink: Ink) -> f32 {
+    let w = std.num.min(font.width(text), 320.0)
+    let _ = p.line(key, (PANEL_W - w) / 2.0, y, text, font, ink, 321.0)
+    font.line()
+}
+
+/// One session's row at `y`: its height.
+priv fn Rail.row(r: Rail, mut p: Plan, s: ward.feeds.Session, y: f32, is_next: bool, is_one_tool: bool, clock: u64) -> f32 {
+    let id = s.key.id.clone()
+    let state = s.state()
+    let x = if r.is_left { TEXT_X + LANE_W + LANE_GAP } else { TEXT_X }
+    let lane = Area { x: if r.is_left { TEXT_X } else { TEXT_X + DETAIL_W + LANE_GAP }, y: y + ROW_PAD, w: LANE_W, h: 18.0 }
+    let is_hovered = if r.hold is .Some(h) { h.key == s.key } else { false }
+    let body_ink: Ink = if s.stale { .Muted } else { .Ink }
+    let first = p.pieces.len()
+    let says = if is_next { ", next decision" } else { "" }
+    p.pieces.push(Piece { key: "row-$id", x: 6.0, y, w: 340.0, h: 0.0, look: .Fill { ink: .Hover, strength: if is_hovered { 1.0 } else { 0.0 }, radius: 6.0 }, act: .Some(.Session(s.key.clone())), label: "${s.title}: ${state_label(state)}${if s.stale { ", offline" } else { "" }}$says" })
+
+    let at = y + ROW_PAD
+    // The title, and the age at the end, which gives way to the row's actions under the pointer. A
+    // permission's own reason box is its message.
+    let actions: Vec<(Mark, str, str, Act)> = []
+    let is_permission = if r.answerable(s) is .Some(reply) { reply.shape is .Permission(_) } else { false }
+    let to = r.messageable(s)
+    if to is .Some(t) && !is_permission { actions.push((Mark.Bubble, "prompt-$id", "Message this session", Act.Message(t.clone()))) }
+    if state is .Done | .Error { actions.push((Mark.Close, "close-$id", "Clear", Act.Clear(s.key.clone()))) }
+    let age_text = age(r.now, s.waiting_since() ?? s.since)
+    let age_w = Type.Mono.width(age_text)
+    let slot_w = if actions.is_empty() { age_w } else { std.num.max(actions.len().to_f32() * (ACTION_W + 2.0) - 6.0, age_w) }
+    let title_x = x
+    if s.key.tool is .Demo {
+        let w = Type.Badge.width("DEMO") + 8.0
+        p.fill("demo-cap", Area { x, y: at + 1.0, w, h: 16.0 }, .Raised, 1.0, 4.0)
+        let _ = p.line("demo-badge", x + 4.0, at + 2.0, "DEMO", .Badge, .AccentInk, 60.0)
+        title_x += w + 8.0
+    }
+    let _ = p.line("title-$id", title_x, at, ward.plugins.tidy(s.title, 200), .Title, body_ink, x + DETAIL_W - slot_w - 8.0 - title_x)
+    if is_hovered && !actions.is_empty() {
+        for i in 0..actions.len() {
+            let back = (actions.len() - i).to_f32() * (ACTION_W + 2.0) - 2.0
+            p.pieces.push(Piece { key: actions[i].1.clone(), x: x + DETAIL_W + 4.0 - back, y: at - 3.0, w: ACTION_W, h: ACTION_W, look: .Icon { mark: actions[i].0, ink: .Muted }, act: .Some(actions[i].3.clone()), label: actions[i].2.clone(), help: actions[i].2.clone() })
+        }
+    } else { let _ = p.line("age-$id", x + DETAIL_W - age_w, at + 1.0, age_text, .Mono, .Muted, 60.0) }
+    r.status(mut p, s, lane, clock)
+
+    at += 20.0
+    let meta_x = x
+    if !(s.key.tool is .Demo) {
+        p.pieces.push(Piece { key: "tool-mark-$id", x, y: at + 1.5, w: 13.0, h: 13.0, look: .Icon { mark: mark_of(s.key.tool), ink: .Ink }, label: s.key.tool.label() })
+        meta_x += 21.0
+    }
+    let word = if state is .Error { "Failed" } else if state is .Done { "Done" } else { "" }
+    let word_w = Type.Meta.width(word)
+    let place = ward.plugins.tidy(r.place(s), 200)
+    let _ = p.line("meta-$id", meta_x, at, if is_one_tool { place } else { "${source_of(s)} · $place" }, .Meta, .Muted, x + DETAIL_W - meta_x - (if word.is_empty() { 0.0 } else { word_w + 8.0 }))
+    if !word.is_empty() { let _ = p.line("word-$id", x + DETAIL_W - word_w, at, word, .Meta, .Faint, 60.0) }
+    at += 16.0
+
+    if state is .Done && s.summary is .Some(words) { at += 2.0 + p.lines("summary-$id", x, at + 2.0, Type.Meta.fit_lines(words, DETAIL_W, if s.key.tool is .Demo { 2 } else { 1 }), .Meta, .Muted, DETAIL_W) }
+    if s.denied is .Some(d) { let _ = p.line("denied-$id", x, at + 2.0, d.line(), .Meta, .Muted, DETAIL_W); at += 18.0 }
+    if r.repo_lines.lookup(s.key) is .Some(line) { let _ = p.line("repo-rule-$id", x, at + 2.0, line, .Meta, .Muted, DETAIL_W); at += 18.0 }
+    if s.detail is .Some(words) { let _ = p.line("detail-$id", x, at + 4.0, words, .Code, .Muted, DETAIL_W); at += 21.0 }
+    if state is .Done | .Error { at += r.changed_line(mut p, s, x, at) }
+    if s.top_ask() is .Some(ask) { at += 7.0 + r.ask_block(mut p, s, ask, x, at + 7.0, body_ink, clock) }
+    if r.jump_errors.lookup(s.key) is .Some(e) { let _ = p.line("jump-error-$id", x, at + 6.0, "Could not open: ${e.0}", .Small, .Danger, DETAIL_W); at += 20.0 }
+    if r.notes.lookup(s.key) is .Some(note) { at += 6.0 + p.lines("note-$id", x, at + 6.0, Type.Small.fit_lines(note, DETAIL_W, 2), .Small, .Danger, DETAIL_W) }
+    if r.prompts.lookup(s.key) is .Some(step) {
+        match step {
+            .Failed(why) => at += 6.0 + failure(mut p, "prompt-failure-$id", x, at + 6.0, MESSAGE_NOT_SENT, why, DETAIL_W, 1)
+            _ => { let _ = p.line("prompt-status-$id", x, at + 6.0, if step is .Sending { SENDING } else { "Sent" }, .Small, .Muted, DETAIL_W); at += 20.0 }
+        }
+    }
+    if to is .Some(t) { at += r.draft_slot(mut p, .Prompt { to: t.clone(), delivery: .Queue }, x, at + 8.0, 8.0, DETAIL_W) }
+
+    let h = at + ROW_PAD - y
+    if r.hold is .Some(held) && held.key == s.key && Section.of(state) == .Some(held.section) { h = std.num.max(h, held.h) }
+    p.pieces[first].h = h
+    r.burn(mut p, s, first, clock)
+    // Nothing counts as seen before it has faded in.
+    if !r.is_reduced && r.drawn.lookup(s.key) is .Some(until) && until > clock { let shows = 1.0 - (until - clock).to_f32() / FADE_MS.to_f32(); for i in first..p.pieces.len() { p.pieces[i].strength = p.pieces[i].strength * std.num.clamp(shows, 0.0, 1.0) } }
+    h
+}
+
+/// The status mark in its lane: a spinner while it works, the dots of an answered ask, or its glyph.
+priv fn Rail.status(r: Rail, mut p: Plan, s: ward.feeds.Session, lane: Area, clock: u64) {
+    if r.dissolving(s.key, clock) is .Some(d) {
+        p.pieces.push(Piece { key: "dissolve-${s.key.id}", x: lane.x + 1.0, y: lane.y + 4.0, w: 10.0, h: 10.0, look: .Crumbs { is_question: d.is_question, start: d.start, pitch: 2.0, cell: 2.0 } })
+        return
+    }
+    if s.state() is .Running && !s.stale && !r.is_reduced { p.pieces.push(Piece { key: "mark-${s.key.id}", x: lane.x + 1.0, y: lane.y + 4.0, w: 10.0, h: 10.0, look: .Spinner }); return }
+    let (dots, ink) = r.glyph_of(s)
+    p.glyph("mark-${s.key.id}", lane, dots, ink, 2.0, 2.0, if s.stale { 0.5 } else { 1.0 })
+}
+
+fn Rail.dissolving(r: Rail, key: ward.feeds.Key, clock: u64) -> Option<Dissolve> {
+    if r.is_reduced { return .None }
+    if r.dissolves.find_index({ d => d.key == key && clock < d.start + DISSOLVE_MS }) is .Some(i) { .Some(r.dissolves[i].clone()) } else { .None }
+}
+
+/// The armed row becomes a card with a danger edge, and flames rise inside it. Under Reduce Motion the
+/// edge alone says so, still and full red.
+priv fn Rail.burn(r: Rail, mut p: Plan, s: ward.feeds.Session, first: u64, clock: u64) {
+    let armed: Option<u64> = .None
+    let cooled: Option<u64> = .None
+    for one in r.burning.values() { if one.0 == s.key { armed = .Some(one.1) } }
+    if armed.is_none() { for c in r.coolings { if c.key == s.key && clock < c.at + COOL_MS { armed = .Some(c.armed); cooled = .Some(c.at) } } }
+    let .Some(at) = armed else { return }
+    if r.is_reduced && cooled.is_some() { return }
+    p.pieces[first].look = .Fill { ink: .Raised, strength: 1.0, radius: 6.0, border: .Danger, border_strength: if r.is_reduced { 1.0 } else { 0.7 } }
+    if r.is_reduced { return }
+    let row = p.pieces[first].clone()
+    let h = std.num.min(FLAME_H, row.h)
+    let fire = Piece { key: "fire-${s.key.id}", x: row.x, y: row.y + row.h - h, w: row.w, h, look: .Fire { armed: at, cooled } }
+    p.pieces.insert(first + 1, move fire) ?? ()
+}
+
+/// What a finished run changed and its Undo, or how its Undo went.
+priv fn Rail.changed_line(r: Rail, mut p: Plan, s: ward.feeds.Session, x: f32, y: f32) -> f32 {
+    let id = s.key.id.clone()
+    if r.undone.lookup(s.key) is .Some(note) {
+        let _ = p.line("undone-$id", x, y + 6.0, note.line, .Meta, .Muted, DETAIL_W)
+        p.pieces[p.pieces.len() - 1].help = note.help.clone()
+        return 22.0
+    }
+    let .Some(c) = r.changes.lookup(s.key) else { return 0.0 }
+    let words = ward.feeds.words(c.stat)
+    let w: f32 = 5.0
+    let first = p.pieces.len()
+    p.pieces.push(Piece { key: "diff-stat-$id", x, y: y + 7.0, w: 0.0, h: 18.0, look: .Fill { ink: .Raised, strength: 1.0, radius: 4.0 }, label: c.stat.clone(), help: c.stat.clone() })
+    for i in 0..words.len() { w += 5.0 + p.line("diff-stat-$id-$i", x + w, y + 8.0, words[i], .Mono, if words[i].starts_with("+") { .Success } else if words[i].starts_with("-") { .Danger } else { .Muted }, 200.0) }
+    p.pieces[first].w = w
+    let is_armed = r.undo_armed.contains(s.key)
+    let label = if is_armed { CONFIRM_UNDO } else { UNDO }
+    let bw = button_w(label, 0.0)
+    p.pieces.push(Piece { key: "undo-$id", x: x + DETAIL_W - bw, y: y + 6.0, w: bw, h: BUTTON_H, look: .Button { text: label, face: if is_armed { .Submit } else { .Neutral } }, act: .Some(.Undo { key: s.key.clone(), checkpoint: c.checkpoint.clone() }), help: undo_help(c.stat) })
+    26.0
+}
+
+/// An ask at `y`: why, the request, its change and its buttons.
+priv fn Rail.ask_block(r: Rail, mut p: Plan, s: ward.feeds.Session, ask: ward.feeds.Ask, x: f32, y: f32, ink: Ink, clock: u64) -> f32 {
+    let id = s.key.id.clone()
+    let all = r.unfolded.contains(ask.id)
+    let at = y
+    if r.contexts.lookup(ask.id) is .Some(.Ready(c)) { at += r.why(mut p, s, ask, c, all, x, at) + 8.0 }
+    let content = r.content(s)
+    let body = r.body(mut p, s, ask, "$id", x, at, DETAIL_W, all, ink)
+    p.bodies.push(AskAt { request: ask.id.clone(), content: content.clone(), y: at, h: body })
+    let is_in_view = at - r.scroll >= -0.5 && at + body - r.scroll <= r.view_most() + 0.5
+    at += body + 8.0
+    let .Some(reply) = r.answerable(s) else {
+        if s.stale { return at - 8.0 - y }
+        let _ = p.line("unanswerable-$id", x, at, if r.board.jump(s) is .None { "Answer it where the session runs" } else { "Open session to answer" }, .Small, .Muted, DETAIL_W)
+        return at + 14.0 - y
+    }
+    let buttons = r.buttons(s, reply, content, .Row, is_in_view, clock)
+    if clock > 0 && !r.is_reduced && r.burning.contains(ask.id) {
+        // Over the flames the buttons stand on ground of their own.
+        let w: f32 = 0.0
+        for b in buttons { if !b.key.starts_with("allow-") { w += (if b.is_icon { ICON_BUTTON_W } else { button_w(b.text, b.least) }) + 6.0 } }
+        p.fill("reply-ground-$id", Area { x: x - 3.0, y: at - 3.0, w: std.num.min(w, DETAIL_W), h: BUTTON_H + 6.0 }, .Surface, 1.0, 7.0)
+    }
+    let h = flow(mut p, buttons, x, at, DETAIL_W, id)
+    p.answers.push(AskAt { request: ask.id.clone(), content, y: at, h })
+    at += h
+    if r.replies.lookup(ask.id) is .Some(.Failed(why)) { at += 4.0 + failure(mut p, "reply-failure-$id", x, at + 4.0, ANSWER_NOT_SENT, why, DETAIL_W, 1) }
+    at += r.draft_slot(mut p, if reply.shape is .Permission(_) { .Reason(reply.clone()) } else { .Text(reply.clone()) }, x, at + 14.0, 14.0, DETAIL_W)
+    at - y
+}
+
+/// The ask's body: its request and, once it is unfolded, its change.
+fn Rail.body(r: Rail, mut p: Plan, s: ward.feeds.Session, ask: ward.feeds.Ask, id: str, x: f32, y: f32, w: f32, all: bool, ink: Ink) -> f32 {
+    if ask.kind is .Input {
+        let lines = if all { Type.Prose.wrap(ask.summary, w - 11.0) } else { Type.Prose.fit_lines(ask.summary, w - 11.0, 2) }
+        let h = p.lines("ask-$id", x + 10.0, y, lines, .Prose, ink, w - 10.0)
+        p.fill("quote-$id", Area { x, y, w: 1.0, h }, .Line, 1.0, 0.0)
+        return h
+    }
+    let at = y
+    let danger = r.danger(ask)
+    if !danger.is_empty() { let _ = p.line("danger-$id", x, at, destructive_line(danger), .Small, .Danger, w); at += 18.0 }
+    let shown = request_text(ask.summary, s.dir)
+    let room = w - 18.0
+    let lines = if all { Type.Code.wrap(shown, room) } else { Type.Code.fit_lines(shown, room, REQUEST_LINES) }
+    let h = lines.len().to_f32() * Type.Code.line() + 10.0
+    p.pieces.push(Piece { key: "inset-$id", x, y: at, w, h, look: .Fill { ink: .Raised, strength: 1.0, radius: 4.0, border: .Danger, border_strength: if danger.is_empty() { 0.0 } else { 0.4 } }, help: if all || lines.len() < REQUEST_LINES { "" } else { shown.clone() } })
+    let _ = p.lines("ask-$id", x + 8.0, at + 5.0, lines, .Code, ink, room)
+    at += h
+    if all && r.change(s) is .Some(change) { at += 8.0 + diff(mut p, id, change, x, at + 8.0, w) }
+    at - y
+}
+
+/// A file change: the file and its counts, then its lines, added ones green and removed ones red.
+priv fn diff(mut p: Plan, id: str, change: ward.feeds.Change, x: f32, y: f32, w: f32) -> f32 {
+    let path = ward.feeds.rsplit_once(change.path, "/")
+    let (dir, file) = if path is .Some(d) { (d.0.clone(), d.1.clone()) } else { ("", change.path.clone()) }
+    let (more, less) = ("+${change.added}", "−${change.removed}")
+    let less_x = x + w - Type.Small.width(less)
+    let more_x = less_x - 8.0 - Type.Small.width(more)
+    let _ = p.line("diff-more-$id", more_x, y + 1.0, more, .Small, .Success, 60.0)
+    let _ = p.line("diff-less-$id", less_x, y + 1.0, less, .Small, .Danger, 60.0)
+    let used = p.line("diff-file-$id", x, y, file, .Meta, .Ink, more_x - x - 8.0)
+    if more_x - x - used - 16.0 > 20.0 { let _ = p.line("diff-dir-$id", x + used + 8.0, y, ward.feeds.place_name(dir), .Meta, .Faint, more_x - x - used - 16.0) }
+    let ground = p.pieces.len()
+    p.fill("diff-$id", Area { x, y: y + 20.0, w, h: 0.0 }, .Raised, 1.0, 4.0)
+    let at = y + 24.0
+    let shown = std.num.min(change.lines.len(), DIFF_ROWS)
+    for i in 0..shown {
+        let (mark, body, ink, tint): (str, str, Ink, Option<Ink>) = match change.lines[i] {
+            .Add(t) => ("+", t.clone(), .Ink, .Some(.Success))
+            .Del(t) => ("−", t.clone(), .Ink, .Some(.Danger))
+            .Same(t) => ("", t.clone(), .Muted, .None)
+            .Hunk(t) => ("", "@@ $t", .Faint, .None)
+            .Gap => ("⋯", "", .Faint, .None)
+        }
+        // A line wraps so its tail shows; one that is still too long is cut, and Allow opens the session.
+        let lines = Type.Diff.wrap(body, w - 26.0)
+        lines.truncate(DIFF_WRAP)
+        let h = lines.len().to_f32() * Type.Diff.line()
+        if tint is .Some(t) { p.fill("diff-tint-$id-$i", Area { x, y: at, w, h }, t, 0.14, 0.0) }
+        let _ = p.line("diff-mark-$id-$i", x + 6.0, at, mark, .Diff, .Faint, 8.0)
+        at += p.lines("diff-line-$id-$i", x + 20.0, at, lines, .Diff, ink, w - 26.0)
+    }
+    p.pieces[ground].h = at + 4.0 - (y + 20.0)
+    at += 4.0
+    let kept: u64 = 0
+    for i in 0..shown { if change.lines[i] is .Add(_) | .Del(_) { kept += 1 } }
+    if change.lines.len() > shown || change.added + change.removed > kept { let _ = p.line("diff-rest-$id", x, at + 4.0, "More lines in the session", .Small, .Faint, w); at += 18.0 }
+    at - y
+}
+
+/// Why the agent asks: its last words behind a quote bar. A press unfolds the whole turn and the ask.
+priv fn Rail.why(r: Rail, mut p: Plan, s: ward.feeds.Session, ask: ward.feeds.Ask, c: ward.feeds.Context, all: bool, x: f32, y: f32) -> f32 {
+    let id = s.key.id.clone()
+    let toggle = if all { "Less" } else if r.change(s) is .Some(change) { "+${change.added} −${change.removed}" } else if r.hides_text(s) { "full command" } else { "More" }
+    let tw = Type.Small.width(toggle)
+    let room = DETAIL_W - 11.0 - 8.0 - tw
+    let first = p.pieces.len()
+    p.pieces.push(Piece { key: "why-$id", x, y, w: DETAIL_W, h: 0.0, look: .Fill { ink: .Line, strength: 0.0 }, act: .Some(.Unfold { ask: ask.id.clone(), key: s.key.clone() }), label: if all { "Fold the turn" } else { "Show why it asks" } })
+    let at = y
+    if c.asked is .Some(asked) {
+        if all { at += p.lines("asked-$id", x + 10.0, at, Type.Meta.fit_lines("You: $asked", room, 2), .Meta, .Faint, room) + 4.0 } else if c.said.is_none() { at += p.lines("asked-$id", x + 10.0, at, Type.Prose.fit_lines("You: $asked", room, 1), .Prose, .Muted, room) }
+    }
+    if c.said is .Some(said) {
+        let last = ward.feeds.trim(if ward.feeds.rsplit_once(said, "\n\n") is .Some(parts) { parts.1.clone() } else { said.clone() })
+        at += p.lines("said-$id", x + 10.0, at, Type.Prose.fit_lines(if all { said } else { last }, room, if all { 12 } else { 2 }), .Prose, .Muted, room)
+    } else if all && c.asked.is_some() { at -= 4.0 }
+    let _ = p.line("why-toggle-$id", x + DETAIL_W - tw, y, toggle, .Small, if all { .Faint } else { .AccentInk }, tw + 1.0)
+    let h = std.num.max(at - y, 14.0)
+    p.fill("why-bar-$id", Area { x, y, w: 1.0, h }, .Line, 1.0, 0.0)
+    p.pieces[first].h = h
+    h
+}
+
+/// One button of an ask, before it has a place.
+@derive(Eq, Show)
+pub struct Button { pub key: str, pub text: str, pub face: Face, pub act: Act, pub help: str = "", pub least: f32 = 0.0, pub is_dim: bool = false, pub is_icon: bool = false }
+
+/// The buttons under an ask, on its row and on the card alike. `is_in_view`: the whole body shows now, so
+/// Allow never flashes Review on an ask that fits.
+fn Rail.buttons(r: Rail, s: ward.feeds.Session, reply: ward.feeds.Reply, content: str, pane: Pane, is_in_view: bool, clock: u64) -> Vec<Button> {
+    let out: Vec<Button> = []
+    let request = reply.request()
+    let step = r.replies.lookup(request)
+    let sending: Option<ward.feeds.Answer> = if step is .Some(.Sending(a)) { .Some(a.clone()) } else { .None }
+    let is_dim = sending.is_some()
+    let key = s.key.clone()
+    match reply.shape {
+        .Permission(_) => {
+            let gate = r.gate(s)
+            let reviews = !is_dim && r.is_watched(s) && !r.has_seen(request, content) && !is_in_view
+            let is_armed = if step is .Some(.Confirm { content: on, .. }) { on == content } else { is_dim && r.held.contains(request) }
+            let text = if reviews || gate is .Review { REVIEW } else if gate is .Open { OPEN_SESSION } else if is_armed { CONFIRM_ONCE } else if sending is .Some(.Allow) { SENDING } else { ALLOW_ONCE }
+            out.push(Button { key: "allow", text, face: if is_armed && !reviews { .Submit } else { .Neutral }, act: .Allow { key: key.clone(), content: content.clone() }, help: if gate is .Open { OPEN_SESSION_HELP } else if reviews { REVIEW_HELP } else { "" }, least: ALLOW_W, is_dim })
+            let always = r.always(s)
+            if !reviews && !always.is_empty() { out.push(Button { key: "always", text: if sending is .Some(.AllowAlways) { SENDING } else { ALWAYS }, face: .Neutral, act: .Always { key: key.clone(), content: content.clone() }, help: always_rule(always), least: ALWAYS_W, is_dim }) }
+            // Over the flames Deny, the way out, keeps a solid face.
+            let burns = is_armed && !is_dim
+            out.push(Button { key: "deny", text: if sending is .Some(.Deny { .. }) { SENDING } else { DENY }, face: if burns { .Contrast } else { .Neutral }, act: .Deny { key: key.clone(), content: content.clone() }, is_dim })
+            out.push(Button { key: "reason", text: DENY_REASON, face: if pane is .Row { .Ghost } else { .Neutral }, act: .Type(.Reason(reply.clone())), help: DENY_REASON, is_dim, is_icon: pane is .Row })
+            if !reviews && r.repo_rule(s) is .Some(rule) { out.push(Button { key: "allow-repo", text: ALLOW_REPO, face: .Ghost, act: .AllowRepo { key: key.clone(), content: content.clone() }, help: allow_repo_help(rule) }) }
+        }
+        .Question { choices, custom, .. } => {
+            let takes_text = custom || choices.is_empty()
+            let room = QUESTION_BUTTONS - (if takes_text { 1 } else { 0 })
+            let shown = if choices.len() > room { room - 1 } else { choices.len() }
+            for i in 0..shown {
+                let c = choices[i].clone()
+                let label = if ward.feeds.char_count(c.label) <= CHOICE_CHARS { c.label.clone() } else { "${ward.feeds.trim_end(ward.feeds.take_chars(c.label, CHOICE_CHARS - 1))}…" }
+                let help: str = if label == c.label { "" } else { c.label.clone() }
+                out.push(Button { key: "choice-$i", text: if sending == .Some(.Choose(c.value.clone())) { SENDING.clone() } else { label.clone() }, face: .Neutral, act: .Choose { key: key.clone(), content: content.clone(), value: c.value.clone() }, help, is_dim })
+            }
+            if choices.len() > shown { out.push(Button { key: "more", text: MORE, face: .Neutral, act: .Session(key.clone()), help: "${choices.len()} options; open the session", is_dim }) }
+            if takes_text { out.push(Button { key: "answer", text: if sending is .Some(.Text(_)) { SENDING } else { ANSWER }, face: .Neutral, act: .Type(.Text(reply.clone())), is_dim }) }
+        }
+    }
+    out
+}
+
+/// Lays `buttons` out from left to right, on a new line when one doesn't fit. Their keys end in `id`, if any.
+fn flow(mut p: Plan, buttons: Vec<Button>, x: f32, y: f32, room: f32, id: str) -> f32 {
+    let (bx, by) = (x, y)
+    for b in buttons {
+        let w = if b.is_icon { ICON_BUTTON_W } else { button_w(b.text, b.least) }
+        if bx > x && bx + w > x + room { bx = x; by += BUTTON_H + 6.0 }
+        let key = if id.is_empty() { b.key.clone() } else if ward.feeds.rsplit_once(b.key, "-") is .Some(k) && k.0 == "choice" { "choice-$id-${k.1}" } else { "${b.key}-$id" }
+        p.pieces.push(Piece { key, x: bx, y: by, w, h: BUTTON_H, look: if b.is_icon { .Icon { mark: .Bubble, ink: .Muted } } else { .Button { text: b.text.clone(), face: b.face } }, act: .Some(b.act.clone()), label: b.text.clone(), help: b.help.clone(), strength: if b.is_dim { 0.55 } else { 1.0 } })
+        bx += w + 6.0
+    }
+    by + BUTTON_H - y
+}
+
+/// Why a send failed: what didn't go, then the feed's words.
+fn failure(mut p: Plan, key: str, x: f32, y: f32, heading: str, why: str, w: f32, most: u64) -> f32 {
+    let _ = p.line("$key-head", x, y, heading, .Small, .Danger, w)
+    p.pieces[p.pieces.len() - 1].label = "$heading: $why"
+    let lines = Type.Code.fit_lines(why, w, most)
+    let h = p.lines(key, x, y + 16.0, lines, .Code, .Danger, w)
+    p.pieces[p.pieces.len() - 1].help = why.clone()
+    16.0 + h
+}
+
+/// The open text box's place, when it is `target`'s: `gap` above it and the box itself.
+fn Rail.draft_slot(r: Rail, mut p: Plan, target: Target, x: f32, y: f32, gap: f32, w: f32) -> f32 {
+    let .Some(open) = r.draft else { return 0.0 }
+    if !open.same_box(target) { return 0.0 }
+    let at = y
+    if r.offers_choice(open) {
+        let steering = if open is .Prompt { delivery, .. } { delivery is .Steer(_) } else { false }
+        let cx = x
+        for c in [(STEER_NOW, true), (QUEUE_LATER, false)] {
+            let cw = Type.Meta.width(c.0) + 12.0
+            let is_on = c.1 == steering
+            p.pieces.push(Piece { key: if c.1 { "mode-steer" } else { "mode-queue" }, x: cx, y: at, w: cw, h: CHOICE_H, look: .Fill { ink: .Raised, strength: if is_on { 1.0 } else { 0.0 }, radius: 4.0 }, act: .Some(.Steer(c.1)), label: if is_on { "${c.0}, picked" } else { c.0.clone() } })
+            let _ = p.line(if c.1 { "mode-steer-text" } else { "mode-queue-text" }, cx + 6.0, at + 3.0, c.0, .Meta, if is_on { .Ink } else { .Muted }, cw)
+            cx += cw + 2.0
+        }
+        at += CHOICE_H + CHOICE_GAP
+    }
+    p.pieces.push(Piece { key: "draft", x, y: at, w, h: FIELD_H, look: .Field, label: open.placeholder(r.offers_choice(open)) })
+    at + FIELD_H - y + gap
+}
+
+/// The open panel. `tail`: what goes under the rows, in list points.
+pub fn Rail.panel(r: Rail, clock: u64, move tail: Plan) -> Plan {
+    let list = r.list(clock)
+    let p = Plan.new(PANEL_W)
+    let header = Header.of(r.board, r.now)
+    let x = TEXT_X
+    if header.count > 0 { x += p.line("header-count", x, 11.0, "${header.count}", .Count, .AccentInk, 60.0) + 7.0 }
+    let _ = p.line("header-words", x, 11.0, header.words, .Head, if header.count == 0 && header.words != ALL_CLEAR { .Muted } else { .Ink }, 280.0)
+    p.pieces[p.pieces.len() - 1].help = wait_stat(r.waits, r.day) ?? ""
+    let top = HEADER_H - 1.0
+    if !header.feeds.is_empty() {
+        let (cx, cy): (f32, f32) = (TEXT_X, 41.0)
+        for note in header.feeds {
+            let name = note.tool.label()
+            let is_quiet = note.feed is .Connecting
+            let w = 16.0 + Type.Small.width(name) + 5.0 + (if is_quiet { 0.0 } else { 14.0 }) + Type.Small.width(note.words())
+            if cx > TEXT_X && cx + w > PANEL_W - TEXT_X { cx = TEXT_X; cy += 26.0 }
+            p.pieces.push(Piece { key: "feed-$name", x: cx, y: cy, w, h: 14.0, look: .Fill { ink: .Surface, strength: 0.0 }, label: "$name ${note.words()}", help: "$name · ${note.why}" })
+            p.pieces.push(Piece { key: "feed-mark-$name", x: cx, y: cy + 1.5, w: 11.0, h: 11.0, look: .Icon { mark: mark_of(note.tool), ink: .Faint } })
+            let used = 16.0 + p.line("feed-name-$name", cx + 16.0, cy, name, .Small, .Muted, 100.0) + 5.0
+            if !is_quiet { p.glyph("feed-glyph-$name", Area { x: cx + used, y: cy, w: 9.0, h: 14.0 }, STALE, .Muted, 2.0, 1.0); used += 14.0 }
+            let _ = p.line("feed-words-$name", cx + used, cy, note.words(), .Small, if is_quiet { .Faint } else { .Ink }, 200.0)
+            cx += w + 12.0
+        }
+        top = cy + 24.0
+    }
+    p.fill("header-rule", Area { x: 0.0, y: top, w: PANEL_W, h: 1.0 }, .Line, 1.0, 0.0)
+    top += 1.0
+
+    // Held under the pointer, the list may stand lower than its top.
+    let drop = std.num.max(0.0 - r.scroll, 0.0)
+    let view_h = std.num.min(list.content_h + drop, r.view_most())
+    p.view = Area { x: 0.0, y: top, w: PANEL_W, h: view_h }
+    p.content_h = list.content_h
+    let shift = top - r.scroll
+    let foot = list.h
+    for a in list.rows { p.rows.push(RowAt { key: a.key.clone(), section: a.section, y: a.y + shift, h: a.h }) }
+    for a in list.bodies { p.bodies.push(AskAt { request: a.request.clone(), content: a.content.clone(), y: a.y + shift, h: a.h }) }
+    for a in list.answers { p.answers.push(AskAt { request: a.request.clone(), content: a.content.clone(), y: a.y + shift, h: a.h }) }
+    p.take(move list, 0.0, shift, true)
+    p.take(move tail, 0.0, shift + foot, true)
+    if r.scroll > 0.5 { p.pieces.push(Piece { key: "fade-top", x: 1.0, y: top, w: PANEL_W - 2.0, h: 14.0, look: .Fade { is_top: true } }) }
+    if r.scroll + view_h < p.content_h - 0.5 { p.pieces.push(Piece { key: "fade-bottom", x: 1.0, y: top + view_h - 14.0, w: PANEL_W - 2.0, h: 14.0, look: .Fade { is_top: false } }) }
+    p.h = top + view_h
+    if r.next_live() is .Some(next) { r.footer(mut p, next) }
+    p
+}
+
+/// The shortcuts, the next decision when its title is out of view, and how many rows are below.
+priv fn Rail.footer(r: Rail, mut p: Plan, next: ward.feeds.Session) {
+    let y = p.h
+    p.fill("footer-rule", Area { x: 0.0, y, w: PANEL_W, h: 1.0 }, .Line, 1.0, 0.0)
+    let is_out = false
+    let below: u64 = 0
+    for a in p.rows {
+        // A row's title line: its padding, then 18 points.
+        if a.y + 27.0 > p.view.y + p.view.h { below += 1 }
+        if a.key == next.key { is_out = a.y + 27.0 <= p.view.y || a.y + 9.0 >= p.view.y + p.view.h }
+    }
+    let more = if below > 0 { below_line(below) } else { "" }
+    let more_w = Type.Meta.width(more)
+    let x = TEXT_X
+    let answer_w = keycap_w(ANSWER_KEYS) + 6.0 + Type.Meta.width(ANSWER_OLDEST)
+    if r.layout is .Edge {
+        x = keycap(mut p, "next-keys", x, y + 9.0, NEXT_KEYS) + 6.0
+        x += p.line("footer-next", x, y + 10.0, open_next(if is_out { .Some(next.title.clone()) } else { .None }), .Meta, .Muted, PANEL_W - TEXT_X - more_w - answer_w - 24.0 - x) + 18.0
+        p.pieces[p.pieces.len() - 1].help = open_next(.Some(next.title.clone()))
+    }
+    x = keycap(mut p, "answer-keys", x, y + 9.0, ANSWER_KEYS) + 6.0
+    let _ = p.line("footer-answer", x, y + 10.0, ANSWER_OLDEST, .Meta, .Muted, 80.0)
+    if below > 0 { let _ = p.line("footer-below", PANEL_W - TEXT_X - more_w, y + 10.0, more, .Meta, .Muted, 100.0) }
+    p.h = y + FOOTER_H
+}
+
+priv fn keycap_w(keys: str) -> f32 { Type.Mono.width(keys) + 10.0 }
+
+priv fn keycap(mut p: Plan, key: str, x: f32, y: f32, keys: str) -> f32 {
+    p.fill("$key-cap", Area { x, y, w: keycap_w(keys), h: 18.0 }, .Raised, 1.0, 4.0)
+    let _ = p.line(key, x + 5.0, y + 1.0, keys, .Mono, .Muted, 100.0)
+    x + keycap_w(keys)
+}
+
+/// The closed rail: how many need you, how long the oldest has waited, and a glyph for each row.
+pub fn Rail.strip(r: Rail, clock: u64) -> Plan {
+    let p = Plan.new(STRIP_W)
+    let y: f32 = 6.0
+    let n = r.board.attention()
+    let wait = r.strip_wait()
+    let is_late = if wait is .Some(w) { w.1 } else { false }
+    let cells: u64 = 0
+    if n > 0 {
+        let shown = if n > 99 { "99+" } else { "$n" }
+        let _ = p.line("strip-count", (STRIP_W - Type.StripCount.width(shown)) / 2.0, y + 3.5, shown, .StripCount, if is_late { .Warning } else { .AccentInk }, STRIP_W)
+        y += 22.0
+        cells += 1
+    }
+    if wait is .Some(w) {
+        let _ = p.line("strip-wait", (STRIP_W - Type.StripAge.width(w.0)) / 2.0, y - 5.5, w.0, .StripAge, if w.1 { .Warning } else { .Muted }, STRIP_W + 4.0)
+        y += 8.0
+    }
+    if !r.board.problems().is_empty() || r.has_down_feed() { p.glyph("strip-feed-down", Area { x: 0.0, y, w: STRIP_W, h: 14.0 }, STALE, .Muted, 2.0, 1.0); y += 16.0 }
+    let rows = r.rows()
+    if rows.is_empty() { p.glyph("strip-empty", Area { x: 0.0, y, w: STRIP_W, h: 20.0 }, IDLE, .Faint, 3.0, 2.0); y += 22.0 }
+    for i in 0..std.num.min(rows.len(), STRIP_ROWS) {
+        let s = rows[i].clone()
+        let (dots, ink) = r.glyph_of(s)
+        let waits_long = !s.stale && (if s.waiting_since() is .Some(t) { ward.feeds.since(r.now, t) >= LATE_MS } else { false })
+        if r.dissolving(s.key, clock) is .Some(d) {
+            p.pieces.push(Piece { key: "dissolve-${s.key.id}", x: 5.0, y: y + 3.0, w: 14.0, h: 14.0, look: .Crumbs { is_question: d.is_question, start: d.start, pitch: 3.0, cell: 2.0 } })
+        } else { p.glyph("glyph-${s.key.id}", Area { x: 0.0, y, w: STRIP_W, h: 20.0 }, dots, if waits_long && !(ink is .Danger) { .Warning } else { ink }, 3.0, 2.0, if s.stale { 0.5 } else { 1.0 }) }
+        y += 22.0
+    }
+    p.h = y - 2.0 + 6.0
+    let side = (LEAST_WINDOW - STRIP_W) / 2.0
+    for a in mut p.pieces { a.x += side }
+    p.w = LEAST_WINDOW
+    p.margin = (side, 0.0)
+    p
+}
+
+/// The oldest live wait's age, and whether it is late.
+pub fn Rail.strip_wait(r: Rail) -> Option<(str, bool)> {
+    let since = r.next_live()?.waiting_since()?
+    .Some((age(r.now, since), ward.feeds.since(r.now, since) >= LATE_MS))
+}
+
+priv fn Rail.has_down_feed(r: Rail) -> bool {
+    for tool in ward.feeds.feed_tools() { if r.board.health(tool) is .Down { .. } { return true } }
+    false
+}
+
+/// What the strip says to VoiceOver.
+pub fn Rail.strip_label(r: Rail) -> str {
+    let n = r.board.attention()
+    let oldest = if r.strip_wait() is .Some(w) { ", the oldest waited ${w.0}" } else { "" }
+    "$n ${if n == 1 { "needs" } else { "need" }} your attention$oldest. Hover to open ward."
+}

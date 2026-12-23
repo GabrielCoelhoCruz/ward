@@ -67,7 +67,7 @@ pub fn Plugins.settle(mut p: Plugins, top: f32, now: u64, opened: bool) {
     for e in p.all {
         let still = if p.rests.lookup(e.id) is .Some(rest) { rest.y == y } else { false }
         if !still { p.rests.insert(e.id.clone(), Rest { y, since: now }) }
-        y += e.height(p.grants)
+        y += e.shown(p.grants).h
     }
 }
 
@@ -84,15 +84,6 @@ pub fn Plugins.grant(mut p: Plugins, g: Grant, now: u64) -> bool {
     p.grants.insert(g.plugin.clone(), all)
     true
 }
-
-/// What the app keeps between runs.
-@derive(std.Json)
-pub struct Saved { pub alert: bool = true, pub grants: Map<str, Vec<str>> }
-
-pub fn Saved.text(s: Saved) -> str { std.json.encode(s) }
-
-/// A missing or broken file grants nothing.
-pub fn Saved.read(text: str) -> Saved { try { std.json.decode<Saved>(text)? } catch { std.json.Bad { .. } => Saved { grants: [] } } }
 
 pub fn names_of(grants: Map<str, Vec<ward.plugins.Permission>>) -> Map<str, Vec<str>> {
     let out: Map<str, Vec<str>> = []

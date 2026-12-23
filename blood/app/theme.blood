@@ -1,48 +1,107 @@
-/// ward's colours and type, taken from the shipped app.
+/// ward's colours and type: OpenCode's theme, as the shipped app reads it.
 namespace ward.app
 
-struct Palette {
-    surface: ui.Color
-    raised: ui.Color
-    hover: ui.Color
-    ink: ui.Color
-    muted: ui.Color
-    line: ui.Color
-    edge: ui.Color
-    /// A button's outline.
-    button: ui.Color
-    accent: ui.Color
-    danger: ui.Color
-    danger_edge: ui.Color
-    /// The ground of a plugin's section, which no ask is drawn on.
-    foreign: ui.Color
+/// `hex` as it is.
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// `top` at `alpha` over `ground`, as the shipped app blends: by the stored values. The toolkit blends
+/// light instead, which draws a faint white far too bright, so the app does it here.
+fn over(ground: u32, top: u32, alpha: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let (a, b) = (((ground >> shift) & 255).to_f32(), ((top >> shift) & 255).to_f32())
+        out = out | ((a + (b - a) * std.num.clamp(alpha, 0.0, 1.0) + 0.5).to_u32() << shift)
+    }
+    out
 }
 
-priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
-
-fn Palette.of(dark: bool) -> Palette {
+/// The colour itself, and how much of it shows at full strength.
+priv fn Ink.hex(ink: Ink, dark: bool) -> (u32, f32) {
     if dark {
-        Palette { surface: rgb(0x161616), raised: rgb(0x242424), hover: rgb(0x2e2e2e), ink: rgb(0xfafafa), muted: rgb(0xaeaeae), line: rgb(0x282828), edge: rgb(0x3f3f3f), button: rgb(0x3f3f3f), accent: rgb(0xa2bcff), danger: rgb(0xf17471), danger_edge: rgb(0x764443), foreign: rgb(0x101010) }
+        match ink {
+            .Surface => (0x161616, 1.0)
+            .Strip => (0x121212, 1.0)
+            .Raised => (0x242424, 1.0)
+            .Hover => (0xffffff, 0.06)
+            .Ink => (0xfafafa, 1.0)
+            .Muted => (0xaeaeae, 1.0)
+            .Faint => (0x808080, 1.0)
+            .Line => (0xffffff, 0.08)
+            .Edge => (0xffffff, 0.10)
+            .Accent => (0x3b5cf6, 1.0)
+            .AccentInk => (0xa2bcff, 1.0)
+            .Danger => (0xf17471, 1.0)
+            .Warning => (0xf2cf76, 1.0)
+            .Success => (0x6bd586, 1.0)
+            // The ground of a plugin's section, which no ask is drawn on.
+            .Foreign => (0x101010, 1.0)
+        }
     } else {
-        Palette { surface: rgb(0xffffff), raised: rgb(0xfafafa), hover: rgb(0xefefef), ink: rgb(0x161616), muted: rgb(0x5c5c5c), line: rgb(0xebebeb), edge: rgb(0xdadada), button: rgb(0xdadada), accent: rgb(0x3b5cf6), danger: rgb(0xb82d35), danger_edge: rgb(0xe0a8ab), foreign: rgb(0xf3f3f3) }
+        match ink {
+            .Surface => (0xffffff, 1.0)
+            .Strip => (0xf8f8f8, 1.0)
+            .Raised => (0xfafafa, 1.0)
+            .Hover => (0x000000, 0.04)
+            .Ink => (0x161616, 1.0)
+            .Muted => (0x5c5c5c, 1.0)
+            .Faint => (0x808080, 1.0)
+            .Line => (0x000000, 0.08)
+            .Edge => (0x000000, 0.10)
+            .Accent | .AccentInk => (0x3b5cf6, 1.0)
+            .Danger => (0xb82d35, 1.0)
+            .Warning => (0x805711, 1.0)
+            .Success => (0x198b43, 1.0)
+            .Foreign => (0xf3f3f3, 1.0)
+        }
     }
 }
 
-/// OpenMono, which ships with ward.
-const MONO: u8 = ui.FACE_USER
-const MONO_BOLD: u8 = ui.FACE_USER + 1
+fn Ink.color(ink: Ink, dark: bool, strength: f32) -> ui.Color { ink.color_on(.Surface, dark, strength) }
 
-const HEAD: ui.Font = ui.Font { scale: 14.0 / 13.0, size_pt: 14.0, face: ui.FACE_MEDIUM, explicit_face: true }
-const TITLE: ui.Font = ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true }
-const META: ui.Font = ui.Font { scale: 12.0 / 13.0, size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true }
-const SMALL: ui.Font = ui.Font { scale: 11.0 / 13.0, size_pt: 11.0, face: ui.FACE_REGULAR, explicit_face: true }
-const TAG: ui.Font = ui.Font { scale: 9.0 / 13.0, size_pt: 9.0, face: MONO_BOLD, explicit_face: true }
-const BUTTON: ui.Font = ui.Font { scale: 11.5 / 13.0, size_pt: 11.5, face: ui.FACE_MEDIUM, align: ui.TextAlign.Center, explicit_face: true }
-const CODE: ui.Font = ui.Font { scale: 12.0 / 13.0, size_pt: 12.0, face: MONO, explicit_face: true }
-const AGE: ui.Font = ui.Font { scale: 11.0 / 13.0, size_pt: 11.0, face: MONO, explicit_face: true }
+/// `ink` at `strength` where it lies on `ground`.
+fn Ink.color_on(ink: Ink, ground: Ink, dark: bool, strength: f32) -> ui.Color {
+    let (hex, alpha) = ink.hex(dark)
+    rgb(over(ground.hex(dark).0, hex, alpha * strength))
+}
 
-/// Registers OpenMono on a window. Requests show exactly as typed, so `->` and `&&` stay apart.
+/// A button's fill, its outline and its text.
+@derive(Copy)
+struct Paint { fill: ui.Color, line: ui.Color, ink: ui.Color }
+
+fn Face.paint(face: Face, dark: bool, is_hot: bool, strength: f32) -> Paint {
+    let ground: u32 = if dark { 0x161616 } else { 0xffffff }
+    let clear = ui.Color.clear()
+    match face {
+        .Neutral => if dark { Paint { fill: at(ground, if is_hot { 0x2e2e2e } else { 0x242424 }, strength), line: at(ground, 0x3a3a3a, strength), ink: at(ground, 0xfafafa, strength) } } else { Paint { fill: at(ground, if is_hot { 0xf3f3f3 } else { 0xffffff }, strength), line: at(ground, 0xdadada, strength), ink: at(ground, 0x161616, strength) } }
+        .Submit => if dark { Paint { fill: at(ground, if is_hot { 0xe4e4e4 } else { 0xfafafa }, strength), line: clear, ink: at(ground, 0x161616, strength) } } else { Paint { fill: at(ground, if is_hot { 0x2e2e2e } else { 0x161616 }, strength), line: clear, ink: at(ground, 0xfafafa, strength) } }
+        // Over the flames: solid on dark; on light the armed button is near black, so white reads apart.
+        .Contrast => if dark { Paint { fill: at(ground, if is_hot { 0x6b6b6b } else { 0x5c5c5c }, strength), line: clear, ink: at(ground, 0xfafafa, strength) } } else { Paint { fill: at(ground, 0xffffff, strength), line: at(ground, 0xdadada, strength), ink: at(ground, 0x161616, strength) } }
+        .Ghost => Paint { fill: if is_hot { Ink.Hover.color(dark, 1.0) } else { clear }, line: clear, ink: Ink.Muted.color(dark, strength) }
+    }
+}
+
+priv fn at(ground: u32, hex: u32, strength: f32) -> ui.Color { rgb(over(ground, hex, strength)) }
+
+/// Inter and OpenMono, which ship with ward.
+const TEXT: u8 = ui.FACE_USER
+const STRONG: u8 = ui.FACE_USER + 1
+const MONO: u8 = ui.FACE_USER + 2
+const MONO_BOLD: u8 = ui.FACE_USER + 3
+
+fn Type.font(t: Type) -> ui.Font {
+    let face = match t {
+        .Head | .Title | .Section | .Button => STRONG
+        .Meta | .Prose | .Small | .Field => TEXT
+        .Count | .Badge | .StripCount => MONO_BOLD
+        .Mono | .Code | .Diff | .StripAge => MONO
+    }
+    ui.Font { scale: t.size() / 13.0, size_pt: t.size(), face, explicit_face: true }
+}
+
+/// Requests show exactly as typed, so `->` and `&&` stay apart.
 fn install_faces(mut w: ui.Window, fonts: str) needs { ui.WindowHost } {
+    if !w.font(TEXT, "$fonts/Inter-Text.ttf", 0) { let _ = w.font(TEXT, "Helvetica Neue", 0) }
+    if !w.font(STRONG, "$fonts/Inter-Strong.ttf", 0) { let _ = w.font(STRONG, "Helvetica Neue", 1) }
     if w.font(MONO, "$fonts/OpenMono-Regular.ttf", 0) { let _ = w.font_features(MONO, "-calt,-liga") } else { let _ = w.font(MONO, "Menlo", 0) }
     if !w.font(MONO_BOLD, "$fonts/OpenMono-Bold.ttf", 3) { let _ = w.font(MONO_BOLD, "Menlo", 3) }
 }

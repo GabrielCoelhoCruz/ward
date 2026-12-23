@@ -1,0 +1,86 @@
+/// How much of an ask has shown. Nothing destructive and no file edit is allowed unseen, so each keeps a
+/// record of what of it rested in a scroll view long enough to read.
+namespace ward.app
+
+/// How long a body rests in view before it counts.
+pub const REST_MS: u64 = 300
+
+/// A part of a body, in points from its top.
+@derive(Copy, Eq, Ord, Show)
+pub struct Span { pub top: u32, pub bottom: u32 }
+
+/// What the view shows now and does not count yet.
+@derive(Copy, Eq, Show)
+priv struct Showing {
+    span: Span
+    /// Where the body's top is in the window: the same span elsewhere has moved.
+    y: f32
+    /// When it counts; `.None` while the card covers it.
+    at: Option<u64>
+    /// It never counts before its text has faded in.
+    drawn: u64
+}
+
+/// The record of one request in one pane, for the content it has now. Other content, or another height,
+/// starts over: the old spans no longer say which lines showed.
+@derive(Eq, Show)
+pub struct Seen {
+    pub content: str
+    height: u32 = 0
+    /// Merged and in order.
+    spans: Vec<Span>
+    showing: Option<Showing> = .None
+}
+
+pub fn Seen.new(content: str) -> Seen { Seen { content: content.clone(), spans: [] } }
+
+/// The view shows `span` of a body `height` tall whose top is at `y` in the window.
+pub fn Seen.show(mut s: Seen, span: Span, height: u32, y: f32, clock: u64, drawn: u64) {
+    if height != s.height { s.height = height; s.spans.clear(); s.showing = .None }
+    let part = Span { top: span.top, bottom: std.num.min(span.bottom, height) }
+    if s.covers(part) || part.bottom <= part.top {
+        // What showed before this, if it still waits, has left the view.
+        s.showing = .None
+        return
+    }
+    if s.showing is .Some(now) && now.span == part && now.y == y && now.drawn == drawn { return }
+    s.showing = .Some(Showing { span: part, y, at: .Some(std.num.max(clock + REST_MS, drawn)), drawn })
+}
+
+/// The view shows none of it now, or is gone.
+pub fn Seen.hide(mut s: Seen) { s.showing = .None }
+
+/// The card covers what the view shows: it waits until the card lifts.
+pub fn Seen.cover(mut s: Seen) { if s.showing is .Some(now) { s.showing = .Some(Showing { at: .None, ..now }) } }
+
+/// The card lifted: what the view shows waits again.
+pub fn Seen.uncover(mut s: Seen, clock: u64) {
+    if s.showing is .Some(now) && now.at.is_none() { s.showing = .Some(Showing { at: .Some(std.num.max(clock + REST_MS, now.drawn)), ..now }) }
+}
+
+pub fn Seen.counts_at(s: Seen) -> Option<u64> { if s.showing is .Some(now) { now.at } else { .None } }
+
+/// Counts what the view has shown for its wait. True when it counted.
+pub fn Seen.count(mut s: Seen, clock: u64) -> bool {
+    let .Some(now) = s.showing else { return false }
+    let .Some(at) = now.at else { return false }
+    if clock < at { return false }
+    s.showing = .None
+    let all = std.mem.replace(mut s.spans, [])
+    all.push(now.span)
+    all.sort()
+    for one in all {
+        let n = s.spans.len()
+        // A point between two spans is their rounding.
+        if n > 0 && one.top <= s.spans[n - 1].bottom + 1 { s.spans[n - 1].bottom = std.num.max(s.spans[n - 1].bottom, one.bottom) } else { s.spans.push(one) }
+    }
+    true
+}
+
+/// Every point of the body has shown, but for the last one's rounding.
+pub fn Seen.whole(s: Seen) -> bool { s.height > 0 && !s.spans.is_empty() && s.spans[0].top == 0 && s.spans[0].bottom + 1 >= s.height }
+
+/// The first point that has not shown.
+pub fn Seen.unseen_from(s: Seen) -> u32 { if !s.spans.is_empty() && s.spans[0].top == 0 { s.spans[0].bottom } else { 0 } }
+
+priv fn Seen.covers(s: Seen, span: Span) -> bool { s.spans.any({ a => a.top <= span.top && span.bottom <= a.bottom }) }

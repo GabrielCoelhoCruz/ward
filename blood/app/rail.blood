@@ -1,175 +1,616 @@
-/// The rail: the asks on the panel and what a press on one does. It has no window and no clock: `now`
-/// is monotonic milliseconds, and an answer to send is left in `sent`.
+/// The rail: the board as the user sees it, and what each press on it does. It has no window and touches
+/// nothing outside: `clock` is monotonic milliseconds, `now` is milliseconds since 1970, and what has to
+/// be done is left in `orders`. After every change `poll` runs the clockwork (`clockwork.blood`).
 namespace ward.app
 
-/// How long an armed Allow waits for its second press.
+/// How long an armed Allow or Undo waits for its second press.
 pub const CONFIRM_MS: u64 = 3_000
 /// How long after its buttons appear, move or change an ask ignores presses: they were aimed at what was
 /// there before.
 pub const SETTLE_MS: u64 = 300
-/// A command with more lines than this unfolds before it can be allowed.
-pub const FOLDED_LINES: u64 = 6
+/// How long a row says why its session did not open, and that a message went.
+pub const JUMP_ERROR_MS: u64 = 4_000
+pub const SENT_MS: u64 = 1_600
+/// A run at least this long alerts when it stops.
+pub const LONG_RUN_MS: u64 = 120_000
+/// A wait at least this long turns the closed strip's count and age to the warning colour.
+pub const LATE_MS: u64 = 300_000
 
-/// What the Allow button says.
 @derive(Copy, Eq, Show)
-pub enum Face {
-    AllowOnce
-    /// Armed: the second press sends.
-    Confirm
-    /// Part of the command doesn't show yet.
-    Review
-    /// The command draws other than it reads: only Deny works here.
-    Unreadable
-    Sending
+pub enum Layout {
+    /// The panel under the menu bar. Closed, nothing is on screen.
+    Hud
+    /// The strip on a screen edge, which opens on hover.
+    Edge
 }
+
+/// Where an ask shows: its row in the panel, or the answer card. Each lays it out at its own height.
+@derive(Copy, Eq, Hash, Show)
+pub enum Pane { Row, Card }
 
 /// Where one ask is between its first press and its answer.
 @derive(Eq, Show)
-priv enum Step {
-    Armed { until: u64 }
-    Sending
+pub enum Step {
+    /// Armed on this content; a second press before `until` sends.
+    Confirm { until: u64, content: str }
+    Sending { answer: ward.feeds.Answer }
     Failed { why: str }
 }
 
-/// A press, pinned to the ask and the content its button was drawn for.
+/// Where a message to a session is.
 @derive(Eq, Show)
-pub struct Press { pub ask: str, pub content: str, pub answer: Answer }
+pub enum PromptStep { Sending, Sent { until: u64 }, Failed { why: str } }
 
+/// What the open text box answers.
 @derive(Eq, Show)
-pub struct Sent { pub ask: str, pub answer: Answer }
+pub enum Target {
+    Prompt { to: ward.feeds.PromptTo, delivery: ward.feeds.Delivery }
+    Reason { to: ward.feeds.Reply }
+    Text { to: ward.feeds.Reply }
+}
 
-/// Where an ask's buttons were last, and since when.
+/// The same box: a message box stays itself when Steer now or Queue for later is picked.
+pub fn Target.same_box(a: Target, b: Target) -> bool {
+    if a is .Prompt { to: x, .. } && b is .Prompt { to: y, .. } { return x == y }
+    a == b
+}
+
+/// What Return sends; blank text sends nothing.
+pub fn Target.outgoing(t: Target, typed: str) -> Option<ward.feeds.Outgoing> {
+    let text = ward.feeds.trim(typed)
+    if text.is_empty() { return .None }
+    .Some(match t {
+        .Prompt { to, delivery } => .Prompt { to: to.clone(), text, delivery: delivery.clone() }
+        .Reason(to) => .Answer { to: to.clone(), answer: .Deny(.Some(text)) }
+        .Text(to) => .Answer { to: to.clone(), answer: .Text(text) }
+    })
+}
+
+/// What a press on Allow does now.
+@derive(Copy, Eq, Show)
+pub enum Gate {
+    Send
+    /// Destructive: the first press arms.
+    Arm
+    /// Part of the ask doesn't show yet: the press unfolds it.
+    Review
+    /// The rail can't show it whole: the press opens the session.
+    Open
+}
+
+/// An ask's context as the rail has it.
+@derive(Eq, Show)
+pub enum Loaded { Loading, Ready { context: ward.feeds.Context }, Nothing }
+
+/// Where an ask's buttons are on the screen, and since when.
 @derive(Copy, Eq)
 priv struct Rest { y: f32, since: u64 }
 
+/// An answered ask's glyph turning into dots on its row.
+@derive(Eq, Show)
+pub struct Dissolve { pub key: ward.feeds.Key, pub is_question: bool, pub start: u64 }
+
+/// The fire of a destructive ask that is no longer armed.
+@derive(Eq, Show)
+pub struct Cooling { pub key: ward.feeds.Key, pub armed: u64, pub at: u64 }
+
+/// The answer card that is open.
+@derive(Eq, Show)
+pub struct Answering {
+    /// `.None`: nothing waited when it opened.
+    pub request: Option<str>
+    pub is_typing: bool = false
+    /// Its answer went out from the card, so the card steps on once the ask leaves.
+    pub is_answered: bool = false
+    pub scroll: f32 = 0.0
+    /// The key of the piece the keyboard is on.
+    pub focus: str = CARD_HEAD
+}
+
+/// The row under the pointer. It stays there while rows above it come, go or grow; when it leaves its own
+/// place, a blank keeps its room, so no other button slides in under the pointer.
+@derive(Eq, Show)
+pub struct Hold { pub key: ward.feeds.Key, y: f32, h: f32, section: Section, next: Option<ward.feeds.Key> }
+
+/// What the row says after its Undo, and that line's help.
+@derive(Eq, Show)
+pub struct Note { pub line: str, pub help: str }
+
+/// A long run that stopped.
+@derive(Eq, Show)
+pub struct Finished {
+    pub session: ward.feeds.Session
+    pub started: u64
+    /// The panel is closed and alerts are on, so it also rings.
+    pub rings: bool
+}
+
 pub struct Rail {
-    pub asks: Vec<Ask>
-    pub is_open: bool
-    /// Answers for the feeds to send, oldest first. Whoever sends them empties it.
-    pub sent: Vec<Sent>
-    priv steps: Map<str, Step>
-    priv unfolded: Set<str>
-    priv rests: Map<str, Rest>
-    priv unheard: Vec<str>
+    pub board: ward.feeds.Board
+    pub now: u64 = 0
+    pub is_open: bool = false
+    pub layout: Layout = .Hud
+    /// On the left screen edge.
+    pub is_left: bool = false
+    pub is_reduced: bool = false
+    /// Ring for a new ask or a finished run while the panel is closed.
+    pub alert: bool = true
+    /// For a folder written with `~`.
+    pub home: str = ""
+    /// Today, as `YYYYMMDD`, for the wait statistic.
+    pub day: u32 = 0
+    pub waits: ward.feeds.WaitLog = ward.feeds.WaitLog {}
+    /// A wait was noted since whoever saves them last did.
+    pub is_waits_new: bool = false
+    pub judge: Judge
+    /// For the link, oldest first. Whoever performs them empties it.
+    pub orders: Vec<Order>
+    pub replies: Map<str, Step>
+    pub prompts: Map<ward.feeds.Key, PromptStep>
+    notes: Map<ward.feeds.Key, str>
+    pub draft: Option<Target> = .None
+    /// What is typed in the open box, under a row or on the card.
+    pub typed: str = ""
+    sent: Map<str, (ward.feeds.Key, ward.feeds.Ask)>
+    /// Asks denied while armed: their Allow keeps its armed face until they clear.
+    held: Set<str>
+    pub contexts: Map<str, Loaded>
+    pub unfolded: Set<str>
+    jump_errors: Map<ward.feeds.Key, (str, u64)>
+    pub answering: Option<Answering> = .None
+    pub changes: Map<ward.feeds.Key, Changes>
+    undo_armed: Map<ward.feeds.Key, u64>
+    undone: Map<ward.feeds.Key, Note>
+    repo_lines: Map<ward.feeds.Key, str>
+    seen: Map<(Pane, str), Seen>
+    reviewed: Set<str>
+    rests: Map<(Pane, str), Rest>
+    /// The panes whose window is still coming up: nothing in them has shown, and no press lands.
+    pub coming: Vec<Pane>
+    /// When each row's text has faded in, since the panel opened or the row came.
+    drawn: Map<ward.feeds.Key, u64>
+    pub scroll: f32 = 0.0
+    /// How tall what stands under the rows in the list is.
+    pub tail: f32 = 0.0
+    /// How tall the screen's room for the panel is.
+    pub room: f32 = 680.0
+    /// The panel's top in that room.
+    pub top: f32 = 0.0
+    hold: Option<Hold> = .None
+    pub pointer: Option<Pointer> = .None
+    pressed: Option<(str, Act)> = .None
+    /// When the pointer that left closes the panel, or the one over the strip opens it.
+    leaves_at: Option<u64> = .None
+    enters_at: Option<u64> = .None
+    pub dissolves: Vec<Dissolve>
+    burning: Map<str, (ward.feeds.Key, u64)>
+    pub coolings: Vec<Cooling>
+    running: Map<ward.feeds.Key, u64>
+    asks_known: Set<str>
+    feeds_known: Set<ward.feeds.Tool>
+    feeds_down: Set<ward.feeds.Tool>
 }
 
-pub fn Rail.new() -> Rail { Rail { asks: [], is_open: false, sent: [], steps: [], unfolded: Set.new(), rests: [], unheard: [] } }
-
-/// The feeds' asks, oldest first, in place of the ones before.
-pub fn Rail.load(mut r: Rail, move asks: Vec<Ask>, now: u64) {
-    let before = std.mem.replace(mut r.asks, move asks)
-    for a in r.asks {
-        let known = before.find_index({ b => b.id == a.id })
-        if known is .None && !r.is_open { r.unheard.push("${ward.plugins.tidy(a.title, 60)}: ${ward.plugins.tidy(a.command, 80)}") }
-        // Another command under the same id is another ask.
-        if known is .Some(i) { if before[i].content() != a.content() { r.forget(a.id) } }
+pub fn Rail.new(judge: Judge) -> Rail {
+    Rail {
+        board: ward.feeds.Board.new(), judge, orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
+        contexts: [], unfolded: Set.new(), jump_errors: [], changes: [], undo_armed: [], undone: [], repo_lines: [], seen: [], reviewed: Set.new()
+        rests: [], coming: [], drawn: [], dissolves: [], burning: [], coolings: [], running: [], asks_known: Set.new(), feeds_known: Set.new(), feeds_down: Set.new()
     }
-    for b in before { if !r.asks.any({ a => a.id == b.id }) { r.forget(b.id) } }
-    r.settle(now)
 }
 
-priv fn Rail.forget(mut r: Rail, id: str) {
-    let _ = r.steps.remove(id)
-    let _ = r.unfolded.remove(id)
-    let _ = r.rests.remove(id)
+// ---------------------------------------------------------------- the board, read
+
+pub fn Rail.rows(r: Rail) -> Vec<ward.feeds.Session> { r.board.rows(r.now) }
+
+pub fn Rail.session(r: Rail, key: ward.feeds.Key) -> Option<ward.feeds.Session> { if r.board.get(key) is .Some(s) { .Some(s.to_owned()) } else { .None } }
+
+/// The row whose top ask is `request`.
+pub fn Rail.asking(r: Rail, request: str) -> Option<ward.feeds.Session> {
+    for s in r.rows() { if s.top_ask() is .Some(a) && a.id == request { return .Some(s.clone()) } }
+    .None
 }
 
-pub fn Rail.open(mut r: Rail, now: u64) {
-    r.is_open = true
-    r.unheard.clear()
-    r.rests = []
-    r.settle(now)
+/// Where an answer to `s`'s ask goes. Nothing for a stale row, a program that only reports through Rex, or
+/// an ask the rail can't answer.
+pub fn Rail.answerable(r: Rail, s: ward.feeds.Session) -> Option<ward.feeds.Reply> {
+    if s.stale { return .None }
+    let reply = s.top_ask()?.reply?
+    if reply.route.tool() is .Rex { .None } else { .Some(reply) }
 }
 
-/// Closing disarms.
-pub fn Rail.close(mut r: Rail) {
-    r.is_open = false
-    for a in r.asks { if r.steps.get_view(a.id) is .Some(.Armed(_)) { let _ = r.steps.remove(a.id) } }
+fn Rail.messageable(r: Rail, s: ward.feeds.Session) -> Option<ward.feeds.PromptTo> {
+    if s.stale { .None } else { s.prompt.clone() }
 }
 
-/// Notes which asks' buttons are not where they were.
-priv fn Rail.settle(mut r: Rail, now: u64) {
-    let y: f32 = 0.0
-    for i in 0..r.asks.len() {
-        y += r.height(r.asks[i])
-        let id = r.asks[i].id.clone()
-        let still = if r.rests.lookup(id) is .Some(rest) { rest.y == y } else { false }
-        if !still { r.rests.insert(id, Rest { y, since: now }) }
-    }
+fn Rail.is_sending(r: Rail, request: str) -> bool { r.replies.get_view(request) is .Some(.Sending(_)) }
+
+/// The kinds of destruction in `ask`, by its command or by the policy where it runs.
+pub fn Rail.danger(r: Rail, ask: ward.feeds.Ask) -> Vec<str> { ask.danger(r.board, { c => r.judge.kinds(c) }) }
+
+fn Rail.is_dangerous(r: Rail, ask: ward.feeds.Ask) -> bool { !r.danger(ask).is_empty() }
+
+/// The change `s`'s ask makes: from its own hook, else from the session's last turn when that changes the
+/// file the ask names.
+pub fn Rail.change(r: Rail, s: ward.feeds.Session) -> Option<ward.feeds.Change> {
+    let ask = s.top_ask()?
+    if is_held(ask) { return ward.feeds.hook_change(r.board, ask.id) }
+    let .Some(.Ready(context)) = r.contexts.lookup(ask.id) else { return .None }
+    let change = context.change?
+    if names_file(ask.summary, change.path) { .Some(change) } else { .None }
 }
 
-pub fn Rail.face(r: Rail, a: Ask, now: u64) -> Face {
-    if !a.shows_as_is() { return if r.steps.get_view(a.id) is .Some(.Sending) { .Sending } else { .Unreadable } }
-    match r.steps.get_view(a.id) {
-        .Some(.Sending) => .Sending
-        .Some(.Armed(until)) if now < until => .Confirm
-        _ => if r.is_folded(a) { .Review } else { .AllowOnce }
-    }
+/// A Claude Code or Codex hook waits for this answer.
+fn is_held(ask: ward.feeds.Ask) -> bool { if ask.reply is .Some(reply) { reply.route is .Claude { .. } | .Codex { .. } } else { false } }
+
+/// The file `summary` names is `path`, or it names none.
+priv fn names_file(summary: str, path: str) -> bool {
+    let .Some(p) = ward.feeds.split_once(summary, ": ") else { return true }
+    let named = ward.feeds.trim(p.1)
+    while named.starts_with("./") { named = named[2..].clone() }
+    named.is_empty() || path == named || path.ends_with("/$named") || named.ends_with("/$path")
 }
 
-pub fn Rail.is_folded(r: Rail, a: Ask) -> bool { !r.unfolded.contains(a.id) && wrap(a.command, LINE_CELLS).len() > FOLDED_LINES }
+/// `text` draws as it reads, and no wider than the rail reckons.
+priv fn reads_true(text: str) -> bool {
+    for c in text.chars() { if is_wider(c) { return false } }
+    ward.feeds.shows_as_is(text)
+}
 
-/// Why the last answer to `ask` didn't go; empty when nothing failed.
-pub fn Rail.trouble(r: Rail, ask: str) -> str { if r.steps.get_view(ask) is .Some(.Failed(why)) { why.clone() } else { "" } }
-
-/// Does what the pressed button said, unless it has moved, changed or gone since it was drawn.
-pub fn Rail.press(mut r: Rail, p: Press, now: u64) {
-    if !r.is_open { return }
-    let .Some(i) = r.asks.find_index({ a => a.id == p.ask && a.content() == p.content }) else { return }
-    let rested = if r.rests.lookup(p.ask) is .Some(rest) { now >= rest.since + SETTLE_MS } else { false }
-    if !rested { return }
-    let face = r.face(r.asks[i], now)
-    if face is .Sending { return }
-    if p.answer is .Deny { r.send(p); return }
-    match face {
-        .AllowOnce if r.asks[i].is_destructive() => {
-            r.steps.insert(p.ask.clone(), .Armed(now + CONFIRM_MS))
-            // The button says something else now, so the second half of a double-click isn't an answer.
-            if r.rests.lookup(p.ask) is .Some(rest) { r.rests.insert(p.ask.clone(), Rest { y: rest.y, since: now }) }
+/// The row shows every line of `change`: they fit its diff, none is cut, and none draws other than it
+/// reads. A context line counts too: it can hide what moved around it.
+pub fn shows_whole(change: ward.feeds.Change) -> bool {
+    let changed: u64 = 0
+    for l in change.lines {
+        let ok = match l {
+            .Add(t) | .Del(t) => { changed += 1; line_shows(t) }
+            .Same(t) => line_shows(t)
+            .Hunk(t) => line_shows("@@ $t")
+            .Gap => true
         }
-        .AllowOnce | .Confirm => r.send(p)
-        .Review => { let _ = r.unfolded.insert(p.ask.clone()); r.settle(now) }
-        .Unreadable | .Sending => {}
+        if !ok { return false }
+    }
+    changed > 0 && change.lines.len() <= DIFF_ROWS && changed == change.added + change.removed
+}
+
+priv fn line_shows(text: str) -> bool { Type.Diff.wrap(text, DIFF_W).len() <= DIFF_WRAP && reads_true(text.replace("\t", " ")) }
+
+/// `ask`'s change may still come.
+fn Rail.is_loading(r: Rail, ask: ward.feeds.Ask) -> bool { !is_held(ask) && (r.contexts.get_view(ask.id).is_none() || r.contexts.get_view(ask.id) is .Some(.Loading)) }
+
+/// `s`'s ask has text its row doesn't show at rest.
+fn Rail.hides_text(r: Rail, s: ward.feeds.Session) -> bool {
+    let .Some(ask) = s.top_ask() else { return false }
+    ask.kind is .Approval && (Type.Code.wrap(request_text(ask.summary, s.dir), CODE_W).len() > REQUEST_LINES || ask.edits_file() || r.change(s).is_some())
+}
+
+pub fn Rail.gate(r: Rail, s: ward.feeds.Session) -> Gate {
+    let .Some(ask) = s.top_ask() else { return .Send }
+    if ask.kind is .Approval && !reads_true(ask.summary) { return .Open }
+    let is_unfolded = r.unfolded.contains(ask.id)
+    let allow: Gate = if r.is_dangerous(ask) { .Arm } else { .Send }
+    if ask.edits_file() {
+        let .Some(change) = r.change(s) else { return if r.is_loading(ask) { .Review } else { .Open } }
+        return if !shows_whole(change) { .Open } else if is_unfolded { allow } else { .Review }
+    }
+    // The demo shows Review first, so a new user sees the whole turn before Allow.
+    if allow is .Arm && !is_unfolded && (r.hides_text(s) || s.key.tool is .Demo) { .Review } else { allow }
+}
+
+/// Allow counts only once every point of the ask has shown: a destructive command and a file edit.
+fn Rail.is_watched(r: Rail, s: ward.feeds.Session) -> bool {
+    let .Some(ask) = s.top_ask() else { return false }
+    r.gate(s) is .Send | .Arm && (r.is_dangerous(ask) || ask.edits_file())
+}
+
+/// Everything a press on `s`'s Allow agrees to. What has shown, an armed Allow and a press hold for this
+/// content only.
+pub fn Rail.content(r: Rail, s: ward.feeds.Session) -> str {
+    let .Some(ask) = s.top_ask() else { return "" }
+    let parts: Vec<str> = [ask.id.clone(), if ask.kind is .Input { "?" } else { "!" }, ask.summary.clone(), s.dir.clone()]
+    for d in r.danger(ask) { parts.push("danger $d") }
+    if ask.reply is .Some(reply) && reply.shape is .Permission(always) { for a in always { parts.push("always $a") } }
+    if r.change(s) is .Some(c) {
+        parts.push("${c.path} ${c.added} ${c.removed}")
+        for l in c.lines { parts.push(match l { .Add(t) => "+$t", .Del(t) => "-$t", .Same(t) => " $t", .Hunk(t) => "@$t", .Gap => "~" }) }
+    }
+    std.json.encode<Vec<str>>(parts)
+}
+
+fn Rail.seen_in(r: Rail, pane: Pane, request: str, content: str) -> Seen {
+    if r.seen.lookup((pane, request.clone())) is .Some(s) && s.content == content { s } else { Seen.new(content) }
+}
+
+/// Every point of the ask, as it is now, has shown in its row or on the card.
+pub fn Rail.has_seen(r: Rail, request: str, content: str) -> bool { r.seen_in(.Row, request, content).whole() || r.seen_in(.Card, request, content).whole() }
+
+/// The patterns Always would save: none on a destructive ask, or one whose Allow opens the session.
+pub fn Rail.always(r: Rail, s: ward.feeds.Session) -> Vec<str> {
+    let (.Some(reply), .Some(ask)) = (r.answerable(s), s.top_ask()) else { return [] }
+    if reply.shape is .Permission(always) && !r.is_dangerous(ask) && !(r.gate(s) is .Open) { always } else { [] }
+}
+
+/// The rule Allow repo would save: for a shell command a Claude Code or Codex hook holds, since ward's
+/// own policy decides those, and only where Allow sends at once.
+pub fn Rail.repo_rule(r: Rail, s: ward.feeds.Session) -> Option<str> {
+    let ask = s.top_ask()?
+    if !is_held(ask) { return .None }
+    let command = ward.feeds.past(ask.summary, "shell: ")?
+    let reply = r.answerable(s)?
+    if !(reply.shape is .Permission(_)) || !(r.gate(s) is .Send) || r.is_sending(ask.id) { return .None }
+    r.judge.repo_rule(command)
+}
+
+/// Where `s` works, told apart from every other row's folder of the same name.
+pub fn Rail.place(r: Rail, s: ward.feeds.Session) -> str { ward.feeds.place_name_among(untilde(s.dir, r.home), [untilde(o.dir, r.home) for o in r.rows()]) }
+
+priv fn untilde(path: str, home: str) -> str {
+    if home.is_empty() || !(path == "~" || path.starts_with("~/")) { return path.clone() }
+    "${ward.feeds.trim_end_set(home, "/")}${path[1..]}"
+}
+
+// ---------------------------------------------------------------- presses
+
+/// `request`'s buttons have stayed where they are in `pane`.
+fn Rail.has_settled(r: Rail, pane: Pane, request: str, clock: u64) -> bool { if r.rests.lookup((pane, request.clone())) is .Some(rest) { clock >= rest.since + SETTLE_MS } else { false } }
+
+/// The buttons say something else now, so the second half of a double-click is no answer.
+priv fn Rail.unsettle(mut r: Rail, request: str, clock: u64) {
+    for pane in [Pane.Row, .Card] { if r.rests.lookup((pane, request.clone())) is .Some(rest) { r.rests.insert((pane, request.clone()), Rest { y: rest.y, since: clock }) } }
+}
+
+/// The session and reply of a press on `key`'s ask in `pane`, when the ask is still what its button was
+/// drawn for, the buttons have rested and no answer is on its way.
+priv fn Rail.taken(r: Rail, pane: Pane, key: ward.feeds.Key, content: str, clock: u64) -> Option<(ward.feeds.Session, ward.feeds.Reply)> {
+    let s = r.session(key)?
+    let reply = r.answerable(s)?
+    if r.content(s) != content || r.is_sending(reply.request()) || !r.has_settled(pane, reply.request(), clock) { return .None }
+    .Some((s, reply))
+}
+
+fn Rail.press_allow(mut r: Rail, pane: Pane, key: ward.feeds.Key, content: str, clock: u64) {
+    let .Some((s, reply)) = r.taken(pane, key, content, clock) else { return }
+    if !(reply.shape is .Permission(_)) { return }
+    let request = reply.request()
+    let gate = r.gate(s)
+    if gate is .Review { let _ = r.unfolded.insert(request.clone()); r.reveal(pane, key); return }
+    if gate is .Open { r.open_session(key); return }
+    if r.is_watched(s) && !r.has_seen(request, content) { r.review(pane, s); return }
+    if gate is .Arm {
+        let armed = if r.replies.lookup(request) is .Some(.Confirm { until, content: on }) { clock < until && on == content } else { false }
+        if !armed {
+            r.replies.insert(request.clone(), .Confirm { until: clock + CONFIRM_MS, content: content.clone() })
+            r.unsettle(request, clock)
+            return
+        }
+    }
+    r.answer(reply, .Allow)
+}
+
+fn Rail.press_always(mut r: Rail, pane: Pane, key: ward.feeds.Key, content: str, clock: u64) {
+    let .Some((s, reply)) = r.taken(pane, key, content, clock) else { return }
+    if r.always(s).is_empty() || !(r.gate(s) is .Send) || (r.is_watched(s) && !r.has_seen(reply.request(), content)) { return }
+    r.answer(reply, .AllowAlways)
+}
+
+fn Rail.press_repo(mut r: Rail, pane: Pane, key: ward.feeds.Key, content: str, clock: u64) {
+    let .Some((s, reply)) = r.taken(pane, key, content, clock) else { return }
+    let .Some(rule) = r.repo_rule(s) else { return }
+    if r.is_watched(s) && !r.has_seen(reply.request(), content) { return }
+    r.orders.push(.AllowRepo { key: key.clone(), dir: s.dir.clone(), command: rule })
+    r.answer(reply, .Allow)
+}
+
+fn Rail.press_deny(mut r: Rail, pane: Pane, key: ward.feeds.Key, content: str, clock: u64) {
+    let .Some((_, reply)) = r.taken(pane, key, content, clock) else { return }
+    if reply.shape is .Permission(_) { r.deny(reply, .None) }
+}
+
+priv fn Rail.deny(mut r: Rail, reply: ward.feeds.Reply, reason: Option<str>) {
+    if r.replies.get_view(reply.request()) is .Some(.Confirm { .. }) { let _ = r.held.insert(reply.request()) }
+    r.answer(reply, .Deny(reason.clone()))
+}
+
+fn Rail.press_choice(mut r: Rail, pane: Pane, key: ward.feeds.Key, content: str, value: str, clock: u64) {
+    let .Some((_, reply)) = r.taken(pane, key, content, clock) else { return }
+    if reply.shape is .Question { .. } { r.answer(reply, .Choose(value.clone())) }
+}
+
+/// Sends `answer`, unless one is already on its way. The demo's goes to no tool: the board takes it.
+priv fn Rail.answer(mut r: Rail, to: ward.feeds.Reply, answer: ward.feeds.Answer) {
+    let request = to.request()
+    if r.is_sending(request) { return }
+    let key = to.route.key()
+    let .Some(s) = r.session(key) else { return }
+    let .Some(i) = s.asks.find_index({ a => a.id == request }) else { return }
+    r.sent.insert(request.clone(), (key, s.asks[i].clone()))
+    r.replies.insert(request.clone(), .Sending(answer.clone()))
+    if to.route is .Demo { .. } { let _ = ward.feeds.demo_answer(mut r.board, request, answer, r.now); return }
+    r.orders.push(.Send(.Answer { to: to.clone(), answer: answer.clone() }))
+}
+
+pub fn Rail.open_session(mut r: Rail, key: ward.feeds.Key) { if r.session(key) is .Some(s) { r.orders.push(.Open { jump: r.board.jump(s), title: s.title.clone() }) } }
+
+/// Opens the session that has waited longest.
+pub fn Rail.open_next(mut r: Rail) { if r.board.next_decision() is .Some(s) { r.open_session(s.key) } }
+
+/// The first press arms, the second one within `CONFIRM_MS` rolls back. Pinned to the checkpoint.
+fn Rail.press_undo(mut r: Rail, key: ward.feeds.Key, checkpoint: str, clock: u64) {
+    let (.Some(changes), .Some(s)) = (r.changes.lookup(key), r.session(key)) else { return }
+    if changes.checkpoint != checkpoint { return }
+    let armed = r.undo_armed.lookup(key)
+    if armed is .Some(until) && clock < until {
+        // The second half of a double-click is no answer.
+        if clock < until - CONFIRM_MS + SETTLE_MS { return }
+        let _ = r.undo_armed.remove(key)
+        let _ = r.changes.remove(key)
+        r.undone.insert(key.clone(), Note { line: UNDOING, help: undo_help(changes.stat) })
+        r.orders.push(.Undo { key: key.clone(), dir: s.dir.clone(), checkpoint: changes.checkpoint.clone() })
+        return
+    }
+    r.undo_armed.insert(key.clone(), clock + CONFIRM_MS)
+}
+
+// ---------------------------------------------------------------- text boxes
+
+/// A press on a button that opens a text box, or closes the one it opened.
+fn Rail.press_draft(mut r: Rail, target: Target, clock: u64) {
+    let request: str = match target { .Reason(to) | .Text(to) => to.request(), _ => "" }
+    if !request.is_empty() && (!r.has_settled(.Row, request, clock) || r.is_sending(request)) { return }
+    r.open_draft(target)
+}
+
+pub fn Rail.open_draft(mut r: Rail, target: Target) {
+    if r.draft.clone() is .Some(open) { if open.same_box(target) { r.close_draft(); return } }
+    r.answering = .None
+    r.notes.clear()
+    if target is .Prompt { to, .. } && r.prompts.get_view(to.key()) is .Some(.Failed(_)) { let _ = r.prompts.remove(to.key()) }
+    r.draft = .Some(target.clone())
+    r.typed = ""
+    if r.slot() is .Some(slot) { r.scroll_to_show(slot.y, slot.h) }
+}
+
+pub fn Rail.close_draft(mut r: Rail) {
+    if r.draft.is_none() { return }
+    r.draft = .None
+    r.typed = ""
+    r.notes.clear()
+}
+
+/// Return in the open box, under a row or on the card.
+pub fn Rail.enter(mut r: Rail, clock: u64) {
+    if r.answering.clone() is .Some(card) {
+        if !card.is_typing { r.press_focused(clock); return }
+        let .Some(target) = r.card_target() else { return }
+        let .Some(.Answer { to, answer }) = target.outgoing(r.typed) else { return }
+        if r.is_sending(to.request()) { return }
+        if answer is .Deny(reason) { r.deny(to, reason) } else { r.answer(to, answer) }
+        r.answering = .Some(Answering { is_typing: false, is_answered: true, focus: CARD_HEAD, ..card })
+        r.typed = ""
+        return
+    }
+    let .Some(target) = r.draft.clone() else { return }
+    match target.outgoing(r.typed) {
+        .None => return
+        .Some(.Answer { to, answer }) => if answer is .Deny(reason) { r.deny(to, reason) } else { r.answer(to, answer) }
+        .Some(.Prompt { to, text, delivery }) => {
+            if !r.may_steer(to, delivery) { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()); return }
+            r.prompts.insert(to.key(), .Sending)
+            r.orders.push(.Send(.Prompt { to, text, delivery }))
+        }
+    }
+    r.close_draft()
+}
+
+/// Escape: closes what has the keys, which gives them back, and sends nothing.
+pub fn Rail.escape(mut r: Rail) {
+    if r.answering.is_some() { r.answering = .None; r.typed = "" } else { r.close_draft() }
+}
+
+/// A steer goes only into the run it was aimed at. It never becomes a queue: the user picks again.
+priv fn Rail.may_steer(r: Rail, to: ward.feeds.PromptTo, delivery: ward.feeds.Delivery) -> bool {
+    let .Steer(run) = delivery else { return true }
+    if r.session(to.key()) is .Some(s) { s.state() is .Running && s.run == .Some(run.clone()) } else { false }
+}
+
+/// The run a message to `to` would steer: a T3 Code thread's, while it works.
+fn Rail.steerable(r: Rail, to: ward.feeds.PromptTo) -> Option<str> {
+    let s = r.session(to.key())?
+    if !(s.key.tool is .T3) || !(s.state() is .Running) || r.messageable(s).is_none() { return .None }
+    s.run
+}
+
+/// The box offers Steer now and Queue for later.
+pub fn Rail.offers_choice(r: Rail, target: Target) -> bool { if target is .Prompt { to, delivery } { delivery is .Steer(_) || r.steerable(to).is_some() } else { false } }
+
+/// A press on Steer now or Queue for later. The text stays.
+pub fn Rail.choose(mut r: Rail, steer: bool) {
+    let .Some(.Prompt { to, .. }) = r.draft.clone() else { return }
+    let _ = r.notes.remove(to.key())
+    if !steer { r.draft = .Some(.Prompt { to, delivery: .Queue }); return }
+    if r.steerable(to) is .Some(run) { r.draft = .Some(.Prompt { to, delivery: .Steer(run) }) } else { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()) }
+}
+
+// ---------------------------------------------------------------- what the link says
+
+pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
+    match heard {
+        .Sent { out, failed } => match out {
+            .Answer { to, .. } => if failed is .Some(why) && r.is_sending(to.request()) {
+                r.replies.insert(to.request(), .Failed(why.clone()))
+                let _ = r.held.remove(to.request())
+            }
+            .Prompt { to, .. } => r.prompts.insert(to.key(), if failed is .Some(why) { .Failed(why.clone()) } else { .Sent(clock + SENT_MS) })
+        }
+        .JumpFailed { jump, why } => for s in r.rows() { if r.board.jump(s) == jump { r.jump_errors.insert(s.key.clone(), (why.clone(), clock + JUMP_ERROR_MS)) } }
+        .Context { ask, context } => if r.contexts.contains(ask) { r.contexts.insert(ask.clone(), if context is .Some(c) { .Ready(c.clone()) } else { .Nothing }) }
+        .Changed { key, changes } => {
+            let _ = r.undone.remove(key)
+            let _ = r.repo_lines.remove(key)
+            let _ = r.undo_armed.remove(key)
+            if changes is .Some(c) { r.changes.insert(key.clone(), c.clone()) } else { let _ = r.changes.remove(key) }
+        }
+        .Undone { key, result } => r.undone.insert(key.clone(), match result {
+            .Ok(safety) => Note { line: undone_line(safety), help: undone_help(safety) }
+            .Err(why) => Note { line: "Undo failed: $why", help: why.clone() }
+        })
+        .RepoSaved { key, result } => r.repo_lines.insert(key.clone(), match result { .Ok(rule) => repo_saved_line(rule), .Err(why) => repo_failed_line(why) })
+        .ShowDemo => r.show_demo(clock)
     }
 }
 
-priv fn Rail.send(mut r: Rail, p: Press) {
-    r.steps.insert(p.ask.clone(), .Sending)
-    r.sent.push(Sent { ask: p.ask.clone(), answer: p.answer })
+/// Puts a fresh demo ask on the rail and opens the panel on it.
+pub fn Rail.show_demo(mut r: Rail, clock: u64) {
+    ward.feeds.demo_show(mut r.board, r.now)
+    if !r.is_open { r.open(clock) }
 }
 
-/// An answer didn't go. The row grows by the reason, so the buttons rest again.
-pub fn Rail.failed(mut r: Rail, ask: str, why: str, now: u64) {
-    if !r.asks.any({ a => a.id == ask }) { return }
-    r.steps.insert(ask.clone(), .Failed(ward.plugins.tidy(why, 60)))
-    r.settle(now)
-}
-
-/// When the panel next has to be drawn again by itself: the first armed Allow to run out.
-pub fn Rail.next_change(r: Rail, now: u64) -> Option<u64> {
-    let first: Option<u64> = .None
-    for a in r.asks {
-        if r.steps.get_view(a.id) is .Some(.Armed(until)) { if until > now && until < (first ?? std.u64.MAX) { first = .Some(until) } }
+/// The asks to alert for as `title: request`: each that arrived live since the last call, and each a feed
+/// found right after a reconnect. A feed's first sync is quiet, and so is an open panel.
+pub fn Rail.take_alerts(mut r: Rail) -> Vec<str> {
+    let back: Set<ward.feeds.Tool> = Set.new()
+    for tool in ward.feeds.feed_tools() {
+        match r.board.health(tool) {
+            .Live(_) => { if r.feeds_down.remove(tool) { let _ = back.insert(tool) }; let _ = r.feeds_known.insert(tool) }
+            .Down { .. } => if r.feeds_known.contains(tool) { let _ = r.feeds_down.insert(tool) }
+            _ => {}
+        }
     }
-    first
+    let fresh: Vec<str> = []
+    let known: Set<str> = Set.new()
+    for s in r.rows() {
+        for a in s.asks {
+            if !s.stale && !r.asks_known.contains(a.id) && (a.live || back.contains(s.key.tool)) { fresh.push("${ward.plugins.tidy(s.title, 60)}: ${ward.plugins.tidy(a.summary, 80)}") }
+            let _ = known.insert(a.id.clone())
+        }
+    }
+    r.asks_known = known
+    if r.is_open || !r.alert { [] } else { fresh }
 }
 
-/// The words of one alert for every ask that came while the panel was closed, since the last call.
-pub fn Rail.take_alert(mut r: Rail) -> Option<str> {
-    let all = std.mem.replace(mut r.unheard, [])
-    if all.is_empty() { return .None }
-    let more = if all.len() > 1 { " (+${all.len() - 1} more)" } else { "" }
-    .Some("${all[0]}$more")
+/// The long runs that stopped since the last call. A failed run, a removed session, and one whose feed
+/// went down meanwhile do not count.
+pub fn Rail.take_finished(mut r: Rail) -> Vec<Finished> {
+    let out: Vec<Finished> = []
+    for one in std.mem.replace(mut r.running, []).into_entries() {
+        let .Some(s) = r.session(one.0) else { continue }
+        if !s.stale && s.base is .Idle | .Done && ward.feeds.since(s.since, one.1) >= LONG_RUN_MS { out.push(Finished { session: s, started: one.1, rings: !r.is_open && r.alert }) }
+    }
+    for s in r.rows() { if !s.stale && s.base is .Running && !(s.key.tool is .Demo) { r.running.insert(s.key.clone(), s.since) } }
+    out
 }
 
 /// What plugins may be told of the asks (`ward.plugins.facts_json` keeps to each one's permissions).
-pub fn Rail.facts(r: Rail, now: u64) -> ward.plugins.Facts {
-    let f = ward.plugins.Facts { waiting: r.asks.len() }
-    for a in r.asks {
-        let waited_ms = now.saturating_sub(a.since_ms)
-        if a.is_destructive() { f.destructive += 1 }
+pub fn Rail.facts(r: Rail) -> ward.plugins.Facts {
+    let f = ward.plugins.Facts {}
+    for s in r.rows() {
+        let .Some(a) = s.top_ask() else { continue }
+        let waited_ms = ward.feeds.since(r.now, a.since)
+        let destructive = r.is_dangerous(a)
+        f.waiting += 1
+        if destructive { f.destructive += 1 }
         f.longest_ms = std.num.max(f.longest_ms, waited_ms)
-        f.asks.push(ward.plugins.Fact { tool: a.tool.clone(), title: a.title.clone(), place: a.place.clone(), command: a.command.clone(), destructive: a.is_destructive(), waited_ms })
+        f.asks.push(ward.plugins.Fact { tool: s.key.tool.label(), title: s.title.clone(), place: r.place(s), command: a.command(), destructive, waited_ms })
     }
     f
 }

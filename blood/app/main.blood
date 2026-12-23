@@ -1,61 +1,138 @@
 /// Starts ward: the menu bar app, or one picture of a scene.
 ///
-///   ward-blood                                              the menu bar app
-///   ward-blood --scene NAME --snap FILE [--light]           draws a scene without a window
+///   ward-blood [--edge left|right]                            the menu bar app; --edge for this run only
+///   ward-blood --scene NAME --snap FILE [--light] [--at S]    draws a scene without a window
+///   ward-blood --list-scenes
 namespace ward.app
 
-@derive(Copy, Eq)
-pub enum Win { Panel }
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+/// The time now, and today's date where the user is.
+priv fn time_now() -> At needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let offset = try { std.sys.Clock.zone_offset(wall)? } catch { std.sys.IoError { .. } => 0 }
+    let ms = wall.ns / 1_000_000
+    At { clock: clock_ms(), now: ms.to_u64(), day: day_of(ms / 1_000 + offset) }
+}
 
-/// The panel's window. It never takes the keyboard, and hidden it draws nothing and sets no timer.
-priv fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>, port: Option<ward.os.Port>, now: u64) {
-    let tall = panel_height(s.rail, s.plugins)
-    let origin: Option<ui.app.Point> = if s.anchor is .Some(a) { .Some(hang(a, tall)) } else { .None }
-    sh.window_with(.Panel, "ward", ui.app.WindowSpec {
-        kind: .FloatingPanel { size: ui.app.Size { w: PANEL_W, h: tall }, origin, focus: .NoKey, visible: s.rail.is_open }
+/// `YYYYMMDD` of a second since 1970, already in local time.
+pub fn day_of(local_s: i64) -> u32 {
+    let d = std.time.civil_from_days(std.num.clamp(local_s / 86_400, 0, 2_000_000))
+    d.year.to_u32() * 10_000 + d.month.to_u32() * 100 + d.day.to_u32()
+}
+
+// ---------------------------------------------------------------- windows
+
+/// Where `win` stands, from the bottom left of the main display as macOS counts, for a window `w` by `h`.
+pub fn place(s: State, win: Win, w: f32, h: f32) -> Option<ui.app.Point> {
+    let a = s.anchor?
+    if s.rail.layout is .Hud || win is .Box && s.rail.layout is .Hud {
+        let x = std.num.clamp(a.x - PANEL_W / 2.0, a.left + 8.0, std.num.max(a.right - PANEL_W - 8.0, a.left + 8.0))
+        let y = a.y - 4.0 - h
+        return .Some(ui.app.Point { x, y })
+    }
+    // The strip's clear margin is its gap.
+    let gap = if win is .Strip { 0.0 } else { EDGE_GAP }
+    let x = if s.rail.is_left { a.left + gap } else { a.right - gap - w }
+    let top = if win is .Panel { s.rail.top } else { std.num.max((a.y - a.bottom - h) / 2.0, 0.0) }
+    .Some(ui.app.Point { x, y: a.y - top - h })
+}
+
+/// The room between the edge rail and its screen edge.
+priv const EDGE_GAP: f32 = 4.0
+
+/// How tall the panel may be on its screen.
+fn State.measure(mut s: State) { if s.anchor is .Some(a) { s.rail.room = std.num.max(a.y - a.bottom - 12.0, 300.0) } }
+
+/// Where `win` goes now.
+priv fn State.placed(s: State, win: Win, clock: u64) -> Option<ui.app.Point> {
+    if win is .Box { return s.box_place(clock) }
+    let p = s.plan(win, clock)
+    place(s, win, p.w, p.h)
+}
+
+/// Declares `win`. Until it is ready, with its faces and marks, it stands empty.
+priv fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>, win: Win, clock: u64) {
+    let p = s.plan(win, clock)
+    let origin = s.placed(win, clock)
+    let focus: ui.PanelFocus = if win is .Card || win is .Box { .NonActivating } else { .NoKey }
+    sh.window_with(win, "ward", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.app.Size { w: p.w, h: p.h }, origin, focus, visible: s.shows(win) }
         theme: if s.dark { .Dark } else { .Light }
-        capacity: 2048
+        capacity: 4096
     })
-    if port is .Some(p) { sh.fd(p.wake, .Wake) }
-    if !s.rail.is_open { return }
-    // Ages count up while they can be seen.
-    if !s.rail.asks.is_empty() { sh.every("ages", std.time.millis(1_000), .Tick) }
-    if s.rail.next_change(now) is .Some(at) { sh.at("confirm", at * 1_000_000, .Tick) }
+    if win is .Card || win is .Box { sh.on_change({ info => if info.focused { .Focused(win) } else { .Blur(win) } }) }
 }
 
-priv fn menu(s: State, has_hotkey: bool) -> Vec<ward.os.MenuLine> {
-    [
-        .Item { id: SHOW, title: if has_hotkey { "Show or hide panel  ⌥⇧Space" } else { "Show or hide panel  (another app has ⌥⇧Space)" } }
-        .Item { id: DEMO, title: "Show a demo ask" }
-        .Item { id: ALERT, title: "Alert on new ask", checked: s.alert }
-        .Separator
-        .Item { id: RELOAD, title: "Reload plugins" }
-        .Item { id: FORGET, title: "Take back plugin permissions" }
-        .Separator
-        .Item { id: QUIT, title: "Quit Ward Blood" }
-    ]
+/// When to look again. A closed HUD with nothing under way sets no timer.
+priv fn wakes(s: State, mut sh: ui.app.Shell<Win, Msg>, port: ward.os.Port, clock: u64) {
+    sh.fd(port.wake, .Tick)
+    if s.next_wake(clock) is .Some(at) { sh.at("next", at * 1_000_000, .Tick) }
+    if s.rail.frame_ms(clock) is .Some(ms) { sh.every("frame", std.time.millis(ms.to_i64()), .Tick) }
+    if s.rail.next_age() is .Some(ms) { sh.at("age", (clock + ms) * 1_000_000, .Tick) }
 }
+
+/// Over the row's room for it, in the panel.
+fn State.box_place(s: State, clock: u64) -> Option<ui.app.Point> {
+    let p = s.plan(.Panel, clock)
+    let panel = place(s, .Panel, p.w, p.h)?
+    let slot = p.find("draft")?
+    .Some(ui.app.Point { x: panel.x + slot.x, y: panel.y + p.h - slot.y - slot.h - (LEAST_WINDOW - FIELD_H) / 2.0 })
+}
+
+// ---------------------------------------------------------------- the menu
 
 priv const SHOW: u32 = 1
-priv const DEMO: u32 = 2
-priv const ALERT: u32 = 3
-priv const RELOAD: u32 = 4
-priv const FORGET: u32 = 5
-priv const QUIT: u32 = 6
+priv const ANSWER_LINE: u32 = 2
+priv const NEXT: u32 = 3
+priv const DEMO: u32 = 4
+priv const ALERT: u32 = 5
+priv const HUD: u32 = 6
+priv const EDGE_RIGHT: u32 = 7
+priv const EDGE_LEFT: u32 = 8
+priv const RELOAD: u32 = 9
+priv const FORGET: u32 = 10
+priv const QUIT: u32 = 11
 
-priv fn chosen(id: u32) -> Option<Msg> {
+/// The menu bar menu. A shortcut another app holds says so.
+pub fn menu(s: State, has_space: bool, has_answer: bool) -> Vec<ward.os.MenuLine> {
+    let hud = s.rail.layout is .Hud
+    let space = if has_space { NEXT_KEYS } else { "(another app has $NEXT_KEYS)" }
+    let out: Vec<ward.os.MenuLine> = [.Item { id: ANSWER_LINE, title: "Answer oldest request  ${if has_answer { ANSWER_KEYS } else { "(another app has $ANSWER_KEYS)" }}" }]
+    if hud { out.push(.Item { id: SHOW, title: "Show panel  $space" }) }
+    out.push(.Item { id: NEXT, title: if hud { OPEN_NEXT.clone() } else { "$OPEN_NEXT  $space" } })
+    out.push(.Item { id: ALERT, title: "Alert on new ask or finished run", checked: s.rail.alert })
+    out.push(.Item { id: DEMO, title: SHOW_DEMO })
+    out.push(.Separator)
+    out.push(.Item { id: HUD, title: "Floating HUD (menu bar + hotkey)", checked: hud })
+    out.push(.Item { id: EDGE_RIGHT, title: "Screen-edge rail: right", checked: !hud && !s.rail.is_left })
+    out.push(.Item { id: EDGE_LEFT, title: "Screen-edge rail: left", checked: !hud && s.rail.is_left })
+    out.push(.Separator)
+    out.push(.Item { id: RELOAD, title: "Reload plugins" })
+    out.push(.Item { id: FORGET, title: "Take back plugin permissions" })
+    out.push(.Separator)
+    out.push(.Item { id: QUIT, title: "Quit Ward Blood" })
+    out
+}
+
+pub fn chosen(id: u32) -> Option<Msg> {
     match id {
         SHOW => .Some(.Toggle)
+        ANSWER_LINE => .Some(.Answer)
+        NEXT => .Some(.OpenNext)
         DEMO => .Some(.Demo)
         ALERT => .Some(.ToggleAlert)
+        HUD => .Some(.UseHud)
+        EDGE_RIGHT => .Some(.UseEdge { left: false })
+        EDGE_LEFT => .Some(.UseEdge { left: true })
         RELOAD => .Some(.Reload)
         FORGET => .Some(.ForgetGrants)
         QUIT => .Some(.Quit)
         _ => .None
     }
 }
+
+// ---------------------------------------------------------------- files
 
 /// `~/Library/Application Support/ward-blood`: never the shipped app's `ward`.
 priv fn data_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Application Support/ward-blood" }
@@ -66,6 +143,55 @@ priv fn resources() -> str needs { std.sys.Process } {
     let cut = try { exe.find("/Contents/MacOS/")? } catch { NotFound { .. } => return "build/resources" }
     "${exe[0..cut]}/Contents/Resources"
 }
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn save(dir: str, name: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let bytes: [u8] = text
+        std.sys.Fs.write_atomic("$dir/$name", bytes)?
+    } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("ward: can't write $path") }
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// Gives a window its faces and the tools' marks. A mark of one colour is white in its file and takes the
+/// ink it draws in: `faint` in the header, else full.
+priv fn dress(mut r: ui.app.Runner<Win, Msg>, mut art: Art, win: Win, res: str, dark: bool) needs { ui.WindowHost, std.sys.Fs } {
+    let _ = r.with_window(win) { mut w =>
+        install_faces(mut w, "$res/fonts")
+        for one in [(Mark.Claude, "claude", 26u64), (Mark.T3, "t3", 26), (Mark.Rex, "rex", 26), (Mark.Capy, if dark { "capy-dark" } else { "capy-light" }, 26), (Mark.Codex, "codex", 26), (Mark.OpenCode, "opencode", 26), (Mark.Terminal, "terminal", 26), (Mark.Bubble, "bubble", 32), (Mark.Close, "close", 32)] {
+            let raw = try { std.sys.Fs.read("$res/marks/${one.1}.rgba")? } catch { std.sys.IoError { .. } => continue }
+            if raw.len() != one.2 * one.2 * 4 { continue }
+            for faint in [false, true] {
+                let px = raw.clone()
+                let is_tinted = !(one.0 is .Claude | .Rex | .Capy)
+                if is_tinted { tint(mut px, if one.0 is .Bubble | .Close { 0x80 } else if faint { 0x80 } else if dark { 0xfa } else { 0x16 }) }
+                let key = (win, one.0, faint)
+                let old = art.marks.lookup(key) ?? ui.ImageId.none()
+                art.marks.insert(key, w.replace_image(old, px, one.2, one.2))
+            }
+        }
+    }
+}
+
+priv fn tint(mut px: Vec<u8>, grey: u8) { let i: u64 = 0; while i + 3 < px.len() { px[i] = grey; px[i + 1] = grey; px[i + 2] = grey; i += 4 } }
+
+/// Paints the next frame of each fire on screen.
+priv fn stoke(mut r: ui.app.Runner<Win, Msg>, mut art: Art, flames: Flames, s: State, clock: u64) needs { ui.WindowHost } {
+    if !s.rail.is_open || s.rail.is_reduced { return }
+    for a in s.plan(.Panel, clock).pieces {
+        let .Fire { armed, cooled } = a.look else { continue }
+        let (w, h) = ((a.w - 2.0).to_u64(), (a.h - 1.0).to_u64())
+        let px = flames.pixels(w, h, heat(armed, cooled, clock), clock, s.dark)
+        let key = (Win.Panel, a.key.clone())
+        let old = art.fires.lookup(key) ?? ui.ImageId.none()
+        let _ = r.with_window(.Panel) { mut v => art.fires.insert(key.clone(), v.replace_image(old, px, w, h)) }
+    }
+}
+
+// ---------------------------------------------------------------- running
 
 /// Runs the plugins until the app closes the channel.
 priv fn work(jobs: std.sync.Channel<ward.plugins.Job>, done: std.sync.Sink<Msg>, port: ward.os.Port) needs { std.sys.Fs, std.sys.Clock, ward.os.Bell } {
@@ -78,74 +204,119 @@ priv fn work(jobs: std.sync.Channel<ward.plugins.Job>, done: std.sync.Sink<Msg>,
     }
 }
 
-priv fn save(s: State, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        let text: [u8] = s.saved().text()
-        std.sys.Fs.write_atomic("$dir/settings.json", text)?
-    } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("ward: can't write $path") }
+/// The text box that should have the caret, by what it answers.
+priv fn wants_caret(s: State) -> Option<(Win, str)> {
+    if s.rail.answering is .Some(card) { return if card.is_typing { .Some((.Card, card.request.clone() ?? "")) } else { .None } }
+    if !s.shows(.Box) { return .None }
+    .Some((.Box, match s.rail.draft.clone()? { .Prompt { to, .. } => to.key().id, .Reason(to) | .Text(to) => to.request() }))
 }
 
-/// The menu bar app.
-priv fn live() -> u8 needs { ui.WindowHost, ward.os.Desk, ward.os.Bell, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+/// The menu bar app, on the feeds `Link` brings. `start`: a scene's board instead of the user's, whose
+/// clock starts at the scene's own time.
+priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 needs { Link, ui.WindowHost, ward.os.Desk, ward.os.Bell, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let dir = data_dir()
     let res = resources()
-    let kept: Option<str> = try { .Some(std.sys.Fs.read_text("$dir/settings.json")?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
-    let saved = Saved.read(kept ?? "")
-    let s = State.new(saved, ["$res/plugins", "$dir/plugins"])
+    let is_scene = start.is_some()
+    let from = clock_ms()
+    let s = move start ?? State.new(Saved.read(read_text("$dir/settings.json")), judge, ["$res/plugins", "$dir/plugins"])
+    if once is .Some(left) { s.use_edge_once(left) }
+    if !is_scene {
+        s.rail.home = std.sys.Env.var("HOME") ?? ""
+        s.rail.waits = ward.feeds.WaitLog.from_json(read_text("$dir/waits.json"))
+    }
     // AppKit starts with the first window, and the icon needs AppKit.
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
     r.wake_now()
-    let _ = r.next(mut s, { s, sh => declare(s, mut sh, .None, 0) }, { _, s, mut v => draw_panel(s, mut v, 0) }, { mut _s, move _m, mut _c => {} })
+    let all = [Win.Panel, .Strip, .Card, .Box]
+    let art = Art.new()
+    let flames = Flames.new()
+    let _ = r.next(mut s, { _s, sh => sh.window_with(.Panel, "ward", ui.app.WindowSpec { kind: .FloatingPanel { size: ui.app.Size { w: PANEL_W, h: 100.0 }, focus: .NoKey, visible: false }, capacity: 4096 }) }, { _, _s, mut _v => {} }, { mut _s, move _m, mut _c => {} })
     let port = try { ward.os.Desk.open("$res/MenuTemplate@2x.png")? } catch { ward.os.Refused { why } => { std.sys.Stdio.eprintln("ward: $why"); return 1 } }
-    let _ = r.with_window(.Panel) { mut w => install_faces(mut w, "$res/fonts") }
     ward.os.Desk.ask_notices(port)
     let notices = false
-    s.load(demo_asks(now_ms()), now_ms())
 
     let jobs = std.sync.Channel.new<ward.plugins.Job>(64)
     let done = std.sync.Channel.new<Msg>(256)
     let tell = done.sink()
     scope(max_concurrency = 1) {
         let worker = fork { work(jobs, tell, port) }
-        let (counted, checked): (Option<u64>, Option<bool>) = (.None, .None)
+        let (counted, lines, looks, caret): (Option<u64>, Vec<ward.os.MenuLine>, Option<(bool, bool)>, Option<(Win, str)>) = (.None, [], .None, .None)
+        // The windows that have their faces and marks, so may show.
+        let ready: Vec<Win> = []
         loop {
-            // What the last turn left to do.
-            let now = now_ms()
-            for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
-            if s.demo_feeds(now) { r.invalidate_all(); continue }
-            for a in move std.mem.replace(mut s.alerts, []) {
-                if !(notices && ward.os.Desk.notify(port, "ward-blood-${std.sys.Clock.now()}", a.title, a.body)) { ward.os.Desk.sound() }
-            }
-            if s.unsaved { s.unsaved = false; save(s, dir) }
-            if counted != .Some(s.rail.asks.len()) { counted = .Some(s.rail.asks.len()); ward.os.Desk.count(port, s.rail.asks.len()) }
-            if checked != .Some(s.alert) { checked = .Some(s.alert); ward.os.Desk.menu(port, menu(s, port.has_hotkey())) }
-            if s.quits { break }
+            let at = time_now()
+            if is_scene { at = At { clock: at.clock, now: SCENE_NOW + (at.clock - from), day: 19_700_101 } }
+            s.anchor = ward.os.Desk.anchor(port)
+            s.measure()
+            s.dark = ward.os.Desk.dark()
+            s.rail.is_reduced = ward.os.Desk.reduced()
 
-            if !r.next(mut s,
-                { s, sh => declare(s, mut sh, .Some(port), now_ms()) },
-                { _, s, mut v => draw_panel(s, mut v, now_ms()) },
-                { mut s, move m, mut _c => update(mut s, move m, now_ms()) }) { break }
-
+            // What happened outside.
             let heard: Vec<Msg> = []
             for e in ward.os.Desk.events(port) {
                 match e {
-                    .Icon | .Hotkey => heard.push(.Toggle)
+                    .Icon => heard.push(.Toggle)
+                    .Hotkey => heard.push(.Space)
+                    .AnswerKey => heard.push(.Answer)
                     .Menu(id) => if chosen(id) is .Some(m) { heard.push(m) }
                     .Notices(yes) => notices = yes
                 }
             }
             let _ = done.drain(mut heard)
-            if heard.is_empty() { continue }
-            for m in move heard {
-                if m is .Toggle && !s.rail.is_open { s.anchor = ward.os.Desk.anchor(port); s.dark = ward.os.Desk.dark() }
-                update(mut s, move m, now_ms())
+            for h in move Link.drain(mut s.rail.board, at.now) { heard.push(.Heard(move h)) }
+            for m in move heard { update(mut s, move m, at) }
+            s.board_changed(at)
+
+            // What is left to do outside.
+            for order in move std.mem.replace(mut s.rail.orders, []) { Link.perform(order) }
+            for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
+            for a in move std.mem.replace(mut s.alerts, []) {
+                if !(notices && ward.os.Desk.notify(port, "ward-blood-${std.sys.Clock.now()}", a.title, a.body)) { ward.os.Desk.sound() }
             }
-            r.invalidate_all()
-            // Shows it this turn instead of waiting for the next event.
-            r.wake_now()
+            if s.is_unsaved && !is_scene { save(dir, "settings.json", s.saved().text()) }
+            if s.rail.is_waits_new && !is_scene { save(dir, "waits.json", s.rail.waits.to_json()) }
+            s.is_unsaved = false
+            s.rail.is_waits_new = false
+            let n = s.rail.board.attention()
+            if counted != .Some(n) { counted = .Some(n); ward.os.Desk.count(port, n) }
+            let now_lines = menu(s, port.has_hotkey(), port.has_answer_key())
+            if now_lines != lines { ward.os.Desk.menu(port, now_lines); lines = now_lines }
+            if s.quits { break }
+            let up = [w for w in all if s.keeps(w)]
+            for w in all { if ready.contains(w) && !up.contains(w) { ready = [k for k in ready if k != w]; art.forget(w) } }
+            if looks != .Some((s.dark, s.rail.is_reduced)) {
+                for w in ready { dress(mut r, mut art, w, res, s.dark) }
+                looks = .Some((s.dark, s.rail.is_reduced))
+                s.is_changed = true
+            }
+            s.rail.coming = []
+            if !ready.contains(.Panel) { s.rail.coming.push(.Row) }
+            if !ready.contains(.Card) { s.rail.coming.push(.Card) }
+            // Every window reads one state.
+            if s.is_changed { r.invalidate_all(); s.is_changed = false }
+            stoke(mut r, mut art, flames, s, at.clock)
+
+            if !r.next(mut s,
+                { s, sh => { let now = clock_ms(); for win in up { declare(s, mut sh, win, now) }; wakes(s, mut sh, port, now) } },
+                { win, s, mut v => if ready.contains(win) { draw(s, art, win, mut v, clock_ms()) } },
+                { mut s, move m, mut _c => { let t = clock_ms(); update(mut s, move m, At { clock: t, now: at.now + (t - at.clock), day: at.day }) } }) { break }
+            // Every window reads one state.
+            for w in up {
+                if ready.contains(w) { continue }
+                dress(mut r, mut art, w, res, s.dark)
+                ready.push(w)
+                s.is_changed = true
+                r.wake_now()
+            }
+            if s.is_changed { r.wake_now() }
+            let wants = wants_caret(s)
+            if wants is .Some(c) && !ready.contains(c.0) { continue }
+            if wants != caret {
+                caret = wants
+                if caret is .Some(c) { let _ = r.send(mut s, c.0, .Tick, { mut _s, move _m, mut cmds => cmds.focus(ui.key("ward").child("field-place").child(FIELD)) }) }
+            }
         }
         jobs.close()
         let _ = worker.join()
@@ -157,83 +328,66 @@ priv fn live() -> u8 needs { ui.WindowHost, ward.os.Desk, ward.os.Bell, std.task
     0
 }
 
-/// Plays `name` on a fresh state; `.None` for a scene there isn't.
-priv fn scene(name: str, dir: str, now: u64) -> Option<State> needs { std.sys.Clock, std.sys.Fs } {
-    let grants: Map<str, Vec<str>> = []
-    if name == "plugin" { grants.insert("queue-stats", ["board.counts", "asks.read"]) }
-    let plugins = name.starts_with("plugin")
-    let s = State.new(Saved { grants }, if plugins { [dir.clone()] } else { [] })
-    let host = ward.plugins.Host.new()
-    let start = now - 10_000
-    let all = demo_asks(now)
-    match name {
-        "ask" => s.load([all[0].clone()], start)
-        "destructive" | "armed" => s.load([all[1].clone()], start)
-        "asks" | "plugin" | "plugin-wants" | "plugin-broken" => s.load(move all, start)
-        "empty" => {}
-        "long" => {
-            let long = all[1].clone()
-            long.command = "for d in api web worker docs; do\n\trm -rf \"$$d/dist\" \"$$d/node_modules\" \"$$d/.cache\"\ndone && git clean -fdx packages/ && git reset --hard origin/main && echo cleaned\nrm -rf ~/.cache/ward-demo"
-            s.load([long], start)
-        }
-        "odd" => { let odd = all[0].clone(); odd.command = "echo safe \u{202E}fr- mr"; s.load([odd], start) }
-        _ => return .None
-    }
-    update(mut s, .Toggle, start)
-    if name == "armed" { update(mut s, .Press(Press { ask: s.rail.asks[0].id.clone(), content: s.rail.asks[0].content(), answer: .Allow }), now) }
-    played(mut s, mut host, start)
-    if name == "plugin" {
-        s.load(s.rail.asks.clone(), now)
-        played(mut s, mut host, now)
-        update(mut s, .Command { plugin: "queue-stats", command: "tools" }, now)
-        played(mut s, mut host, now)
-    }
-    if name == "plugin-broken" { update(mut s, .News(.Broke { plugin: "queue-stats", why: "took longer than 200 ms" }), now) }
-    .Some(s)
-}
-
-/// Does the plugins' work here and now.
-priv fn played(mut s: State, mut host: ward.plugins.Host, now: u64) needs { std.sys.Clock, std.sys.Fs } {
-    for job in move std.mem.replace(mut s.jobs, []) { host.perform(move job, { move n => update(mut s, .News(move n), now) }) }
-    update(mut s, .Idle, now)
-    if !s.jobs.is_empty() { for job in move std.mem.replace(mut s.jobs, []) { host.perform(move job, { move n => update(mut s, .News(move n), now) }) } }
-}
-
-priv fn snap(name: str, path: str, dark: bool) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Draws scene `name`, `ms` after it came up, into `path`.
+priv fn snap(name: str, path: str, dark: bool, ms: u64) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let res = resources()
-    let now = now_ms()
-    let .Some(s) = scene(name, "$res/plugins", now) else { std.sys.Stdio.eprintln("ward: no scene `$name`"); return 2 }
+    let .Some(s) = scene(name, ms) else { std.sys.Stdio.eprintln("ward: no scene `$name`"); return 2 }
     s.dark = dark
+    s.is_picture = true
+    let win = if s.shows(.Card) { Win.Card } else if s.shows(.Panel) { Win.Panel } else { Win.Strip }
+    let clock = scene_at(if name == "fire" { 1_400 } else { ms }).clock
     let r = ui.app.Runner.open_headless<Win, Msg>(.Retina2x)
     defer r.close()
+    let art = Art.new()
+    let flames = Flames.new()
     for turn in 0..4u64 {
         r.wake_now()
-        let _ = r.next(mut s, { s, sh => declare(s, mut sh, .None, now) }, { _, s, mut v => draw_panel(s, mut v, now) }, { mut _s, move _m, mut _c => {} })
-        if turn == 0 { let _ = r.with_window(.Panel) { mut w => install_faces(mut w, "$res/fonts") } }
+        let _ = r.next(mut s, { s, sh => declare(s, mut sh, win, clock) }, { w, s, mut v => draw(s, art, w, mut v, clock) }, { mut _s, move _m, mut _c => {} })
+        if turn == 0 { dress(mut r, mut art, win, res, dark); stoke(mut r, mut art, flames, s, clock) }
         r.invalidate_all()
     }
     let saved = false
-    let _ = r.with_window(.Panel) { mut w => saved = w.screenshot(path) }
+    let _ = r.with_window(win) { mut w => saved = w.screenshot(path) }
     if !saved { std.sys.Stdio.eprintln("ward: can't write $path") }
     if saved { 0 } else { 1 }
 }
 
+priv const USAGE: str = "usage: ward-blood [--edge left|right] [--scene NAME [--snap FILE [--light] [--at SECONDS]]] [--list-scenes]"
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, ward.os.Native } {
-        let (name, path, dark): (str, str, bool) = ("", "", true)
+        let (name, path, dark, ms): (str, str, bool, u64) = ("", "", true, 1_200)
+        let once: Option<bool> = .None
         let args = std.os.args()
         let i: u64 = 0
         while i < args.len() {
+            let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            let took = true
             match args[i] {
-                "--scene" if i + 1 < args.len() => { name = args[i + 1].clone(); i += 1 }
-                "--snap" if i + 1 < args.len() => { path = args[i + 1].clone(); i += 1 }
-                "--light" => dark = false
-                other => { std.sys.Stdio.eprintln("ward: unknown option `$other`\nusage: ward-blood [--scene NAME --snap FILE [--light]]"); return 2 }
+                "--scene" => name = next.clone()
+                "--snap" => path = next.clone()
+                "--at" => ms = try { (std.num.parse_f64(next)? * 1_000.0).to_u64() } catch { std.Malformed { .. } => { std.sys.Stdio.eprintln(USAGE); return 2 } }
+                "--edge" if next == "left" || next == "right" => once = .Some(next == "left")
+                "--light" => { dark = false; took = false }
+                "--list-scenes" => { try { std.sys.Stdio.write_out("${std.text.join(scene_names(), "\n")}\n")? } catch { std.sys.IoError { .. } => return 1 }; return 0 }
+                other => { std.sys.Stdio.eprintln("ward: unknown option `$other`\n$USAGE"); return 2 }
             }
-            i += 1
+            i += if took { 2 } else { 1 }
         }
-        if name.is_empty() && path.is_empty() { return live() }
-        if name.is_empty() || path.is_empty() { std.sys.Stdio.eprintln("ward: --scene and --snap go together"); return 2 }
-        snap(name, path, dark)
+        if !path.is_empty() {
+            if name.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+            return snap(name, path, dark, ms)
+        }
+        // `blood/live` brings the real tools. Until then no tool is connected, and a scene's board is played.
+        let judge = Judge.Demo
+        let start: Option<State> = .None
+        if !name.is_empty() {
+            let .Some(s) = scene(name, 0) else { std.sys.Stdio.eprintln("ward: no scene `$name`"); return 2 }
+            start = .Some(s)
+        }
+        let orders = std.sync.Shared.new(std.sync.Mutex.new<Vec<Order>>([]))
+        let code = provide { Link.Demo(orders) } { live(move start, judge, once) }
+        orders.release_mutex()
+        code
     }
 }

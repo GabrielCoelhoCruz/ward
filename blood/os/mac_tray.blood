@@ -53,6 +53,9 @@ pub extern service TraySys {
     @objc("sharedApplication") fn app(class: Ref) -> Ref
     @objc("effectiveAppearance") fn appearance(app: Ref) -> Ref
     @objc("name") fn name(appearance: Ref) -> Option<Ref>
+    @objc_class("NSWorkspace") fn workspace_class() -> Ref
+    @objc("sharedWorkspace") fn workspace(class: Ref) -> Ref
+    @objc("accessibilityDisplayShouldReduceMotion") fn less_motion(workspace: Ref) -> u8
     @objc("currentEvent") fn event(app: Ref) -> Option<Ref>
     @objc("type") fn event_type(event: Ref) -> u64
     @objc("modifierFlags") fn event_mods(event: Ref) -> u64
@@ -165,6 +168,12 @@ fn tray_dark() -> bool needs { Cf, TraySys } {
     let pool = Cf.pool_push()
     defer Cf.pool_pop(pool)
     (text_of(TraySys.name(TraySys.appearance(TraySys.app(TraySys.app_class())))) ?? "").contains("Dark")
+}
+
+fn less_motion() -> bool needs { Cf, TraySys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    TraySys.less_motion(TraySys.workspace(TraySys.workspace_class())) != 0
 }
 
 /// AppKit calls this on the main thread for the icon and for every menu line.

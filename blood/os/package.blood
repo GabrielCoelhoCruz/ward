@@ -10,7 +10,8 @@ Package {
         symbols: [
             "CF*", "objc_*", "ward_os_*", "calloc", "free", "memcpy", "class_addMethod", "class_createInstance"
             "object_getIndexedIvars", "sel_registerName", "_NSConcreteGlobalBlock"
-            "GetApplicationEventTarget", "InstallEventHandler", "RegisterEventHotKey", "UnregisterEventHotKey"
+            "GetApplicationEventTarget", "InstallEventHandler", "RegisterEventHotKey", "UnregisterEventHotKey", "GetEventParameter"
+            "NSWorkspace", "sharedWorkspace", "accessibilityDisplayShouldReduceMotion"
             "NSObject", "NSStatusBar", "NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSSound", "NSBundle"
             "NSScreen", "UNUserNotificationCenter", "UNMutableNotificationContent", "UNNotificationRequest", "UNNotificationSound"
             "UTF8String", "new", "alloc", "sharedApplication", "currentEvent", "type", "modifierFlags"

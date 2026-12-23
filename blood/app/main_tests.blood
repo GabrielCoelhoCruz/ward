@@ -1,0 +1,76 @@
+/// Failure modes: the panel leaves the screen; the strip hangs in the air; a taken shortcut is shown as
+/// ward's; a menu line does nothing.
+namespace ward.app
+
+priv fn screen(x: f32) -> State {
+    let s = scene_state(board_rail())
+    s.rail.layout = .Hud
+    s.anchor = .Some(ward.os.Anchor { x, y: 1_000.0, left: 0.0, right: 1_600.0, bottom: 0.0 })
+    s
+}
+
+priv fn titles(s: State, has_keys: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in menu(s, has_keys, has_keys) { if l is .Item { title, checked, .. } { out.push(if checked { "* $title" } else { title.clone() }) } }
+    out
+}
+
+test "the panel hangs under the menu bar icon and stays on its screen" {
+    let mid = place(screen(800.0), .Panel, PANEL_W, 300.0)
+    assert mid == .Some(ui.app.Point { x: 800.0 - PANEL_W / 2.0, y: 696.0 })
+    let right = place(screen(1_590.0), .Panel, PANEL_W, 300.0)
+    assert right == .Some(ui.app.Point { x: 1_592.0 - PANEL_W, y: 696.0 })
+    let left = place(screen(5.0), .Panel, PANEL_W, 300.0)
+    assert left == .Some(ui.app.Point { x: 8.0, y: 696.0 })
+}
+
+test "the strip rests in the middle of the chosen edge" {
+    let s = screen(800.0)
+    s.rail.layout = .Edge
+    s.rail.is_left = true
+    assert place(s, .Strip, 40.0, 200.0) == .Some(ui.app.Point { x: 0.0, y: 400.0 })
+    s.rail.is_left = false
+    assert place(s, .Strip, 40.0, 200.0) == .Some(ui.app.Point { x: 1_560.0, y: 400.0 })
+}
+
+test "the menu marks the layout in use and says when a shortcut is taken" {
+    let s = screen(800.0)
+    assert titles(s, true).contains("* Floating HUD (menu bar + hotkey)")
+    assert !titles(s, true)[0].contains("another app")
+    assert titles(s, false)[0].contains("another app has")
+    s.rail.layout = .Edge
+    s.rail.is_left = true
+    let edge = titles(s, true)
+    assert edge.contains("* Screen-edge rail: left") && edge.contains("Screen-edge rail: right")
+}
+
+test "every menu line does something" {
+    let dead: Vec<u32> = []
+    for l in menu(screen(800.0), true, true) { if l is .Item { id, .. } { if chosen(id).is_none() { dead.push(id) } } }
+    assert dead.is_empty()
+    assert chosen(999).is_none()
+}
+
+test "the day is the local calendar day" {
+    assert day_of(0) == 19_700_101
+    assert day_of(1_798_070_399) == 20_261_223
+    assert day_of(1_798_070_400) == 20_261_224
+}
+
+test "at rest one window exists: the hidden panel, or the strip" {
+    let all = [Win.Panel, .Strip, .Card, .Box]
+    let s = screen(800.0)
+    s.rail.is_open = false
+    assert [w for w in all if s.keeps(w)] == [Win.Panel]
+    s.rail.layout = .Edge
+    assert [w for w in all if s.keeps(w)] == [Win.Strip]
+}
+
+test "every window is large enough to be put in its place" {
+    let g = closed_rig(launch_rail())
+    g.s.rail.board = ward.feeds.Board.new()
+    let strip = g.plan(.Strip)
+    assert strip.w >= LEAST_WINDOW && strip.h >= LEAST_WINDOW
+    let field = g.plan(.Box)
+    assert field.w >= LEAST_WINDOW && field.h >= LEAST_WINDOW
+}

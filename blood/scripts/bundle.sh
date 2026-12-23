@@ -14,11 +14,12 @@ mkdir -p build
 blood build ward.app.main "$mode" -o build/ward-blood
 app="build/Ward Blood.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts" "$app/Contents/Resources/plugins"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts" "$app/Contents/Resources/marks" "$app/Contents/Resources/plugins"
 cp build/ward-blood "$app/Contents/MacOS/ward-blood"
 cp "../assets/icon/MenuTemplate@2x.png" ../assets/icon/AppIcon.icns ../LICENSE "$app/Contents/Resources/"
 cp patches/LICENSE "$app/Contents/Resources/LICENSE-bloodtype"
-cp ../assets/fonts/openmono/* "$app/Contents/Resources/fonts/"
+cp ../assets/fonts/openmono/* app/assets/fonts/* "$app/Contents/Resources/fonts/"
+cp app/assets/marks/* "$app/Contents/Resources/marks/"
 if [[ -d app/plugins ]]; then cp -R app/plugins/. "$app/Contents/Resources/plugins/"; fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
