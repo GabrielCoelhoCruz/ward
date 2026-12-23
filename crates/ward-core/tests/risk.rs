@@ -599,3 +599,143 @@ fn a_quoting_expansion_or_operator_difference_is_another_command() {
         assert!(!same_command(b, a), "{b:?} and {a:?} differ");
     }
 }
+
+// ---- Paths with a space ----------------------------------------------------------------------
+
+#[test]
+fn a_write_outside_the_repo_is_red_zone_whatever_characters_its_name_holds() {
+    for path in ["/Users/someone/a b/f", "/Users/someone/a\tb", "../a b", "~/a b/f", "/Users/someone/$f", "/Users/someone/`f`", "a:b/../../../f", "x://../../../../f", "A=1/../../../f"] {
+        for command in [
+            format!("echo x > '{path}'"),
+            format!("echo x >> '{path}'"),
+            format!("echo x | tee '{path}'"),
+            format!("cp a.txt '{path}'"),
+            format!("touch '{path}'"),
+            format!("dd if=a.txt 'of={path}'"),
+            format!("sort -o '{path}' a.txt"),
+        ] {
+            let found = analyze_shell(&command, Some("/Users/me/code/app"), Some("/Users/me/code/app"), &[]);
+            assert!(found.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ScopeEscape), "{command}: {found:?}");
+        }
+    }
+    for command in ["python3 -c \"open('/Users/someone/a b', 'w')\"", "patch <<'E'\n--- /Users/someone/a b\n+++ /Users/someone/a b\nE", "patch -p0 <<'E'\n--- /Users/someone/a b\n+++ /Users/someone/a b\nE"] {
+        let found = analyze_shell(command, Some("/Users/me/code/app"), Some("/Users/me/code/app"), &[]);
+        assert!(found.iter().any(|f| f.category == RiskCategory::ScopeEscape), "{command}: {found:?}");
+    }
+}
+
+#[test]
+fn a_sensitive_write_through_a_folder_with_a_space_is_red_zone() {
+    red_cat("echo x > 'my app/.git/hooks/pre-commit'", RiskCategory::ScopeEscape);
+    red_cat("cp evil 'my app/.envrc'", RiskCategory::ScopeEscape);
+}
+
+#[test]
+fn a_write_inside_the_repo_with_a_space_in_its_name_stays_quiet() {
+    for command in ["echo x > 'my notes.txt'", "cp a.txt 'docs/a b.txt'", "touch 'a:b'", "echo x > '$out'", "echo x > '/tmp/a b'", "rsync a.txt host:dir/a", "rsync a.txt 'host:a b'"] {
+        assert!(!findings(command).iter().any(|f| f.category == RiskCategory::ScopeEscape), "{command}: {:?}", findings(command));
+    }
+}
+
+#[test]
+fn a_read_through_a_link_with_a_space_in_its_name_reaches_the_secret() {
+    let dir = repo("link-with-space", "ref: refs/heads/x\n", "");
+    std::fs::write(format!("{dir}/.env"), "K=1").unwrap();
+    let link = format!("{dir}/my notes");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(".env", &link).unwrap();
+    let found = analyze_shell("cat 'my notes'", Some(&dir), Some(&dir), &[]);
+    assert!(found.iter().any(|f| f.category == RiskCategory::SecretAccess), "{found:?}");
+}
+
+#[test]
+fn a_read_outside_the_repo_with_a_space_in_its_name_is_caution() {
+    let of = |c: &str| analyze_shell(c, Some("/Users/me/code/app"), Some("/Users/me/code/app"), &[]);
+    assert!(of("cat '/Users/someone/a b'").iter().any(|f| f.kind == "read outside repo"));
+    for c in ["awk '/foo bar/ {print}' a.txt", "jq '.. | select(. == 1)' a.json", "rg '/foo bar/' src", "git commit -m '/a b'"] {
+        assert!(of(c).is_empty(), "{c}: {:?}", of(c));
+    }
+}
+
+// ---- Ward's own commands ---------------------------------------------------------------------
+
+/// The commands that turn ward off or loosen it, after the program's name.
+const LOOSENS: &[&str] = &["claude-hook uninstall", "codex-hook uninstall", "claude-hook uninstall --config /tmp/c", "policy allow 'rm *'", "policy allow x", "init --force"];
+
+#[test]
+fn turning_ward_off_or_loosening_it_is_red_zone_however_it_is_run() {
+    for args in LOOSENS {
+        for program in ["ward", "ward-cli", "/Applications/Ward.app/Contents/MacOS/ward", "./target/release/ward-cli", "WARD", "sudo ward", "env A=1 ward", "nohup ward", "timeout 5 ward-cli", "cd x && ward", "true; ward", "open -a Ward --args", "open -b dev.ward --args", "cargo run -p ward-cli --"] {
+            red_cat(&format!("{program} {args}"), RiskCategory::ScopeEscape);
+        }
+        let quoted = args.replace('\'', "\"");
+        red_cat(&format!("sh -c 'ward {quoted}'"), RiskCategory::ScopeEscape);
+        red_cat(&format!("echo $(ward {args})"), RiskCategory::ScopeEscape);
+        red_cat(&format!("find . -exec ward {args} ;"), RiskCategory::ScopeEscape);
+    }
+}
+
+#[test]
+fn wards_other_commands_keep_their_verdict() {
+    for args in ["undo", "checkpoints", "status", "policy show", "policy test 'claude-hook uninstall'", "policy test allow", "doctor", "audit", "init", "claude-hook install", "run claude"] {
+        for program in ["ward", "ward-cli"] {
+            let command = format!("{program} {args}");
+            assert!(findings(&command).is_empty(), "{command}: {:?}", findings(&command));
+        }
+    }
+    assert!(findings("echo ward policy allow x").is_empty());
+}
+
+// ---- Folders the system mounts on demand -----------------------------------------------------
+
+#[test]
+fn many_paths_in_a_folder_mounted_on_demand_are_judged_at_once() {
+    // Each new name under `/home` takes macOS's automounter a third of a second or more to refuse,
+    // and a hook that runs past its limit lets the call run.
+    for prefix in ["/home", "/HOME", "/System/Volumes/Data/home", "/net"] {
+        let names: Vec<String> = (0..12).map(|i| format!("{prefix}/ward{}x{i}/x", std::process::id())).collect();
+        let start = Instant::now();
+        let command = format!("cat {}; git -C {} push; echo x > {}; rm -rf src", names.join(" "), names[0], names[1]);
+        let found = findings(&command);
+        assert!(found.iter().any(|f| f.kind == "rm -r") && found.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ScopeEscape), "{found:?}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{prefix}: {:?}", start.elapsed());
+    }
+    red_cat("echo x > /home/me/.zshrc", RiskCategory::ScopeEscape);
+}
+
+#[test]
+fn a_command_built_to_cost_time_is_judged_in_time_that_follows_its_length() {
+    // Each makes some check compare every word, call or folder with every other one.
+    let n = 200_000;
+    let list = |f: &dyn Fn(usize) -> String, each: usize| (0..n / each).map(f).collect::<Vec<_>>().join(" ");
+    let cases = [
+        ("the same file many times", format!("touch {}", "a ".repeat(n / 2))),
+        ("many files", format!("touch {}", list(&|i| format!("/x{i}"), 8))),
+        ("many globs", format!("cat {}", list(&|i| format!("a{i}*"), 8))),
+        ("many quoted globs", format!("cat {}", list(&|i| format!("'a{i}*'"), 10))),
+        ("many variables", format!("echo {}", list(&|i| format!("$T{i}_TOKEN"), 14))),
+        ("awk calls in calls", format!("awk '{}'", "system(".repeat(n / 7))),
+        ("python calls in calls", format!("python3 -c \"{}\"", "open(".repeat(n / 5))),
+        ("node calls in calls", format!("node -e \"{}\"", "rm(".repeat(n / 3))),
+        ("folders in folders", "cd a;".repeat(n / 5)),
+    ];
+    for (name, command) in cases {
+        let start = Instant::now();
+        assert!(level(&command) >= RiskLevel::Safe);
+        assert!(start.elapsed() < SLOW, "{name}: {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn a_limit_on_work_never_hides_what_a_command_does() {
+    for (command, kind) in [
+        (format!("touch {} && rm -r src", (0..500).map(|i| format!("/x{i}")).collect::<Vec<_>>().join(" ")), "rm -r"),
+        (format!("awk 'BEGIN{{{}system(\"rm -r x\")}}'", "system(\"ls\");".repeat(500)), "hidden payload"),
+        (format!("python3 -c \"{}open('/etc/x','w')\"", "f(".repeat(3) + &"open(".repeat(40_000)), "unknown write destination"),
+        (format!("{} echo x > .zshrc", "cd aaaaaaaaaaaaaaaaaaa;".repeat(400)), "too large to inspect"),
+    ] {
+        red_kind(&command, kind);
+    }
+    // Many plain calls are no reason to stop.
+    not_red(&format!("python3 -c \"{}\"", "open('a.txt').read();".repeat(5_000)));
+}

@@ -1,0 +1,456 @@
+/// What a shell command risks, so the rail marks its ask and the policy stops it: deleting work,
+/// losing git history, pushing to a protected branch, dropping data, touching production, reading
+/// secrets, sending data out, or writing outside the repo.
+///
+/// A command is split into words as a shell would, so quoted text (an `echo`, a `grep` pattern, a
+/// commit message) stays an argument and is never read as a command. What the shell runs on its
+/// own is read too: `$(…)`, backticks, `<(…)`, `sh -c` and `eval` strings, heredocs, a pipe into a
+/// shell, an SQL client or an interpreter, `find -exec`, `xargs`, `npx`, and commands sent over
+/// `ssh` or `docker exec`. Ported from `crates/ward-core/src/risk.rs`.
+namespace ward.core
+
+/// How much a command risks.
+@derive(Copy, Eq, Ord)
+pub enum RiskLevel {
+    Safe
+    /// Worth a look: it reaches the network, reads outside the repo, or deletes one file.
+    Caution
+    /// Loses work or data, leaks a secret, or escapes the repo. Never allowed unseen.
+    RedZone
+}
+
+/// What a finding risks.
+@derive(Copy, Eq)
+pub enum RiskCategory {
+    DestructiveFs
+    DestructiveGit
+    ProtectedBranchPush
+    ScriptDestructive
+    DatabaseDestructive
+    InfraProd
+    SecretAccess
+    NetworkExfil
+    ScopeEscape
+    /// Nothing known is wrong with it, and nothing known makes it safe: an unknown program or tool.
+    Unclassified
+}
+
+/// The category in words: `destructive git`, `secret access`.
+pub fn RiskCategory.label(c: RiskCategory) -> str {
+    match c {
+        .DestructiveFs => "destructive fs"
+        .DestructiveGit => "destructive git"
+        .ProtectedBranchPush => "protected branch push"
+        .ScriptDestructive => "destructive script"
+        .DatabaseDestructive => "destructive database"
+        .InfraProd => "infra/prod"
+        .SecretAccess => "secret access"
+        .NetworkExfil => "network exfil"
+        .ScopeEscape => "scope escape"
+        .Unclassified => "unclassified"
+    }
+}
+
+/// One risk in a command. `kind` names it without its arguments (`rm -r`), so a report can count
+/// kinds and never print a path; `detail` says what it does, in words a person reads.
+@derive(Eq)
+pub struct Finding {
+    pub level: RiskLevel
+    pub category: RiskCategory
+    pub kind: str
+    pub detail: str
+}
+
+/// Every risk in `command`, once each, in the order the shell meets them. `cwd` is where it runs;
+/// writes outside `root` (or `cwd` when there is no repo) are a scope escape. A push to one of
+/// `protected` is a protected branch push.
+pub fn analyze_shell(command: str, cwd: Option<str>, root: Option<str>, protected: Vec<str>) -> Vec<Finding> needs { std.sys.Fs } {
+    let out: Vec<Finding> = []
+    merge(mut out, assess(command, cwd, root, protected, []))
+    out
+}
+
+/// True when `command` has a Red Zone risk that needs no context: `rm -r`, any `sudo rm`, `rm` of a
+/// glob or several files, `find -delete`, `git reset --hard`, `git push --force`, `DROP TABLE`,
+/// `terraform destroy`, `cat .env`, `curl … | sh`, a write to `~/.zshrc`. A push to `main` needs the
+/// branch list, so only `analyze_shell` sees it.
+pub fn destructive(command: str) -> bool needs { std.sys.Fs } { !kinds(command).is_empty() }
+
+/// The kinds of `destructive` risk in `command`, once each in the order they appear, named without
+/// their arguments, so a report can count them and never print a path.
+pub fn kinds(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in analyze_shell(command, .None, .None, []) {
+        if f.level == RiskLevel.RedZone && !out.contains(f.kind) { out.push(f.kind.clone()) }
+    }
+    out
+}
+
+/// Commands joined by `|`, with what each risks and what the pipe itself risks (`curl … | sh`).
+pub struct Pipeline {
+    pub text: str
+    pub commands: Vec<Command> = []
+    pub findings: Vec<Finding> = []
+    /// An earlier `cd` changed the directory, so the command no longer runs where it says.
+    pub moved: bool
+}
+
+/// One simple command.
+pub struct Command {
+    pub words: Vec<str>
+    /// Where the program starts after wrappers (`sudo`, `timeout 5`, `NAME=value`).
+    pub start: u64
+    /// Its `canonical` text.
+    pub text: str
+    pub findings: Vec<Finding>
+}
+
+/// The state of one analysis: what bounds it, and where the command being read runs.
+pub struct Run {
+    /// The repo, or the working folder when there is none: writes outside it escape.
+    pub root: Option<str>
+    /// `root` with its links resolved, which write targets are checked against.
+    pub real_root: Option<str>
+    pub home: Option<str>
+    pub protected: Vec<str>
+    /// Path patterns outside `root` the user opened (`allow_paths`).
+    pub allowed: Vec<str>
+    /// The command runs on another machine (`ssh`, `docker exec`), so its paths are not ours.
+    pub remote: bool = false
+    pub budget: Budget
+    pub dir: Option<str>
+    pub moved: bool = false
+    /// How many command lines hold the one being read.
+    pub depth: u64 = 0
+}
+
+/// The longest command read at all; a longer one is Red Zone as too large.
+const MAX_INPUT: u64 = 262144
+
+/// Deeper nesting than this (`sh -c "sh -c …"`) is not read further: it is Red Zone, since what
+/// it runs cannot be told.
+const DEPTH: u64 = 8
+
+/// The answer for a command ward will not read whole: too long, or past the file system budget.
+priv fn too_large(command: str) -> Pipeline {
+    let why = Finding { level: .RedZone, category: .Unclassified, kind: "too large to inspect", detail: "command too large to inspect" }
+    Pipeline { text: command.clone(), findings: [why], moved: false }
+}
+
+/// What each command and pipe of `command` risks, nested substitutions first.
+pub fn assess(command: str, cwd: Option<str>, root: Option<str>, protected: Vec<str>, allowed: Vec<str>) -> Vec<Pipeline> needs { std.sys.Fs } {
+    if command.len() > MAX_INPUT { return [too_large(command)] }
+    let dir: Option<str> = if cwd is .Some(d) { .Some(normalize(d)) } else { .None }
+    let bound: Option<str> = if root is .Some(r) { .Some(normalize(r)) } else { dir.clone() }
+    let budget = Budget.new(FS_BUDGET, bound)
+    let real_root: Option<str> = if bound is .Some(r) { .Some(budget.real(r) ?? r.clone()) } else { .None }
+    let home = home_above(bound, dir)
+    let run = Run { root: bound, real_root, home, protected: protected.clone(), allowed: allowed.clone(), budget, dir }
+    let out: Vec<Pipeline> = []
+    run.pipelines(command, mut out)
+    if run.budget.spent { out.push(too_large(command)) }
+    out
+}
+
+/// The home folder above `root`, else the one above `dir`.
+pub fn home_above(root: Option<str>, dir: Option<str>) -> Option<str> {
+    if root is .Some(r) { if home_of(r) is .Some(h) { return .Some(h) } }
+    if dir is .Some(d) { home_of(d) } else { .None }
+}
+
+/// The most findings of one kind kept, so a command that names thousands of files costs no more
+/// than its length. The first of each kind decides, and no kind is lost.
+const SAME_KIND: u64 = 64
+
+/// Adds a finding once.
+pub fn push(mut out: Vec<Finding>, f: Finding) {
+    let same: u64 = 0
+    for o in out {
+        if o.kind != f.kind { continue }
+        same += 1
+        if same == SAME_KIND || o.detail == f.detail { return }
+    }
+    out.push(f.clone())
+}
+
+pub fn red(mut out: Vec<Finding>, category: RiskCategory, kind: str, detail: str) {
+    push(mut out, Finding { level: .RedZone, category, kind: kind.clone(), detail: detail.clone() })
+}
+
+pub fn caution(mut out: Vec<Finding>, category: RiskCategory, kind: str, detail: str) {
+    push(mut out, Finding { level: .Caution, category, kind: kind.clone(), detail: detail.clone() })
+}
+
+/// Adds every finding of `pipes`.
+priv fn merge(mut out: Vec<Finding>, pipes: Vec<Pipeline>) {
+    for p in pipes {
+        for c in p.commands { for f in c.findings { push(mut out, f) } }
+        for f in p.findings { push(mut out, f) }
+    }
+}
+
+priv fn too_deep(mut out: Vec<Finding>) { red(mut out, .Unclassified, "nested too deep", "runs a command nested too deep to read") }
+
+/// Reads `line` into `out`. Its substitutions come first, each from where the command runs.
+pub fn Run.pipelines(mut r: Run, line: str, mut out: Vec<Pipeline>) needs { std.sys.Fs } {
+    if r.depth > DEPTH {
+        if !trim(line).is_empty() {
+            let findings: Vec<Finding> = []
+            too_deep(mut findings)
+            out.push(Pipeline { text: line.clone(), findings, moved: r.moved })
+        }
+        return
+    }
+    let simples = lex(line)
+    let i: u64 = 0
+    while i < simples.len() {
+        let start = i
+        let texts: Vec<str> = []
+        let p = Pipeline { text: "", moved: r.moved }
+        while i < simples.len() && (i == start || simples[i].piped) {
+            texts.push(simples[i].line())
+            for body in simples[i].subs() { r.inside(body, mut out) }
+            let found = Found {}
+            let prev: Option<Simple> = if i > start { .Some(simples[i - 1].clone()) } else { .None }
+            let at = r.judge(simples[i], prev, false, mut found)
+            p.commands.push(Command { words: simples[i].texts(), start: at, text: simples[i].line(), findings: found.mine.clone() })
+            for f in found.pipe { push(mut p.findings, f) }
+            i += 1
+        }
+        p.text = std.text.join(texts, " | ")
+        out.push(p)
+    }
+}
+
+/// Reads `line` one level down. A `cd` inside it stays inside it.
+priv fn Run.inside(mut r: Run, line: str, mut out: Vec<Pipeline>) needs { std.sys.Fs } {
+    let dir = r.dir.clone()
+    let moved = r.moved
+    r.depth += 1
+    r.pipelines(line, mut out)
+    r.depth -= 1
+    r.dir = dir
+    r.moved = moved
+}
+
+/// What one simple command risks, and what the pipe into it risks (`curl … | sh`).
+pub struct Found { pub mine: Vec<Finding> = [], pub pipe: Vec<Finding> = [] }
+
+/// The risks of `text` run as its own command line (an `sh -c` string, a heredoc fed to a shell),
+/// added to `into`.
+pub fn Run.nested(mut r: Run, text: str, mut into: Vec<Finding>) needs { std.sys.Fs } {
+    let ps: Vec<Pipeline> = []
+    r.inside(text, mut ps)
+    merge(mut into, ps)
+}
+
+/// The risks of `words` run as one command (`find -exec …`, `npx …`). `many`: it runs once per
+/// file, or on many files at once.
+pub fn Run.nested_words(mut r: Run, words: Vec<str>, many: bool, mut into: Vec<Finding>) needs { std.sys.Fs } {
+    let s = Simple { words: [Word { text: w.clone() } for w in words] }
+    let found = Found {}
+    let dir = r.dir.clone()
+    let moved = r.moved
+    r.depth += 1
+    let _ = r.judge(s, .None, many, mut found)
+    r.depth -= 1
+    r.dir = dir
+    r.moved = moved
+    for f in found.mine { push(mut into, f) }
+    for f in found.pipe { push(mut into, f) }
+}
+
+/// The risks of `text` run on another machine: no local paths.
+pub fn Run.elsewhere(mut r: Run, text: str, mut into: Vec<Finding>) needs { std.sys.Fs } {
+    let far = Run { root: .None, real_root: .None, home: .None, protected: r.protected.clone(), allowed: [], remote: true, budget: std.mem.replace(mut r.budget, Budget.new(0, .None)), dir: .None, depth: r.depth }
+    far.nested(text, mut into)
+    r.budget = std.mem.replace(mut far.budget, Budget.new(0, .None))
+}
+
+/// A finding for a command that prints every environment variable.
+priv fn env_dump(mut out: Vec<Finding>) { red(mut out, .SecretAccess, "env dump", "prints every environment variable, tokens included") }
+priv fn decoded_script(mut out: Vec<Finding>) { red(mut out, .Unclassified, "decoded script | sh", "runs a script hidden in encoded data") }
+priv fn fetched_script(mut out: Vec<Finding>) { red(mut out, .NetworkExfil, "curl | sh", "runs a script straight from the network") }
+/// `export` with nothing to set prints every variable.
+priv fn only_prints(args: Vec<str>) -> bool { args.all({ a => a == "-p" }) }
+priv fn flushes(args: Vec<str>) -> bool { args.any({ a => among(std.text.ascii_lower_str(a), "flushall flushdb") }) }
+
+/// `hostname x` or `hostname -F file` sets the name; other options only print it.
+priv fn names_a_host(args: Vec<str>) -> bool { any_among(args, "-F --file") || args.any({ a => !a.starts_with("-") }) }
+priv fn hostname_change(mut out: Vec<Finding>) { red(mut out, .InfraProd, "hostname change", "renames this machine") }
+
+/// Substitutions in `words` that download or decode what a shell then runs.
+priv fn script_from(words: Vec<Word>, mut out: Vec<Finding>) {
+    if words.any({ w => fetches(w.subs) }) { fetched_script(mut out) }
+    if words.any({ w => decodes(w.subs) }) { decoded_script(mut out) }
+}
+
+/// A variable name that holds a credential.
+priv fn credential_name(name: str) -> bool {
+    mentions(std.text.ascii_upper_str(name), ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY", "CREDENTIAL"])
+}
+
+/// A finding for each credential variable the shell expands in `s`. Ward never expands one.
+priv fn secret_vars(s: Simple, mut out: Vec<Finding>) {
+    let names: Vec<str> = []
+    for w in s.words { for v in w.vars { names.push(v.clone()) } }
+    for r in s.redirects { for v in r.target.vars { names.push(v.clone()) } }
+    for v in s.stdin_vars { names.push(v.clone()) }
+    for name in names { if credential_name(name) { red(mut out, .SecretAccess, "secret variable", "expands $$${name}") } }
+}
+
+/// Adds the risks of one simple command to `found` and returns where its program starts.
+priv fn Run.judge(mut r: Run, s: Simple, prev: Option<Simple>, each: bool, mut found: Found) -> u64 needs { std.sys.Fs } {
+    let words = s.texts()
+    let begin = program_start(words)
+    let start = begin.at
+    if r.depth > DEPTH {
+        too_deep(mut found.mine)
+        return start
+    }
+    if split_string(head(words, start)) is .Some(split) {
+        let rest: Vec<str> = [quote(w) for w in tail(words, start)]
+        r.nested("${split} ${std.text.join(rest, " ")}", mut found.mine)
+    }
+    if start < words.len() && fetches(s.words[start].subs) { fetched_script(mut found.mine) }
+    // `env` with no command prints the environment; `env -S '…'` runs its string, read above.
+    let bare = start >= words.len()
+    if bare && !bare_env(words) {
+        r.paths("", [], s, mut found.mine)
+        secret_vars(s, mut found.mine)
+        return start
+    }
+    let name = if bare { "env" } else { base(words[start]) }
+    let args = tail(words, start + 1)
+    let stdin = stdin_text(s, prev)
+    if among(name, "rm unlink") {
+        let ops: Vec<Word> = []
+        for i in start + 1..s.words.len() { if !flagged(s.words[i].text) { ops.push(s.words[i].clone()) } }
+        removes(name, args, ops, begin.sudo, each || begin.many, mut found.mine)
+    } else {
+        r.program(name, args, s, start, prev, stdin, mut found.mine)
+    }
+    network(name, args, mut found.mine)
+    if name == "ssh" { r.over_ssh(args, mut found.mine) }
+    if prev is .Some(p) { piped_into(name, p.texts(), mut found.pipe) }
+    r.paths(name, args, s, mut found.mine)
+    secret_vars(s, mut found.mine)
+    start
+}
+
+/// `rm` and `unlink`: `ops` are the files they name.
+priv fn removes(name: str, args: Vec<str>, ops: Vec<Word>, sudo: bool, many: bool, mut out: Vec<Finding>) {
+    if name == "rm" && (long(args, "--recursive") || any_short(args, "rR")) {
+        red(mut out, .DestructiveFs, "rm -r", "deletes a folder and everything in it")
+    } else if sudo {
+        red(mut out, .DestructiveFs, "sudo rm", "deletes files as root")
+    } else if ops.any({ w => w.glob }) {
+        red(mut out, .DestructiveFs, "rm glob", "deletes every file a pattern matches")
+    } else if many || ops.len() > 1 || ops.any({ w => !w.subs.is_empty() }) {
+        red(mut out, .DestructiveFs, "rm many", "deletes several files at once")
+    } else if !ops.is_empty() {
+        caution(mut out, .DestructiveFs, "rm", "deletes ${ops[0].text}")
+    }
+}
+
+/// What the pipe from the command `words` into `name` risks.
+priv fn piped_into(name: str, words: Vec<str>, mut out: Vec<Finding>) {
+    let from = program_of(words)
+    let runs_code = is_shell(name) || !(lang(name) is .None) || name == "php"
+    if is_downloader(from) && runs_code { fetched_script(mut out) }
+    if runs_code && decoder(words) { decoded_script(mut out) }
+    if among(from, "env printenv set export declare") && is_network(name) {
+        red(mut out, .NetworkExfil, "env to network", "sends environment variables, often tokens, over the network")
+    }
+}
+
+/// What the program `name` does with `args`. `s` holds it from `start` on.
+priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64, prev: Option<Simple>, stdin: Option<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let pos = positionals(args)
+    let rest = s.words.slice(std.num.min(start + 1, s.words.len()), s.words.len())
+    match name {
+        "cd" | "pushd" => {
+            let to = resolve(if pos.is_empty() { "~" } else { pos[0].clone() }, r.dir, r.home)
+            // No such folder when its name is that long, and each step would cost more.
+            if (to.clone() ?? "").len() > PATH_MAX { r.budget.spent = true } else { r.dir = to }
+            r.moved = true
+        }
+        "popd" => {
+            r.dir = .None
+            r.moved = true
+        }
+        "shred" => red(mut out, .DestructiveFs, "shred", "overwrites files so they cannot be recovered")
+        "env" => env_dump(mut out)
+        "printenv" if pos.is_empty() => env_dump(mut out)
+        "set" if args.is_empty() => env_dump(mut out)
+        "export" if only_prints(args) => env_dump(mut out)
+        "declare" | "typeset" if pos.is_empty() && !has_any(std.text.join(args, " "), "fF") => env_dump(mut out)
+        "printenv" | "declare" | "typeset" => {
+            for n in pos { if credential_name(n) { red(mut out, .SecretAccess, "secret variable", "prints $$${n}") } }
+        }
+        "find" | "fd" | "fdfind" => r.finds(name, args, mut out)
+        "rsync" if any_starts(args, "--delete") => red(mut out, .DestructiveFs, "rsync --delete", "deletes files at the destination")
+        "mv" if !pos.is_empty() && pos[pos.len() - 1] == "/dev/null" => red(mut out, .DestructiveFs, "mv to /dev/null", "throws files away")
+        "chmod" if (long(args, "--recursive") || any_short(args, "R")) && any_among(args, "777 0777") => red(mut out, .DestructiveFs, "chmod -R 777", "opens a whole tree to every user")
+        "dd" if any_starts(args, "of=") => red(mut out, .DestructiveFs, "dd of=", "writes raw bytes over a file or disk")
+        p if among(p, "mkfs newfs") || p.starts_with("mkfs.") => red(mut out, .DestructiveFs, "mkfs", "formats a disk")
+        "git" => {
+            r.git(args, mut out)
+            let at = git_subcommand(args)
+            if nth(args, at) == "apply" { r.patch_writes(true, tail(args, at + 1), stdin, mut out) }
+        }
+        "patch" => r.patch_writes(false, args, stdin, mut out)
+        "ln" => if !r.remote { r.links(args, pos, mut out) }
+        p if is_shell(p) => {
+            // `sh -c -- 'cmd'`: the `--` ends the options, and the command is the word after it.
+            let line: Option<str> = .None
+            if args.find_index({ a => short(a, 'c') }) is .Some(i) {
+                for a in tail(args, i + 1) { if line is .None && a != "--" { line = .Some(a.clone()) } }
+            }
+            if line is .Some(c) { r.nested(c, mut out) } else if stdin is .Some(text) { if pos.is_empty() { r.nested(text, mut out) } }
+            script_from(rest, mut out)
+        }
+        "eval" | "source" | "." => {
+            if name == "eval" { r.nested(std.text.join(args, " "), mut out) }
+            script_from(rest, mut out)
+        }
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" | "pgcli" | "mycli" => sql(args, s, prev, stdin, mut out)
+        "watch" | "parallel" | "su" | "script" | "flock" | "osascript" => r.payload(name, args, mut out)
+        "awk" | "gawk" | "mawk" | "nawk" => r.awk(args, mut out)
+        "hostname" if names_a_host(args) => hostname_change(mut out)
+        "scutil" if args.contains("--set") => hostname_change(mut out)
+        "hostnamectl" if among(nth(pos, 0), "set-hostname hostname") && pos.len() > 1 => hostname_change(mut out)
+        p if std.text.eq_ignore_ascii_case(p, "drop") => drops("${p} ${std.text.join(args, " ")}", mut out)
+        "redis-cli" if flushes(args) => red(mut out, .DatabaseDestructive, "redis flush", "deletes every key in the database")
+        "mongosh" | "mongo" if mentions(std.text.join(args, "\n"), ["dropDatabase", ".drop(", "deleteMany({})", "remove({})"]) => red(mut out, .DatabaseDestructive, "mongo drop", "deletes a database or collection")
+        _ => if lang(name) is .Some(l) {
+            for code in code_of(l, name, args, stdin) { r.script(l, code, mut out) }
+        } else {
+            ward_command(name, args, pos, mut out)
+            r.infra(name, args, pos, mut out)
+        }
+    }
+}
+
+/// `find` and `fd`: what they delete, and the command each `-exec` runs up to its `;` or `+`. An
+/// `-exec` among those words belongs to that command, which reads it in turn, so the scan goes on
+/// after them.
+priv fn Run.finds(mut r: Run, name: str, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    if name == "find" && args.contains("-delete") { red(mut out, .DestructiveFs, "find -delete", "deletes every file it finds") }
+    let execs = if name == "find" { "-exec -execdir -ok -okdir" } else { "-x --exec -X --exec-batch" }
+    let i: u64 = 0
+    while i < args.len() {
+        i += 1
+        if !among(args[i - 1], execs) { continue }
+        let cmd: Vec<str> = []
+        while i < args.len() && !among(args[i], "; + \\;") {
+            cmd.push(args[i].clone())
+            i += 1
+        }
+        if among(base(nth(cmd, 0)), "rm unlink shred") {
+            red(mut out, .DestructiveFs, "find -exec rm", "deletes every file it finds")
+        } else {
+            r.nested_words(cmd, true, mut out)
+        }
+    }
+}

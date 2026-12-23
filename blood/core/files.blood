@@ -1,0 +1,156 @@
+/// The verdict for a tool that reads or writes files.
+namespace ward.core
+
+/// Where a call runs: its folder, the folder it may write in, and the home folder above them.
+pub struct Place { pub cwd: str, pub root: str, pub home: Option<str>, budget: Budget }
+
+pub fn Place.of(call: ToolCall) -> Place needs { std.sys.Fs } {
+    let cwd = normalize(call.cwd)
+    let named = if call.root is .Some(r) { normalize(r) } else { cwd.clone() }
+    // The paths a tool names are few, so nothing bounds the work on them.
+    let budget = Budget.new(std.u64.MAX, .Some(named.clone()))
+    let root = budget.real(named) ?? named
+    let home = home_above(.Some(root.clone()), .Some(cwd.clone()))
+    Place { cwd, root, home, budget }
+}
+
+/// `~/` in a path rule as the call's home folder, so it matches resolved paths.
+pub fn Place.expand(p: Place, rule: str) -> str {
+    if p.home is .Some(home) { if after(rule, "~/") is .Some(rest) { return "${home}/${rest}" } }
+    rule.clone()
+}
+
+/// One path a file tool touches.
+priv struct Target {
+    shown: str
+    /// Where it points, for the repo check (the literal folder of a glob).
+    scope: Option<str>
+    /// The path checked for secrets and deny rules (a glob without its wildcards, so `**/.env*`
+    /// reads `.env`; a file with its links resolved).
+    probe: str
+    /// The same before its links are resolved, checked too.
+    named: str
+    /// It names a folder, not a file.
+    folder: bool
+}
+
+/// `path` matches one of `allow_paths`.
+priv fn PolicyConfig.opened(c: PolicyConfig, path: str, place: Place) -> bool {
+    c.allow_paths.any({ r => path_rule(place.expand(r), path, .Some(place.root.clone()), true) })
+}
+
+/// Also without letter case, as macOS names files: `.ENV` is `.env`.
+priv fn denies(rule: str, path: str, root: str) -> bool {
+    path_rule(rule, path, .Some(root.clone()), false)
+        || path_rule(std.text.ascii_lower_str(rule), std.text.ascii_lower_str(path), .Some(std.text.ascii_lower_str(root)), false)
+}
+
+pub fn PolicyConfig.files(c: PolicyConfig, call: ToolCall, write: bool) -> Verdict needs { std.sys.Fs } {
+    let place = Place.of(call)
+    let targets = place.targets(call, write)
+    if write && targets.is_empty() {
+        // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
+        return stop(.Unclassified, "cannot tell which file ${call.tool} changes", .None, c.checkpoint)
+    }
+    if targets.len() > MAX_FILES { return stop_too_large(c.checkpoint) }
+    for t in targets {
+        // The path as named and, through its links, the file it reaches (`envlink -> .env`).
+        let kind = secret(t.probe)
+        if kind is .None { kind = secret(t.named) }
+        if c.deny_paths.find_index({ r => denies(r, t.probe, place.root) || denies(r, t.named, place.root) }) is .Some(i) {
+            return deny(if kind is .None { .ScopeEscape } else { .SecretAccess }, "${t.shown} matches the deny rule `${c.deny_paths[i]}`")
+        }
+        if kind is .Some(k) { return stop(.SecretAccess, "${k}: ${t.shown}", .None, write && c.checkpoint) }
+        if write { if sensitive_write(t.probe) is .Some(k) { return stop(.ScopeEscape, "${k}: ${t.shown}", .None, c.checkpoint) } }
+    }
+    let all_opened = true
+    for t in targets {
+        let .Some(path) = t.scope.clone() else {
+            if write { return stop(.ScopeEscape, "cannot tell where ${t.shown} points", .None, c.checkpoint) }
+            continue
+        }
+        let opened = c.opened(path, place)
+        if !opened { all_opened = false }
+        if within(path, place.root) || is_temp(path) || opened { continue }
+        let rule: Option<str> = .Some("${if t.folder { path.clone() } else { folder_of(path) ?? path.clone() }}/**")
+        return if write { stop(.ScopeEscape, "writes ${t.shown}, outside the repo", rule, c.checkpoint) } else { ask(.ScopeEscape, "reads ${t.shown}, outside the repo", rule, false) }
+    }
+    if write && c.mode == PolicyMode.Strict && !all_opened { return ask(.Unclassified, "strict mode asks before every edit", .None, c.checkpoint) }
+    allow(if write { "edits inside the repo" } else { "reads inside the repo" })
+}
+
+/// A write lands where its links point; a dangling link reads as unknown. A read is checked for
+/// secrets and deny rules where its links point too.
+priv fn Place.target(mut p: Place, raw: str, folder: bool, write: bool) -> Target needs { std.sys.Fs } {
+    let there = resolve(raw, .Some(p.cwd.clone()), p.home)
+    let real: Option<str> = if there.clone() is .Some(path) { p.budget.real(path) } else { .None }
+    let named = there.clone() ?? raw.clone()
+    Target { shown: raw.clone(), scope: if write { real.clone() } else { there.clone() }, probe: real.clone() ?? named.clone(), named, folder }
+}
+
+priv fn Place.targets(mut p: Place, call: ToolCall, write: bool) -> Vec<Target> needs { std.sys.Fs } {
+    let out: Vec<Target> = []
+    let folder = among(call.tool, "Glob glob Grep grep LS list")
+    for key in ["file_path", "filePath", "path", "notebook_path", "notebookPath"] {
+        if text_at(call.input, key) is .Some(raw) { out.push(p.target(raw, folder, write)) }
+    }
+    if !write {
+        let from = text_at(call.input, "path") ?? "."
+        let globs = if among(call.tool, "Glob glob") { "pattern" } else { "glob include" }
+        for key in globs.split(" ") {
+            let .Some(raw) = text_at(call.input, key) else { continue }
+            let plain: Vec<str> = []
+            for c in raw.split("/") {
+                let name = std.text.join(words_split(c, "*?[]{}"), "")
+                if !name.is_empty() { plain.push(name) }
+            }
+            let probe = resolve(under(from, std.text.join(plain, "/")), .Some(p.cwd.clone()), p.home) ?? raw.clone()
+            out.push(Target { shown: raw.clone(), scope: resolve(under(from, literal_folder(raw)), .Some(p.cwd.clone()), p.home), named: probe.clone(), probe, folder: true })
+        }
+    }
+    // Codex sends `apply_patch` as `{"command": "<patch>"}` (or an argv that holds it).
+    for key in ["input", "patch", "patchText", "patch_text", "command"] {
+        let .Some(v) = call.input.get_view(key) else { continue }
+        for file in head(patch_files(v.as_str() ?? std.text.join(texts(v.to_owned()), "\n")), MAX_FILES + 1) { out.push(p.target(file, false, write)) }
+    }
+    out
+}
+
+priv fn under(from: str, rest: str) -> str { if starts_with_any(rest, "/~") { rest.clone() } else { "${from}/${rest}" } }
+
+/// `s` cut at each of the ASCII characters in `marks`.
+priv fn words_split(s: str, marks: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if one_of(s.byte(i), marks) {
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(s[from..].clone())
+    out
+}
+
+/// The strings in the list `v`; none when it is no list.
+pub fn texts(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(item) { if item.as_str() is .Some(s) { out.push(s) } } } }
+    out
+}
+
+/// The files a patch touches: `*** Update File:` style headers (Codex's `apply_patch`) and
+/// unified diff `+++ b/` and `--- a/` lines.
+priv fn patch_files(patch: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in lines_of(patch) {
+        let file = ""
+        for mark in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] { if after(line, mark) is .Some(f) { file = trim(f) } }
+        for mark in ["+++ ", "--- "] {
+            if after(line, mark) is .Some(f) { file = trim(if starts_with_any(f, "ab") && std.text.matches_at(f, 1, "/") { f[2..].clone() } else { f.clone() }) }
+        }
+        if !file.is_empty() && file != "/dev/null" && seen.insert(file.clone()) { out.push(file) }
+    }
+    out
+}

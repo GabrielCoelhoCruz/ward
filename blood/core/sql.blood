@@ -1,0 +1,92 @@
+/// SQL clients: the statements that drop or empty data.
+namespace ward.core
+
+/// The statements in an SQL client's arguments and standard input, and scripts it runs from a file
+/// the rail cannot read.
+pub fn sql(args: Vec<str>, s: Simple, prev: Option<Simple>, stdin: Option<str>, mut out: Vec<Finding>) {
+    let statements: Vec<str> = []
+    for a in args {
+        // A statement may sit in its flag's word: `-c'DROP …'`, `--command=DROP …`.
+        let part = a.clone()
+        if a.starts_with("--") && a.contains("=") {
+            if split_once(a, "=") is .Some(p) { part = p.1.clone() }
+        } else if a.len() > 2 && (a.starts_with("-c") || a.starts_with("-e") || a.starts_with("-Q")) {
+            part = a[2..].clone()
+        }
+        // The client's own flags (`--single-transaction`) are not SQL, so their `--` is no comment.
+        if !(part.starts_with("-") && !has_space(part)) { statements.push(part) }
+    }
+    if stdin is .Some(text) { statements.push(text.clone()) }
+    drops(std.text.join(statements, "\n"), mut out)
+    for part in statements { unscoped_deletes(part, mut out) }
+    let from_file = args.any({ a => among(a, "-f --file -i") || a.starts_with("--file=") || a.contains(".read ") || a.starts_with(".read") })
+    let redirected = s.redirects.any({ r => r.op == "<" && !r.target.text.is_empty() })
+    let piped_file = false
+    if prev is .Some(p) {
+        let words = p.texts()
+        let start = program_start(words).at
+        piped_file = words.len() > start + 1 && among(base(words[start]), "cat zcat gunzip bzcat xzcat")
+    }
+    if from_file || redirected || piped_file { red(mut out, .DatabaseDestructive, "SQL script", "runs an SQL file against a database") }
+}
+
+/// Adds each drop in `sql` to `out`, in any case and spacing: `DROP TABLE`, `DROP DATABASE`,
+/// `DROP SCHEMA`, `TRUNCATE`. Comments read as the server reads them, whichever server it is.
+pub fn drops(sql: str, mut out: Vec<Finding>) {
+    for text in [uncommented(sql, true), uncommented(sql, false)] {
+        let words = words_of(std.text.ascii_upper_str(text), ";")
+        for i in 1..words.len() {
+            let kind = if words[i - 1] == "DROP" && among(words[i], "TABLE DATABASE SCHEMA") { "DROP ${words[i]}" } else if words[i - 1] == "TRUNCATE" { "TRUNCATE" } else { continue }
+            red(mut out, .DatabaseDestructive, kind, "deletes a table or its rows")
+        }
+    }
+}
+
+/// `sql` with each comment outside a quoted string as a space, as the server reads it:
+/// `DROP/**/TABLE`, `DROP -- x⏎TABLE`. `any_dashes`: every `--` starts a comment, as in
+/// PostgreSQL and SQLite; otherwise only `--` before a space or the end, as in MySQL.
+priv fn uncommented(sql: str, any_dashes: bool) -> str {
+    let n = sql.len()
+    let out = ""
+    let open: u8 = 0
+    // The text from here to `i` is still to copy.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        let next: u8 = if i + 1 < n { sql.byte(i + 1) } else { 0 }
+        if open != 0 {
+            if c == open { open = 0 }
+            i += 1
+        } else if one_of(c, "'\"`") {
+            open = c
+            i += 1
+        } else if c == '-' && next == '-' && (any_dashes || i + 2 >= n || space_at(sql, i + 2) > 0) {
+            out.push(sql[from..i])
+            out.push(" ")
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            from = i
+        } else if c == '/' && next == '*' {
+            out.push(sql[from..i])
+            out.push(" ")
+            i = ((try sql.find_from("*/", i + 2)).ok() ?? n) + 2
+            from = std.num.min(i, n)
+        } else {
+            i += 1
+        }
+    }
+    out.push(sql[from..])
+    out
+}
+
+/// Adds a `DELETE FROM` with no `WHERE` in the same statement.
+priv fn unscoped_deletes(sql: str, mut out: Vec<Finding>) {
+    for text in [uncommented(sql, true), uncommented(sql, false)] {
+        for statement in text.split(";") {
+            let words = words_of(std.text.ascii_upper_str(statement), "()")
+            let deletes = false
+            for i in 1..words.len() { if words[i - 1] == "DELETE" && words[i] == "FROM" { deletes = true } }
+            if deletes && !words.contains("WHERE") { red(mut out, .DatabaseDestructive, "DELETE without WHERE", "deletes every row of a table") }
+        }
+    }
+}

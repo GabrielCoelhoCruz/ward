@@ -3,4 +3,5 @@
 Package {
     name: "ward.core"
     caps: []
+    test_caps: [.Fs]
 }

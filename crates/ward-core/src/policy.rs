@@ -76,6 +76,17 @@ impl Default for PolicyConfig {
     }
 }
 
+/// The most files one tool call may name, and the most times one shell call may try a rule on a
+/// command. Past either, judging it could outlast the hook, so it stops as Red Zone.
+const MAX_FILES: usize = 4096;
+const MAX_MATCHES: usize = 1_000_000;
+
+/// The stop for a call past [`MAX_FILES`] or [`MAX_MATCHES`].
+fn too_large(should_checkpoint: bool) -> Verdict {
+    let f = risk::too_large();
+    red(f.category, format!("{}: {}", f.kind, f.detail), None, should_checkpoint)
+}
+
 /// One tool call an agent wants to make. `cwd` is where it runs; `repo_root` bounds where it may
 /// write (`cwd` when there is no repo).
 #[derive(Clone, Copy, Debug)]
@@ -168,6 +179,9 @@ impl PolicyConfig {
             // Red, so a session that runs calls unseen (bypass, Codex) never writes it blind.
             return red(RiskCategory::Unclassified, format!("cannot tell which file {} changes", call.tool_name), None, self.checkpoint);
         }
+        if targets.len() > MAX_FILES {
+            return too_large(self.checkpoint);
+        }
         let lower_root = place.root.as_deref().map(str::to_ascii_lowercase);
         for t in &targets {
             // The path as named and, through its links, the file it reaches (`envlink -> .env`).
@@ -235,6 +249,9 @@ impl PolicyConfig {
         let opened: Vec<String> = self.allow_paths.iter().map(|r| expand(r, &place)).collect();
         let pipes = risk::assess(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened);
 
+        if pipes.iter().map(|p| p.commands.len()).sum::<usize>().saturating_mul(self.deny_commands.len() + self.allow_commands.len() + self.repo_allow_commands.len()) > MAX_MATCHES {
+            return too_large(self.checkpoint);
+        }
         for c in pipes.iter().flat_map(|p| &p.commands) {
             if let Some(rule) = self.deny_rule(&c.words, c.start, 0) {
                 let category = worst(&c.findings).map_or(RiskCategory::Unclassified, |f| f.category);
@@ -697,7 +714,7 @@ impl Place {
     fn of(call: &ToolCall<'_>) -> Self {
         let cwd = risk::normalize(call.cwd);
         let root = call.repo_root.map_or_else(|| cwd.clone(), risk::normalize);
-        let root = Some(risk::real(&root).unwrap_or(root));
+        let root = Some(risk::real(&root, Some(&root)).unwrap_or(root));
         let home = root.as_deref().and_then(risk::home_of).or_else(|| risk::home_of(&cwd));
         Self { cwd, root, home }
     }
@@ -743,7 +760,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     // A read is checked for secrets and deny rules where its links point too.
     let path = |raw: &str, folder: bool| {
         let resolved = place.resolve(raw);
-        let real = resolved.as_deref().and_then(risk::real);
+        let real = resolved.as_deref().and_then(|p| risk::real(p, place.root.as_deref()));
         let scope = if write { real.clone() } else { resolved.clone() };
         let named = resolved.unwrap_or_else(|| raw.to_owned());
         Target { shown: raw.to_owned(), probe: real.unwrap_or_else(|| named.clone()), scope, named, folder }
@@ -774,7 +791,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
             _ => continue,
         };
-        for file in patch_files(&patch) {
+        for file in patch_files(&patch).into_iter().take(MAX_FILES + 1) {
             out.push(path(&file, false));
         }
     }
@@ -785,6 +802,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
 /// unified diff `+++ b/` and `--- a/` lines.
 fn patch_files(patch: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in patch.lines() {
         let file = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "]
             .iter()
@@ -793,7 +811,7 @@ fn patch_files(patch: &str) -> Vec<String> {
             .map(str::trim)
             .filter(|f| !f.is_empty() && *f != "/dev/null");
         if let Some(f) = file
-            && !out.iter().any(|o| o == f)
+            && seen.insert(f)
         {
             out.push(f.to_owned());
         }
@@ -835,11 +853,16 @@ struct Doc {
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    /// How many lists the value being read sits in.
+    depth: usize,
 }
+
+/// Lists nested deeper than this are an error: each level takes stack, and a policy needs one.
+const MAX_LISTS: usize = 64;
 
 fn parse_doc(s: &str) -> Result<Doc, String> {
     // An editor may start the file with a byte order mark.
-    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 } };
+    let mut p = Parser { s, i: if s.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 }, depth: 0 };
     let mut doc = Doc::default();
     let mut table = false;
     loop {
@@ -965,7 +988,13 @@ impl Parser<'_> {
             Some('\'') if rest.starts_with("'''") => self.multiline("'''").map(Toml::Str),
             Some('"') => self.basic().map(Toml::Str),
             Some('\'') => self.literal().map(Toml::Str),
-            Some('[') => self.array(),
+            Some('[') if self.depth >= MAX_LISTS => Err(self.err(self.i, "list nested too deep")),
+            Some('[') => {
+                self.depth += 1;
+                let list = self.array();
+                self.depth -= 1;
+                list
+            }
             Some('{') => {
                 let start = self.i;
                 let mut depth = 0;
@@ -1054,7 +1083,7 @@ impl Parser<'_> {
                 let n = if u == 'u' { 4 } else { 8 };
                 let hex = self.s.get(self.i..self.i + n).ok_or_else(|| self.err(start, "bad unicode escape"))?;
                 self.i += n;
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).ok_or_else(|| self.err(start, "bad unicode escape"))?
+                Some(hex).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32).ok_or_else(|| self.err(start, "bad unicode escape"))?
             }
             _ => return Err(self.err(start, "bad escape")),
         })
@@ -1166,7 +1195,7 @@ fn add_to_list(text: &str, key: &str, pattern: &str) -> String {
 /// For the list that starts at `at` in `text`: the offset just past its last item, and whether a
 /// comma follows that item. `None` for an empty list.
 fn list_tail(text: &str, at: usize) -> Option<(usize, bool)> {
-    let mut p = Parser { s: text, i: at + 1 };
+    let mut p = Parser { s: text, i: at + 1, depth: 0 };
     let mut last = None;
     loop {
         p.blank();

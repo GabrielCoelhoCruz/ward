@@ -9,6 +9,8 @@
 //! shell, an SQL client or an interpreter, `find -exec`, `xargs`, `npx`, and commands sent over
 //! `ssh` or `docker exec`.
 
+use std::collections::HashSet;
+
 /// How much a command risks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RiskLevel {
@@ -70,9 +72,7 @@ pub fn analyze_shell(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     let mut out: Vec<RiskFinding> = Vec::new();
     for p in assess(command, cwd, repo_root, protected_branches, &[]) {
         for f in p.commands.into_iter().flat_map(|c| c.findings).chain(p.findings) {
-            if !out.iter().any(|o| o.kind == f.kind && o.detail == f.detail) {
-                out.push(f);
-            }
+            push(&mut out, f.level, f.category, f.kind, f.detail);
         }
     }
     out
@@ -985,12 +985,24 @@ struct Ctx<'a> {
 
 /// The longest command read at all; a longer one is Red Zone as [`too_large`].
 const MAX_INPUT: usize = 256 * 1024;
+/// The most findings of one kind kept, so a command that names thousands of files costs no more
+/// than its length. The first of each kind decides, and no kind is lost.
+const SAME_KIND: usize = 64;
+/// The most `system(…)` calls read in one awk program; more is a payload ward cannot read.
+const AWK_CALLS: usize = 64;
+/// How many characters of arguments are read for one function of a script. Calls inside calls are
+/// read once for each call around them, so past this where the rest write cannot be told.
+const CALL_TEXT: usize = 4 << 20;
+/// A path longer than this names nothing on any system ward runs on.
+const PATH_MAX: usize = 4096;
 /// The most filesystem calls one analysis makes; past it the command is Red Zone as [`too_large`].
 const FS_BUDGET: usize = 4096;
 
 /// The filesystem work one analysis may do, and what it has resolved so far.
 #[derive(Default)]
 struct Budget {
+    /// Whose folder may sit where the system mounts on demand ([`on_demand`]).
+    root: Option<String>,
     used: std::cell::Cell<usize>,
     exhausted: std::cell::Cell<bool>,
     real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
@@ -1014,7 +1026,7 @@ impl Budget {
         if let Some(hit) = self.real.borrow().get(path) {
             return hit.clone();
         }
-        let out = real_with(path, &mut || self.take());
+        let out = real_with(path, self.root.as_deref(), &mut || self.take());
         if !self.exhausted.get() {
             self.real.borrow_mut().insert(path.to_owned(), out.clone());
         }
@@ -1027,7 +1039,7 @@ impl Budget {
         if let Some(hit) = self.files.borrow().get(path) {
             return hit.clone();
         }
-        if !path.starts_with('/') || !self.take() {
+        if !path.starts_with('/') || on_demand(path, self.root.as_deref()) || !self.take() {
             return None;
         }
         let text = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20).and_then(|_| std::fs::read_to_string(path).ok());
@@ -1037,7 +1049,7 @@ impl Budget {
 }
 
 /// The finding for a command ward will not read whole: too long, or past the filesystem budget.
-fn too_large() -> RiskFinding {
+pub(crate) fn too_large() -> RiskFinding {
     RiskFinding { level: RiskLevel::RedZone, category: RiskCategory::Unclassified, kind: "too large to inspect", detail: "command too large to inspect".to_owned() }
 }
 
@@ -1056,7 +1068,7 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
     if command.len() > MAX_INPUT {
         return too_big(vec![too_large()]);
     }
-    let budget = Budget::default();
+    let budget = Budget { root: root.clone(), ..Budget::default() };
     let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
     let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, budget: &budget };
     let mut out = Vec::new();
@@ -1119,9 +1131,14 @@ struct Found {
 
 fn push(out: &mut Vec<RiskFinding>, level: RiskLevel, category: RiskCategory, kind: &'static str, detail: impl Into<String>) {
     let detail = detail.into();
-    if !out.iter().any(|f| f.kind == kind && f.detail == detail) {
-        out.push(RiskFinding { level, category, kind, detail });
+    let mut same = 0;
+    for f in out.iter().filter(|f| f.kind == kind) {
+        same += 1;
+        if same == SAME_KIND || f.detail == detail {
+            return;
+        }
     }
+    out.push(RiskFinding { level, category, kind, detail });
 }
 
 fn red(out: &mut Vec<RiskFinding>, category: RiskCategory, kind: &'static str, detail: impl Into<String>) {
@@ -1484,7 +1501,7 @@ fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
             SHELLS.iter().any(|sh| rest.strip_prefix('"').is_some_and(|r| r.strip_prefix(sh).is_some_and(|r| r.starts_with([' ', '"']))))
         });
         let mut calls = Vec::new();
-        for (k, _) in program.match_indices("system(") {
+        for (k, _) in program.match_indices("system(").take(AWK_CALLS + 1) {
             let body = &program[k + "system(".len()..];
             let mut depth_paren = 1;
             let end = body.char_indices().find(|&(_, c)| {
@@ -1502,6 +1519,10 @@ fn awk(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
                 nested(&lit, ctx, at, depth, out);
             }
             hidden_payload(out, "pipes text an awk program builds into a shell");
+        }
+        if calls.len() > AWK_CALLS {
+            hidden_payload(out, "runs a command an awk program builds at run time");
+            calls.clear();
         }
         for call in calls {
             let lits = literals(call);
@@ -1570,7 +1591,12 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     match name {
         "cd" | "pushd" => {
             let target = pos.first().copied().unwrap_or("~");
-            at.dir = resolve(target, at.dir.as_deref(), ctx.home.as_deref());
+            let to = resolve(target, at.dir.as_deref(), ctx.home.as_deref());
+            if to.as_ref().is_some_and(|d| d.len() > PATH_MAX) {
+                ctx.budget.exhausted.set(true); // no such folder, and each step would cost more
+            } else {
+                at.dir = to;
+            }
             at.moved = true;
         }
         "popd" => {
@@ -1684,6 +1710,16 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "mongosh" | "mongo" if ["dropDatabase", ".drop(", "deleteMany({})", "remove({})"].iter().any(|m| args.iter().any(|a| a.contains(m))) => {
             red(out, C::DatabaseDestructive, "mongo drop", "deletes a database or collection");
         }
+        p if ward_program(p) => ward(&args, out),
+        // Ward's app reads the words after `--args`; `cargo run` in ward's own repo builds and runs it.
+        "open" | "cargo" => {
+            let sep = if name == "open" { "--args" } else { "--" };
+            let at_sep = args.iter().position(|a| *a == sep);
+            if (name == "open" || pos.first() == Some(&"run")) && args[..at_sep.unwrap_or(0)].iter().any(|a| a.to_ascii_lowercase().contains("ward")) {
+                ward(&args[at_sep.map_or(args.len(), |i| i + 1)..], out);
+            }
+            infra(name, &args, &pos, ctx, at, depth, out);
+        }
         _ => infra(name, &args, &pos, ctx, at, depth, out),
     }
     network(name, &args, &pos, ctx, depth, out);
@@ -1705,6 +1741,23 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     paths(name, &args, s, ctx, at, &mut found.mine);
     secret_vars(s, &mut found.mine);
     start
+}
+
+/// Ward's own programs, in any case, as macOS names files.
+fn ward_program(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ward") || name.eq_ignore_ascii_case("ward-cli")
+}
+
+/// The ward commands that turn it off or loosen it. An agent that runs one unseen is no longer
+/// guarded, so no rule waives them (the category sees to it).
+fn ward(args: &[&str], out: &mut Vec<RiskFinding>) {
+    use RiskCategory::ScopeEscape;
+    match args {
+        ["claude-hook" | "codex-hook", "uninstall", ..] => red(out, ScopeEscape, "ward hook uninstall", "turns ward off for this agent"),
+        ["policy", "allow", ..] => red(out, ScopeEscape, "ward policy allow", "lets more commands run without asking"),
+        ["init", "--force", ..] => red(out, ScopeEscape, "ward init --force", "replaces this repo's ward rules"),
+        _ => {}
+    }
 }
 
 /// A finding for a command that prints every environment variable.
@@ -2387,11 +2440,19 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
     let mut out = Vec::new();
     for &(call, which, follows) in calls {
         for args in call_args(code, call) {
+            let Some(args) = args else {
+                out.push((None, follows));
+                continue;
+            };
             out.extend(which.iter().filter_map(|&i| args.get(i)).map(|a| (string_literal(a), follows)));
         }
     }
     if matches!(lang, Lang::Python) {
         for args in call_args(code, "open") {
+            let Some(args) = args else {
+                out.push((None, true));
+                continue;
+            };
             let mode = args.iter().find_map(|a| a.strip_prefix("mode=")).or_else(|| args.get(1).map(String::as_str).filter(|a| !a.contains('='))).and_then(string_literal);
             let path = args.iter().find_map(|a| a.strip_prefix("file=")).or_else(|| args.first().map(String::as_str).filter(|a| !a.contains('=')));
             if mode.is_some_and(|m| m.contains(['w', 'a', 'x', '+'])) {
@@ -2415,16 +2476,23 @@ fn script_writes(lang: Lang, code: &str) -> Vec<(Option<String>, bool)> {
 
 /// The arguments of each call of `name` in `code` (`name(` where `name` is not the tail of a
 /// longer identifier), split at the commas outside brackets and quotes, trimmed.
-fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+/// `None` for a call past the first [`CALL_TEXT`] characters read.
+fn call_args(code: &str, name: &str) -> Vec<Option<Vec<String>>> {
     let mut out = Vec::new();
+    let mut read = 0;
     for (k, _) in code.match_indices(&format!("{name}(")) {
         let head = name.split('.').next().unwrap_or(name);
         if code[..k].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && !head.is_empty() {
             continue;
         }
+        if read > CALL_TEXT {
+            out.push(None);
+            break;
+        }
         let (mut args, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None::<char>);
         let mut chars = code[k + name.len() + 1..].chars();
         while let Some(c) = chars.next() {
+            read += 1;
             match (quote, c) {
                 (Some(q), c) if c == q => quote = None,
                 (Some(_), '\\') => {
@@ -2449,7 +2517,7 @@ fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
         if !cur.trim().is_empty() {
             args.push(cur.trim().to_owned());
         }
-        out.push(args);
+        out.push(Some(args));
     }
     out
 }
@@ -2611,10 +2679,17 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     if !TEXT.contains(&name) && !name.is_empty() {
         roles(name, args, &mut reads, &mut writes);
     }
+    // `rsync` writes to another machine too; every other write names a file here, whatever
+    // characters its name holds.
+    if name == "rsync" {
+        writes.retain(|w| pathish(w));
+    }
     // `ls` arguments are names it lists, not files it reads.
     let named = |w: &&&str| name != "ls" || writes.contains(*w);
     // A `*`, `?` or `[` the shell expands: in a word it left as a glob. Quoted, it is a letter.
-    let globbed = |w: &str| s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).any(|x| x.glob && x.text.contains(w));
+    let words = || s.words.iter().chain(s.redirects.iter().map(|(_, t)| t));
+    let globs: HashSet<&str> = words().filter(|x| x.glob).map(|x| x.text.as_str()).collect();
+    let globbed = |w: &str| globs.contains(w) || globs.iter().any(|g| g.contains(w));
     for w in reads.iter().chain(&writes).filter(named) {
         // A read through a link reads what the link points to (`envlink -> .env`).
         let linked = || resolve(w, at.dir.as_deref(), ctx.home.as_deref()).filter(|_| !ctx.remote && pathish(w)).and_then(|p| ctx.budget.real(&p));
@@ -2631,14 +2706,16 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     let follows = !matches!(name, "rm" | "unlink" | "rmdir" | "mv" | "ln");
     // A `$` or backtick the shell leaves as a letter (`'$OUT'`): every word with this text
     // expands nothing.
-    let literal_word = |w: &str| {
-        let mut same = s.words.iter().chain(s.redirects.iter().map(|(_, t)| t)).filter(|x| x.text == w).peekable();
-        same.peek().is_some() && same.all(|x| x.vars.is_empty() && x.subs.is_empty())
-    };
+    let (plain, expanding): (Vec<&Word>, Vec<&Word>) = words().partition(|x| x.vars.is_empty() && x.subs.is_empty());
+    let texts = |ws: Vec<&'_ Word>| ws.into_iter().map(|x| x.text.clone()).collect::<HashSet<String>>();
+    let (plain, expanding) = (texts(plain), texts(expanding));
+    let literal_word = |w: &str| plain.contains(w) && !expanding.contains(w);
     for w in &writes {
         check_write(w, !literal_word(w), follows, ctx, at, out);
     }
-    for w in reads.iter().filter(|w| pathish(w)) {
+    // The program text of `awk` and `jq` holds spaces and may start with `/`.
+    let program_text = |w: &str| matches!(name, "awk" | "gawk" | "mawk" | "nawk" | "jq" | "yq") && w.contains(char::is_whitespace);
+    for w in reads.iter().filter(|w| pathish(w) && !program_text(w)) {
         if resolve(w, at.dir.as_deref(), ctx.home.as_deref()).as_deref().is_some_and(|p| outside(p, ctx.root.as_deref(), ctx.allowed)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
@@ -2653,14 +2730,16 @@ fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: 
     if ctx.remote {
         return;
     }
+    if w.is_empty() {
+        return;
+    }
     let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
     if resolved.is_none() && expands && w.contains(['$', '`']) {
         unknown_write(out, format!("cannot tell where {w} is"));
         return;
     }
-    if !pathish(w) {
-        return;
-    }
+    // A `$` or backtick the shell leaves as a letter is part of the name.
+    let resolved = resolved.or_else(|| resolve_literal(w, at.dir.as_deref(), ctx.home.as_deref()));
     let p = match resolved {
         Some(p) => match ctx.budget.real(&p) {
             Some(r) => Some(r),
@@ -2893,9 +2972,10 @@ fn roles<'a>(name: &str, args: &[&'a str], reads: &mut Vec<&'a str>, writes: &mu
     }
 }
 
-/// A word that can name a local file: no spaces, no URL, no `host:path`, no `NAME=value`.
+/// A word a command reads that can name a local file: no URL, no `host:path`, no `NAME=value`. A
+/// space says nothing: the shell passes a quoted path with one as a single word.
 fn pathish(word: &str) -> bool {
-    !word.is_empty() && !word.contains(char::is_whitespace) && !word.contains("://") && !remote_spec(word) && !assignment(word)
+    !word.is_empty() && !word.contains("://") && !remote_spec(word) && !assignment(word)
 }
 
 /// `host:path` or `user@host:path`, as `scp` and `rsync` name another machine.
@@ -2946,10 +3026,15 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
     if w.contains(['$', '`']) {
         return None;
     }
+    resolve_literal(&w, cwd, home)
+}
+
+/// [`resolve`] for a word whose `$` and backticks are letters of its name.
+fn resolve_literal(w: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
     if w == "~" || w.starts_with("~/") {
         return Some(match home {
             Some(h) => normalize(&format!("{h}/{}", &w[1..])),
-            None => normalize(&w),
+            None => normalize(w),
         });
     }
     // `~+` is the working folder, `~name` the home of user `name`, beside the user's own.
@@ -2963,7 +3048,7 @@ pub(crate) fn resolve(word: &str, cwd: Option<&str>, home: Option<&str>) -> Opti
         return Some(normalize(&format!("{base}/{rest}")));
     }
     if w.starts_with('/') {
-        return Some(normalize(&w));
+        return Some(normalize(w));
     }
     cwd.map(|c| normalize(&format!("{c}/{w}")))
 }
@@ -3140,7 +3225,7 @@ fn toks(pattern: &str) -> Vec<Tok> {
 /// Some text matches both globs `a` and `b` (`*`, `?`, `[…]`).
 fn overlap(a: &str, b: &str) -> bool {
     let (a, b) = (toks(a), toks(b));
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut stack = vec![(0, 0)];
     while let Some((i, j)) = stack.pop() {
         if !seen.insert((i, j)) {
@@ -3264,39 +3349,49 @@ fn flat(word: &str) -> String {
 /// `path` (absolute) with the symlinks in the part of it that exists resolved, so a link in the
 /// repo (`h -> ~`) cannot make a write outside it (`h/.zshrc`) look inside. `None` when the path
 /// ends in a link whose target does not exist yet, so where a write lands cannot be told. Paths
-/// stay as they are on Windows and for relative paths.
-pub(crate) fn real(path: &str) -> Option<String> {
-    real_with(path, &mut || true)
+/// stay as they are on Windows, for relative paths, and [`on_demand`].
+pub(crate) fn real(path: &str, root: Option<&str>) -> Option<String> {
+    real_with(path, root, &mut || true)
+}
+
+/// `path` is in a folder where macOS asks its automounter about each new name, which takes a third
+/// of a second or more, so a command that names many would hold the hook past its limit. Ward does
+/// not look there, unless `root` (the repo) is there too.
+fn on_demand(path: &str, root: Option<&str>) -> bool {
+    cfg!(target_os = "macos")
+        && ["/home", "/net", "/Network/Servers", "/System/Volumes/Data/home"].iter().any(|m| {
+            let under = |p: &str| p.get(..m.len()).is_some_and(|h| h.eq_ignore_ascii_case(m)) && matches!(p.as_bytes().get(m.len()), None | Some(b'/'));
+            under(path) && !root.is_some_and(under)
+        })
 }
 
 /// [`real`], asking `take` before each filesystem call; once it says no, the path stays as it is.
-fn real_with(path: &str, take: &mut dyn FnMut() -> bool) -> Option<String> {
-    if cfg!(windows) || !path.starts_with('/') {
+fn real_with(path: &str, root: Option<&str>, take: &mut dyn FnMut() -> bool) -> Option<String> {
+    if cfg!(windows) || !path.starts_with('/') || on_demand(path, root) {
         return Some(path.to_owned());
     }
-    let mut head = std::path::PathBuf::from(path);
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    // The part of `path` still to find; what follows it does not exist.
+    let mut to = path.len();
     loop {
+        let head = if to == 0 { "/" } else { &path[..to] };
+        // Asking about a name longer than [`PATH_MAX`] always fails, and copies it.
+        let short = to <= PATH_MAX;
         if !take() {
             return Some(path.to_owned());
         }
-        if let Ok(mut resolved) = std::fs::canonicalize(&head) {
-            resolved.extend(rest.iter().rev());
-            return Some(resolved.to_str().map_or_else(|| path.to_owned(), normalize));
+        if short && let Ok(found) = std::fs::canonicalize(head) {
+            return Some(found.to_str().map_or_else(|| path.to_owned(), |f| normalize(&format!("{f}/{}", &path[to..]))));
         }
         if !take() {
             return Some(path.to_owned());
         }
-        if std::fs::symlink_metadata(&head).is_ok() {
+        if short && to > 0 && std::fs::symlink_metadata(head).is_ok() {
             return None; // a dangling link, or one that cannot be followed
         }
-        match (head.file_name().map(ToOwned::to_owned), head.parent()) {
-            (Some(name), Some(up)) => {
-                rest.push(name);
-                head = up.to_path_buf();
-            }
-            _ => return Some(path.to_owned()),
+        if to == 0 {
+            return Some(path.to_owned());
         }
+        to = path[..to].rfind('/').unwrap_or(0);
     }
 }
 
@@ -3383,26 +3478,36 @@ pub(crate) fn path_rule(pattern: &str, path: &str, root: Option<&str>, anchored:
         return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name);
     }
     if let Some(rest) = pat.strip_prefix("~/") {
-        return home_rest(path).is_some_and(|r| comps_match(&comps(rest), &comps(r)));
+        return home_rest(path).is_some_and(|r| comps_match(&comps(rest), &comps(r))[0]);
     }
     if pat.starts_with('/') {
-        return path.starts_with('/') && comps_match(&comps(pat), &comps(path));
+        return path.starts_with('/') && comps_match(&comps(pat), &comps(path))[0];
     }
     if anchored {
         let rel = root.and_then(|r| path.strip_prefix(r)).filter(|r| r.is_empty() || r.starts_with('/'));
-        return rel.is_some_and(|r| comps_match(&comps(pat), &comps(r)));
+        return rel.is_some_and(|r| comps_match(&comps(pat), &comps(r))[0]);
     }
     let parts = comps(path);
-    (0..parts.len()).any(|k| comps_match(&comps(pat), &parts[k..]))
+    comps_match(&comps(pat), &parts)[..parts.len()].contains(&true)
 }
 
-fn comps_match(pat: &[String], path: &[String]) -> bool {
-    match pat.split_first() {
-        None => path.is_empty(),
-        Some((p, rest)) if p == "**" => (0..=path.len()).any(|k| comps_match(rest, &path[k..])),
-        Some((p, rest)) if p == "*" && rest.is_empty() => !path.is_empty(),
-        Some((p, rest)) => path.split_first().is_some_and(|(h, t)| glob(p, h) && comps_match(rest, t)),
+/// For each `k`, whether `pat` matches `path[k..]`: a table filled from the last component back, so
+/// a rule with many `**` costs its length times the path's.
+fn comps_match(pat: &[String], path: &[String]) -> Vec<bool> {
+    let n = path.len();
+    let mut ends: Vec<bool> = (0..=n).map(|k| k == n).collect();
+    for (i, p) in pat.iter().enumerate().rev() {
+        if p == "**" {
+            for k in (0..n).rev() {
+                ends[k] |= ends[k + 1];
+            }
+        } else if p == "*" && i + 1 == pat.len() {
+            ends = (0..=n).map(|k| k < n).collect();
+        } else {
+            ends = (0..=n).map(|k| k < n && ends[k + 1] && glob(p, &path[k])).collect();
+        }
     }
+    ends
 }
 
 /// What fetching `url` (or sending `text`) risks: a token in it, a cloud metadata address, or a
