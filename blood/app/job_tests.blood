@@ -170,3 +170,157 @@ test "the open job is read again while the dock is open, never twice at once, an
     g.wait(9_000)
     assert g.reads() == 2
 }
+
+/// Where the dock's window is on the screen: its top and its height.
+fn Rig.frame(g: Rig) -> (f32, f32) { (g.s.rail.top, g.plan().h) }
+
+fn long_words(n: u64) -> str { std.text.join(["Line $i of a long answer that fills the view." for i in 0..n], "\n\n") }
+
+fn Rig.hear_words(mut g: Rig, id: str, said: str) {
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, id), context: .Some(ward.feeds.Context { asked: .None, said: .Some(said.clone()), change: .None }) }))
+    g.wait(100)
+}
+
+test "opening a job neither moves nor resizes the dock, however long its words are and wherever the pointer goes" {
+    for id in ["ask", "done", "port", "big"] {
+        for words in [2u64, 120] {
+            let g = rig(jobs_rail())
+            g.s.rail.room = 1_000.0
+            g.wait(100)
+            let was = g.frame()
+            g.click(if g.has("job-title-$id") { "job-title-$id" } else { "card-title-$id" })
+            assert g.has("view-title-0") && g.frame() == was
+            g.hear_words(id, long_words(words))
+            assert g.frame() == was
+            g.click("write")
+            g.type_text("On my way")
+            g.tell(.Unpoint(.Panel))
+            g.wait(1_000)
+            assert g.has("view-title-0") && g.frame() == was
+        }
+    }
+}
+
+test "a short list still opens a job in a dock tall enough to read and write in, and no taller" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.upsert(sess(.OpenCode, "o1", "Port the parser", "~/code/ward", .Running, 60))
+    let g = rig(move r)
+    g.s.rail.room = 1_000.0
+    g.wait(100)
+    g.click("job-title-o1")
+    let h = g.plan().h
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.OpenCode, "o1"), context: .Some(ward.feeds.Context { asked: .None, said: .Some(long_words(200)), change: .None }) }))
+    g.wait(100)
+    assert g.plan().h == h && h >= 360.0 && h <= 520.0
+}
+
+fn failed_send(id: str, text: str) -> Msg { .Heard(.Sent { out: .Prompt { to: .T3(id.clone()), text: text.clone(), delivery: .Queue }, failed: .Some("timed out") }) }
+
+test "a message that fails is kept, whatever was typed since, and a second one waits for the first" {
+    for is_open in [false, true] {
+        let g = job_rig("done", "Done.")
+        g.click("write")
+        g.type_text("First")
+        g.tell(.Enter)
+        g.click("write")
+        g.type_text("Second")
+        g.tell(.Enter)
+        assert g.sent() == "done>First" && g.s.rail.typed == "Second" && g.piece("send").act.is_none()
+        if !is_open { g.tell(.Escape) }
+        g.tell(failed_send("done", "First"))
+        if !is_open { g.click("write") }
+        assert g.s.rail.typed == "First Second"
+    }
+}
+
+test "a session that is not T3 Code's takes a message only while it is idle" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.set_health(.OpenCode, .Live(0))
+    let one = sess(.OpenCode, "o1", "Port the parser", "~/code/ward", .Running, 60)
+    one.prompt = .Some(.OpenCode("o1"))
+    r.board.upsert(one.clone())
+    let g = rig(move r)
+    g.click("job-title-o1")
+    assert !g.has("write") && g.text("no-message").contains("when this run ends")
+    one.base = .Done
+    one.since = SCENE_NOW
+    g.s.rail.board.upsert(one.clone())
+    g.wait(50)
+    g.click("write")
+    g.type_text("Now the tests")
+    // It starts again before Return.
+    one.base = .Running
+    g.s.rail.board.upsert(move one)
+    g.tell(.Enter)
+    assert g.sent().is_empty()
+}
+
+test "a press on Steer that began on one run does not pick the next" {
+    let r = jobs_rail()
+    let t = ward.feeds.Thread { id: "quiet", project_id: "p2", title: "Speed up the photo import", status: "running", active_run_id: .Some("run-7"), latest_run_started_at: .Some(stamp(90)), updated_at: .Some(stamp(5)) }
+    ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2, thread: t.clone() }], SCENE_NOW)
+    let g = rig(move r)
+    g.click("job-title-quiet")
+    g.click("write")
+    let at = g.over("mode-steer")
+    g.tell(.Down(at))
+    t.active_run_id = .Some("run-8")
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 3, thread: t }], SCENE_NOW)
+    g.tell(.Up(at))
+    assert g.s.rail.draft is .Some(.Prompt { delivery: .Queue, .. })
+}
+
+test "an open job that ended elsewhere says so and is not read for ever" {
+    let g = job_rig("quiet", "Half way.")
+    let t = ward.feeds.Thread { id: "quiet", project_id: "p2", title: "Speed up the photo import", status: "interrupted", latest_run_started_at: .Some(stamp(90)), latest_run_completed_at: .Some(stamp(1)), updated_at: .Some(stamp(1)) }
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 2, thread: t }], SCENE_NOW)
+    g.wait(100)
+    assert g.text("view-line").contains("Not running") && g.said().contains("Half way.")
+    g.s.rail.orders.clear()
+    for _ in 0..4u64 { g.hear_words("quiet", "Half way."); g.wait(20_000) }
+    assert g.reads() <= 1
+}
+
+test "the sessions list does not inherit an open job" {
+    let g = job_rig("quiet", long_words(120))
+    g.tell(.ShowJobs(false))
+    g.s.rail.orders.clear()
+    g.s.rail.open(g.clock)
+    g.wait(30_000)
+    assert g.s.rail.scroll == 0.0 && g.reads() == 0
+}
+
+test "going back and in again does not pile up reads" {
+    let g = rig(jobs_rail())
+    for _ in 0..6u64 { g.click("job-title-quiet"); g.click("view-back") }
+    assert g.reads() == 1
+}
+
+test "a helper's question that needs its own thread opens that thread" {
+    let r = jobs_rail()
+    let h = ward.feeds.Thread { id: "h-x", project_id: "p1", title: "Pick the format", status: "running", parent: .Some("big"), relationship_to_parent: .Some("subagent"), latest_run_started_at: .Some(stamp(90)), updated_at: .Some(stamp(5)), pending: .Some(ward.feeds.Pending { id: "r-h", kind: "user_input", created_at: .Some(stamp(4)) }) }
+    ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2, thread: h }], SCENE_NOW)
+    let g = rig(move r)
+    g.click("card-title-big")
+    assert g.text("view-act") == "Open helper"
+    g.click("view-act")
+    assert g.opened() == "Pick the format"
+}
+
+test "the menu bar counts what the dock counts" {
+    let g = rig(jobs_rail())
+    assert g.s.needs() == 3
+    g.click("card-act-done")
+    g.click("card-title-bad")
+    g.click("view-act")
+    assert g.text("dock-title") == "1 needs you" && g.s.needs() == 1
+}
+
+test "nothing is read from a tool that is gone" {
+    let g = job_rig("quiet", "Half way.")
+    g.s.rail.board.set_health(.T3, .Off(ward.feeds.Problem.plain("T3 Code is not running")))
+    g.wait(40_000)
+    assert g.reads() == 0 && g.said().contains("Half way.") && !g.has("write")
+}

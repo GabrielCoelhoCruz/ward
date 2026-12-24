@@ -147,6 +147,8 @@ pub struct Rail {
     viewing: Option<Viewing> = .None
     /// What was typed for a session and did not go, by session.
     kept: Map<ward.feeds.Key, str>
+    /// The jobs being read, and since when: one read of a job at a time, so an older one never comes last.
+    reading: Map<ward.feeds.Key, u64>
     /// When it was last seen open.
     open_at: u64 = 0
     /// On the left screen edge.
@@ -195,6 +197,8 @@ pub struct Rail {
     pub room: f32 = 680.0
     /// The panel's top in that room.
     pub top: f32 = 0.0
+    /// The panel has its place on the edge since it opened.
+    is_placed: bool = false
     hold: Option<Hold> = .None
     pub pointer: Option<Pointer> = .None
     pressed: Option<(str, Act)> = .None
@@ -213,7 +217,7 @@ pub struct Rail {
 pub fn Rail.new(judge: Judge) -> Rail {
     Rail {
         board: ward.feeds.Board.new(), judge: judge.clone(), orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
-        contexts: [], unfolded: Set.new(), jump_errors: [], changes: [], kept: [], undo_armed: [], undone: [], repo_lines: [], seen: [], reviewed: Set.new()
+        contexts: [], unfolded: Set.new(), jump_errors: [], changes: [], kept: [], reading: [], undo_armed: [], undone: [], repo_lines: [], seen: [], reviewed: Set.new()
         rests: [], coming: [], drawn: [], dissolves: [], burning: [], coolings: [], running: [], asks_known: Set.new(), feeds_known: Set.new(), feeds_down: Set.new()
     }
 }
@@ -514,6 +518,8 @@ pub fn Rail.enter(mut r: Rail, clock: u64) {
         .None => return
         .Some(.Answer { to, answer }) => if answer is .Deny(reason) { r.deny(to, reason) } else { r.answer(to, answer) }
         .Some(.Prompt { to, text, delivery }) => {
+            // One at a time, so a failed one is known by its words. And a run may have begun since the box opened.
+            if r.prompts.get_view(to.key()) is .Some(.Sending) || r.prompt_to(to.key()).is_none() { return }
             if !r.may_steer(to, delivery) { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()); return }
             r.prompts.insert(to.key(), .Sending)
             r.orders.push(.Send(.Prompt { to, text, delivery }))
@@ -521,6 +527,14 @@ pub fn Rail.enter(mut r: Rail, clock: u64) {
         }
     }
     r.close_draft()
+}
+
+/// Puts a message that did not go back in its box, before what was typed since.
+priv fn Rail.keep_failed(mut r: Rail, to: ward.feeds.PromptTo, text: str) {
+    let is_open = if r.draft is .Some(.Prompt { to: open, .. }) { open == to } else { false }
+    let since = if is_open { r.typed.clone() } else { r.kept.lookup(to.key()) ?? "" }
+    let all = if ward.feeds.is_blank(since) { text.clone() } else { "$text $since" }
+    if is_open { r.typed = all } else { r.kept.insert(to.key(), all) }
 }
 
 /// Escape: closes what has the keys, which gives them back, and sends nothing.
@@ -544,12 +558,12 @@ fn Rail.steerable(r: Rail, to: ward.feeds.PromptTo) -> Option<str> {
 /// The box offers Steer now and Queue for later.
 pub fn Rail.offers_choice(r: Rail, target: Target) -> bool { if target is .Prompt { to, delivery } { delivery is .Steer(_) || r.steerable(to).is_some() } else { false } }
 
-/// A press on Steer now or Queue for later. The text stays.
-pub fn Rail.choose(mut r: Rail, steer: bool) {
+/// A press on Steer now, for the run the button was drawn for, or Queue for later. The text stays.
+pub fn Rail.choose(mut r: Rail, steer: Option<str>) {
     let .Some(.Prompt { to, .. }) = r.draft.clone() else { return }
     let _ = r.notes.remove(to.key())
-    if !steer { r.draft = .Some(.Prompt { to, delivery: .Queue }); return }
-    if r.steerable(to) is .Some(run) { r.draft = .Some(.Prompt { to, delivery: .Steer(run) }) } else { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()) }
+    let .Some(aimed) = steer else { r.draft = .Some(.Prompt { to, delivery: .Queue }); return }
+    if r.steerable(to) is .Some(run) && run == aimed { r.draft = .Some(.Prompt { to, delivery: .Steer(run) }) } else { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()) }
 }
 
 // ---------------------------------------------------------------- what the link says
@@ -563,7 +577,7 @@ pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
             }
             .Prompt { to, text, .. } => {
                 r.prompts.insert(to.key(), if failed is .Some(why) { .Failed(why.clone()) } else { .Sent(clock + SENT_MS) })
-                if failed.is_some() && !r.kept.contains(to.key()) { r.kept.insert(to.key(), text.clone()) }
+                if failed.is_some() { r.keep_failed(to, text) }
             }
         }
         .JumpFailed { jump, why } => for s in r.rows() { if r.board.jump(s) == jump { r.jump_errors.insert(s.key.clone(), (why.clone(), clock + JUMP_ERROR_MS)) } }

@@ -124,3 +124,33 @@ test "a settled job with a helper still at work is one job, under its own name" 
     a.settled_at = j_at(9)
     assert j_list([a, j_helper("h", "a", "running")]) == ["a Working 1"]
 }
+
+test "a new request on a job the user cleared shows again" {
+    let b = Board.new()
+    b.upsert(plain_row(.OpenCode, "e", .Error, 1))
+    let key = Key.new(.OpenCode, "e")
+    b.dismiss(key)
+    assert jobs(b, 3).is_empty()
+    let i = b.find(key) ?? std.u64.MAX
+    b.sessions[i].asks = [Ask { id: "q", kind: .Input, summary: "which?", since: 2 }]
+    let all = jobs(b, 3)
+    assert all.len() == 1 && all[0].state is .Asks
+}
+
+test "a session that also reports through Rex is one job" {
+    let b = Board.new()
+    b.set_health(.OpenCode, .Live(0))
+    b.set_health(.Rex, .Live(0))
+    b.upsert(asking(.OpenCode, "ses_1", .Running, 0, .Approval, 1))
+    let echo = asking(.Rex, "block:a#", .Running, 0, .Input, 1)
+    echo.app = .Some("opencode")
+    b.upsert(move echo)
+    assert jobs(b, 10).len() == 1
+}
+
+test "T3 Code's jobs go when it quits" {
+    let b = j_board([j_thread("a", "running")])
+    assert jobs(b, J_NOW).len() == 1
+    b.set_health(.T3, .Off(Problem.plain("T3 Code is not running")))
+    assert jobs(b, J_NOW).is_empty()
+}

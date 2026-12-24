@@ -543,6 +543,7 @@ pub fn Board.set_health(mut b: Board, tool: Tool, health: Health) {
     if health is .Off(_) {
         b.sessions.retain({ s => s.key.tool != tool })
         if tool is .Rex { b.rex_cwd = Map.new() }
+        if tool is .T3 { b.t3_threads = Map.new(); b.t3_open = Set.new() }
     }
     b.health.insert(tool, health.clone())
     let down = health is .Down { .. }
@@ -558,7 +559,7 @@ priv fn Board.visible(b: Board) -> Vec<u64> {
     out
 }
 
-priv fn Board.shows(b: Board, s: Session) -> bool {
+fn Board.shows(b: Board, s: Session) -> bool {
     if s.dismissed && !s.state().needs_you() { return false }
     if !(s.key.tool is .Rex) { return true }
     // OpenCode's own row has the same session, and a click on it already focuses the Rex block.

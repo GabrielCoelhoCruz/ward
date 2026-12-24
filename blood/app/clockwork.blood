@@ -145,7 +145,10 @@ priv fn Rail.lay_out(mut r: Rail, clock: u64) {
 priv fn Rail.place_panel(mut r: Rail, p: Plan) -> bool {
     let before = r.scroll
     let room = std.num.max(r.room - p.h, 0.0)
-    if r.layout is .Edge { r.top = if r.is_inside() { std.num.clamp(r.top, 0.0, room) } else { room / 2.0 } } else { r.top = 0.0 }
+    // The dock stays where it opened: one that jumps when the pointer leaves is lost while a message is typed.
+    let stays = r.is_inside() || r.shows_jobs && r.is_placed
+    if r.layout is .Edge { r.top = if stays { std.num.clamp(r.top, 0.0, room) } else { room / 2.0 } } else { r.top = 0.0 }
+    r.is_placed = true
     let at: Option<f32> = .None
     if r.hold.clone() is .Some(h) { for a in p.rows { if a.key == h.key && a.section == h.section { at = .Some(r.top + a.y - h.y) } } }
     if at is .Some(off) { r.scroll += off } else {
@@ -250,6 +253,7 @@ fn Rail.review(mut r: Rail, pane: Pane, s: ward.feeds.Session) {
 
 pub fn Rail.open(mut r: Rail, clock: u64) {
     r.is_open = true
+    r.is_placed = false
     if clock > r.open_at + KEEP_MS { r.viewing = .None }
     r.scroll = 0.0
     r.hold = .None
@@ -316,7 +320,8 @@ pub fn Rail.frame_ms(r: Rail, clock: u64) -> Option<u64> {
 /// strip only when the oldest wait's own words change.
 pub fn Rail.next_age(r: Rail) -> Option<u64> {
     if r.is_open || r.answering.is_some() { return .Some(1_000) }
-    if r.layout is .Hud { return .None }
+    // The closed dock shows a count and no age.
+    if r.layout is .Hud || r.shows_jobs { return .None }
     let since = r.next_live()?.waiting_since()?
     let wait = ward.feeds.since(r.now, since)
     let step: u64 = if wait < 60_000 { 1_000 } else if wait < 3_600_000 { 60_000 } else { 3_600_000 }

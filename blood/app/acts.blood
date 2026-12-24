@@ -17,7 +17,7 @@ pub fn Rail.act(mut r: Rail, pane: Pane, act: Act, clock: u64) {
         .Choose { key, content, value } => r.press_choice(pane, key, content, value, clock)
         .Type(target) => if pane is .Card { r.type_on_card(target, clock) } else { r.press_draft(target, clock) }
         .Message(to) => r.open_draft(.Prompt { to: to.clone(), delivery: .Queue })
-        .Steer(now) => r.choose(now)
+        .Steer(run) => r.choose(run)
         .Clear(key) => r.dismiss(key)
         .Thread(id) => r.orders.push(.Open { jump: .T3(id.clone()), title: if r.board.t3_threads.get_view(id) is .Some(t) { t.title.clone() } else { "" } })
         .Answer(key) => r.answer_one(key)

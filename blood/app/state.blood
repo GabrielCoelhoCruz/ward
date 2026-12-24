@@ -113,6 +113,9 @@ pub fn State.saved(s: State) -> Saved {
     Saved { layout: if layout is .Edge { "edge" } else { "hud" }, edge: if left { "left" } else { "right" }, alert: s.rail.alert, panel: if s.rail.shows_jobs { "jobs" } else { "sessions" }, look: if s.rail.skin is .Wet { "wet" } else { "clean" }, seen: s.rail.seen_jobs.clone(), grants: names_of(s.plugins.grants) }
 }
 
+/// How many need the user, as the panel in use counts them.
+pub fn State.needs(s: State) -> u64 { if s.rail.shows_jobs { s.rail.jobs().filter({ j => j.state.needs_you() }).len() } else { s.rail.board.attention() } }
+
 /// What `win` shows now.
 pub fn State.plan(s: State, win: Win, clock: u64) -> Plan {
     match win {
@@ -214,7 +217,7 @@ pub fn update(mut s: State, move msg: Msg, at: At) {
         .Demo => s.rail.show_demo(clock)
         .ToggleAlert => { s.rail.alert = !s.rail.alert; s.is_unsaved = true }
         .Wear(skin) => { s.rail.skin = skin; s.is_unsaved = true }
-        .ShowJobs(yes) => { if s.rail.is_open { s.rail.close() }; s.rail.shows_jobs = yes; s.is_unsaved = true }
+        .ShowJobs(yes) => { if s.rail.is_open { s.rail.close() }; s.rail.leave_job(); s.rail.shows_jobs = yes; s.is_unsaved = true }
         .UseHud => s.move_to(.Hud, s.rail.is_left)
         .UseEdge { left } => s.move_to(.Edge, left)
         .Reload => { s.plugins.all = []; s.jobs.push(.Load { folders: s.folders.clone() }); s.changed() }

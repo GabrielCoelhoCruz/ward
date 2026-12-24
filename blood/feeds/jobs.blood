@@ -91,7 +91,7 @@ pub fn jobs(board: Board, now: u64) -> Vec<Job> {
         let .Some(j) = job_of(board, t, under.lookup(id) ?? [], now) else { continue }
         made.push(j)
     }
-    for s in board.sessions { if !(s.key.tool is .T3) && job_of_session(s, now) is .Some(j) { made.push(j) } }
+    for s in board.sessions { if !(s.key.tool is .T3) && board.shows(s) && job_of_session(s, now) is .Some(j) { made.push(j) } }
     let order: Vec<(JobState, u64, Key, u64)> = []
     for i in 0..made.len() { order.push((made[i].state, if made[i].state is .Asks { made[i].since } else { std.u64.MAX - made[i].since }, made[i].key.clone(), i)) }
     order.sort()
@@ -144,7 +144,6 @@ priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job
 
 /// A session of another tool. Those have no helpers, and their rows leave the board by themselves.
 priv fn job_of_session(s: Session, now: u64) -> Option<Job> {
-    if s.dismissed { return .None }
     let state: JobState = match s.state() {
         .NeedsApproval | .NeedsInput => .Asks
         .Error => .Failed

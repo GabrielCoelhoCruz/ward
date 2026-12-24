@@ -57,7 +57,7 @@ fn Rail.hot_job(r: Rail) -> str {
 fn open_act(j: ward.feeds.Job) -> Act { if j.key.tool is .T3 { .Thread(j.key.id.clone()) } else { .Session(j.key.clone()) } }
 
 /// The answer card can take what the job asks.
-fn Rail.can_answer(r: Rail, j: ward.feeds.Job) -> bool { r.session(j.asks[0]) is .Some(s) && r.answerable(s).is_some() }
+fn Rail.can_answer(r: Rail, j: ward.feeds.Job) -> bool { !j.asks.is_empty() && r.session(j.asks[0]) is .Some(s) && r.answerable(s).is_some() }
 
 /// What a working job is up to, in a few words, and whether it went quiet.
 fn job_line(j: ward.feeds.Job, now: u64) -> (str, bool) {

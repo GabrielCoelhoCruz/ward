@@ -197,7 +197,7 @@ priv fn tint(mut px: Vec<u8>, grey: u8) { let i: u64 = 0; while i + 3 < px.len()
 /// Paints the next frame of each fire on screen.
 priv fn stoke(mut r: ui.app.Runner<Win, Msg>, mut art: Art, flames: Flames, mut s: State, clock: u64) needs { ui.WindowHost } {
     if !s.rail.is_open { return }
-    if s.rail.shows_jobs && s.rail.skin is .Wet {
+    if s.rail.shows_jobs && s.rail.skin is .Wet && s.rail.viewing.is_none() {
         let work = s.rail.jobs().filter({ j => j.state is .Working })
         art.pour.step(work, s.rail.hot_job(), s.rail.now, DOCK_W, s.rail.is_reduced)
         s.rail.is_pouring = art.pour.moves()
@@ -317,7 +317,7 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
             if s.rail.is_waits_new && !is_scene { save(dir, "waits.json", s.rail.waits.to_json()) }
             s.is_unsaved = false
             s.rail.is_waits_new = false
-            let n = s.rail.board.attention()
+            let n = s.needs()
             if counted != .Some(n) { counted = .Some(n); ward.os.Desk.count(port, n) }
             let now_lines = menu(s, port.has_hotkey(), port.has_answer_key())
             if now_lines != lines { ward.os.Desk.menu(port, now_lines); lines = now_lines }

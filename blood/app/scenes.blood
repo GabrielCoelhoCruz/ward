@@ -478,7 +478,7 @@ pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
             if name == "job-write" { s.rail.open_draft(.Prompt { to: .T3("quiet"), delivery: .Queue }); s.rail.typed = "Try it on the big folder too" }
         }
         "t3-prompt" => s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue })
-        "t3-steer" => { s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue }); s.rail.choose(true); s.rail.typed = "Keep the old feed as a fallback" }
+        "t3-steer" => { s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue }); s.rail.choose(.Some(s.rail.steerable(.T3("t3-d")) ?? "")); s.rail.typed = "Keep the old feed as a fallback" }
         _ => {}
     }
     if name == "fire" {

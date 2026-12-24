@@ -58,7 +58,8 @@ pub enum Act {
     /// Opens the text box for a reason or a typed answer.
     Type { target: Target }
     Message { to: ward.feeds.PromptTo }
-    Steer { now: bool }
+    /// Steer now into `run`, or queue for later.
+    Steer { run: Option<str> }
     Clear { key: ward.feeds.Key }
     /// Opens a job in the dock.
     Job { key: ward.feeds.Key }

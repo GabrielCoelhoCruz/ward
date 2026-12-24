@@ -9,7 +9,9 @@ priv const SEND_W: f32 = 52.0
 priv const READ_MS: u64 = 3_000
 priv const REST_READ_MS: u64 = 15_000
 /// A read without an answer for this long counts as lost.
-priv const LOST_MS: u64 = 20_000
+priv const LOST_MS: u64 = 60_000
+/// A job opened from a short list gets this much, to read and write in.
+priv const LEAST_VIEW: f32 = 420.0
 /// The dock comes back to the job that was open when it closed less than this ago.
 const KEEP_MS: u64 = 120_000
 
@@ -18,22 +20,26 @@ pub struct Viewing {
     /// As last listed: a job leaves the list once it was read in its own tool, and stays open here.
     pub job: ward.feeds.Job
     pub words: Loaded = .Loading
-    /// When it was last asked for, and whether that has not come back yet.
+    /// When it was last asked for.
     read_at: u64 = 0
-    is_reading: bool = false
+    /// The board has no such job any more: it was stopped, put away, or read in its own tool.
+    is_over: bool = false
     /// It shows the end, and goes along as more is said.
     pub sticks: bool = true
+    /// The window's height: the list's it opened from, so a press moves nothing under the pointer.
+    h: f32
 }
 
-/// When to read it, or give a read up, next.
-fn Viewing.next_read(v: Viewing) -> u64 { v.read_at + (if v.is_reading { LOST_MS } else if v.job.state is .Working { READ_MS } else { REST_READ_MS }) }
+/// When to read it next. What is over says no more.
+fn Viewing.next_read(v: Viewing) -> u64 { if v.is_over { std.u64.MAX } else { v.read_at + (if v.job.state is .Working { READ_MS } else { REST_READ_MS }) } }
 
 fn Rail.view(mut r: Rail, key: ward.feeds.Key) {
     let all = r.jobs()
     let .Some(i) = all.find_index({ j => j.key == key }) else { return }
     r.close_draft()
     r.hold = .None
-    r.viewing = .Some(Viewing { job: all[i].clone() })
+    let h = if r.viewing is .Some(v) { v.h } else { std.num.max(r.dock().h, LEAST_VIEW) }
+    r.viewing = .Some(Viewing { job: all[i].clone(), h })
 }
 
 fn Rail.leave_job(mut r: Rail) {
@@ -48,20 +54,22 @@ fn Rail.tend_job(mut r: Rail, clock: u64) {
     if !r.is_open { return }
     let .Some(v) = r.viewing.clone() else { return }
     let all = r.jobs()
-    if all.find_index({ j => j.key == v.job.key }) is .Some(i) { v.job = all[i].clone() }
-    if v.read_at == 0 || clock >= v.next_read() {
+    if all.find_index({ j => j.key == v.job.key }) is .Some(i) { v.job = all[i].clone(); v.is_over = false } else if !v.is_over { v.is_over = true; v.read_at = 0 }
+    let is_out = if r.reading.lookup(v.job.key) is .Some(at) { clock < at + LOST_MS } else { false }
+    let is_reachable = !(r.board.health(v.job.key.tool) is .Down { .. } | .Off(_))
+    if is_reachable && !is_out && (v.read_at == 0 || clock >= v.next_read()) {
         r.orders.push(.Read(r.board.reading(v.job.key)))
         v.read_at = std.num.max(clock, 1)
-        v.is_reading = true
+        r.reading.insert(v.job.key.clone(), clock)
     }
     r.viewing = .Some(v)
 }
 
 /// A read came back. One that found nothing leaves what shows.
 fn Rail.heard_job(mut r: Rail, key: ward.feeds.Key, context: Option<ward.feeds.Context>) {
+    let _ = r.reading.remove(key)
     let .Some(v) = r.viewing.clone() else { return }
     if v.job.key != key { return }
-    v.is_reading = false
     if context is .Some(c) { v.words = .Ready(c.clone()) } else if v.words is .Loading { v.words = .Nothing }
     r.viewing = .Some(v)
 }
@@ -72,10 +80,11 @@ fn Rail.read_from(mut r: Rail, to: f32, p: Plan) {
     if r.viewing.clone() is .Some(v) { r.viewing = .Some(Viewing { sticks: to >= p.content_h - p.view.h - 1.0, ..v }) }
 }
 
-/// Where a message to `key` goes, when its tool takes one now. A T3 Code thread takes one with no row on
-/// the board too: a job whose helpers work has none.
+/// Where a message to `key` goes, when its tool takes one now. T3 Code queues one for a busy thread, and
+/// takes one for a thread with no row on the board: a job whose helpers work has none. Any other session
+/// takes one only while it is idle.
 fn Rail.prompt_to(r: Rail, key: ward.feeds.Key) -> Option<ward.feeds.PromptTo> {
-    if r.session(key) is .Some(s) && r.messageable(s) is .Some(to) { return .Some(to) }
+    if r.session(key) is .Some(s) && r.messageable(s) is .Some(to) { return if key.tool is .T3 || s.state() is .Idle | .Done | .Error { .Some(to) } else { .None } }
     if key.tool is .T3 && r.board.health(.T3) is .Live(_) && r.board.t3_threads.contains(key.id) { .Some(.T3(key.id.clone())) } else { .None }
 }
 
@@ -119,15 +128,21 @@ priv fn Viewing.talk(v: Viewing) -> Plan {
 }
 
 /// What the box and the lines over it need, from 0 down.
-priv fn Rail.write_box(r: Rail, j: ward.feeds.Job) -> Plan {
+priv fn Rail.write_box(r: Rail, v: Viewing) -> Plan {
+    let j = v.job.clone()
     let p = Plan.new(DOCK_W)
     let room = DOCK_W - 2.0 * PAD
     let y: f32 = 10.0
     // What it waits for, or that its end was seen.
-    let act: Option<Act> = match j.state { .Finished | .Failed => .Some(.Seen { key: j.key.clone(), since: j.since }), .Asks if r.can_answer(j) => .Some(.Answer(j.asks[0].clone())), _ => .None }
+    let act: Option<Act> = match j.state {
+        _ if v.is_over => .None
+        .Finished | .Failed => .Some(.Seen { key: j.key.clone(), since: j.since })
+        .Asks => if r.can_answer(j) { .Some(.Answer(j.asks[0].clone())) } else if j.asks[0] != j.key { .Some(.Thread(j.asks[0].id.clone())) } else { .Some(open_act(j)) }
+        _ => .None
+    }
     if act is .Some(a) {
         let is_ask = j.state is .Asks
-        let button = if is_ask { "Answer" } else { "Got it" }
+        let button = match a { .Answer(_) => "Answer", .Seen { .. } => "Got it", .Thread(id) if id != j.key.id => "Open helper", _ => "Open" }
         let bw = button_w(button, 0.0)
         let lines = Type.Field.fit_lines(if is_ask { r.reason(j).0 } else { "Ended ${age(r.now, j.since)} ago" }, room - bw - 12.0, 3)
         let h = p.lines("view-ask", PAD, y + 1.0, lines, .Field, if is_ask { .Ink } else { .Muted }, room - bw - 12.0)
@@ -136,7 +151,7 @@ priv fn Rail.write_box(r: Rail, j: ward.feeds.Job) -> Plan {
     }
     let name = j.key.tool.label()
     let .Some(to) = r.prompt_to(j.key) else {
-        let why = if j.is_stale { "$name is offline, so nothing can be sent." } else { "$name takes no message from here yet. Open it to write." }
+        let why = if j.is_stale { "$name is offline, so nothing can be sent." } else if r.session(j.key) is .Some(s) && r.messageable(s).is_some() { "$name takes a message when this run ends." } else { "$name takes no message from here yet. Open it to write." }
         let _ = p.line("no-message", PAD, y, why, .Field, .Muted, room)
         p.h = y + Type.Field.line() + 14.0
         return p
@@ -153,7 +168,7 @@ priv fn Rail.write_box(r: Rail, j: ward.feeds.Job) -> Plan {
         p.pieces.push(Piece { key: "write", x: PAD, y, w: WRITE_W, h: FIELD_H, look: .Fill { ink: .Raised, strength: 1.0, radius: 4.0, border: .Edge, border_strength: 1.0 }, act: .Some(.Message(to)), label: "Message ${j.title}" })
         let _ = p.line("write-text", PAD + 8.0, y + (FIELD_H - Type.Field.line()) / 2.0, if kept.is_empty() { "Message this job" } else { kept.clone() }, .Field, if kept.is_empty() { .Faint } else { .Ink }, WRITE_W - 16.0)
     }
-    let is_ready = used > 0.0 && !ward.feeds.is_blank(r.typed)
+    let is_ready = used > 0.0 && !ward.feeds.is_blank(r.typed) && !(r.prompts.get_view(j.key) is .Some(.Sending))
     p.pieces.push(Piece { key: "send", x: DOCK_W - PAD - SEND_W, y: y + (FIELD_H - BUTTON_H) / 2.0, w: SEND_W, h: BUTTON_H, look: .Button { text: "Send", face: if is_ready { .Submit } else { .Neutral } }, act: if is_ready { .Some(.SendTyped) } else { .None }, strength: if is_ready { 1.0 } else { 0.55 } })
     p.h = y + FIELD_H + 14.0
     p
@@ -172,10 +187,10 @@ fn Rail.job_plan(r: Rail, v: Viewing) -> Plan {
     let y: f32 = 46.0
     y += p.lines("view-title", PAD, y, Type.Head.fit_lines(j.title, room, 2), .Head, .Ink, room) + 2.0
     let (line, is_quiet) = job_line(j, r.now)
-    let _ = p.line("view-line", PAD, y, "${match j.state { .Asks => "Waits for you", .Failed => "Stopped", .Finished => "Finished", _ => line }} · ${age(r.now, j.since)}", .Meta, if is_quiet { .Warning } else { .Muted }, room)
+    let _ = p.line("view-line", PAD, y, "${match j.state { _ if v.is_over => "Not running", .Asks => "Waits for you", .Failed => "Stopped", .Finished => "Finished", _ => line }} · ${age(r.now, j.since)}", .Meta, if is_quiet && !v.is_over { .Warning } else { .Muted }, room)
     y += 20.0
     if j.state is .Failed { y += p.lines("view-error", PAD, y, Type.Field.fit_lines(r.reason(j).0, room, 3), .Field, .Danger, room) + 4.0 }
-    let shown = std.num.min(j.helpers.len(), 3)
+    let shown = if v.is_over { 0 } else { std.num.min(j.helpers.len(), 3) }
     for i in 0..shown {
         p.pieces.push(Piece { key: "view-drop-$i", x: PAD, y: y + 2.0, w: 12.0, h: 12.0, look: .Icon { mark: .Drop, ink: .Ink } })
         let _ = p.line("view-helper-$i", PAD + 19.0, y, if i == 2 && j.helpers.len() > 3 { "and ${j.helpers.len() - 2} more helpers" } else { j.helpers[i].title.clone() }, .Meta, .Muted, room - 19.0)
@@ -185,8 +200,8 @@ fn Rail.job_plan(r: Rail, v: Viewing) -> Plan {
     p.fill("view-rule", Area { x: 0.0, y, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
     y += 1.0
     let talk = v.talk()
-    let foot = r.write_box(j)
-    let view_h = std.num.min(talk.h, std.num.max(r.room - y - foot.h - 1.0, 80.0))
+    let foot = r.write_box(v)
+    let view_h = std.num.max(std.num.min(v.h, r.room) - y - foot.h - 1.0, 80.0)
     p.view = Area { x: 0.0, y, w: DOCK_W, h: view_h }
     p.content_h = talk.h
     let scroll = std.num.clamp(r.scroll, 0.0, std.num.max(p.content_h - view_h, 0.0))
