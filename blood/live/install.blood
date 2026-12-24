@@ -132,14 +132,21 @@ pub fn install_hooks(dir: str, agent: ward.feeds.Agent, command: str) -> Vec<str
     let said: Vec<str> = []
     try {
         if read.is_some() && !std.sys.Fs.exists(file.backup)? {
-            let mode = mode_of(file.path)?
-            let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve(file.path)?, file.backup)?
-            Sock.set_mode(file.backup, mode)?
+            // Whole or not there: a half-made copy would pass for the backup from then on.
+            replace_file(file.backup, std.sys.Fs.read_text(file.path)?, mode_of(file.path)?)?
             said.push("${file.backup}: saved a copy of the file before the first change")
         }
+        // The mark comes first, so an install cut short never leaves a file ward made without it. One
+        // left by such an install, beside a file the user has made since, goes.
+        if read.is_none() {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(file.made, [])?
+        } else if !replaced && std.sys.Fs.exists(file.made)? { std.sys.Fs.remove(file.made)? }
         write_settings(file.path, settings, read.is_some())?
-        if read.is_none() { std.sys.Fs.write(file.made, [])? }
-    } catch { std.sys.IoError { kind, path } => fail Failed { why: "$path: ${io_words(kind)}" } }
+    } catch {
+        std.sys.IoError { kind, path } => fail Failed { why: "$path: ${io_words(kind)}" }
+        std.Malformed { .. } => fail Failed { why: "${file.path}: not UTF-8; left unchanged" }
+    }
     said.push(if replaced { "${file.path}: updated the ward hooks to `$command` (and `--pre-tool`)" } else { "${file.path}: added PreToolUse and PermissionRequest hooks for `$command`" })
     if agent is .Codex { said.push("Codex skips a new or changed hook until you trust it: start codex and choose \"Review hooks\", or run /hooks") }
     said

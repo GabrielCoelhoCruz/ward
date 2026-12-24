@@ -119,7 +119,7 @@ test "a silent stream ends at its deadline and keeps its sequence, and a silent 
             h.stop()
             h.close()
             let said = if end is .Down { problem, synced } { "${problem.what} $synced" } else { "?" }
-            let failed = if call.err() is .Some(.Broken(why)) { why.clone() } else { "?" }
+            let failed = if call.err() is .Some(.Lost(why)) { why.clone() } else { "?" }
             [said, "after ${st.after ?? 0}", failed, "in time: ${took < 3 * SECOND}", "resumed: ${f.count("\"afterSequence\":5")}"]
         })?
         assert log == ["T3 Code sent nothing in 0.4 s true", "after 7", "timed out", "in time: true", "resumed: 1"]

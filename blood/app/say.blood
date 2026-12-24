@@ -35,6 +35,8 @@ const ANSWER_OLDEST: str = "Answer"
 const ANSWER_KEYS: str = "⌥⇧↩"
 const ANSWER_NOT_SENT: str = "Answer not sent"
 const MESSAGE_NOT_SENT: str = "Message not sent"
+/// The message left and no answer came, so sending it again could send it twice.
+const MESSAGE_UNSURE: str = "May have arrived. Check before resending."
 
 const ALL_CLEAR: str = "All clear"
 const NO_LIVE_ASKS: str = "No live asks"

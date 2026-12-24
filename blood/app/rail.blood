@@ -43,7 +43,18 @@ pub enum Step {
 
 /// Where a message to a session is.
 @derive(Eq, Show)
-pub enum PromptStep { Sending, Sent { until: u64 }, Failed { why: str } }
+pub enum PromptStep {
+    Sending
+    Sent { until: u64 }
+    Failed { why: str }
+    /// It left, and no answer says whether it arrived.
+    Unsure { why: str }
+}
+
+/// What to say of a message that didn't surely go, and why.
+fn PromptStep.trouble(s: PromptStep) -> Option<(str, str)> {
+    match s { .Failed(why) => .Some((MESSAGE_NOT_SENT, why.clone())), .Unsure(why) => .Some((MESSAGE_UNSURE, why.clone())), _ => .None }
+}
 
 /// What the open text box answers.
 @derive(Eq, Show)
@@ -503,7 +514,7 @@ pub fn Rail.open_draft(mut r: Rail, target: Target) {
     if r.draft.clone() is .Some(open) { r.close_draft(); if open.same_box(target) { return } }
     r.answering = .None
     r.notes.clear()
-    if target is .Prompt { to, .. } && r.prompts.get_view(to.key()) is .Some(.Failed(_)) { let _ = r.prompts.remove(to.key()) }
+    if target is .Prompt { to, .. } && r.prompts.lookup(to.key()) is .Some(step) && step.trouble().is_some() { let _ = r.prompts.remove(to.key()) }
     if target is .Find { r.find_h = r.dock().view.h; r.scroll = 0.0 }
     r.draft = .Some(target.clone())
     r.typed = match target { .Prompt { to, .. } => r.kept.lookup(to.key()) ?? "", .Text(to) => r.kept_answers.lookup(to.request()) ?? "", _ => "" }
@@ -600,7 +611,7 @@ pub fn Rail.choose(mut r: Rail, steer: Option<str>) {
 
 pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
     match heard {
-        .Sent { out, failed } => match out {
+        .Sent { out, failed, is_unsure } => match out {
             .Answer { to, answer } => if failed is .Some(why) {
                 if answer is .Text(text) { r.keep_answer(to, text) }
                 if !r.is_sending(to.request()) { return }
@@ -608,7 +619,7 @@ pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
                 let _ = r.held.remove(to.request())
             }
             .Prompt { to, text, .. } => {
-                r.prompts.insert(to.key(), if failed is .Some(why) { .Failed(why.clone()) } else { .Sent(clock + SENT_MS) })
+                r.prompts.insert(to.key(), if failed is .Some(why) { if is_unsure { .Unsure(why.clone()) } else { .Failed(why.clone()) } } else { .Sent(clock + SENT_MS) })
                 if failed.is_some() { r.keep_failed(to, text) } else { r.went_to(to.key()) }
             }
         }

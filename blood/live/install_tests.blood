@@ -136,3 +136,35 @@ test "the hooks end before either tool kills them" {
     assert HOLD / SECOND + 55 <= CODEX_TIMEOUT_S
     assert HOLD / SECOND + 55 <= CLAUDE_TIMEOUT_S
 }
+
+/// A disk that won't take ward's mark that it made a file.
+priv layer Fs.NoMark: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path.ends_with("-made") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "an install cut short leaves no file ward would later take for the user's" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert (provide { Fs.NoMark } { installed(dir, .Claude, COMMAND) }).starts_with("failed: ")
+        let _ = installed(dir, .Claude, COMMAND)
+        let _ = removed(dir, .Claude)
+        assert !std.sys.Fs.exists("$dir/settings.json")?
+    }
+}
+
+test "a file the user makes after an install was cut short stays when ward goes" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.write_text("$dir/settings.json.ward-blood-made", "")?
+        std.sys.write_text("$dir/settings.json", "{}")?
+        let _ = installed(dir, .Claude, COMMAND)
+        let _ = removed(dir, .Claude)
+        assert flat("$dir/settings.json") == "{}"
+    }
+}

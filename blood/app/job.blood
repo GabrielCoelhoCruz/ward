@@ -191,8 +191,7 @@ priv fn Rail.write_box(r: Rail, v: Viewing) -> Plan {
     }
     if r.notes.lookup(j.key) is .Some(note) { y += p.lines("view-note", PAD, y, Type.Small.fit_lines(note, room, 2), .Small, .Danger, room) + 6.0 }
     match r.prompts.lookup(j.key) {
-        .Some(.Failed(why)) => y += failure(mut p, "prompt-failure", PAD, y, MESSAGE_NOT_SENT, why, room, 2) + 8.0
-        .Some(step) => { let _ = p.line("prompt-status", PAD, y, if step is .Sending { SENDING } else { "Sent" }, .Small, .Muted, room); y += 20.0 }
+        .Some(step) => if step.trouble() is .Some(t) { y += failure(mut p, "prompt-failure", PAD, y, t.0, t.1, room, 2) + 8.0 } else { let _ = p.line("prompt-status", PAD, y, if step is .Sending { SENDING } else { "Sent" }, .Small, .Muted, room); y += 20.0 }
         .None => {}
     }
     let open: Option<Target> = if r.draft.clone() is .Some(d) && d.same_box(.Prompt { to: to.clone(), delivery: .Queue }) { .Some(d) } else { .None }

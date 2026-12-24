@@ -22,8 +22,10 @@ priv const MESSAGE_PAGE: u64 = 100
 pub enum CapyFailed {
     Unauthorized
     RateLimited { retry_after_s: Option<u64> }
-    /// Not reached: offline, DNS, TLS, a timeout.
+    /// Not reached: offline, DNS, TLS.
     Offline { why: str }
+    /// The call went out and no answer came back.
+    Lost { why: str }
     /// Reached, and refused with this status and tag.
     Refused { status: u64, tag: str }
     Unreadable { why: str }
@@ -33,7 +35,7 @@ pub fn CapyFailed.text(e: CapyFailed) -> str {
     match e {
         .Unauthorized => "Capy rejected the API key"
         .RateLimited(_) => "Capy asked the rail to slow down"
-        .Offline(why) => "Capy did not answer: $why"
+        .Offline(why) | .Lost(why) => "Capy did not answer: $why"
         .Refused { status, tag } => "Capy answered HTTP $status $tag"
         .Unreadable(why) => why.clone()
     }
@@ -65,9 +67,10 @@ fn Capy.config(c: Capy, path: str, body: Option<str>) -> str {
 /// GETs `path`, or POSTs `body` there: the answer's text.
 fn Capy.call(c: Capy, path: str, body: Option<str>) -> str needs { std.sys.Process } fails { CapyFailed } {
     // `-q` first: the user's own curl settings could log headers.
-    let done = try { run_fed(program("/usr/bin/curl", ["-q", "--config", "-"]), c.config(path, body), 12 * SECOND, OUTPUT_CAP)? } catch { Failed { why } => fail .Offline(why.clone()) }
-    if !done.ok() { fail .Offline(curl_words(done.code)) }
-    let (text, code) = ward.feeds.rsplit_once(done.out, "\n") ?? fail .Offline("no answer")
+    let done = try { run_fed(program("/usr/bin/curl", ["-q", "--config", "-"]), c.config(path, body), 12 * SECOND, OUTPUT_CAP)? } catch { Failed { why } => fail .Lost(why.clone()) }
+    // Before these, curl had no connection to send on.
+    if !done.ok() { if done.code is .Some(5 | 6 | 7 | 35 | 60) { fail .Offline(curl_words(done.code)) } else { fail .Lost(curl_words(done.code)) } }
+    let (text, code) = ward.feeds.rsplit_once(done.out, "\n") ?? fail .Lost("no answer")
     let status = std.num.parse_u64(code) ?? 0
     if status >= 200 && status < 300 { return text.clone() }
     match ward.feeds.capy_error(text) {
@@ -286,6 +289,7 @@ fn capy_send(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { std.sy
         CapyFailed.Unauthorized => .Some(.Failed(CapyFailed.Unauthorized.text()))
         CapyFailed.RateLimited(n) => .Some(.Failed(CapyFailed.RateLimited(n).text()))
         CapyFailed.Offline(why) => .Some(.Failed(CapyFailed.Offline(why.clone()).text()))
+        CapyFailed.Lost(why) => .Some(lost(out, CapyFailed.Lost(why.clone()).text()))
         CapyFailed.Unreadable(why) => .Some(.Failed(why.clone()))
         refused => .Some(.Failed(refused.text()))
     }

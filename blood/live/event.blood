@@ -46,14 +46,21 @@ pub enum NotSent {
     /// Someone answered it, here or in the session.
     AlreadyAnswered
     Failed { why: str }
+    /// The message went out and no answer came back, so the tool may have it. Sent again, it may go
+    /// twice.
+    Unsure { why: str }
     /// ward can't send this to the tool. Nothing went out.
     Unsupported { tool: ward.feeds.Tool }
 }
+
+/// `out` left and its answer got lost. Only a message can go twice: a tool takes one answer to an ask.
+fn lost(out: ward.feeds.Outgoing, why: str) -> NotSent { if out is .Prompt { .. } { .Unsure(why.clone()) } else { .Failed(why.clone()) } }
 
 pub fn NotSent.text(n: NotSent) -> str {
     match n {
         .AlreadyAnswered => "already answered"
         .Failed(why) => "failed: $why"
+        .Unsure(why) => "may have arrived: $why"
         .Unsupported(tool) => "${tool.label()} replies are not supported yet"
     }
 }

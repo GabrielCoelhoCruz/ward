@@ -7,7 +7,7 @@ pub const SCENE_NOW: u64 = 10_000_000
 const WAITS_S: [u64; 14] = [6, 11, 19, 24, 31, 36, 38, 38, 44, 52, 70, 95, 140, 310]
 
 pub fn scene_names() -> Vec<str> {
-    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none", "jobs", "jobs-closed", "jobs-wet", "job", "job-write", "job-failed", "job-ask", "job-wet", "jobs-reply", "jobs-find", "jobs-many", "catch", "catch-choice", "catch-guard", "catch-done", "catch-failed", "catch-end", "catch-wet"]
+    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none", "jobs", "jobs-closed", "jobs-wet", "job", "job-write", "job-failed", "job-ask", "job-unsure", "job-wet", "jobs-reply", "jobs-find", "jobs-many", "catch", "catch-choice", "catch-guard", "catch-done", "catch-failed", "catch-end", "catch-wet"]
 }
 
 priv fn oc(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.OpenCode, id) }
@@ -460,7 +460,7 @@ pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
         "codex" => codex_rail()
         "t3" | "t3-prompt" | "t3-steer" => t3_rail()
         "capy" => capy_rail()
-        "jobs" | "jobs-closed" | "jobs-reply" | "jobs-find" | "job" | "job-write" | "job-failed" | "job-ask" => jobs_rail()
+        "jobs" | "jobs-closed" | "jobs-reply" | "jobs-find" | "job" | "job-write" | "job-failed" | "job-ask" | "job-unsure" => jobs_rail()
         "jobs-many" => {
             let r = jobs_rail()
             for i in 0..18u64 {
@@ -484,16 +484,17 @@ pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
         "armed-rm" | "confirm" => s.rail.replies.insert("rm1-a", .Confirm { until: at.clock + 600_000, content: if s.rail.session(oc("rm1")) is .Some(one) { s.rail.content(one) } else { "" } })
         "prompt-draft" => { s.rail.open_draft(.Prompt { to: .OpenCode("oc3"), delivery: .Queue }); s.rail.typed = "Run the tests again, then stop" }
         "reason-draft" => { s.rail.open_draft(.Reason(ward.feeds.opencode_permission("oc1", "oc1-a", []))); s.rail.typed = "Use cargo clean instead" }
-        "job" | "job-write" | "job-failed" | "job-ask" | "job-wet" => {
-            let id = match name { "job" | "job-wet" => "big", "job-write" => "quiet", "job-failed" => "bad", _ => "ask" }
+        "job" | "job-write" | "job-failed" | "job-ask" | "job-unsure" | "job-wet" => {
+            let id = match name { "job" | "job-wet" => "big", "job-write" | "job-unsure" => "quiet", "job-failed" => "bad", _ => "ask" }
             s.rail.view(ward.feeds.Key.new(.T3, id))
             let said = match name {
                 "job" | "job-wet" => "Three of the five specs are merged.\n\nThe two left are the import format and the sync rules. Both have a helper on them, and I review each one before it lands.\n\nI found one conflict: the sync spec says the newest change wins, and the import spec keeps both copies. I will write it as \"keep both\" unless you want the other."
-                "job-write" => "The import reads every photo twice, once for its date and once for its thumbnail.\n\nI am changing it to one read. The first test folder went from 41 s to 22 s."
+                "job-write" | "job-unsure" => "The import reads every photo twice, once for its date and once for its thumbnail.\n\nI am changing it to one read. The first test folder went from 41 s to 22 s."
                 "job-failed" => "I built the first two tools.\n\nThe third one stopped while it wrote its cache."
                 _ => "The demo build works on this Mac: it finds the library, plays and skips."
             }
-            s.rail.hear(.Read { key: ward.feeds.Key.new(.T3, id), context: .Some(ward.feeds.Context { asked: .Some(match name { "job" | "job-wet" => "Finish the open specs, split the work between helpers", "job-write" => "Make the photo import faster", "job-failed" => "Update the image tools", _ => "Build a small local music player" }), said: .Some(said), change: .None }) }, at.clock)
+            s.rail.hear(.Read { key: ward.feeds.Key.new(.T3, id), context: .Some(ward.feeds.Context { asked: .Some(match name { "job" | "job-wet" => "Finish the open specs, split the work between helpers", "job-write" | "job-unsure" => "Make the photo import faster", "job-failed" => "Update the image tools", _ => "Build a small local music player" }), said: .Some(said), change: .None }) }, at.clock)
+            if name == "job-unsure" { s.rail.hear(.Sent { out: .Prompt { to: .T3("quiet"), text: "Try it on the big folder too", delivery: .Queue }, failed: .Some("timed out"), is_unsure: true }, at.clock) }
             if name == "job-write" { s.rail.open_draft(.Prompt { to: .T3("quiet"), delivery: .Queue }); s.rail.typed = "Try it on the big folder too" }
         }
         "jobs-reply" => if s.rail.session(ward.feeds.Key.new(.T3, "ask")) is .Some(one) && s.rail.answerable(one) is .Some(to) { s.rail.open_draft(.Text(to)); s.rail.typed = "My local files" }

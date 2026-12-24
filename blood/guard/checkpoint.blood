@@ -178,7 +178,7 @@ pub fn restore(cwd: str, id: Option<str>, now: u64) -> RestoreResult needs { Mac
     // Writing a path may have replaced a folder or link on the way to a removed path; such a path is
     // gone already, and following the link could reach outside the repo.
     let removed: Vec<str> = []
-    for c in changes { if c.removed && in_real_folders(root, c.path) { removed.push(c.path.clone()) } }
+    for c in changes { if c.removed && in_real_folders(root, c.path)? { removed.push(c.path.clone()) } }
     // A file the restored `.gitignore` ignores was ignored when the checkpoint was taken, so the
     // checkpoint never held it: it stays, like every other ignored file.
     let kept: Set<str> = if removed.is_empty() { Set.new() } else { ignored(root, removed)? }
@@ -335,13 +335,17 @@ priv fn merged(a: Vec<Uncovered>, b: Vec<Uncovered>) -> Vec<Uncovered> {
 
 priv fn by_path(mut all: Vec<Uncovered>) { all.sort_by { x, y => std.text.cmp(x.path, y.path) } }
 
-/// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link.
-priv fn in_real_folders(root: str, rel: str) -> bool needs { Machine } {
+/// Whether `rel` is a file or link whose every parent up to `root` is a real folder, not a link. Fails
+/// when it can't tell, so an undo never calls a file it couldn't look at gone.
+priv fn in_real_folders(root: str, rel: str) -> bool needs { Machine } fails { CheckpointError } {
     let parts = rel.split("/")
     let at = root.clone()
     for i in 0..parts.len() {
         at = std.path.join(at, parts[i])
-        let .Some(kind) = look(at) else { return false }
+        let kind = try { std.sys.Fs.stat(at)?.kind } catch {
+            std.sys.IoError { kind: .NotFound | .NotDir, .. } => return false
+            std.sys.IoError { kind, path } => fail .Io(io_text(std.sys.io(kind, path)))
+        }
         if (kind is .Dir) == (i + 1 == parts.len()) { return false }
     }
     true

@@ -1,0 +1,25 @@
+/// Failure modes: a tool takes a message and its answer gets lost, ward says the message didn't go,
+/// and the user sends it twice; or a message that never left reads as one that may have.
+namespace ward.live
+
+priv const MAYBE: str = "may have arrived: "
+
+test "a message whose answer got lost may have arrived, and one that never left did not" {
+    provide { Machine } {
+        let log = with_fake([], { f =>
+            f.reply("dispatchCommand", ["CLOSE"])
+            f.route("/api/session/ses_a/prompt", 0, "")
+        }, { mut app, link, p, f =>
+            let log: Vec<str> = []
+            for to in [ward.feeds.PromptTo.T3("t9"), .OpenCode("ses_a")] { log.push(app.outcome(link, link.send(.Prompt { to: to.clone(), text: "ship it", delivery: .Queue }))) }
+            log.push("arrived ${f.count("ship it")}")
+            // Nothing listens on port 1.
+            let _ = try std.sys.write_text("${p.t3_home}/userdata/server-runtime.json", "{\"origin\":\"http://127.0.0.1:1\"}")
+            let _ = try std.sys.write_text(opencode_file(p.home), "{\"url\":\"http://127.0.0.1:1\",\"password\":\"pw\"}")
+            for to in [ward.feeds.PromptTo.T3("t9"), .OpenCode("ses_a")] { log.push(app.outcome(link, link.send(.Prompt { to: to.clone(), text: "ship it", delivery: .Queue }))) }
+            log
+        })?
+        dbg(std.text.join(log, " / "))
+        assert log[0].starts_with(MAYBE) && log[1].starts_with(MAYBE) && log[2] == "arrived 2" && log[3].starts_with("failed: ") && log[4].starts_with("failed: ")
+    }
+}

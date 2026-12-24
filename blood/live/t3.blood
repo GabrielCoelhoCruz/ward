@@ -338,7 +338,13 @@ fn t3_stream(h: Hub, server: str, token: str, mut st: T3State, silence_ms: u64) 
 
 // ---------------------------------------------------------------- the sender
 
-enum T3CallFailed { Unauthorized, Broken { why: str } }
+enum T3CallFailed {
+    Unauthorized
+    /// Nothing was sent.
+    Broken { why: str }
+    /// `frame` was sent, whole or in part, and no result came.
+    Lost { why: str }
+}
 
 /// Sends request `frame` (its id is `1`) on its own socket and waits for its result.
 fn t3_call(server: str, token: str, frame: str, within_ms: u64) -> Result<std.json.Value, ward.feeds.Failure> needs { Socket } fails { T3CallFailed } {
@@ -357,20 +363,24 @@ fn t3_call(server: str, token: str, frame: str, within_ms: u64) -> Result<std.js
             }
         }
     } catch {
-        SocketEnd.Silent => fail .Broken("timed out")
-        SocketEnd.Over(why) => fail .Broken(why.clone())
-        ward.feeds.JsonError { why } => fail .Broken(why.clone())
+        SocketEnd.Silent => fail .Lost("timed out")
+        SocketEnd.Over(why) => fail .Lost(why.clone())
+        ward.feeds.JsonError { why } => fail .Lost(why.clone())
     }
 }
 
+/// The call went out and its result didn't come back.
+struct Lost { why: str }
+
 /// One call with ward's token; a rejected one is dropped and the call tried once more with another.
-priv fn t3_ask(h: Hub, frame: str) -> Result<std.json.Value, ward.feeds.Failure> needs { Socket, std.sys.Fs, std.sys.Process } fails { Failed } {
+priv fn t3_ask(h: Hub, frame: str) -> Result<std.json.Value, ward.feeds.Failure> needs { Socket, std.sys.Fs, std.sys.Process } fails { Failed, Lost } {
     let server = try { t3_server(h.places)? } catch { Stuck { problem } => fail Failed { why: problem.what.clone() } }
     for _ in 0..2 {
         let token = try { t3_token(h)? } catch { Stuck { problem } => fail Failed { why: problem.what.clone() } }
         try { return t3_call(server, token, frame, T3_CALL_MS)? } catch {
             T3CallFailed.Unauthorized => t3_reject(h, token)
             T3CallFailed.Broken(why) => fail Failed { why }
+            T3CallFailed.Lost(why) => fail Lost { why }
         }
     }
     fail Failed { why: "T3 Code rejected the rail's token" }
@@ -391,6 +401,7 @@ fn t3_send(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { Socket, 
         }
     } catch {
         Failed { why } => .Some(.Failed(why.clone()))
+        Lost { why } => .Some(lost(out, why))
         std.os.Errno { .. } => .Some(.Failed("no random bytes"))
         refused => .Some(.Failed(refused.text()))
     }

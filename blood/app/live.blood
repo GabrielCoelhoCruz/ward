@@ -63,7 +63,7 @@ pub layer Link.Live(tools: Tools): Link needs { Outside } {
         for n in move tools.link.take(mut board, now, { c => shows_whole(c) }) {
             match n {
                 .Sent { ticket, failed } => if tools.sent.with({ mut all => all.remove(ticket) }) is .Some(what) {
-                    out.push(.Sent { out: what, failed: if failed is .Some(f) { .Some(f.text()) } else { .None } })
+                    out.push(.Sent { out: what, is_unsure: failed is .Some(.Unsure(_)), failed: match failed { .Some(.Unsure(why)) => .Some(why.clone()), .Some(f) => .Some(f.text()), .None => .None } })
                 }
                 .Demo => out.push(.ShowDemo)
                 .JumpFailed { jump, why } => out.push(.JumpFailed { jump: jump.clone(), why: why.clone() })
