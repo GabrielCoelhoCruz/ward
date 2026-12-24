@@ -191,6 +191,7 @@ priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v:
             }
         }
         .Glyph { dots, ink, pitch, cell } => for gy in 0..5u64 { for gx in 0..dots[gy].len() { if dots[gy].byte(gx) == '#' { b.rect(mut v, ui.Rect.new(a.x + gx.to_f32() * pitch, y + gy.to_f32() * pitch, cell, cell), ink.color(s.dark, a.strength), 0.0, ui.Color.clear()) } } }
+        .Row => if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Hover.color(s.dark, 1.0), 8.0, ui.Color.clear()) }
         .Spinner => {
             let unit = a.w / 16.0
             for gy in 0..5u64 { for gx in 0..5u64 { b.rect(mut v, ui.Rect.new(a.x + (1.0 + gx.to_f32() * 3.0) * unit, y + (1.0 + gy.to_f32() * 3.0) * unit, 2.0 * unit, 2.0 * unit), Ink.Muted.color(s.dark, radar(gx, gy, clock) * a.strength), 0.0, ui.Color.clear()) } }

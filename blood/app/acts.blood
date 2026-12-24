@@ -19,6 +19,9 @@ pub fn Rail.act(mut r: Rail, pane: Pane, act: Act, clock: u64) {
         .Message(to) => r.open_draft(.Prompt { to: to.clone(), delivery: .Queue })
         .Steer(now) => r.choose(now)
         .Clear(key) => r.dismiss(key)
+        .Thread(id) => r.orders.push(.Open { jump: .T3(id.clone()), title: if r.board.t3_threads.get_view(id) is .Some(t) { t.title.clone() } else { "" } })
+        .Seen { id, since } => r.seen_jobs.insert(id.clone(), since)
+        .Others => r.shows_others = !r.shows_others
         .Undo { key, checkpoint } => r.press_undo(key, checkpoint, clock)
         .Unfold { ask, key } => {
             r.hold = .None

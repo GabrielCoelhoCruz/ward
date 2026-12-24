@@ -1,0 +1,104 @@
+/// Jobs from T3 Code threads. How they fail: each helper shows as its own job; a job whose own run
+/// ended reads as finished while a helper works; one that only watches pull requests reads as
+/// finished; a thread the user already opened comes back; a helper's question gets lost; a loop of
+/// parents hangs the panel.
+namespace ward.feeds
+
+priv const J_NOW: u64 = 1_796_537_520_000
+
+priv fn j_at(minute: u64) -> Option<str> { .Some("2026-12-06T06:${if minute < 10 { "0" } else { "" }}$minute:00.000Z") }
+
+priv fn j_thread(id: str, status: str) -> Thread { Thread { id: id.clone(), project_id: "p1", title: "Job $id", status: status.clone(), updated_at: j_at(10), latest_run_started_at: j_at(2), latest_run_completed_at: j_at(9) } }
+
+priv fn j_helper(id: str, of: str, status: str) -> Thread {
+    let t = j_thread(id, status)
+    t.parent = .Some(of.clone())
+    t.relationship_to_parent = .Some("subagent")
+    t
+}
+
+priv fn j_board(threads: Vec<Thread>) -> Board {
+    let b = Board.new()
+    t3_apply(mut b, [.Snapshot { sequence: 1, projects: [Project { id: "p1", title: "ward", workspace_root: "/x/ward" }], threads: threads.clone(), authoritative: true }], J_NOW)
+    b
+}
+
+priv fn j_name(s: JobState) -> str { match s { .Asks => "Asks", .Failed => "Failed", .Finished => "Finished", .Working => "Working", .OnOthers => "OnOthers" } }
+
+priv fn j_list(threads: Vec<Thread>) -> Vec<str> { ["${j.thread} ${j_name(j.state)} ${j.helpers.len()}" for j in jobs(j_board(threads), J_NOW)] }
+
+test "helpers of helpers fold into the job the user started" {
+    assert j_list([j_thread("a", "completed"), j_helper("b", "a", "running"), j_helper("c", "b", "running"), j_helper("d", "a", "completed")]) == ["a Working 2"]
+}
+
+test "a fork is a job of its own" {
+    let f = j_helper("f", "a", "running")
+    f.relationship_to_parent = .Some("fork")
+    assert j_list([j_thread("a", "running"), f]) == ["a Working 0", "f Working 0"]
+}
+
+test "a job that waits for its own command works, and one that only watches a pull request waits on others" {
+    let c = j_thread("c", "completed")
+    c.tasks = ["command", "monitor"]
+    let m = j_thread("m", "completed")
+    m.tasks = ["monitor"]
+    assert j_list([m, c]) == ["c Working 0", "m OnOthers 0"]
+}
+
+test "finished and failed show until the user opens the thread" {
+    let done = j_thread("done", "completed")
+    let bad = j_thread("bad", "failed")
+    bad.last_error = .Some("no space left")
+    let seen = j_thread("seen", "completed")
+    seen.visited_at = j_at(10)
+    let before = j_thread("before", "completed")
+    before.visited_at = j_at(8)
+    let b = j_board([done, bad, seen])
+    assert ["${j.thread} ${j_name(j.state)}" for j in jobs(b, J_NOW)] == ["bad Failed", "done Finished"]
+    assert jobs(b, J_NOW)[0].error == .Some("no space left")
+    assert j_list([before]) == ["before Finished 0"]
+}
+
+test "settled, snoozed, stopped and archived threads are not jobs, unless they work or ask" {
+    let settled = j_thread("s", "completed")
+    settled.settled_at = j_at(10)
+    let snoozed = j_thread("z", "completed")
+    snoozed.snoozed_until = .Some("2026-12-07T06:00:00.000Z")
+    let gone = j_thread("g", "running")
+    gone.archived_at = j_at(10)
+    let again = j_thread("w", "running")
+    again.settled_at = j_at(1)
+    assert j_list([settled, snoozed, gone, again, j_thread("i", "interrupted"), j_thread("n", "idle")]) == ["w Working 0"]
+}
+
+test "a helper's question makes its job ask, and the longest wait is first" {
+    let h = j_helper("h", "a", "running")
+    h.pending = .Some(Pending { id: "q", kind: "user_input", created_at: j_at(5) })
+    let b = j_thread("b", "running")
+    b.pending = .Some(Pending { id: "r", kind: "command", created_at: j_at(3) })
+    let all = jobs(j_board([j_thread("a", "completed"), h, b, j_thread("c", "completed")]), J_NOW)
+    assert [j.thread.clone() for j in all] == ["b", "a", "c"]
+    assert all[1].asks == ["h"] && all[1].project == "ward"
+}
+
+test "parents that loop or are gone do not hang or hide the thread" {
+    assert j_list([j_helper("x", "missing", "running")]) == ["x Working 0"]
+    assert j_list([j_helper("p", "q", "running"), j_helper("q", "p", "running")]).len() <= 2
+}
+
+test "an update moves a job, and an archive removes it" {
+    let b = j_board([j_thread("a", "running")])
+    let t = j_thread("a", "completed")
+    t3_apply(mut b, [.Thread { sequence: 2, thread: t.clone() }], J_NOW)
+    assert jobs(b, J_NOW)[0].state == .Finished
+    t.archived_at = j_at(11)
+    t3_apply(mut b, [.Thread { sequence: 3, thread: t }], J_NOW)
+    assert jobs(b, J_NOW).is_empty()
+}
+
+test "a thread carries its model, its open pull requests and its tasks" {
+    let v = json_of("{\"id\":\"a\",\"projectId\":\"p1\",\"title\":\"A\",\"status\":\"completed\",\"modelSelection\":{\"model\":\"claude-opus-5-6\"},\"lineage\":{\"parentThreadId\":\"r\",\"relationshipToParent\":\"subagent\"},\"lastVisitedAt\":\"2026-12-06T06:08:00.000Z\",\"pendingBackgroundTasks\":[{\"kind\":\"monitor\"}],\"pullRequests\":[{\"repository\":\"me/ward\",\"number\":14,\"url\":\"u\",\"snapshot\":{\"state\":\"open\"}},{\"repository\":\"me/ward\",\"number\":13,\"url\":\"u\",\"snapshot\":{\"state\":\"merged\"}},{\"repository\":\"me/ward\",\"number\":12,\"url\":\"u\",\"snapshot\":null}]}") ?? .Null
+    let t = t3_thread(v)?
+    assert t.model == "claude-opus-5-6" && t.parent == .Some("r") && t.tasks == ["monitor"]
+    assert [p.number for p in t.pulls] == [14]
+}

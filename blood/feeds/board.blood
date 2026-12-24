@@ -385,12 +385,16 @@ pub struct Board {
     pub hooks: Hooks
     /// T3 Code's project folders, by project id.
     pub t3_projects: Map<str, str>
+    /// T3 Code's project names, by project id.
+    pub t3_names: Map<str, str>
+    /// Every T3 Code thread that is not archived, by id. `jobs` reads them.
+    pub t3_threads: Map<str, Thread>
     /// T3 Code cards already read, for asks that show after their card or come back.
     pub t3_cards: Vec<Card>
 }
 
 pub fn Board.new() -> Board {
-    Board { sessions: [], health: Map.new(), gone: Set.new(), rex_cwd: Map.new(), answered: [], partial: Map.new(), hooks: Hooks {}, t3_projects: Map.new(), t3_cards: [] }
+    Board { sessions: [], health: Map.new(), gone: Set.new(), rex_cwd: Map.new(), answered: [], partial: Map.new(), hooks: Hooks {}, t3_projects: Map.new(), t3_names: Map.new(), t3_threads: Map.new(), t3_cards: [] }
 }
 
 /// Where `key` stands in `sessions`, or where it would go.

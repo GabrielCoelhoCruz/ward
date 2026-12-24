@@ -110,7 +110,7 @@ pub fn State.saved(s: State) -> Saved {
 /// What `win` shows now.
 pub fn State.plan(s: State, win: Win, clock: u64) -> Plan {
     match win {
-        .Panel => s.rail.panel(clock, s.plugins.sections())
+        .Panel => if s.rail.shows_jobs { s.rail.dock() } else { s.rail.panel(clock, s.plugins.sections()) }
         .Strip => s.rail.strip(clock)
         .Card => s.rail.card(clock)
         .Box => {

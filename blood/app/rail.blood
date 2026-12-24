@@ -130,6 +130,11 @@ pub struct Rail {
     pub now: u64 = 0
     pub is_open: bool = false
     pub layout: Layout = .Hud
+    /// The panel lists jobs (`home.blood`) and not threads.
+    pub shows_jobs: bool = false
+    /// The runs whose end the user has seen here, by thread: the time the run ended.
+    pub seen_jobs: Map<str, u64> = Map.new()
+    shows_others: bool = false
     /// On the left screen edge.
     pub is_left: bool = false
     pub is_reduced: bool = false

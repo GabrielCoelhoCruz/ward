@@ -1,0 +1,136 @@
+/// A job is one thread the user started, with every helper that works under it. The panel shows
+/// jobs, not threads: a Mac with 5,830 threads had 85 open ones and 14 jobs worth a line.
+namespace ward.feeds
+
+/// In the order the panel lists them.
+@derive(Copy, Eq, Ord, Show)
+pub enum JobState {
+    /// The job or one of its helpers waits for an answer.
+    Asks
+    /// The last run failed and the user has not opened the thread since.
+    Failed
+    /// The last run ended well and the user has not opened the thread since.
+    Finished
+    Working
+    /// Nothing runs; it watches a pull request, so other people have the next move.
+    OnOthers
+}
+
+pub fn JobState.needs_you(s: JobState) -> bool { s is .Asks | .Failed | .Finished }
+
+/// Sorted by title.
+@derive(Eq, Ord, Show)
+pub struct Helper { pub title: str, pub thread: str, pub model: str, pub moved: u64 }
+
+@derive(Eq, Show)
+pub struct Job {
+    pub thread: str
+    pub title: str
+    pub project: str
+    pub model: str
+    pub state: JobState
+    /// The threads that wait for an answer: the job's own, or its helpers'.
+    pub asks: Vec<str>
+    /// When its state began: the run's start while it works, its end after.
+    pub since: u64
+    /// The last change of the job or a working helper.
+    pub moved: u64
+    /// Only the helpers that work now.
+    pub helpers: Vec<Helper>
+    pub pulls: Vec<Pull>
+    pub error: Option<str>
+}
+
+priv fn t3_runs(t: Thread) -> bool { t.status == "preparing" || t.status == "queued" || t.status == "starting" || t.status == "running" || t.status == "waiting" }
+
+/// It runs, or waits for a helper or a command of its own.
+priv fn t3_busy(t: Thread) -> bool { t3_runs(t) || t.tasks.find_index({ k => k != "monitor" }).is_some() }
+
+/// The thread the user started. A parent that is gone ends the walk, and so does a loop.
+priv fn t3_root(threads: Map<str, Thread>, id: str) -> str {
+    let at = id.clone()
+    let steps: u64 = 0
+    while steps < 64 {
+        let .Some(t) = threads.get_view(at) else { break }
+        if t.relationship_to_parent != .Some("subagent") { break }
+        let .Some(up) = t.parent.clone() else { break }
+        if threads.get_view(up).is_none() { break }
+        at = up
+        steps += 1
+    }
+    at
+}
+
+/// The jobs worth a line now: those that need the user first, then those that work.
+pub fn jobs(board: Board, now: u64) -> Vec<Job> {
+    let threads = board.t3_threads
+    let under: Map<str, Vec<str>> = Map.new()
+    let roots: Vec<str> = []
+    for id in threads.keys() {
+        let .Some(t) = threads.get_view(id) else { continue }
+        let root = t3_root(threads, id)
+        if root == id {
+            roots.push(id.clone())
+        } else if t3_busy(t) || t.pending.is_some() {
+            let list = under.lookup(root) ?? []
+            list.push(id.clone())
+            under.insert(root, list)
+        }
+    }
+    // Newest first in each group, except asks: the one that waited longest is first.
+    let order: Vec<(JobState, u64, str)> = []
+    let made: Map<str, Job> = Map.new()
+    for id in roots {
+        let .Some(t) = threads.get_view(id) else { continue }
+        let .Some(j) = job_of(board, t, under.lookup(id) ?? [], now) else { continue }
+        order.push((j.state, if j.state is .Asks { j.since } else { u64.MAX - j.since }, id.clone()))
+        made.insert(id.clone(), j)
+    }
+    order.sort()
+    let out: Vec<Job> = []
+    for o in order { if made.remove(o.2) is .Some(j) { out.push(j) } }
+    out
+}
+
+priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job> {
+    let started = time_of(t.latest_run_started_at) ?? time_of(t.updated_at) ?? now
+    let ended = time_of(t.latest_run_completed_at)
+    let moved = time_of(t.updated_at) ?? now
+    let asks: Vec<str> = if t.pending.is_some() { [t.id.clone()] } else { [] }
+    let asked: Option<u64> = if t.pending is .Some(p) { .Some(time_of(p.created_at) ?? now) } else { .None }
+    let helpers: Vec<Helper> = []
+    for id in under {
+        let .Some(h) = board.t3_threads.get_view(id) else { continue }
+        let at = time_of(h.updated_at) ?? now
+        moved = std.num.max(moved, at)
+        if h.pending is .Some(p) {
+            asks.push(id.clone())
+            let since = time_of(p.created_at) ?? now
+            asked = .Some(std.num.min(asked ?? since, since))
+        }
+        helpers.push(Helper { thread: id.clone(), title: filled(trim(h.title)) ?? "Helper", model: h.model.clone(), moved: at })
+    }
+    helpers.sort()
+    let put_away = t.settled_at.is_some() || (time_of(t.snoozed_until) ?? 0) > now
+    let unseen = if ended is .Some(e) { e > (time_of(t.visited_at) ?? 0) } else { false }
+    let state: JobState = if !asks.is_empty() { .Asks }
+        else if t3_busy(t) || !helpers.is_empty() { .Working }
+        else if put_away { return .None }
+        else if !t.tasks.is_empty() { .OnOthers }
+        else if t.status == "failed" && unseen { .Failed }
+        else if t.status == "completed" && unseen { .Finished }
+        else { return .None }
+    .Some(Job {
+        thread: t.id.clone()
+        title: filled(trim(t.title)) ?? "T3 Code thread"
+        project: board.t3_names.lookup(t.project_id) ?? ""
+        model: t.model.clone()
+        since: match state { .Asks => asked ?? now, .Working => started, _ => ended ?? moved }
+        state
+        asks
+        moved
+        helpers
+        pulls: t.pulls.clone()
+        error: if t.status == "failed" { t.last_error.clone() } else { .None }
+    })
+}

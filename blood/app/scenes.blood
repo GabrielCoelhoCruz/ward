@@ -7,7 +7,7 @@ pub const SCENE_NOW: u64 = 10_000_000
 const WAITS_S: [u64; 14] = [6, 11, 19, 24, 31, 36, 38, 38, 44, 52, 70, 95, 140, 310]
 
 pub fn scene_names() -> Vec<str> {
-    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none"]
+    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none", "jobs"]
 }
 
 priv fn oc(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.OpenCode, id) }
@@ -219,7 +219,7 @@ fn codex_rail() -> Rail needs { std.sys.Fs } {
 }
 
 /// `ago_s` before now, as the tools write times.
-priv fn stamp(ago_s: u64) -> str {
+fn stamp(ago_s: u64) -> str {
     let s = SCENE_NOW / 1_000 - ago_s
     "1970-01-01T${two(s / 3_600)}:${two(s / 60 % 60)}:${two(s % 60)}.000Z"
 }
@@ -241,6 +241,46 @@ fn t3_rail() -> Rail {
     for d in [("t3-a", "r-a", "{\"item\":{\"type\":\"approval_request\",\"requestKind\":\"command\",\"prompt\":\"rm -rf target/debug/incremental\"}}"), ("t3-b", "r-b", "{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"Which edge should the rail use?\",\"header\":\"Edge\",\"question\":\"Which edge should the rail use?\",\"multiSelect\":false,\"options\":[{\"label\":\"Left\",\"description\":\"l\"},{\"label\":\"Right\",\"description\":\"r\"}]}]}}"), ("t3-c", "r-c", "{\"item\":{\"type\":\"approval_request\",\"requestKind\":\"file-change\",\"prompt\":\"README.md\"}}")] {
         ward.feeds.t3_apply_detail(mut r.board, d.0, d.1, ward.feeds.json_of(d.2) ?? .Null)
     }
+    r
+}
+
+/// A thread whose last run began a minute before `ago` seconds and, if it ended, ended then.
+priv fn thread_at(id: str, project: str, title: str, status: str, ago: u64) -> ward.feeds.Thread {
+    ward.feeds.Thread { id: id.clone(), project_id: project.clone(), title: title.clone(), status: status.clone(), latest_run_started_at: .Some(stamp(ago + 60)), latest_run_completed_at: .Some(stamp(ago)), updated_at: .Some(stamp(std.num.min(ago, 20))) }
+}
+
+/// The user's evening of 2026-12-23, with other names: jobs with helpers, one that asks, one that failed,
+/// two that finished and two that wait for reviews.
+pub fn jobs_rail() -> Rail {
+    let r = first_run()
+    r.board.set_health(.T3, .Live(0))
+    r.shows_jobs = true
+    let projects: Vec<ward.feeds.Project> = [ward.feeds.Project { id: "p0", title: "No project" }, ward.feeds.Project { id: "p1", title: "ward" }, ward.feeds.Project { id: "p2", title: "photos" }]
+    let threads: Vec<ward.feeds.Thread> = []
+    let ask = thread_at("ask", "p0", "Local music player", "running", 360)
+    ask.pending = .Some(ward.feeds.Pending { id: "r-ask", kind: "user_input", created_at: .Some(stamp(300)) })
+    let bad = thread_at("bad", "p2", "Update the image tools", "failed", 540)
+    bad.last_error = .Some("The disk is full, so the build could not finish")
+    let big = thread_at("big", "p1", "Finish the open specs and docs", "completed", 7200)
+    big.tasks = ["subagent"]
+    let quiet = thread_at("quiet", "p2", "Speed up the photo import", "running", 1860)
+    quiet.updated_at = .Some(stamp(660))
+    let review = thread_at("review", "p1", "Build the guided review", "running", 3600)
+    review.pulls = [ward.feeds.Pull { repository: "me/review", number: 51, url: "u" }, ward.feeds.Pull { repository: "me/review", number: 49, url: "u" }]
+    for t in [ask, bad, big, quiet, review, thread_at("done", "p1", "Split the history by project", "completed", 960), thread_at("port", "p0", "Port feasibility", "running", 240)] { threads.push(t.clone()) }
+    for n in ["Rename the package", "Fast paths", "Crypto and LAN", "Review PR #149", "Review PR #150"] {
+        let h = thread_at("h-$n", "p1", n, "running", 300)
+        h.parent = .Some("big")
+        h.relationship_to_parent = .Some("subagent")
+        threads.push(h)
+    }
+    for n in ["Parallel project threads", "Link previews"] {
+        let w = thread_at("w-$n", "p0", n, "completed", 9_000)
+        w.tasks = ["monitor"]
+        threads.push(w)
+    }
+    ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects, threads, authoritative: true }], SCENE_NOW)
+    ward.feeds.t3_apply_detail(mut r.board, "ask", "r-ask", ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":\"The demo build works. What should it play first?\",\"multiSelect\":false,\"options\":[{\"label\":\"My local files\"}]}]}}") ?? .Null)
     r
 }
 
@@ -314,7 +354,8 @@ fn hero_rail() -> Rail needs { std.sys.Fs } {
     r.board.remove(ward.feeds.Key.new(.Codex, "cx-a"))
     r.board.remove(ward.feeds.Key.new(.Codex, "cx-c"))
     for t in [ward.feeds.Tool.OpenCode, .Claude, .Codex, .T3] { r.board.set_health(t, .Live(0)) }
-    if t3_rail().board.get(ward.feeds.Key.new(.T3, "t3-a")) is .Some(s) { r.board.upsert(s.to_owned()) }
+    let t3 = t3_rail()
+    if t3.board.get(ward.feeds.Key.new(.T3, "t3-a")) is .Some(s) { r.board.upsert(s.to_owned()) }
     r.board.upsert(asking(sess(.OpenCode, "oc1", "TUI scrollback jumps on resize", "~/code/opencode", .Running, 600), .Approval, "shell: bun test packages/tui", 70))
     r
 }
@@ -409,6 +450,7 @@ pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
         "codex" => codex_rail()
         "t3" | "t3-prompt" | "t3-steer" => t3_rail()
         "capy" => capy_rail()
+        "jobs" => jobs_rail()
         _ => return .None
     }
     let s = scene_state(move r)

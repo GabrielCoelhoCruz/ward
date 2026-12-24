@@ -20,7 +20,7 @@ pub enum Ink { Surface, Strip, Raised, Hover, Ink, Muted, Faint, Line, Edge, Acc
 pub enum Face { Neutral, Submit, Contrast, Ghost }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Mark { OpenCode, Claude, Rex, T3, Codex, Capy, Terminal, Bubble, Close }
+pub enum Mark { OpenCode, Claude, Rex, T3, Codex, Capy, Terminal, Bubble, Close, Drop }
 
 @derive(Eq, Show)
 pub enum Look {
@@ -31,6 +31,8 @@ pub enum Look {
     Icon { mark: Mark, ink: Ink }
     /// A 5 by 5 pixel glyph.
     Glyph { dots: [str; 5], ink: Ink, pitch: f32, cell: f32 }
+    /// Nothing but a wash under the pointer.
+    Row
     Spinner
     /// The answered ask's glyph, breaking into dots.
     Crumbs { is_question: bool, start: u64, pitch: f32, cell: f32 }
@@ -56,6 +58,12 @@ pub enum Act {
     Message { to: ward.feeds.PromptTo }
     Steer { now: bool }
     Clear { key: ward.feeds.Key }
+    /// Opens a job's thread in T3 Code.
+    Thread { id: str }
+    /// The user has seen how this job ended.
+    Seen { id: str, since: u64 }
+    /// Shows or folds the jobs that wait on other people.
+    Others
     Undo { key: ward.feeds.Key, checkpoint: str }
     Unfold { ask: str, key: ward.feeds.Key }
     Demo

@@ -161,12 +161,12 @@ priv fn save(dir: str, name: str, text: str) needs { std.sys.Fs, std.sys.Stdio }
 priv fn dress(mut r: ui.app.Runner<Win, Msg>, mut art: Art, win: Win, res: str, dark: bool) needs { ui.WindowHost, std.sys.Fs } {
     let _ = r.with_window(win) { mut w =>
         install_faces(mut w, "$res/fonts")
-        for one in [(Mark.Claude, "claude", 26u64), (Mark.T3, "t3", 26), (Mark.Rex, "rex", 26), (Mark.Capy, if dark { "capy-dark" } else { "capy-light" }, 26), (Mark.Codex, "codex", 26), (Mark.OpenCode, "opencode", 26), (Mark.Terminal, "terminal", 26), (Mark.Bubble, "bubble", 32), (Mark.Close, "close", 32)] {
+        for one in [(Mark.Claude, "claude", 26u64), (Mark.T3, "t3", 26), (Mark.Rex, "rex", 26), (Mark.Capy, if dark { "capy-dark" } else { "capy-light" }, 26), (Mark.Codex, "codex", 26), (Mark.OpenCode, "opencode", 26), (Mark.Terminal, "terminal", 26), (Mark.Bubble, "bubble", 32), (Mark.Close, "close", 32), (Mark.Drop, "drop", 52)] {
             let raw = try { std.sys.Fs.read("$res/marks/${one.1}.rgba")? } catch { std.sys.IoError { .. } => continue }
             if raw.len() != one.2 * one.2 * 4 { continue }
             for faint in [false, true] {
                 let px = raw.clone()
-                let is_tinted = !(one.0 is .Claude | .Rex | .Capy)
+                let is_tinted = !(one.0 is .Claude | .Rex | .Capy | .Drop)
                 if is_tinted { tint(mut px, if one.0 is .Bubble | .Close { 0x80 } else if faint { 0x80 } else if dark { 0xfa } else { 0x16 }) }
                 let key = (win, one.0, faint)
                 let old = art.marks.lookup(key) ?? ui.ImageId.none()

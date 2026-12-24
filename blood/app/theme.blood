@@ -90,7 +90,7 @@ const MONO_BOLD: u8 = ui.FACE_USER + 3
 
 fn Type.font(t: Type) -> ui.Font {
     let face = match t {
-        .Head | .Title | .Section | .Button => STRONG
+        .Big | .Head | .Title | .Section | .Button => STRONG
         .Meta | .Prose | .Small | .Field => TEXT
         .Count | .Badge | .StripCount => MONO_BOLD
         .Mono | .Code | .Diff | .StripAge => MONO

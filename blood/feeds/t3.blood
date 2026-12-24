@@ -58,7 +58,21 @@ pub struct Thread {
     pub archived_at: Option<str> = .None
     pub deleted_at: Option<str> = .None
     pub active_run_id: Option<str> = .None
+    /// The thread this one was started from.
+    pub parent: Option<str> = .None
+    pub model: str = ""
+    /// When the user last opened the thread in T3 Code.
+    pub visited_at: Option<str> = .None
+    pub settled_at: Option<str> = .None
+    pub snoozed_until: Option<str> = .None
+    /// Work that outlives the run: `subagent`, `command`, or `monitor` for a watched pull request.
+    pub tasks: Vec<str> = []
+    /// The thread's open pull requests.
+    pub pulls: Vec<Pull> = []
 }
+
+@derive(Eq, Show)
+pub struct Pull { pub repository: str, pub number: u64, pub url: str }
 
 /// The runtime request a thread waits on.
 @derive(Eq, Show)
@@ -206,14 +220,29 @@ priv fn read_snapshot(mut r: JsonReader) -> Snapshot fails { JsonError } {
 }
 
 pub fn t3_thread(value: std.json.Value) -> Thread fails { JsonError } {
-    let v = record_of(value, ["id", "projectId", "title", "status", "pendingRuntimeRequest", "lineage", "worktreePath", "latestRunStartedAt", "latestRunCompletedAt", "lastError", "updatedAt", "archivedAt", "deletedAt", "activeRunId"])?
+    let v = record_of(value, ["id", "projectId", "title", "status", "pendingRuntimeRequest", "lineage", "worktreePath", "latestRunStartedAt", "latestRunCompletedAt", "lastError", "updatedAt", "archivedAt", "deletedAt", "activeRunId", "modelSelection", "lastVisitedAt", "settledAt", "snoozedUntil", "pendingBackgroundTasks", "pullRequests"])?
     let pending: Option<Pending> = .None
     if v.get_view("pendingRuntimeRequest") is .Some(p) && !p.is_null() {
         let q = record_of(p, ["id", "kind", "createdAt"])?
         pending = .Some(Pending { id: need_str(q, "id")?, kind: need_str(q, "kind")?, created_at: opt_str(q, "createdAt")? })
     }
     let relationship: Option<str> = .None
-    if v.get_view("lineage") is .Some(l) && !l.is_null() { relationship = opt_str(record_of(l, ["relationshipToParent"])?, "relationshipToParent")? }
+    let parent: Option<str> = .None
+    if v.get_view("lineage") is .Some(l) && !l.is_null() {
+        let line = record_of(l, ["relationshipToParent", "parentThreadId"])?
+        relationship = opt_str(line, "relationshipToParent")?
+        parent = opt_str(line, "parentThreadId")?
+    }
+    // The fields below only add to a job. One the rail cannot read is left out, and the row stays.
+    let tasks: Vec<str> = []
+    for i in 0..count_at(v, "pendingBackgroundTasks") { if item_at(v, "pendingBackgroundTasks", i) is .Some(b) && str_at(b, "kind") is .Some(k) { tasks.push(k.clone()) } }
+    let pulls: Vec<Pull> = []
+    for i in 0..count_at(v, "pullRequests") {
+        let .Some(x) = item_at(v, "pullRequests", i) else { break }
+        let .Some(snap) = x.get_view("snapshot") else { continue }
+        if str_at(snap, "state") != .Some("open") { continue }
+        if u64_at(x, "number") is .Some(number) { pulls.push(Pull { repository: str_at(x, "repository") ?? "", number, url: str_at(x, "url") ?? "" }) }
+    }
     Thread {
         id: need_str(v, "id")?
         project_id: need_str(v, "projectId")?
@@ -229,6 +258,13 @@ pub fn t3_thread(value: std.json.Value) -> Thread fails { JsonError } {
         archived_at: opt_str(v, "archivedAt")?
         deleted_at: opt_str(v, "deletedAt")?
         active_run_id: opt_str(v, "activeRunId")?
+        parent
+        model: if v.get_view("modelSelection") is .Some(m) { str_at(m, "model") ?? "" } else { "" }
+        visited_at: str_at(v, "lastVisitedAt")
+        settled_at: str_at(v, "settledAt")
+        snoozed_until: str_at(v, "snoozedUntil")
+        tasks
+        pulls
     }
 }
 
@@ -392,23 +428,49 @@ pub fn t3_apply(mut board: Board, items: Vec<Item>, now: u64) {
     for item in items {
         match item {
             .Snapshot { projects, threads, authoritative, .. } => {
-                if authoritative { board.t3_projects = Map.new() }
-                for p in projects { board.t3_projects.insert(p.id.clone(), p.workspace_root.clone()) }
+                if authoritative {
+                    board.t3_projects = Map.new()
+                    board.t3_names = Map.new()
+                    board.t3_threads = Map.new()
+                }
+                for p in projects { t3_put_project(mut board, p) }
                 if !authoritative { continue }
                 let keep: Set<str> = Set.new()
-                for t in threads { if t3_upsert(mut board, t, false, now) { let _ = keep.insert(t.id.clone()) } }
+                for t in threads {
+                    t3_keep(mut board, t)
+                    if t3_upsert(mut board, t, false, now) { let _ = keep.insert(t.id.clone()) }
+                }
                 for key in board.keys(.T3) { if !keep.contains(key.id) { board.remove(key) } }
             }
-            .Thread { thread, .. } => if !t3_upsert(mut board, thread, true, now) { board.remove(Key.new(.T3, thread.id)) }
-            .ThreadRemoved { thread, .. } => board.remove(Key.new(.T3, thread))
-            .Project(p) => board.t3_projects.insert(p.id.clone(), p.workspace_root.clone())
-            .ProjectRemoved(id) => { let _ = board.t3_projects.remove(id) }
+            .Thread { thread, .. } => {
+                t3_keep(mut board, thread)
+                if !t3_upsert(mut board, thread, true, now) { board.remove(Key.new(.T3, thread.id)) }
+            }
+            .ThreadRemoved { thread, .. } => {
+                let _ = board.t3_threads.remove(thread)
+                board.remove(Key.new(.T3, thread))
+            }
+            .Project(p) => t3_put_project(mut board, p)
+            .ProjectRemoved(id) => {
+                let _ = board.t3_projects.remove(id)
+                let _ = board.t3_names.remove(id)
+            }
             .Unreadable(_) | .Other => {}
         }
     }
 }
 
-priv fn time_of(at: Option<str>) -> Option<u64> { parse_time(at ?? "") }
+priv fn t3_put_project(mut board: Board, p: Project) {
+    board.t3_projects.insert(p.id.clone(), p.workspace_root.clone())
+    board.t3_names.insert(p.id.clone(), p.title.clone())
+}
+
+/// Keeps every thread that still exists, rows or not: a helper's job is found through its parents.
+priv fn t3_keep(mut board: Board, t: Thread) {
+    if t.archived_at.is_some() || t.deleted_at.is_some() { let _ = board.t3_threads.remove(t.id) } else { board.t3_threads.insert(t.id.clone(), t.clone()) }
+}
+
+fn time_of(at: Option<str>) -> Option<u64> { parse_time(at ?? "") }
 
 /// A thread's row state and its start, or `.None` when it gets no row: idle, stopped, archived,
 /// finished before the recency window, or a subagent (its parent's row stands for it) with nothing

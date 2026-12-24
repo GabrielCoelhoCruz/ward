@@ -18,6 +18,9 @@ import resvg_py
 theme, app = Path(sys.argv[1]), Path(__file__).resolve().parent.parent / "app"
 marks = app.parent.parent / "assets/marks"
 
+# A job in the panel. Its number is drawn over it.
+DROP = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26"><path d="M13 1C16 7 22 12 22 18A9 9 0 0 1 4 18C4 12 10 7 13 1Z" fill="#ff3a44"/></svg>'
+
 # Characters ward's own words use beside ASCII.
 OTHERS = [0xB7, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2212]
 widths, others = {}, {}
@@ -69,6 +72,7 @@ for name, svg, side in (
     ("capy-dark", own("capy-dark"), 26), ("capy-light", own("capy-light"), 26),
     ("codex", of_theme("provider_icons.rs", "openai"), 26), ("opencode", of_theme("provider_icons.rs", "opencode"), 26),
     ("terminal", of_theme("icons.rs", "terminal"), 26), ("bubble", of_theme("icons.rs", "comment"), 32), ("close", of_theme("icons.rs", "close"), 32),
+    ("drop", DROP, 52),
 ):
     # A mark that is wider than high keeps its shape, in the middle.
     png = Image.open(io.BytesIO(bytes(resvg_py.svg_to_bytes(svg_string=svg, width=side * 4)))).convert("RGBA")
