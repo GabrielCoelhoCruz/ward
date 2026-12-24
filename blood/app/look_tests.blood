@@ -50,6 +50,19 @@ test "Return opens the first job found, and a press opens the one it is on" {
     assert !h.has("view-title-0") && h.s.shows(.Box)
 }
 
+test "a job opened from the search leaves the dock where it is, even after the list changed" {
+    let g = rig(jobs_rail())
+    g.s.rail.room = 1_000.0
+    g.click("find")
+    g.type_text("photo")
+    let t = ward.feeds.Thread { id: "done", project_id: "p1", title: "Split the history by project", status: "interrupted", latest_run_started_at: .Some(stamp(900)), latest_run_completed_at: .Some(stamp(2)), updated_at: .Some(stamp(1)) }
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 2, thread: t }], SCENE_NOW)
+    g.wait(400)
+    let was = (g.s.rail.top, g.plan().h)
+    g.click("job-title-quiet")
+    assert g.has("view-title-0") && (g.s.rail.top, g.plan().h) == was
+}
+
 test "the first job that needs the user is open, with its question and a box that answers it" {
     let g = rig(jobs_rail())
     assert g.text("card-words-ask-0").starts_with("The demo build works.") && g.has("reply")
@@ -91,6 +104,125 @@ test "the reply box stays with its job when an older request comes in" {
     assert g.has("draft") && g.s.rail.typed == "The radio" && g.text("card-words-ask-0").starts_with("The demo build")
     g.tell(.Enter)
     assert g.sent() == "r-ask:text(The radio)"
+}
+
+test "words typed in one box are still there after another box was opened" {
+    let g = rig(jobs_rail())
+    g.click("reply")
+    g.type_text("The radio")
+    g.click("find")
+    assert g.s.rail.typed.is_empty() && g.text("card-title-ask") == "Local music player" && g.text("reply-text") == "The radio"
+    g.tell(.Escape)
+    g.click("reply")
+    assert g.s.rail.typed == "The radio"
+}
+
+/// `id` runs in the project `p1` and asks `request`, `waited` seconds ago; under `parent` when there is one.
+fn asks_now(id: str, title: str, request: str, waited: u64, parent: str) -> ward.feeds.Thread {
+    let t = ward.feeds.Thread { id: id.clone(), project_id: "p1", title: title.clone(), status: "running", latest_run_started_at: .Some(stamp(1_000)), updated_at: .Some(stamp(5)), pending: .Some(ward.feeds.Pending { id: request.clone(), kind: "user_input", created_at: .Some(stamp(waited)) }) }
+    if !parent.is_empty() { t.parent = .Some(parent.clone()); t.relationship_to_parent = .Some("subagent") }
+    t
+}
+
+fn card_of(question: str) -> std.json.Value { ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":${js(question)},\"multiSelect\":false,\"allowCustomAnswer\":true,\"options\":[{\"label\":\"Yes\"}]}]}}") ?? .Null }
+
+test "Return never answers a question the dock no longer shows" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.set_health(.T3, .Live(0))
+    let up = asks_now("up", "Port it", "", 0, "")
+    up.pending = .None
+    ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects: [ward.feeds.Project { id: "p1", title: "ward" }], threads: [up, asks_now("down", "Pick the format", "r-down", 60, "up")], authoritative: true }], SCENE_NOW)
+    ward.feeds.t3_apply_detail(mut r.board, "down", "r-down", card_of("Which format?"))
+    let g = rig(move r)
+    assert g.text("card-words-up-0").contains("Which format?")
+    g.click("reply")
+    g.type_text("JSON")
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 2, thread: asks_now("up", "Port it", "r-up", 900, "") }], SCENE_NOW)
+    ward.feeds.t3_apply_detail(mut g.s.rail.board, "up", "r-up", card_of("Delete the old one?"))
+    g.tell(.Enter)
+    assert g.text("card-words-up-0").contains("Delete the old one?") && g.sent().is_empty() && !g.s.shows(.Box)
+}
+
+test "an answer half typed outlives a permission that comes first" {
+    let r = first_run()
+    r.shows_jobs = true
+    let one = questioning(sess(.OpenCode, "q", "Name it", "~/code/ward", .Running, 60), "Which name?", [], true, 30)
+    r.board.upsert(one.clone())
+    let g = rig(move r)
+    g.click("reply")
+    g.type_text("Ward")
+    let two = asking(one.clone(), .Approval, "shell: ls", 5)
+    let gate = two.asks[two.asks.len() - 1].clone()
+    gate.id = "q-gate"
+    two.asks = [gate, one.asks[0].clone()]
+    g.s.rail.board.upsert(move two)
+    g.wait(400)
+    assert !g.has("reply") && !g.s.shows(.Box)
+    g.s.rail.board.upsert(move one)
+    g.wait(400)
+    g.click("reply")
+    assert g.s.rail.typed == "Ward"
+}
+
+test "Got it on the job being written to closes its box" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.set_health(.T3, .Live(0))
+    ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects: [ward.feeds.Project { id: "p1", title: "ward" }], threads: [thread_at("done", "p1", "Split the history", "completed", 960)], authoritative: true }], SCENE_NOW)
+    let g = rig(move r)
+    g.click("reply")
+    g.type_text("And the archive")
+    g.click("card-act-done")
+    assert !g.s.shows(.Box)
+    g.tell(.Enter)
+    assert g.sent().is_empty()
+}
+
+test "a search longer than the dock scrolls and stays a search" {
+    let r = jobs_rail()
+    for i in 0..60u64 { ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2 + i, thread: thread_at("m$i", "p1", "Number $i", "running", 70 + i) }], SCENE_NOW) }
+    let g = rig(move r)
+    g.click("find")
+    g.type_text("number")
+    let over = Pointer { win: .Panel, x: 100.0, y: g.plan().view.y + 20.0 }
+    for _ in 0..80u64 { g.tell(.Wheel { at: over, dy: 0.0 - 60.0 }) }
+    assert g.s.rail.typed == "number" && g.s.rail.scroll > 200.0 && !g.has("card-title-ask")
+    let p = g.plan()
+    let last = g.piece("job-title-m59")
+    assert last.y + last.h <= p.view.y + p.view.h
+    g.type_text("number 5")
+    g.wait(20)
+    assert g.s.rail.scroll == 0.0
+}
+
+test "Send waits until it has rested where it is" {
+    let g = rig(jobs_rail())
+    g.click("reply")
+    g.type_text("The radio")
+    g.s.rail.board.set_health(.OpenCode, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
+    g.tell(.Tick)
+    g.press_at(g.over("reply-send"))
+    assert g.sent().is_empty() && g.s.rail.typed == "The radio"
+    g.wait(400)
+    g.press_at(g.over("reply-send"))
+    assert g.sent() == "r-ask:text(The radio)"
+}
+
+test "a thread with no time of its last change gets no spikes" {
+    let r = jobs_rail()
+    r.beats = []
+    ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2, thread: ward.feeds.Thread { id: "quiet", project_id: "p2", title: "Speed up", status: "running", latest_run_started_at: .Some(stamp(1920)) } }], SCENE_NOW)
+    let g = rig(move r)
+    for i in 1..20u64 { update(mut g.s, .Tick, At { clock: g.clock + i, now: SCENE_NOW + i * 1_000 }) }
+    assert g.has("job-title-quiet") && g.spikes("quiet").is_empty()
+}
+
+test "all of what the user asked can be read in the open job" {
+    let g = rig(jobs_rail())
+    g.click("job-title-quiet")
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .Some(ward.feeds.Context { asked: .Some("${"Make the import faster and keep every date as it is. ".repeat(6)}End."), said: .Some("Fine."), change: .None }) }))
+    assert g.plan().pieces.any({ p => p.key.starts_with("asked-") && p.text().contains("End.") })
 }
 
 test "a finished job at the top takes the next message" {

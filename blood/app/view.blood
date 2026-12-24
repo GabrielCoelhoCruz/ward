@@ -122,7 +122,7 @@ priv fn catch_input(win: Win, mut v: ui.View<Msg>) {
 priv fn State.field(s: State, win: Win, p: Plan, mut v: ui.View<Msg>) {
     let .Some(one) = p.find(if win is .Card { "card-draft" } else { "draft" }) else { return }
     let g = v.open_stack("field-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: one.x, top: one.y } })
-    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Faint } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some((if s.rail.shows_jobs { Ink.Blood } else { Ink.AccentInk }).color(s.dark, 1.0)), border_w: 1.0, radius: if s.rail.shows_jobs { 0.0 } else { 4.0 }, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
+    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Muted } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some((if s.rail.shows_jobs { Ink.Blood } else { Ink.AccentInk }).color(s.dark, 1.0)), border_w: 1.0, radius: if s.rail.shows_jobs { 0.0 } else { 4.0 }, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
     v.field(FIELD, one.label, s.rail.typed, ui.FieldSpec { w: .Fixed(one.w), h: .Fixed(one.h), font: .Some(Type.Field.font()), style: look }, { move text => .Typed(move text) })
     v.end(move g)
     // What sends it. In the dock a button does, and a search sends nothing.

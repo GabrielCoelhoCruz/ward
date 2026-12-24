@@ -20,10 +20,13 @@ fn has_beats(j: ward.feeds.Job) -> bool { j.key.tool is .T3 && j.state is .Worki
 
 /// Notes each working job that changed since the last call.
 fn Rail.feel(mut r: Rail) {
-    let all = r.jobs()
-    for j in all {
+    let working: Set<str> = Set.new()
+    for j in r.jobs() {
         if !has_beats(j) { continue }
         let id = j.key.id.clone()
+        let _ = working.insert(id.clone())
+        // The feed gave no time, and the board put this moment in its place.
+        if j.moved >= r.now { continue }
         let step = j.moved / STEP_MS
         let .Some(b) = r.beats.lookup(id) else {
             r.beats.insert(id, Beats { moved: j.moved, from: step, steps: [(step, 1)] })
@@ -36,7 +39,7 @@ fn Rail.feel(mut r: Rail) {
         b.steps.retain({ s => s.0 + STEPS > step })
         r.beats.insert(id, b)
     }
-    for id in [k.clone() for k in r.beats.keys_view()] { if !all.any({ j => has_beats(j) && j.key.id == id }) { let _ = r.beats.remove(id) } }
+    for id in [k.clone() for k in r.beats.keys_view()] { if !working.contains(id) { let _ = r.beats.remove(id) } }
 }
 
 /// The spikes of `j`'s line, oldest first, from the first step ward knows of to this one.

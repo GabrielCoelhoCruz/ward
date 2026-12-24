@@ -89,6 +89,9 @@ pub enum Gate {
 @derive(Eq, Show)
 pub enum Loaded { Loading, Ready { context: ward.feeds.Context }, Nothing }
 
+/// Under this name `rests` has the dock's Send.
+const SEND_REST: str = "send"
+
 /// Where an ask's buttons are on the screen, and since when.
 @derive(Copy, Eq)
 priv struct Rest { y: f32, since: u64 }
@@ -154,6 +157,8 @@ pub struct Rail {
     kept_answers: Map<str, str>
     /// When each job was seen to change (`beats.blood`).
     pub beats: Map<str, Beats>
+    /// How high the list was when the search opened: it stays so while the results change.
+    find_h: f32 = 0.0
     /// The jobs being read, and since when: one read of a job at a time, so an older one never comes last.
     reading: Map<ward.feeds.Key, u64>
     /// When it was last seen open.
@@ -491,10 +496,11 @@ fn Rail.press_draft(mut r: Rail, target: Target, clock: u64) {
 }
 
 pub fn Rail.open_draft(mut r: Rail, target: Target) {
-    if r.draft.clone() is .Some(open) { if open.same_box(target) { r.close_draft(); return } }
+    if r.draft.clone() is .Some(open) { r.close_draft(); if open.same_box(target) { return } }
     r.answering = .None
     r.notes.clear()
     if target is .Prompt { to, .. } && r.prompts.get_view(to.key()) is .Some(.Failed(_)) { let _ = r.prompts.remove(to.key()) }
+    if target is .Find { r.find_h = r.dock().view.h; r.scroll = 0.0 }
     r.draft = .Some(target.clone())
     r.typed = match target { .Prompt { to, .. } => r.kept.lookup(to.key()) ?? "", .Text(to) => r.kept_answers.lookup(to.request()) ?? "", _ => "" }
     if r.shows_jobs { r.show_reply() } else if r.slot() is .Some(slot) { r.scroll_to_show(slot.y, slot.h) }
@@ -546,6 +552,14 @@ priv fn Rail.keep_failed(mut r: Rail, to: ward.feeds.PromptTo, text: str) {
     if is_open { r.typed = all } else { r.kept.insert(to.key(), all) }
 }
 
+/// The same for a typed answer. Its question may be gone by now, and may come back.
+priv fn Rail.keep_answer(mut r: Rail, to: ward.feeds.Reply, text: str) {
+    let is_open = r.draft == .Some(.Text(to.clone()))
+    let since = if is_open { r.typed.clone() } else { r.kept_answers.lookup(to.request()) ?? "" }
+    let all = if ward.feeds.is_blank(since) { text.clone() } else { "$text $since" }
+    if is_open { r.typed = all } else { r.kept_answers.insert(to.request(), all) }
+}
+
 /// Escape: closes what has the keys, which gives them back, and sends nothing.
 pub fn Rail.escape(mut r: Rail) {
     if r.answering.is_some() { r.answering = .None; r.typed = "" } else { r.close_draft() }
@@ -580,8 +594,9 @@ pub fn Rail.choose(mut r: Rail, steer: Option<str>) {
 pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
     match heard {
         .Sent { out, failed } => match out {
-            .Answer { to, answer } => if failed is .Some(why) && r.is_sending(to.request()) {
-                if answer is .Text(text) && r.draft != .Some(.Text(to.clone())) { r.kept_answers.insert(to.request(), text.clone()) }
+            .Answer { to, answer } => if failed is .Some(why) {
+                if answer is .Text(text) { r.keep_answer(to, text) }
+                if !r.is_sending(to.request()) { return }
                 r.replies.insert(to.request(), .Failed(why.clone()))
                 let _ = r.held.remove(to.request())
             }

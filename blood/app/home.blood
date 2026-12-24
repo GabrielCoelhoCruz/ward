@@ -213,15 +213,15 @@ priv fn Rail.query(r: Rail) -> str { if r.draft is .Some(.Find) { std.text.ascii
 priv fn says(text: str, query: str) -> bool { std.text.ascii_lower_str(text).contains(query) }
 
 /// The jobs whose title, project or helper has the words searched for.
-priv fn Rail.found(r: Rail, query: str) -> Vec<ward.feeds.Job> {
-    r.jobs().filter({ j => says(j.title, query) || says(j.project, query) || j.helpers.any({ h => says(h.title, query) }) })
+priv fn found(all: Vec<ward.feeds.Job>, query: str) -> Vec<ward.feeds.Job> {
+    all.filter({ j => says(j.title, query) || says(j.project, query) || j.helpers.any({ h => says(h.title, query) }) })
 }
 
 /// Return in the search opens the first job it found, and stays when there is none.
 fn Rail.open_found(mut r: Rail) {
     let query = r.query()
     if query.is_empty() { return }
-    let all = r.found(query)
+    let all = found(r.jobs(), query)
     if !all.is_empty() { r.view(all[0].key) }
 }
 
@@ -236,11 +236,11 @@ fn Rail.show_reply(mut r: Rail) {
 }
 
 /// The jobs' list, from 0 down: all of them, or the ones that match `query`.
-priv fn Rail.dock_list(r: Rail, query: str) -> Plan {
+priv fn Rail.dock_list(r: Rail, all: Vec<ward.feeds.Job>, query: str) -> Plan {
     let p = Plan.new(DOCK_W)
     let y: f32 = 0.0
     if !query.is_empty() {
-        let found = r.found(query)
+        let found = found(all, query)
         if found.is_empty() { let _ = p.line("find-none", PAD, 14.0, "No job has \"${r.typed}\" in it", .Read, .Muted, DOCK_W - 2.0 * PAD); y = 50.0 }
         let h = if found.len() > TALL_ROWS { LOW_ROW_H } else { ROW_H }
         for j in found { r.dock_row(mut p, j, y, h); y += h }
@@ -248,7 +248,6 @@ priv fn Rail.dock_list(r: Rail, query: str) -> Plan {
         p.content_h = y
         return p
     }
-    let all = r.jobs()
     let top = all.filter({ j => j.state.needs_you() })
     let work = all.filter({ j => j.state is .Working })
     let others = all.filter({ j => j.state is .OnOthers })
@@ -313,8 +312,8 @@ priv fn Rail.head(r: Rail, mut p: Plan, all: Vec<ward.feeds.Job>, y: f32) {
 pub fn Rail.dock(r: Rail) -> Plan {
     if r.viewing is .Some(v) { return r.job_plan(v) }
     let query = r.query()
-    let list = r.dock_list(query)
     let all = r.jobs()
+    let list = r.dock_list(all, query)
     let p = Plan.new(DOCK_W)
     let top: f32 = 0.0
     if r.skin is .Wet {
@@ -336,8 +335,7 @@ pub fn Rail.dock(r: Rail) -> Plan {
         top += 24.0
     }
     let most = std.num.max(r.room - top, 160.0)
-    // A search leaves the dock as high as it was.
-    let view_h = std.num.min(if query.is_empty() { list.content_h } else { r.dock_list("").content_h }, most)
+    let view_h = std.num.min(if r.draft is .Some(.Find) { r.find_h } else { list.content_h }, most)
     p.view = Area { x: 0.0, y: top, w: DOCK_W, h: view_h }
     p.content_h = list.content_h
     let scroll = std.num.clamp(r.scroll, 0.0, std.num.max(list.content_h - view_h, 0.0))

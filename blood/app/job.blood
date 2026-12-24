@@ -39,9 +39,10 @@ fn Viewing.next_read(v: Viewing) -> u64 { if v.is_over { std.u64.MAX } else { v.
 fn Rail.view(mut r: Rail, key: ward.feeds.Key) {
     let all = r.jobs()
     let .Some(i) = all.find_index({ j => j.key == key }) else { return }
+    // As high as it is now: a search or an open box may have it higher than the list alone.
+    let h = if r.viewing is .Some(v) { v.h } else { std.num.max(r.dock().h, LEAST_VIEW) }
     r.close_draft()
     r.hold = .None
-    let h = if r.viewing is .Some(v) { v.h } else { std.num.max(r.dock().h, LEAST_VIEW) }
     r.viewing = .Some(Viewing { job: all[i].clone(), h })
 }
 
@@ -117,7 +118,7 @@ priv fn Viewing.talk(v: Viewing) -> Plan {
         .Nothing => { let _ = p.line("said-none", PAD, y, "Nothing to read from this one yet.", .Read, .Muted, room); y += Type.Read.line() }
         .Ready(c) => {
             if c.asked is .Some(words) {
-                y += p.lines("asked", PAD, y, Type.Code.fit_lines("you: $words", room, 3), .Code, .Blood, room) + 11.0
+                y += p.lines("asked", PAD, y, Type.Code.wrap("you: $words", room), .Code, .Blood, room) + 11.0
             }
             if c.said is .Some(words) { y += p.lines("said", PAD, y, Type.Read.wrap(plain(words), room), .Read, .Ink, room) }
             else { let _ = p.line("said-none", PAD, y, "It has not said anything in this run yet.", .Read, .Muted, room); y += Type.Read.line() }
