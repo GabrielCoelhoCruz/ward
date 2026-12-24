@@ -60,6 +60,12 @@ pub enum Act {
     Message { to: ward.feeds.PromptTo }
     Steer { now: bool }
     Clear { key: ward.feeds.Key }
+    /// Opens a job in the dock.
+    Job { key: ward.feeds.Key }
+    /// From a job back to the list.
+    Back
+    /// Sends what is typed, as Return does.
+    SendTyped
     /// Opens a job's thread in T3 Code.
     Thread { id: str }
     /// Opens the answer card on the request of this session.

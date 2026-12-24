@@ -169,3 +169,11 @@ priv fn job_of_session(s: Session, now: u64) -> Option<Job> {
         is_stale: s.stale
     })
 }
+
+/// What to read a job's last turn from: its session, or for a T3 Code thread with no row one with only
+/// its key.
+pub fn Board.reading(b: Board, key: Key) -> Session {
+    if b.get(key) is .Some(s) { return s.to_owned() }
+    let title = if b.t3_threads.get_view(key.id) is .Some(t) { t.title.clone() } else { "" }
+    Session { key: key.clone(), title, dir: "", base: .Idle, since: 0 }
+}

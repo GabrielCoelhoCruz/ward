@@ -15,12 +15,14 @@ pub const ENTER_MS: u64 = 80
 const REVIEW_OVERLAP: f32 = 38.0
 
 pub fn Rail.poll(mut r: Rail, clock: u64) {
+    if r.is_open { r.open_at = clock }
     if r.enters_at is .Some(at) && clock >= at { r.enters_at = .None; if !r.is_open { r.open(clock) } }
     // An open text box keeps the panel open; once it closes, a pointer that left closes the panel.
     if r.leaves_at is .Some(at) && clock >= at && r.draft.is_none() { r.close() }
     r.expire(clock)
     for wait in r.board.take_answered() { r.waits.record(r.day, wait); r.is_waits_new = true }
     r.want_contexts()
+    r.tend_job(clock)
     r.sync_card()
     r.tend_fires(clock)
     r.lay_out(clock)
@@ -59,7 +61,7 @@ priv fn Rail.expire(mut r: Rail, clock: u64) {
     }
     for one in r.prompts.clone().into_entries() {
         let is_over = if one.1 is .Sent(until) { clock >= until } else { false }
-        if is_over || !takes.contains(one.0) { let _ = r.prompts.remove(one.0) }
+        if is_over || !(takes.contains(one.0) || r.prompt_to(one.0).is_some()) { let _ = r.prompts.remove(one.0) }
     }
     for one in r.undo_armed.clone().into_entries() { if clock >= one.1 { let _ = r.undo_armed.remove(one.0) } }
     for one in r.jump_errors.clone().into_entries() { if clock >= one.1.1 { let _ = r.jump_errors.remove(one.0) } }
@@ -78,7 +80,7 @@ priv fn Rail.expire(mut r: Rail, clock: u64) {
     r.coolings.retain({ c => clock < c.at + COOL_MS })
     if r.draft.clone() is .Some(open) {
         let is_gone = match open {
-            .Prompt { to, .. } => !takes.contains(to.key())
+            .Prompt { to, .. } => !takes.contains(to.key()) && r.prompt_to(to.key()).is_none()
             .Reason(to) | .Text(to) => !asks.contains(to.request()) || (if r.asking(to.request()) is .Some(s) { r.answerable(s).is_none() } else { true })
         }
         if is_gone { r.close_draft() }
@@ -125,7 +127,7 @@ priv fn Rail.lay_out(mut r: Rail, clock: u64) {
             for a in p.answers { r.rest(.Row, a.request, r.top + a.y, clock) }
             r.watch(.Row, p, clock)
         }
-        if r.draft.is_some() && p.pieces.find_index({ a => a.key == "draft" }) is .Some(i) && (p.pieces[i].y < p.view.y - 0.5 || p.pieces[i].y + FIELD_H > p.view.y + p.view.h + 0.5) { r.close_draft() }
+        if r.draft.is_some() && p.pieces.find_index({ a => a.key == "draft" }) is .Some(i) && p.pieces[i].is_listed && (p.pieces[i].y < p.view.y - 0.5 || p.pieces[i].y + FIELD_H > p.view.y + p.view.h + 0.5) { r.close_draft() }
     } else { r.unrest(.Row) }
     let has_card = r.answering.is_some() && !r.coming.contains(.Card)
     let request: Option<str> = if has_card && r.answering.clone() is .Some(card) { card.request } else { .None }
@@ -148,7 +150,9 @@ priv fn Rail.place_panel(mut r: Rail, p: Plan) -> bool {
     if r.hold.clone() is .Some(h) { for a in p.rows { if a.key == h.key && a.section == h.section { at = .Some(r.top + a.y - h.y) } } }
     if at is .Some(off) { r.scroll += off } else {
         r.hold = .None
-        r.scroll = std.num.clamp(r.scroll, 0.0, std.num.max(p.content_h - r.view_most(), 0.0))
+        let most = std.num.max(p.content_h - p.view.h, 0.0)
+        let ends = if r.viewing is .Some(v) { v.sticks } else { false }
+        r.scroll = if ends { most } else { std.num.clamp(r.scroll, 0.0, most) }
     }
     if r.scroll - before < 0.01 && before - r.scroll < 0.01 { r.scroll = before; return false }
     true
@@ -246,6 +250,7 @@ fn Rail.review(mut r: Rail, pane: Pane, s: ward.feeds.Session) {
 
 pub fn Rail.open(mut r: Rail, clock: u64) {
     r.is_open = true
+    if clock > r.open_at + KEEP_MS { r.viewing = .None }
     r.scroll = 0.0
     r.hold = .None
     r.leaves_at = .None
@@ -283,6 +288,7 @@ pub fn Rail.next_wake(r: Rail, clock: u64) -> Option<u64> {
     r.jump_errors.for_each({ _, e => all.push(e.1) })
     r.seen.for_each({ _, s => if s.counts_at() is .Some(at) { all.push(at) } })
     if r.is_open { r.drawn.for_each({ _, at => all.push(at) }) }
+    if r.is_open && r.viewing is .Some(v) { all.push(v.next_read()) }
     for d in r.dissolves { all.push(d.start + DISSOLVE_MS) }
     for c in r.coolings { all.push(c.at + COOL_MS) }
     let next: Option<u64> = .None

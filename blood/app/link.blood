@@ -11,6 +11,8 @@ pub enum Order {
     Open { jump: ward.feeds.Jump, title: str }
     /// Read why a session asks. Answered by `Heard.Context`.
     Context { session: ward.feeds.Session, ask: str }
+    /// Read the last turn of a job the user opened. Answered by `Heard.Read`.
+    Read { session: ward.feeds.Session }
     /// Read what the agent of a finished run said last. Answered by `Heard.LastWords`.
     LastWords { session: ward.feeds.Session }
     /// Say what a finished run changed since `started`. Answered by `Heard.Changed`.
@@ -31,6 +33,7 @@ pub enum Heard {
     Sent { out: ward.feeds.Outgoing, failed: Option<str> = .None }
     JumpFailed { jump: ward.feeds.Jump, why: str }
     Context { ask: str, context: Option<ward.feeds.Context> }
+    Read { key: ward.feeds.Key, context: Option<ward.feeds.Context> }
     /// `session` as the order gave it. `said`: `.None` when its tool keeps nothing ward can read.
     LastWords { session: ward.feeds.Session, said: Option<str> }
     Changed { key: ward.feeds.Key, changes: Option<Changes> }
@@ -63,6 +66,7 @@ pub fn play(mut board: ward.feeds.Board, order: Order, now: u64) -> Vec<Heard> {
             [.Sent { out: out.clone() }]
         }
         .Context { session, ask } => [.Context { ask: ask.clone(), context: if session.top_ask() is .Some(a) { scene_context(ask, a.summary) } else { .None } }]
+        .Read { session } => [.Read { key: session.key.clone(), context: .None }]
         .LastWords { session } => [.LastWords { session: session.clone(), said: .None }]
         .Open { jump, .. } => [.JumpFailed { jump: jump.clone(), why: "the demo has no session to open" }]
         .Changes { key, .. } => [.Changed { key: key.clone(), changes: .None }]

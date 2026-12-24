@@ -606,7 +606,7 @@ pub fn t3_projection_request(id: str, thread: str) -> str { t3_request(id, "orch
 /// own top-level items): the user's prompt that started its turn, what the agent wrote after it and
 /// before the request, and a file change's diff when T3 Code sent its text. A request the
 /// projection does not hold yet reads the newest turn.
-pub fn t3_context(projection: std.json.Value, request: str) -> Option<Context> {
+pub fn t3_context(projection: std.json.Value, request: str, most: u64 = SAID_CHARS) -> Option<Context> {
     if !(projection.get_view("turnItems") is .Some(.List(_))) { return .None }
     // Ordinal and place: sorted, equal ordinals keep the order they came in.
     let order: Vec<(u64, u64)> = []
@@ -631,7 +631,7 @@ pub fn t3_context(projection: std.json.Value, request: str) -> Option<Context> {
             change = t3_change(x)
         }
     }
-    context_of(asked, said, change)
+    context_of(asked, said, change, most)
 }
 
 priv fn t3_change(x: std.json.Value) -> Option<Change> {

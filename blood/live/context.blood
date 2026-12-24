@@ -7,7 +7,7 @@ priv const TURN_MESSAGES: str = "limit=12"
 priv const TAIL_BYTES: u64 = 1_048_576
 
 /// `s`'s last turn, or `.None` when its tool keeps none ward can read.
-fn why(h: Hub, s: ward.feeds.Session) -> Option<ward.feeds.Context> needs { Socket, std.sys.Fs, std.sys.Process } {
+fn why(h: Hub, s: ward.feeds.Session, most: u64) -> Option<ward.feeds.Context> needs { Socket, std.sys.Fs, std.sys.Process } {
     let ask: Option<str> = if s.top_ask() is .Some(a) { .Some(a.id.clone()) } else { .None }
     match s.key.tool {
         .OpenCode => {
@@ -15,13 +15,14 @@ fn why(h: Hub, s: ward.feeds.Session) -> Option<ward.feeds.Context> needs { Sock
             let source: Option<std.json.Value> = .None
             if ask is .Some(id) && (try opencode_ask(h.places, s.key.id, id)).ok() is .Some(r) && r.get_view("data") is .Some(d) && d.get_view("source") is .Some(v) { source = .Some(v.to_owned()) }
             let messages = (try opencode_messages(h.places, s.key.id, TURN_MESSAGES)).ok() ?? return .None
-            ward.feeds.context_from_opencode(messages, source, s.dir)
+            ward.feeds.context_from_opencode(messages, source, s.dir, most)
         }
-        .Claude => ward.feeds.context_from_claude(tail(claude_transcript(h.places, s) ?? return .None, TAIL_BYTES) ?? return .None)
-        .T3 => t3_why(h, s.key.id, ask ?? return .None)
+        .Claude => ward.feeds.context_from_claude(tail(claude_transcript(h.places, s) ?? return .None, TAIL_BYTES) ?? return .None, most)
+        // With no request it is the newest turn.
+        .T3 => t3_why(h, s.key.id, ask ?? "", most)
         .Codex => {
             let path = s.transcript ?? return .None
-            if is_rollout(path) { ward.feeds.context_from_codex(tail(path, TAIL_BYTES) ?? return .None) } else { .None }
+            if is_rollout(path) { ward.feeds.context_from_codex(tail(path, TAIL_BYTES) ?? return .None, most) } else { .None }
         }
         .Demo => .Some(ward.feeds.demo_context())
         // Rex reports no turns; a Capy row's ask is its last reply already.

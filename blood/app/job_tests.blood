@@ -1,0 +1,172 @@
+/// Failure modes: a press on a job leaves the dock; the job shows another job's words; a message goes to the
+/// wrong place, twice, or is lost when it fails or the box closes; a steer lands in another run; the box
+/// closes itself; a long answer can't be scrolled, or jumps while it is read.
+namespace ward.app
+
+/// The dock with the job `id` open, and `said` as its last words.
+fn job_rig(id: str, said: str) -> Rig {
+    let g = rig(jobs_rail())
+    g.click(if g.has("job-title-$id") { "job-title-$id" } else { "card-title-$id" })
+    g.s.rail.orders.clear()
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, id), context: .Some(ward.feeds.Context { asked: .Some("Make the import faster"), said: .Some(said.clone()), change: .None }) }))
+    g
+}
+
+fn Rig.said(g: Rig) -> str { std.text.join([p.text() for p in g.plan().pieces if p.key.starts_with("said-")], " ") }
+
+/// `words` are inside the view, not only in the list.
+fn Rig.shows_words(g: Rig, words: str) -> bool {
+    let p = g.plan()
+    p.pieces.any({ a => a.text().contains(words) && a.y >= p.view.y - 1.0 && a.y + a.h <= p.view.y + p.view.h + 1.0 })
+}
+
+fn Rig.reads(g: Rig) -> u64 { g.s.rail.orders.filter({ o => o is .Read { .. } }).len() }
+
+test "a press on a job opens it in the dock, not in T3 Code" {
+    for one in ["card-act-bad", "card-title-ask", "job-title-big"] {
+        let g = rig(jobs_rail())
+        g.click(one)
+        assert g.has("view-title-0") && !g.has("work-title") && g.opened().is_empty() && g.s.rail.replies.is_empty()
+        assert g.s.rail.orders.any({ o => o is .Read { .. } })
+        g.click("view-back")
+        assert g.has("work-title") && !g.has("view-title-0")
+    }
+}
+
+test "the open job shows what it said, and its own button opens the tool" {
+    let g = job_rig("quiet", "The import reads each file twice. I will cache the first read.")
+    assert g.text("view-title-0") == "Speed up the photo import" && g.said().contains("I will cache the first read.")
+    assert g.text("asked-0").contains("Make the import faster")
+    // Another job's words, late.
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "big"), context: .Some(ward.feeds.Context { asked: .None, said: .Some("Not this one"), change: .None }) }))
+    assert !g.said().contains("Not this one")
+    // A read that found nothing keeps what shows.
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .None }))
+    assert g.said().contains("I will cache the first read.")
+    assert g.text("view-open") == "Open in T3 Code"
+    g.click("view-open")
+    assert g.opened() == "Speed up the photo import"
+}
+
+test "Markdown marks do not show, and what they mark does" {
+    let g = job_rig("quiet", "## Result\n\n**Two** tests of `import_all` pass.\n- 2 * 3 stays\n#1234 is open")
+    let said = g.said()
+    assert said.contains("Result") && said.contains("Two tests of import_all pass.") && !said.contains("##") && !said.contains("**") && !said.contains("`")
+    assert said.contains("• 2 * 3 stays") && said.contains("#1234 is open")
+}
+
+test "a message typed in the dock goes to that job once, with Return or Send" {
+    for with_button in [false, true] {
+        let g = job_rig("done", "Split and tested.")
+        g.click("write")
+        assert g.s.shows(.Box) && g.has("draft")
+        g.type_text("Now do the same for the archive")
+        if with_button { g.click("send") } else { g.tell(.Enter) }
+        assert g.sent() == "done>Now do the same for the archive" && g.text("prompt-status") == "Sending…" && !g.s.shows(.Box)
+        g.tell(.Heard(.Sent { out: .Prompt { to: .T3("done"), text: "Now do the same for the archive", delivery: .Queue } }))
+        assert g.text("prompt-status") == "Sent" && g.text("write-text").starts_with("Message")
+    }
+}
+
+test "a job whose thread has no row of its own still takes a message" {
+    let g = job_rig("big", "Four of five are merged.")
+    assert g.s.rail.session(ward.feeds.Key.new(.T3, "big")).is_none()
+    g.click("write")
+    g.type_text("Skip the last one")
+    g.wait(5_000)
+    g.tell(.Enter)
+    assert g.sent() == "big>Skip the last one"
+}
+
+test "a working job can be steered, and only the run it was aimed at" {
+    let r = jobs_rail()
+    let t = ward.feeds.Thread { id: "quiet", project_id: "p2", title: "Speed up the photo import", status: "running", active_run_id: .Some("run-7"), latest_run_started_at: .Some(stamp(90)), updated_at: .Some(stamp(5)) }
+    ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2, thread: t.clone() }], SCENE_NOW)
+    let g = rig(move r)
+    g.click("job-title-quiet")
+    g.click("write")
+    g.click("mode-steer")
+    g.type_text("Leave the thumbnails alone")
+    t.active_run_id = .Some("run-8")
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 3, thread: t }], SCENE_NOW)
+    g.tell(.Enter)
+    assert g.sent().is_empty() && g.has("view-note-0")
+    g.click("mode-steer")
+    g.tell(.Enter)
+    assert g.sent() == "quiet>Leave the thumbnails alone@run-8"
+}
+
+test "words that did not go are kept, and so are those of a closed box" {
+    let g = job_rig("done", "Done.")
+    g.click("write")
+    g.type_text("Check the logs")
+    g.tell(.Focused(.Box))
+    g.tell(.Blur(.Box))
+    assert !g.s.shows(.Box) && g.text("write-text") == "Check the logs"
+    g.click("write")
+    assert g.s.rail.typed == "Check the logs"
+    g.tell(.Enter)
+    g.tell(.Heard(.Sent { out: .Prompt { to: .T3("done"), text: "Check the logs", delivery: .Queue }, failed: .Some("timed out") }))
+    assert g.text("write-text") == "Check the logs" && g.text("prompt-failure-0").contains("timed out")
+    g.click("view-back")
+    g.click("card-title-done")
+    assert g.text("write-text") == "Check the logs"
+}
+
+test "a tool that takes no message says so and offers its session" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.upsert(sess(.Codex, "cx", "Port the parser", "~/code/ward", .Running, 60))
+    let g = rig(move r)
+    g.click("job-title-cx")
+    assert !g.has("write") && g.text("no-message").contains("Codex") && g.text("view-open") == "Open in Codex"
+}
+
+test "a long answer opens at its end, scrolls, and stays where it is read" {
+    let long = std.text.join(["Line $i of a long answer that fills the view." for i in 0..120u64], "\n\n")
+    let g = job_rig("quiet", long)
+    assert g.shows_words("Line 119 of") && !g.shows_words("Line 60 of")
+    let p = g.plan()
+    let over = Pointer { win: .Panel, x: 100.0, y: p.view.y + 40.0 }
+    for _ in 0..200u64 { g.tell(.Wheel { at: over, dy: 60.0 }) }
+    assert g.shows_words("Line 0 of")
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .Some(ward.feeds.Context { asked: .None, said: .Some("$long\n\nOne more."), change: .None }) }))
+    g.wait(100)
+    assert !g.shows_words("One more.")
+    let q = g.plan()
+    let box = g.piece("write")
+    assert box.y >= q.view.y + q.view.h && box.y + box.h <= q.h && q.h <= g.s.rail.room
+}
+
+test "scrolling the words leaves the open box alone" {
+    let g = job_rig("quiet", std.text.join(["Line $i" for i in 0..120u64], "\n\n"))
+    g.click("write")
+    g.type_text("Stop at ten")
+    g.tell(.Wheel { at: Pointer { win: .Panel, x: 100.0, y: g.plan().view.y + 40.0 }, dy: 60.0 })
+    assert g.s.shows(.Box) && g.s.rail.typed == "Stop at ten"
+}
+
+test "a job that asks is answered from its view, and Got it there goes back" {
+    let g = job_rig("ask", "The demo build works.")
+    assert g.text("view-ask-0").starts_with("The demo build works.")
+    g.click("view-act")
+    assert g.s.rail.answering is .Some(card) && card.request == .Some("r-ask") && g.sent().is_empty()
+    let h = job_rig("done", "Done.")
+    assert h.text("view-act") == "Got it"
+    h.click("view-act")
+    assert h.has("work-title") && !h.has("card-title-done")
+}
+
+test "the open job is read again while the dock is open, never twice at once, and not when it is closed" {
+    let g = rig(jobs_rail())
+    g.click("job-title-quiet")
+    g.wait(9_000)
+    assert g.reads() == 1
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .None }))
+    g.wait(4_000)
+    assert g.reads() == 2
+    g.s.rail.close()
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .None }))
+    g.wait(9_000)
+    assert g.reads() == 2
+}

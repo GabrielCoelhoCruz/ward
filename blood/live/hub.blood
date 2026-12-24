@@ -8,6 +8,8 @@ pub enum Chore {
     OpenCodeInfo { session: str }
     /// Why a session asks.
     Explain { session: ward.feeds.Session }
+    /// What a session said last, for a job the user opened.
+    Read { session: ward.feeds.Session }
     /// Tell T3 Code to forget tokens ward no longer uses.
     RevokeTokens
 }
@@ -107,7 +109,8 @@ fn do_chores(h: Hub) needs { Socket, Wake, std.sys.Fs, std.sys.Process } {
         match chore {
             .OpenCodeSummary(session) => if (try opencode_messages(h.places, session, "limit=5&type=assistant")).ok() is .Some(messages) { h.tell(.OpenCodeSummary { session: session.clone(), messages }) }
             .OpenCodeInfo(session) => if (try opencode_read_info(h.places, session)).ok() is .Some(info) { h.tell(.OpenCodeInfo(info)) }
-            .Explain(session) => h.tell(.Why { key: session.key.clone(), ask: if session.top_ask() is .Some(a) { .Some(a.id.clone()) } else { .None }, context: why(h, session) })
+            .Explain(session) => h.tell(.Why { key: session.key.clone(), ask: if session.top_ask() is .Some(a) { .Some(a.id.clone()) } else { .None }, context: why(h, session, ward.feeds.SAID_CHARS) })
+            .Read(session) => h.tell(.Read { key: session.key.clone(), context: why(h, session, ward.feeds.READ_CHARS) })
             .RevokeTokens => for s in h.t3.with({ mut t => std.mem.take(mut t.old) }) { t3_revoke(h.places, s) }
         }
     }

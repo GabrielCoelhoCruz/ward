@@ -155,7 +155,7 @@ priv fn hook(p: ward.live.Places, codex: bool) -> Option<str> needs { App } {
 }
 
 /// A ward with no window. It prints each ask as `ask <tool> <session>: <summary>`, and takes lines:
-/// `allow <session>`, `deny <session> <why>`, `quit`. It has none of the panel's guards against a
+/// `allow <session>`, `deny <session> <why>`, `jobs`, `read <session>`, `say <thread> <words>`, `quit`. It has none of the panel's guards against a
 /// quick press, so it runs only on a socket named for it, never as the user's ward.
 priv fn watch(p: ward.live.Places) -> u8 needs { App } fails { ward.live.Failed } {
     if std.sys.Env.var(ward.live.SOCKET_ENV).is_none() { fail ward.live.Failed { why: "watch is for tests: set ${ward.live.SOCKET_ENV} to a socket of its own" } }
@@ -226,6 +226,7 @@ priv fn follow(link: ward.live.Link, typed: std.sync.Channel<str>) needs { App }
                 .JumpFailed { why, .. } => say("jump: $why\n")
                 .Demo => say("demo\n")
                 .Why { .. } => {}
+                .Read { key, context } => say("read ${key.id} at $now: asked ${if context is .Some(c) { (c.asked ?? "").len() } else { 0 }} bytes, said ${if context is .Some(c) { (c.said ?? "").len() } else { 0 }} bytes\n")
             }
         }
         for t in ward.feeds.feed_tools() {
@@ -245,6 +246,15 @@ priv fn follow(link: ward.live.Link, typed: std.sync.Channel<str>) needs { App }
                 say("jobs ${all.len()} of ${board.t3_threads.len()} threads\n")
                 for j in all { say("job ${j.state} ${j.key.tool.label()} ${j.key.id} helpers ${j.helpers.len()} prs ${j.pulls.len()}\n") }
             }
+            if w[0] == "read" && w.len() > 1 {
+                say("reading at $now\n")
+                let key = ward.feeds.Key.new(.T3, w[1])
+                for s in board.sessions { if s.key.id == w[1] { key = s.key.clone() } }
+                link.read(board.reading(key))
+            }
+            // To a T3 Code thread, queued when it is busy.
+            if w[0] == "say" && w.len() > 2 { let _ = link.send(.Prompt { to: .T3(w[1].clone()), text: std.text.join(w.slice(2, w.len()), " "), delivery: .Queue }) }
+            if !(w[0] == "allow" || w[0] == "deny") { continue }
             for s in board.sessions {
                 if w.len() < 2 || s.key.id != w[1] { continue }
                 if s.top_ask() is .Some(a) && a.reply is .Some(to) {

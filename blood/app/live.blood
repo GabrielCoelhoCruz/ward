@@ -47,6 +47,7 @@ pub layer Link.Live(tools: Tools): Link needs { Outside } {
             }
             .Open { jump, title } => tools.link.open(jump, title)
             .Context { session, .. } => tools.link.explain(session)
+            .Read(session) => tools.link.read(session)
             .LastWords { session } => {
                 tools.ended.with { mut all => all.insert(session.key.clone(), session.clone()) }
                 tools.link.explain(session)
@@ -66,6 +67,7 @@ pub layer Link.Live(tools: Tools): Link needs { Outside } {
                 }
                 .Demo => out.push(.ShowDemo)
                 .JumpFailed { jump, why } => out.push(.JumpFailed { jump: jump.clone(), why: why.clone() })
+                .Read { key, context } => out.push(.Read { key: key.clone(), context: context.clone() })
                 .Why { key, ask, context } => {
                     if tools.ended.with({ mut all => all.remove(key) }) is .Some(session) { out.push(.LastWords { session, said: if context is .Some(c) { c.said.clone() } else { .None } }) }
                     if ask is .Some(id) { out.push(.Context { ask: id.clone(), context: context.clone() }) }
@@ -126,7 +128,7 @@ fn repo_work(order: Order, now: u64) -> Option<Heard> needs { ward.guard.Machine
             }
             .Some(.RepoSaved { key: key.clone(), result })
         }
-        .Send(_) | .Open { .. } | .Context { .. } | .LastWords { .. } => .None
+        .Send(_) | .Open { .. } | .Context { .. } | .Read { .. } | .LastWords { .. } => .None
     }
 }
 

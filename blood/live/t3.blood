@@ -398,6 +398,6 @@ fn t3_send(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { Socket, 
 
 /// Why `thread` raised `request`: the turn behind it. `.None` when T3 Code is off or the turn holds no
 /// words.
-fn t3_why(h: Hub, thread: str, request: str) -> Option<ward.feeds.Context> needs { Socket, std.sys.Fs, std.sys.Process } {
-    if (try t3_ask(h, ward.feeds.t3_projection_request("1", thread))).ok() is .Some(.Ok(projection)) { ward.feeds.t3_context(projection, request) } else { .None }
+fn t3_why(h: Hub, thread: str, request: str, most: u64) -> Option<ward.feeds.Context> needs { Socket, std.sys.Fs, std.sys.Process } {
+    if (try t3_ask(h, ward.feeds.t3_projection_request("1", thread))).ok() is .Some(.Ok(projection)) { ward.feeds.t3_context(projection, request, most) } else { .None }
 }

@@ -21,7 +21,10 @@ pub fn Rail.act(mut r: Rail, pane: Pane, act: Act, clock: u64) {
         .Clear(key) => r.dismiss(key)
         .Thread(id) => r.orders.push(.Open { jump: .T3(id.clone()), title: if r.board.t3_threads.get_view(id) is .Some(t) { t.title.clone() } else { "" } })
         .Answer(key) => r.answer_one(key)
-        .Seen { key, since } => if key.tool is .T3 { r.seen_jobs.insert(key.id.clone(), since) } else { r.dismiss(key) }
+        .Seen { key, since } => { r.leave_job(); if key.tool is .T3 { r.seen_jobs.insert(key.id.clone(), since) } else { r.dismiss(key) } }
+        .Job(key) => r.view(key)
+        .Back => r.leave_job()
+        .SendTyped => r.enter(clock)
         .Others => r.shows_others = !r.shows_others
         .Undo { key, checkpoint } => r.press_undo(key, checkpoint, clock)
         .Unfold { ask, key } => {
@@ -106,6 +109,7 @@ pub fn Rail.wheel(mut r: Rail, win: Win, dy: f32, clock: u64) {
     let p = r.panel(clock, Plan.new(PANEL_W))
     let to = std.num.clamp(r.scroll - dy, 0.0, std.num.max(p.content_h - p.view.h, 0.0))
     if to == r.scroll { return }
+    if r.viewing.is_some() { r.read_from(to, p); return }
     r.close_draft()
     r.scroll = to
     let .Some(at) = r.pointer else { r.hold = .None; return }

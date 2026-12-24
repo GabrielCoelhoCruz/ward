@@ -37,6 +37,7 @@ pub enum Event {
     Capy { threads: Vec<ward.feeds.Fetched>, projects: Map<str, str>, answered: Set<str>, live: bool }
     JumpFailed { jump: ward.feeds.Jump, why: str }
     Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
+    Read { key: ward.feeds.Key, context: Option<ward.feeds.Context> }
 }
 
 /// Why an answer or a message didn't go.

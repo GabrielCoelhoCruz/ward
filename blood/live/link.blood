@@ -19,8 +19,8 @@
 ///
 /// - The board belongs to the thread that calls `take`. No other thread sees it: the feeds queue
 ///   `Event`s, and `take` applies them.
-/// - `send`, `open` and `explain` return at once. What came of them is a `News` from a later `take`:
-///   a `Sent` with the ticket `send` gave, a `JumpFailed`, or a `Why`.
+/// - `send`, `open`, `explain` and `read` return at once. What came of them is a `News` from a later `take`:
+///   a `Sent` with the ticket `send` gave, a `JumpFailed`, a `Why` or a `Read`.
 /// - Which tools take an answer or a message: `can_send`. A steer goes to T3 Code only.
 /// - `Wake` is the app's: `run` calls it from its workers after it queues an event.
 /// - `stop` ends every feed, revokes the T3 Code token and closes each held hook with no answer, so
@@ -34,6 +34,7 @@ pub enum Order {
     Pass { asks: Vec<str> }
     Open { jump: ward.feeds.Jump, title: str }
     Explain { session: ward.feeds.Session }
+    Read { session: ward.feeds.Session }
     /// OpenCode sessions that finished while the stream was down.
     Summaries { sessions: Vec<str> }
 }
@@ -48,6 +49,8 @@ pub enum News {
     JumpFailed { jump: ward.feeds.Jump, why: str }
     /// Why the session `key` asks `ask`; `.None` when its tool keeps nothing ward can read.
     Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
+    /// The last turn of the session `key`, longer than `Why` gives it.
+    Read { key: ward.feeds.Key, context: Option<ward.feeds.Context> }
 }
 
 pub struct Link {
@@ -102,6 +105,9 @@ pub fn Link.open(l: Link, jump: ward.feeds.Jump, title: str) { let _ = l.orders.
 
 /// Reads why `session` asks. Ask once per ask: it can read a megabyte or call the tool.
 pub fn Link.explain(l: Link, session: ward.feeds.Session) { let _ = l.orders.send(.Explain(session.clone())) }
+
+/// Reads `session`'s last turn, for a job the user opened. It can cost as much as `explain`.
+pub fn Link.read(l: Link, session: ward.feeds.Session) { let _ = l.orders.send(.Read(session.clone())) }
 
 /// Applies what the feeds sent to `board`, and gives the app its news. `shows`: whether the row can
 /// show a Codex patch whole; one it can't goes back to Codex.
@@ -159,6 +165,7 @@ pub fn Link.take(l: Link, mut board: ward.feeds.Board, now: u64, shows: ward.fee
             }
             .JumpFailed { jump, why } => news.push(.JumpFailed { jump, why })
             .Why { key, ask, context } => news.push(.Why { key, ask, context })
+            .Read { key, context } => news.push(.Read { key, context })
         }
     }
     // Asks answered in the terminal: their hooks exit with no output.
@@ -272,6 +279,7 @@ priv fn route_orders(link: Link, hub: Hub, jobs: std.sync.Channel<HookJob>, wake
                 else { let _ = hub.jumps.send(ToOpen { jump: jump.clone(), title: title.clone() }) }
             }
             .Explain(session) => { let _ = hub.chores.send(.Explain(session.clone())) }
+            .Read(session) => { let _ = hub.chores.send(.Read(session.clone())) }
             .Summaries(sessions) => for s in sessions { let _ = hub.chores.send(.OpenCodeSummary(s.clone())) }
             .Send { ticket, out: what } => {
                 // Only T3 Code can steer a running turn; no other tool gets the message at all.

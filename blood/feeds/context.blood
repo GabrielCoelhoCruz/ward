@@ -8,7 +8,7 @@ namespace ward.feeds
 pub struct Context {
     /// The user's last prompt, cut to `ASKED_CHARS`.
     pub asked: Option<str>
-    /// What the agent wrote before the call, newest paragraph last, cut to `SAID_CHARS` from the
+    /// What the agent wrote before the call, newest paragraph last, cut to `SAID_CHARS`, or what the reader asked for, from the
     /// end, so the words right before the call stay.
     pub said: Option<str>
     pub change: Option<Change>
@@ -32,6 +32,8 @@ pub enum DiffLine {
 
 pub const ASKED_CHARS: u64 = 160
 pub const SAID_CHARS: u64 = 420
+/// The same for a job the user opened to read.
+pub const READ_CHARS: u64 = 6_000
 /// Unchanged lines kept on each side of an edit.
 priv const AROUND: u64 = 2
 /// Lines past this are left out of a diff.
@@ -44,7 +46,7 @@ pub const BEFORE_BYTES: u64 = 262_144
 /// The context of a Claude Code ask from the session's transcript. It has no change: the last call
 /// there can be another of the turn's parallel calls, so an ask's diff comes from its own hook
 /// input.
-pub fn context_from_claude(jsonl: str) -> Option<Context> {
+pub fn context_from_claude(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context> {
     let asked: Option<str> = .None
     let said: Vec<str> = []
     for line in lines(jsonl) {
@@ -66,7 +68,7 @@ pub fn context_from_claude(jsonl: str) -> Option<Context> {
             }
         }
     }
-    context_of(asked, said, .None)
+    context_of(asked, said, .None, most)
 }
 
 /// A user line's text: the content itself, or its first text part.
@@ -81,7 +83,7 @@ priv fn prompt_text(content: std.json.Value) -> str {
 
 /// The context of a Codex ask from the session's rollout file. It reads the completed
 /// `UserMessage` and `AgentMessage` items, which leave out what Codex adds as messages.
-pub fn context_from_codex(jsonl: str) -> Option<Context> {
+pub fn context_from_codex(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context> {
     let asked: Option<str> = .None
     let said: Vec<str> = []
     for line in lines(jsonl) {
@@ -101,7 +103,7 @@ pub fn context_from_codex(jsonl: str) -> Option<Context> {
             for t in text { said.push(t.clone()) }
         }
     }
-    context_of(asked, said, .None)
+    context_of(asked, said, .None, most)
 }
 
 /// The change of Claude Code's `Edit`, `MultiEdit` or `Write` call in the session at `cwd`. An
@@ -134,12 +136,12 @@ pub fn claude_change(name: str, input: std.json.Value, cwd: str) -> Option<Chang
 /// permission request's own (`{ messageID, id }`): a turn can edit one file in several parallel
 /// calls, so only that exact call's diff is the request's. With no call that matches it, there is
 /// no change.
-pub fn context_from_opencode(messages: std.json.Value, source: Option<std.json.Value>, dir: str) -> Option<Context> needs { std.sys.Fs } {
-    if messages.get_view("data") is .Some(d) && d.is_array() { return opencode_context(d, source, dir) }
-    if messages.is_array() { opencode_context(messages, source, dir) } else { .None }
+pub fn context_from_opencode(messages: std.json.Value, source: Option<std.json.Value>, dir: str, most: u64 = SAID_CHARS) -> Option<Context> needs { std.sys.Fs } {
+    if messages.get_view("data") is .Some(d) && d.is_array() { return opencode_context(d, source, dir, most) }
+    if messages.is_array() { opencode_context(messages, source, dir, most) } else { .None }
 }
 
-priv fn opencode_context(list: std.json.Value, source: Option<std.json.Value>, dir: str) -> Option<Context> needs { std.sys.Fs } {
+priv fn opencode_context(list: std.json.Value, source: Option<std.json.Value>, dir: str, most: u64) -> Option<Context> needs { std.sys.Fs } {
     // Newest first, so each message's parts are collected last to first and turned round at the end.
     let said: Vec<str> = []
     let asked: Option<str> = .None
@@ -159,7 +161,7 @@ priv fn opencode_context(list: std.json.Value, source: Option<std.json.Value>, d
     }
     said.reverse()
     let change: Option<Change> = if source is .Some(src) { sourced_change(list, src, dir) } else { .None }
-    context_of(asked, said, change)
+    context_of(asked, said, change, most)
 }
 
 /// The change of the tool call `source` names.
@@ -228,9 +230,9 @@ priv fn file_before(path: str, dir: str) -> Before needs { std.sys.Fs } {
 
 /// The context from a turn's prompt, the agent's paragraphs (oldest first) and its change, cut to
 /// size; `.None` when all are empty.
-pub fn context_of(asked: Option<str>, said: Vec<str>, change: Option<Change>) -> Option<Context> {
+pub fn context_of(asked: Option<str>, said: Vec<str>, change: Option<Change>, most: u64 = SAID_CHARS) -> Option<Context> {
     let joined = std.text.join(said, "\n\n")
-    let words_said: Option<str> = if joined.is_empty() { .None } else { .Some(tail_chars(joined, SAID_CHARS)) }
+    let words_said: Option<str> = if joined.is_empty() { .None } else { .Some(tail_chars(joined, most)) }
     let prompt: Option<str> = if asked is .Some(a) { .Some(head_chars(std.text.join(words(a), " "), ASKED_CHARS)) } else { .None }
     if prompt.is_none() && words_said.is_none() && change.is_none() { return .None }
     .Some(Context { asked: prompt, said: words_said, change: change.clone() })

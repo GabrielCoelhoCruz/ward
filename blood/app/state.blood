@@ -120,11 +120,12 @@ pub fn State.plan(s: State, win: Win, clock: u64) -> Plan {
         .Strip => s.rail.strip(clock)
         .Card => s.rail.card(clock)
         .Box => {
-            let p = Plan.new(DETAIL_W)
+            let w = if s.rail.viewing.is_some() { WRITE_W } else { DETAIL_W }
+            let p = Plan.new(w)
             p.h = LEAST_WINDOW
             p.margin = (0.0, (LEAST_WINDOW - FIELD_H) / 2.0)
             let label = if s.rail.draft is .Some(t) { t.placeholder(s.rail.offers_choice(t)) } else { "" }
-            p.pieces.push(Piece { key: "draft", x: 0.0, y: p.margin.1, w: DETAIL_W, h: FIELD_H, look: .Field, label })
+            p.pieces.push(Piece { key: "draft", x: 0.0, y: p.margin.1, w, h: FIELD_H, look: .Field, label })
             p
         }
     }

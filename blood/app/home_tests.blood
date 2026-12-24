@@ -24,13 +24,6 @@ test "Got it clears a finished job until it runs again" {
     assert g.has("card-title-done")
 }
 
-test "a press on a job or its Open button opens the thread and answers nothing" {
-    for one in ["card-act-bad", "card-title-ask", "job-title-big"] {
-        let g = rig(jobs_rail())
-        g.click(one)
-        assert g.s.rail.orders.len() == 1 && g.s.rail.orders[0] is .Open { jump: .T3(_), .. } && g.s.rail.replies.is_empty()
-    }
-}
 
 test "jobs that wait on other people are one line until it is pressed" {
     let g = rig(jobs_rail())
