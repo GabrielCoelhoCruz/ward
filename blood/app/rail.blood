@@ -583,6 +583,8 @@ pub fn Rail.offers_choice(r: Rail, target: Target) -> bool { if target is .Promp
 
 /// A press on Steer now, for the run the button was drawn for, or Queue for later. The text stays.
 pub fn Rail.choose(mut r: Rail, steer: Option<str>) {
+    // On the closed box of the open job it opens that box.
+    if r.draft.is_none() && r.viewing is .Some(v) && r.prompt_to(v.job.key) is .Some(to) { r.open_draft(.Prompt { to, delivery: .Queue }) }
     let .Some(.Prompt { to, .. }) = r.draft.clone() else { return }
     let _ = r.notes.remove(to.key())
     let .Some(aimed) = steer else { r.draft = .Some(.Prompt { to, delivery: .Queue }); return }

@@ -14,7 +14,7 @@ pub enum Win {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Ink { Blood, Tint, Surface, Strip, Raised, Hover, Ink, Muted, Faint, Line, Edge, Accent, AccentInk, Danger, Warning, Success, Foreign }
+pub enum Ink { Blood, Tint, Box, Surface, Strip, Raised, Hover, Ink, Muted, Faint, Line, Edge, Accent, AccentInk, Danger, Warning, Success, Foreign }
 
 @derive(Copy, Eq, Show)
 pub enum Face {
@@ -25,7 +25,7 @@ pub enum Face {
 
 /// The dock's buttons are larger and have square corners.
 fn Face.font(f: Face) -> Type { if f is .Blood { .Title } else if f is .Plain { .Meta } else { .Button } }
-fn Face.radius(f: Face) -> f32 { if f is .Blood | .Plain { 0.0 } else { 5.0 } }
+fn Face.radius(f: Face) -> f32 { if f is .Blood | .Plain { 7.0 } else { 5.0 } }
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Mark { OpenCode, Claude, Rex, T3, Codex, Capy, Terminal, Bubble, Close, Drop, Ring, Cell, Cross, Check, Look, Up }

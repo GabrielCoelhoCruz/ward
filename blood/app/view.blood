@@ -57,9 +57,9 @@ priv fn Brush.place(mut b: Brush, mut v: ui.View<Msg>, x: f32, y: f32) -> ui.Gro
 pub fn draw(s: State, art: Art, win: Win, mut v: ui.View<Msg>, clock: u64) {
     let plan = s.plan(win, clock)
     let p = s.with_tip(win, move plan, clock)
-    let ground: Ink = if win is .Strip { .Strip } else { .Surface }
+    let ground: Ink = if win is .Strip { .Strip } else if win is .Box { s.field_ground(win) } else { .Surface }
     let radius: f32 = match win { .Strip => 8.0, .Box => if s.rail.shows_jobs { 0.0 } else { 4.0 }, _ => 12.0 }
-    let shell = v.style(ui.Style { bg: .Some(ground.color(s.dark, 1.0)), border: .Some(Ink.Edge.color(s.dark, 1.0)), border_w: 1.0, radius, clip_children: true })
+    let shell = v.style(ui.Style { bg: .Some(ground.color(s.dark, 1.0)), border: .Some((if win is .Box && s.rail.shows_jobs { ground } else { Ink.Edge }).color(s.dark, 1.0)), border_w: 1.0, radius, clip_children: true })
     let has_margin = p.margin.0 + p.margin.1 > 0.0
     let root = v.open_stack("ward", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), style: if has_margin { ui.StyleId.none() } else { shell } })
     if has_margin {
@@ -119,14 +119,19 @@ priv fn catch_input(win: Win, mut v: ui.View<Msg>) {
     }
 }
 
+/// What the text box lies on.
+priv fn State.field_ground(s: State, win: Win) -> Ink { if !(win is .Card) && s.rail.shows_jobs && s.rail.viewing.is_some() { .Box } else { .Surface } }
+
 priv fn State.field(s: State, win: Win, p: Plan, mut v: ui.View<Msg>) {
     let .Some(one) = p.find(if win is .Card { "card-draft" } else { "draft" }) else { return }
     let g = v.open_stack("field-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: one.x, top: one.y } })
-    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Muted } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some((if s.rail.shows_jobs { Ink.Blood } else { Ink.AccentInk }).color(s.dark, 1.0)), border_w: 1.0, radius: if s.rail.shows_jobs { 0.0 } else { 4.0 }, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
+    // In the dock the panel draws the box around it.
+    let in_dock = !(win is .Card) && s.rail.shows_jobs
+    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Muted } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(s.field_ground(win).color(s.dark, 1.0)), border: .Some((if in_dock { s.field_ground(win) } else { Ink.AccentInk }).color(s.dark, 1.0)), border_w: 1.0, radius: if in_dock { 0.0 } else { 4.0 }, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
     v.field(FIELD, one.label, s.rail.typed, ui.FieldSpec { w: .Fixed(one.w), h: .Fixed(one.h), font: .Some(Type.Field.font()), style: look }, { move text => .Typed(move text) })
     v.end(move g)
     // What sends it. In the dock a button does, and a search sends nothing.
-    if !(win is .Card) && s.rail.shows_jobs { return }
+    if in_dock { return }
     let hint = v.open_stack("field-hint", whole())
     let _ = v.paint_text("↩", ui.PaintText { at: ui.Rect.new(one.x + one.w - 20.0, one.y + 6.0, 14.0, 16.0), color: Ink.Faint.color(s.dark, 1.0), font: Type.Mono.font() })
     v.end(move hint)

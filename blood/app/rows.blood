@@ -508,24 +508,26 @@ fn failure(mut p: Plan, key: str, x: f32, y: f32, heading: str, why: str, w: f32
     16.0 + h
 }
 
+/// Steer now and Queue for later, for a message to `open`.
+fn Rail.choices(r: Rail, mut p: Plan, open: Target, x: f32, y: f32) {
+    let steering = if open is .Prompt { delivery, .. } { delivery is .Steer(_) } else { false }
+    let run: Option<str> = if open is .Prompt { to, .. } { r.steerable(to) } else { .None }
+    let cx = x
+    for c in [(STEER_NOW, true), (QUEUE_LATER, false)] {
+        let cw = Type.Meta.width(c.0) + 12.0
+        let is_on = c.1 == steering
+        p.pieces.push(Piece { key: if c.1 { "mode-steer" } else { "mode-queue" }, x: cx, y, w: cw, h: CHOICE_H, look: .Fill { ink: if r.viewing.is_some() { .Tint } else { .Raised }, strength: if is_on { 1.0 } else { 0.0 }, radius: 6.0 }, act: .Some(.Steer(if c.1 { .Some(run.clone() ?? "") } else { .None })), label: if is_on { "${c.0}, picked" } else { c.0.clone() } })
+        let _ = p.line(if c.1 { "mode-steer-text" } else { "mode-queue-text" }, cx + 6.0, y + 3.0, c.0, .Meta, if is_on { .Ink } else { .Muted }, cw)
+        cx += cw + 2.0
+    }
+}
+
 /// The open text box's place, when it is `target`'s: `gap` above it and the box itself.
 fn Rail.draft_slot(r: Rail, mut p: Plan, target: Target, x: f32, y: f32, gap: f32, w: f32) -> f32 {
     let .Some(open) = r.draft else { return 0.0 }
     if !open.same_box(target) { return 0.0 }
     let at = y
-    if r.offers_choice(open) {
-        let steering = if open is .Prompt { delivery, .. } { delivery is .Steer(_) } else { false }
-        let run: Option<str> = if open is .Prompt { to, .. } { r.steerable(to) } else { .None }
-        let cx = x
-        for c in [(STEER_NOW, true), (QUEUE_LATER, false)] {
-            let cw = Type.Meta.width(c.0) + 12.0
-            let is_on = c.1 == steering
-            p.pieces.push(Piece { key: if c.1 { "mode-steer" } else { "mode-queue" }, x: cx, y: at, w: cw, h: CHOICE_H, look: .Fill { ink: .Raised, strength: if is_on { 1.0 } else { 0.0 }, radius: 4.0 }, act: .Some(.Steer(if c.1 { .Some(run.clone() ?? "") } else { .None })), label: if is_on { "${c.0}, picked" } else { c.0.clone() } })
-            let _ = p.line(if c.1 { "mode-steer-text" } else { "mode-queue-text" }, cx + 6.0, at + 3.0, c.0, .Meta, if is_on { .Ink } else { .Muted }, cw)
-            cx += cw + 2.0
-        }
-        at += CHOICE_H + CHOICE_GAP
-    }
+    if r.offers_choice(open) { r.choices(mut p, open, x, at); at += CHOICE_H + CHOICE_GAP }
     p.pieces.push(Piece { key: "draft", x, y: at, w, h: FIELD_H, look: .Field, label: open.placeholder(r.offers_choice(open)) })
     at + FIELD_H - y + gap
 }

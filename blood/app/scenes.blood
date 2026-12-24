@@ -265,6 +265,7 @@ pub fn jobs_rail() -> Rail {
     big.tasks = ["subagent"]
     let quiet = thread_at("quiet", "p2", "Speed up the photo import", "running", 1860)
     quiet.updated_at = .Some(stamp(660))
+    quiet.active_run_id = .Some("run-q")
     let review = thread_at("review", "p1", "Build the guided review", "running", 3600)
     review.pulls = [ward.feeds.Pull { repository: "me/review", number: 51, url: "u" }, ward.feeds.Pull { repository: "me/review", number: 49, url: "u" }]
     for t in [ask, bad, big, quiet, review, thread_at("done", "p1", "Split the history by project", "completed", 960), thread_at("port", "p0", "Port feasibility", "running", 240)] { threads.push(t.clone()) }
