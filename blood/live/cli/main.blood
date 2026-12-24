@@ -155,7 +155,7 @@ priv fn hook(p: ward.live.Places, codex: bool) -> Option<str> needs { App } {
 }
 
 /// A ward with no window. It prints each ask as `ask <tool> <session>: <summary>`, and takes lines:
-/// `allow <session>`, `deny <session> <why>`, `jobs`, `read <session>`, `say <thread> <words>`, `quit`. It has none of the panel's guards against a
+/// `allow <session>`, `deny <session> <why>`, `jobs`, `read <session>`, `say <session> <words>`, `quit`. It has none of the panel's guards against a
 /// quick press, so it runs only on a socket named for it, never as the user's ward.
 priv fn watch(p: ward.live.Places) -> u8 needs { App } fails { ward.live.Failed } {
     if std.sys.Env.var(ward.live.SOCKET_ENV).is_none() { fail ward.live.Failed { why: "watch is for tests: set ${ward.live.SOCKET_ENV} to a socket of its own" } }
@@ -252,8 +252,12 @@ priv fn follow(link: ward.live.Link, typed: std.sync.Channel<str>) needs { App }
                 for s in board.sessions { if s.key.id == w[1] { key = s.key.clone() } }
                 link.read(board.reading(key))
             }
-            // To a T3 Code thread, queued when it is busy.
-            if w[0] == "say" && w.len() > 2 { let _ = link.send(.Prompt { to: .T3(w[1].clone()), text: std.text.join(w.slice(2, w.len()), " "), delivery: .Queue }) }
+            // Where the board says a session takes one, else to a T3 Code thread with no row.
+            if w[0] == "say" && w.len() > 2 {
+                let to: ward.feeds.PromptTo = .T3(w[1].clone())
+                for s in board.sessions { if s.key.id == w[1] && s.prompt.clone() is .Some(own) { to = own } }
+                let _ = link.send(.Prompt { to, text: std.text.join(w.slice(2, w.len()), " "), delivery: .Queue })
+            }
             if !(w[0] == "allow" || w[0] == "deny") { continue }
             for s in board.sessions {
                 if w.len() < 2 || s.key.id != w[1] { continue }
