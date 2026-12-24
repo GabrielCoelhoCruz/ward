@@ -123,7 +123,8 @@ pub fn State.plan(s: State, win: Win, clock: u64) -> Plan {
         .Strip => s.rail.strip(clock)
         .Card => s.rail.card(clock)
         .Box => {
-            let w = if s.rail.viewing.is_some() { WRITE_W } else { DETAIL_W }
+            // As wide as its place in the panel.
+            let w = if !s.rail.shows_jobs { DETAIL_W } else if s.rail.dock().find("draft") is .Some(at) { at.w } else { WRITE_W }
             let p = Plan.new(w)
             p.h = LEAST_WINDOW
             p.margin = (0.0, (LEAST_WINDOW - FIELD_H) / 2.0)

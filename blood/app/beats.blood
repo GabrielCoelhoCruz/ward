@@ -1,0 +1,77 @@
+/// A job's last hour, as ward saw it: one step for each two minutes, with a spike as high as the job changed
+/// in it. What ward did not see is left out, and a tool that does not say when a job moved gets no line.
+namespace ward.app
+
+priv const STEP_MS: u64 = 120_000
+const STEPS: u64 = 30
+
+@derive(Eq, Show)
+pub struct Beats {
+    /// The last change seen.
+    moved: u64
+    /// The step of the first change seen: nothing is known before it.
+    from: u64
+    /// How often it changed in each step that had a change.
+    steps: Vec<(u64, u64)>
+}
+
+/// Its feed says when it moved.
+fn has_beats(j: ward.feeds.Job) -> bool { j.key.tool is .T3 && j.state is .Working }
+
+/// Notes each working job that changed since the last call.
+fn Rail.feel(mut r: Rail) {
+    let all = r.jobs()
+    for j in all {
+        if !has_beats(j) { continue }
+        let id = j.key.id.clone()
+        let step = j.moved / STEP_MS
+        let .Some(b) = r.beats.lookup(id) else {
+            r.beats.insert(id, Beats { moved: j.moved, from: step, steps: [(step, 1)] })
+            continue
+        }
+        if j.moved <= b.moved { continue }
+        b.moved = j.moved
+        let last = b.steps.len()
+        if last > 0 && b.steps[last - 1].0 == step { b.steps[last - 1] = (step, b.steps[last - 1].1 + 1) } else { b.steps.push((step, 1)) }
+        b.steps.retain({ s => s.0 + STEPS > step })
+        r.beats.insert(id, b)
+    }
+    for id in [k.clone() for k in r.beats.keys_view()] { if !all.any({ j => has_beats(j) && j.key.id == id }) { let _ = r.beats.remove(id) } }
+}
+
+/// The spikes of `j`'s line, oldest first, from the first step ward knows of to this one.
+fn Rail.beat(r: Rail, j: ward.feeds.Job) -> Vec<f32> {
+    if !has_beats(j) || j.is_stale { return [] }
+    let .Some(b) = r.beats.get_view(j.key.id) else { return [] }
+    let now = std.num.max(r.now / STEP_MS, b.from)
+    let first = std.num.max(b.from, if now + 1 > STEPS { now + 1 - STEPS } else { 0 })
+    let out: Vec<f32> = Vec.filled(now + 1 - first, 0.0)
+    for s in b.steps { if s.0 >= first && s.0 <= now { out[s.0 - first] = std.num.min(0.25 + std.f32.log2(s.1.to_f32()) * 0.17, 1.0) } }
+    out
+}
+
+/// The line through `all` in a box of `w` by `h`: each step a spike up and one down, and flat between. A
+/// short line draws its steps by threes, as high as the highest.
+fn trace_points(all: Vec<f32>, w: f32, h: f32) -> Vec<(f32, f32)> {
+    let by: u64 = if w < 120.0 { 3 } else { 1 }
+    let n = (all.len() + by - 1) / by
+    let marks: Vec<f32> = Vec.filled(n, 0.0)
+    // From the newest back, so the last group is whole.
+    for i in 0..all.len() { let at = n - 1 - (all.len() - 1 - i) / by; marks[at] = std.num.max(marks[at], all[i]) }
+    let step = w / (STEPS / by).to_f32()
+    let mid = h / 2.0
+    let reach = mid - 1.0
+    let x = w - marks.len().to_f32() * step
+    let out: Vec<(f32, f32)> = [(x, mid)]
+    for i in 0..marks.len() {
+        if marks[i] > 0.0 {
+            // The second half of a spike is shorter by turns, so a busy job does not look like a saw.
+            let down = 0.45 + 0.18 * (i * 7 % 4).to_f32()
+            out.push((x + step * 0.3, mid - marks[i] * reach))
+            out.push((x + step * 0.7, mid + marks[i] * reach * down))
+        }
+        x += step
+        out.push((x, mid))
+    }
+    out
+}

@@ -2,17 +2,19 @@
 /// which line of a request is where before the frame draws.
 namespace ward.app
 
-/// One style of text. Sans is Inter; the rest is OpenMono.
+/// One style of text. Sans is Inter, a poster is Anton, and the rest is OpenMono.
 @derive(Copy, Eq, Hash, Show)
-pub enum Type { Poster, Big, Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
+pub enum Type { Huge, Headline, Cap, Read, Big, Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
 
 /// Its size and its line's height, in points.
 pub fn Type.size(t: Type) -> f32 {
     match t {
-        .Poster => 46.0
+        .Huge => 62.0
+        .Headline => 32.0
+        .Cap => 23.0
         .Big => 17.0
         .Count => 16.0
-        .Head => 14.0
+        .Head | .Read => 14.0
         .Title | .Field => 13.0
         .Section | .Meta | .Prose | .Code => 12.0
         .Button | .Small | .Badge | .Mono | .Diff | .StripCount => 11.0
@@ -22,8 +24,10 @@ pub fn Type.size(t: Type) -> f32 {
 
 pub fn Type.line(t: Type) -> f32 {
     match t {
-        .Poster => 54.0
-        .Big => 22.0
+        .Huge => 62.0
+        .Headline => 37.0
+        .Cap => 26.0
+        .Big | .Read => 22.0
         .Count | .Head => 20.0
         .Title | .Field => 18.0
         .Prose | .Code => 17.0
@@ -36,6 +40,8 @@ pub fn Type.line(t: Type) -> f32 {
 }
 
 pub fn Type.is_mono(t: Type) -> bool { t is .Count | .Badge | .Mono | .Code | .Diff | .StripCount | .StripAge }
+/// Anton, set only in capitals (`caps`).
+pub fn Type.is_poster(t: Type) -> bool { t is .Huge | .Headline | .Cap }
 priv fn Type.is_strong(t: Type) -> bool { t is .Big | .Head | .Title | .Section | .Button }
 
 /// OpenMono's cell, in parts of the size.
@@ -50,14 +56,14 @@ priv fn cells(c: u32) -> u64 { if c == '\t' { 4 } else if c >= 0x1100 { 2 } else
 pub fn is_wider(c: u32) -> bool { (c >= 0xFDF0 && c <= 0xFDFF) || (c >= 0x12000 && c <= 0x12543) }
 
 pub fn Type.char_width(t: Type, c: u32) -> f32 {
-    // Anton, set only in capitals: its widest are under this.
-    if t is .Poster { return 0.5 * t.size() }
     if t.is_mono() { return cells(c).to_f32() * CELL * t.size() }
     if c >= 32 && c < 127 {
         let at = (c - 32).to_u64()
-        let units = if t.is_strong() { STRONG_WIDTHS[at] } else { TEXT_WIDTHS[at] }
+        let units = if t.is_poster() { POSTER_WIDTHS[at] } else if t.is_strong() { STRONG_WIDTHS[at] } else { TEXT_WIDTHS[at] }
         return units.to_f32() / 2048.0 * t.size()
     }
+    // Anton's accented capitals are as wide as the plain ones, and those are under this.
+    if t.is_poster() && c < 0x250 { return 0.56 * t.size() }
     for o in OTHER_WIDTHS { if o.0 == c { return (if t.is_strong() { o.2 } else { o.1 }).to_f32() / 2048.0 * t.size() } }
     (if c >= 0x1100 && !(c >= 0x2000 && c < 0x2070) { 1.0 } else { 0.64 }) * t.size()
 }
@@ -66,6 +72,13 @@ pub fn Type.width(t: Type, text: str) -> f32 {
     let w: f32 = 0.0
     for c in text.chars() { w += t.char_width(c) }
     w
+}
+
+/// `text` in capitals, for a poster: ASCII and the accented letters of western Europe.
+pub fn caps(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push_char(std.text.Char(if (c >= 'a' && c <= 'z') || (c >= 0xE0 && c <= 0xFE && c != 0xF7) { c - 32 } else { c })) }
+    out
 }
 
 /// `text` in lines at most `room` points wide. A line breaks at a space; a word too long for a line
@@ -122,6 +135,20 @@ priv fn shown(line: str) -> str {
 
 /// `text` on one line of `room` points, cut with `…`.
 pub fn Type.fit(t: Type, text: str, room: f32) -> str { t.fit_lines(text, room, 1)[0].clone() }
+
+/// `text` in at most two lines of about the same width, for a headline.
+pub fn Type.balance(t: Type, text: str, room: f32) -> Vec<str> {
+    let best = t.fit_lines(text, room, 2)
+    if t.wrap(text, room).len() != 2 { return best }
+    let w = room - 8.0
+    while w > room / 2.0 {
+        let next = t.wrap(text, w)
+        if next.len() != 2 { break }
+        best = next
+        w -= 8.0
+    }
+    best
+}
 
 /// The first `most` lines of `text`, the last with `…` when there is more.
 pub fn Type.fit_lines(t: Type, text: str, room: f32, most: u64) -> Vec<str> {

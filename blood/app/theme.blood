@@ -19,15 +19,17 @@ fn over(ground: u32, top: u32, alpha: f32) -> u32 {
 priv fn Ink.hex(ink: Ink, dark: bool) -> (u32, f32) {
     if dark {
         match ink {
-            .Surface => (0x161616, 1.0)
-            .Strip => (0x121212, 1.0)
+            .Blood => (0xe8213f, 1.0)
+            .Tint => (0x2c0b13, 1.0)
+            .Surface => (0x0a0909, 1.0)
+            .Strip => (0x0a0909, 1.0)
             .Raised => (0x242424, 1.0)
             .Hover => (0xffffff, 0.06)
-            .Ink => (0xfafafa, 1.0)
-            .Muted => (0xaeaeae, 1.0)
+            .Ink => (0xf7efe9, 1.0)
+            .Muted => (0xa59c98, 1.0)
             .Faint => (0x808080, 1.0)
-            .Line => (0xffffff, 0.08)
-            .Edge => (0xffffff, 0.10)
+            .Line => (0xffffff, 0.10)
+            .Edge => (0xffffff, 0.14)
             .Accent => (0x3b5cf6, 1.0)
             .AccentInk => (0xa2bcff, 1.0)
             .Danger => (0xf17471, 1.0)
@@ -38,15 +40,17 @@ priv fn Ink.hex(ink: Ink, dark: bool) -> (u32, f32) {
         }
     } else {
         match ink {
-            .Surface => (0xffffff, 1.0)
-            .Strip => (0xf8f8f8, 1.0)
+            .Blood => (0xd3142f, 1.0)
+            .Tint => (0xf6d5d3, 1.0)
+            .Surface => (0xf7f1ea, 1.0)
+            .Strip => (0xf7f1ea, 1.0)
             .Raised => (0xfafafa, 1.0)
             .Hover => (0x000000, 0.04)
-            .Ink => (0x161616, 1.0)
-            .Muted => (0x5c5c5c, 1.0)
+            .Ink => (0x171211, 1.0)
+            .Muted => (0x665b56, 1.0)
             .Faint => (0x808080, 1.0)
-            .Line => (0x000000, 0.08)
-            .Edge => (0x000000, 0.10)
+            .Line => (0x000000, 0.12)
+            .Edge => (0x000000, 0.16)
             .Accent | .AccentInk => (0x3b5cf6, 1.0)
             .Danger => (0xb82d35, 1.0)
             .Warning => (0x805711, 1.0)
@@ -69,15 +73,23 @@ fn Ink.color_on(ink: Ink, ground: Ink, dark: bool, strength: f32) -> ui.Color {
 struct Paint { fill: ui.Color, line: ui.Color, ink: ui.Color }
 
 fn Face.paint(face: Face, dark: bool, is_hot: bool, strength: f32) -> Paint {
-    let ground: u32 = if dark { 0x161616 } else { 0xffffff }
+    let ground = Ink.Surface.hex(dark).0
     let clear = ui.Color.clear()
     match face {
         .Neutral => if dark { Paint { fill: at(ground, if is_hot { 0x2e2e2e } else { 0x242424 }, strength), line: at(ground, 0x3a3a3a, strength), ink: at(ground, 0xfafafa, strength) } } else { Paint { fill: at(ground, if is_hot { 0xf3f3f3 } else { 0xffffff }, strength), line: at(ground, 0xdadada, strength), ink: at(ground, 0x161616, strength) } }
         .Submit => if dark { Paint { fill: at(ground, if is_hot { 0xe4e4e4 } else { 0xfafafa }, strength), line: clear, ink: at(ground, 0x161616, strength) } } else { Paint { fill: at(ground, if is_hot { 0x2e2e2e } else { 0x161616 }, strength), line: clear, ink: at(ground, 0xfafafa, strength) } }
         // Over the flames: solid on dark; on light the armed button is near black, so white reads apart.
         .Contrast => if dark { Paint { fill: at(ground, if is_hot { 0x6b6b6b } else { 0x5c5c5c }, strength), line: clear, ink: at(ground, 0xfafafa, strength) } } else { Paint { fill: at(ground, 0xffffff, strength), line: at(ground, 0xdadada, strength), ink: at(ground, 0x161616, strength) } }
+        .Blood => Paint { fill: at(ground, if is_hot { over(Ink.Blood.hex(dark).0, 0xffffff, 0.14) } else { Ink.Blood.hex(dark).0 }, strength), line: clear, ink: if dark { rgb(0x0a0909) } else { rgb(0xffffff) } }
+        .Plain => Paint { fill: clear, line: clear, ink: (if is_hot { Ink.Ink } else { Ink.Muted }).color(dark, strength) }
         .Ghost => Paint { fill: if is_hot { Ink.Hover.color(dark, 1.0) } else { clear }, line: clear, ink: Ink.Muted.color(dark, strength) }
     }
+}
+
+/// The ground of every window, as the Wet look's light reckons.
+pub fn surface(dark: bool) -> [f32; 3] {
+    let hex = Ink.Surface.hex(dark).0
+    [(hex >> 16 & 255).to_f32() / 255.0, (hex >> 8 & 255).to_f32() / 255.0, (hex & 255).to_f32() / 255.0]
 }
 
 priv fn at(ground: u32, hex: u32, strength: f32) -> ui.Color { rgb(over(ground, hex, strength)) }
@@ -91,9 +103,9 @@ const POSTER: u8 = ui.FACE_USER + 4
 
 fn Type.font(t: Type) -> ui.Font {
     let face = match t {
-        .Poster => POSTER
+        .Huge | .Headline | .Cap => POSTER
         .Big | .Head | .Title | .Section | .Button => STRONG
-        .Meta | .Prose | .Small | .Field => TEXT
+        .Meta | .Prose | .Small | .Field | .Read => TEXT
         .Count | .Badge | .StripCount => MONO_BOLD
         .Mono | .Code | .Diff | .StripAge => MONO
     }

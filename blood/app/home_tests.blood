@@ -3,10 +3,13 @@
 /// runs into the age; a list longer than the screen can't be scrolled.
 namespace ward.app
 
+/// What the head of the dock says: `3 NEED YOU`.
+fn Rig.head(g: Rig) -> str { ward.feeds.trim("${g.text("dock-count")} ${g.text("dock-title-0")} ${g.text("dock-title-1")}") }
+
 test "the dock names what needs the user, and folds helpers into their job" {
     let g = rig(jobs_rail())
-    assert g.text("dock-title") == "3 need you" && g.text("work-title") == "4 working"
-    assert g.text("helpers-big") == "5" && !g.has("job-h-Fast paths")
+    assert g.head() == "3 NEED YOU" && g.text("dock-side-0") == "4 working"
+    assert g.text("job-line-big") == "ward · 5 helpers" && !g.has("job-h-Fast paths")
     assert g.text("card-words-ask-0").starts_with("The demo build works.")
     assert g.text("card-words-bad-0").starts_with("The disk is full") && g.text("job-line-review") == "ward · 2 PRs · Working"
 }
@@ -18,7 +21,7 @@ test "a job without a change for a while says it is quiet" {
 test "Got it clears a finished job until it runs again" {
     let g = rig(jobs_rail())
     g.click("card-act-done")
-    assert !g.has("card-title-done") && g.text("dock-title") == "2 need you" && g.s.rail.orders.is_empty()
+    assert !g.has("card-title-done") && g.head() == "2 NEED YOU" && g.s.rail.orders.is_empty()
     let again = ward.feeds.Thread { id: "done", project_id: "p1", title: "Split the history by project", status: "completed", latest_run_started_at: .Some(stamp(50)), latest_run_completed_at: .Some(stamp(5)), updated_at: .Some(stamp(5)) }
     ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 2, thread: again }], SCENE_NOW)
     assert g.has("card-title-done")
@@ -27,7 +30,7 @@ test "Got it clears a finished job until it runs again" {
 
 test "jobs that wait on other people are one line until it is pressed" {
     let g = rig(jobs_rail())
-    assert g.text("others-title") == "2 waiting on other people" && !g.has("job-w-Link previews")
+    assert g.text("others-title") == "2 wait on other people" && !g.has("job-w-Link previews")
     g.click("others")
     assert g.has("job-w-Link previews")
 }
@@ -46,13 +49,12 @@ test "with nothing going on the dock says so" {
     let r = first_run()
     r.shows_jobs = true
     let g = rig(move r)
-    assert g.text("dock-title") == "Nothing needs you" && g.text("work-title") == "Nothing is working"
+    assert g.head() == "NOTHING NEEDS YOU" && g.text("work-title") == "nothing is working"
 }
 
-test "Answer opens the answer card on that job's request and sends nothing by itself" {
+test "Choices opens the answer card on that job's request and sends nothing by itself" {
     let g = rig(jobs_rail())
-    assert g.text("card-act-ask") == "Answer"
-    g.click("card-act-ask")
+    g.click("choices-ask")
     assert g.s.rail.answering is .Some(card) && card.request == .Some("r-ask") && g.s.rail.replies.is_empty()
 }
 
@@ -77,9 +79,9 @@ test "until T3 Code has sent its threads the dock says it loads, and a feed that
     r.shows_jobs = true
     r.board.set_health(.T3, .Unknown)
     let g = rig(move r)
-    assert g.text("dock-title") == "Loading your jobs"
+    assert g.head() == "LOADING YOUR JOBS"
     g.s.rail.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
-    assert g.text("dock-title") == "Nothing needs you" && g.plan().pieces.any({ p => p.text() == "T3 Code is offline" && p.help == "connection refused" })
+    assert g.head() == "NOTHING NEEDS YOU" && g.plan().pieces.any({ p => p.text() == "T3 Code is offline" && p.help == "connection refused" })
     let down = jobs_rail()
     down.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
     assert rig(move down).text("job-line-port") == "T3 Code is offline"
@@ -89,7 +91,7 @@ test "Wet shows the same jobs and buttons, and rests when nothing works or under
     let r = jobs_rail()
     r.skin = .Wet
     let g = rig(move r)
-    assert g.text("dock-title") == "3 NEED YOU" && g.has("pour") && g.text("work-title") == "4 working"
+    assert g.head() == "3 NEED YOU" && g.has("pour") && g.text("dock-side-0") == "4 working"
     assert g.s.rail.frame_ms(g.clock).is_none()
     g.s.rail.is_pouring = true
     assert g.s.rail.frame_ms(g.clock) == .Some(33)
@@ -100,7 +102,7 @@ test "Wet shows the same jobs and buttons, and rests when nothing works or under
     calm.shows_jobs = true
     calm.skin = .Wet
     let h = rig(move calm)
-    assert h.text("dock-title") == "ALL QUIET" && h.s.rail.frame_ms(h.clock).is_none()
+    assert h.head() == "NOTHING NEEDS YOU" && h.s.rail.frame_ms(h.clock).is_none()
 }
 
 test "a drip per working job, thicker with helpers, and a drop when its job ends" {
@@ -122,6 +124,6 @@ test "a drip per working job, thicker with helpers, and a drop when its job ends
     assert p.drops.len() == 1
     for _ in 0..60u64 { p.step(work.slice(1, work.len()), "", SCENE_NOW, DOCK_W, false) }
     assert p.drops.is_empty()
-    let px = p.pixels(DOCK_W, [0.0863, 0.0863, 0.0863])
+    let px = p.pixels(DOCK_W, surface(true))
     assert px.len() == 570 * 285 * 4 && px[0] > 60 && px[px.len() - 4] < 40
 }

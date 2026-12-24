@@ -1,13 +1,23 @@
-/// The dock: jobs, not threads. What needs the user stands on top with the reason; what works is one
-/// quiet line each, with its helpers counted on its drop. It decides nothing about a request: a press
-/// opens the job in the dock (`job.blood`).
+/// The dock: jobs, not threads. The first one that needs the user is open, with its words and a box to
+/// reply in; the rest are a line each, and a working one draws its last hour (`beats.blood`). A press on a
+/// job opens it in the dock (`job.blood`). The box answers only a question that shows whole; a permission is
+/// answered on the card.
 namespace ward.app
 
 pub const DOCK_W: f32 = 380.0
 const PAD: f32 = 18.0
-/// Where a card's words start, right of its tool's mark.
-priv const WORDS_X: f32 = 43.0
-priv const ROW_H: f32 = 46.0
+/// Where a row's words start, right of its shape.
+priv const WORDS_X: f32 = 52.0
+priv const ROW_H: f32 = 48.0
+/// A list with more rows than this takes one line for each.
+priv const TALL_ROWS: u64 = 8
+priv const LOW_ROW_H: f32 = 32.0
+priv const FIND_H: f32 = 46.0
+/// How wide a job's line is, in the list.
+priv const TRACE_W: f32 = 54.0
+priv const AGE_W: f32 = 30.0
+/// A question longer than this is read on the card.
+priv const MOST_WORDS: u64 = 5
 /// A working job or helper without a change for this long says so.
 pub const QUIET_MS: u64 = 480_000
 
@@ -16,7 +26,7 @@ pub fn Rail.jobs(r: Rail) -> Vec<ward.feeds.Job> {
     ward.feeds.jobs(r.board, r.now).filter({ j => !((j.state is .Finished | .Failed) && r.seen_jobs.lookup(j.key.id) == .Some(j.since) && j.key.tool is .T3) })
 }
 
-/// `4 need you`, or that nothing does.
+/// `4 need you`, or that nothing does, for VoiceOver.
 fn dock_title(n: u64) -> str { if n == 0 { "Nothing needs you" } else if n == 1 { "1 needs you" } else { "$n need you" } }
 
 /// Why the job stands on top.
@@ -74,93 +84,269 @@ fn job_line(j: ward.feeds.Job, now: u64) -> (str, bool) {
     (std.text.join(parts, " · "), is_quiet)
 }
 
-priv fn Plan.job_row(mut p: Plan, j: ward.feeds.Job, y: f32, now: u64) {
-    let id = j.key.id.clone()
-    p.pieces.push(Piece { key: "job-$id", x: 8.0, y, w: DOCK_W - 16.0, h: ROW_H, look: .Row, act: .Some(.Job(j.key.clone())), label: "${j.title}, ${job_line(j, now).0}" })
-    let count = j.helpers.len()
-    // The drop grows with the job, so a big one is seen before it is read.
-    let side = std.num.min(16.0 + count.to_f32() * 2.0, 26.0)
-    p.pieces.push(Piece { key: "drop-$id", x: 31.0 - side / 2.0, y: y + 23.0 - side / 2.0, w: side, h: side, look: .Icon { mark: .Drop, ink: .Ink } })
-    if count > 1 { let w = Type.Badge.width("$count"); let _ = p.line("helpers-$id", 31.0 - w / 2.0, y + 18.0, "$count", .Badge, .Ink, 26.0) }
-    let old = age(now, j.since)
-    let age_w = Type.Meta.width(old)
-    let _ = p.line("age-$id", DOCK_W - PAD - age_w, y + 15.0, old, .Meta, .Muted, 60.0)
-    let room = DOCK_W - PAD - age_w - 12.0 - 53.0
-    let _ = p.line("job-title-$id", 53.0, y + 5.0, j.title, .Title, .Ink, room)
-    let (line, is_quiet) = job_line(j, now)
-    let _ = p.line("job-line-$id", 53.0, y + 24.0, line, .Meta, if is_quiet { .Warning } else { .Muted }, room)
+/// The shape that says what a job does.
+priv fn shape_of(j: ward.feeds.Job, is_quiet: bool) -> Mark {
+    match j.state {
+        .Failed => .Cross
+        .Finished => .Check
+        _ => if is_quiet || j.is_stale || j.state is .OnOthers { .Cell } else if !j.helpers.is_empty() { .Ring } else { .Drop }
+    }
 }
 
-/// The jobs' list, from 0 down.
-priv fn Rail.dock_list(r: Rail) -> Plan {
+/// One job on one row, `h` high: a low one leaves its second line to the pointer.
+priv fn Rail.dock_row(r: Rail, mut p: Plan, j: ward.feeds.Job, y: f32, h: f32) {
+    let id = j.key.id.clone()
+    let is_low = h < ROW_H
+    let needs = j.state.needs_you()
+    let (line, is_quiet) = if needs { (if j.state is .Finished { "Done ${age(r.now, j.since)} ago" } else { r.reason(j).0 }, false) } else { job_line(j, r.now) }
+    let name = if needs { "card" } else { "job" }
+    p.pieces.push(Piece { key: "$name-$id", x: 0.0, y, w: DOCK_W, h, look: .Band, act: .Some(.Job(j.key.clone())), label: "${j.title}, $line", help: if is_low { line.clone() } else { "" } })
+    let mid = y + h / 2.0
+    if j.state is .Asks { let _ = p.line("shape-$id", PAD + 6.0, mid - 14.0, "?", .Cap, .Blood, 20.0) } else { p.pieces.push(Piece { key: "shape-$id", x: PAD, y: mid - 11.0, w: 22.0, h: 22.0, look: .Icon { mark: shape_of(j, is_quiet), ink: .Ink } }) }
+    let right = DOCK_W - PAD
+    if j.state is .Finished {
+        let w = Type.Meta.width("Got it") + 16.0
+        p.pieces.push(Piece { key: "card-act-$id", x: DOCK_W - PAD - w + 8.0, y: mid - 12.0, w, h: 24.0, look: .Button { text: "Got it", face: .Plain }, act: .Some(.Seen { key: j.key.clone(), since: j.since }) })
+        right -= w
+    } else {
+        let old = age(r.now, j.since)
+        let _ = p.line("age-$id", DOCK_W - PAD - Type.Code.width(old), mid - Type.Code.line() / 2.0, old, .Code, .Muted, 60.0)
+        right -= AGE_W
+        let marks = r.beat(j)
+        if !marks.is_empty() {
+            p.pieces.push(Piece { key: "trace-$id", x: right - TRACE_W - 4.0, y: mid - 11.0, w: TRACE_W, h: 22.0, look: .Trace { marks, ink: if is_quiet { .Faint } else { .Blood } } })
+            right -= TRACE_W + 4.0
+        }
+    }
+    let room = right - 10.0 - WORDS_X
+    let _ = p.line("$name-title-$id", WORDS_X, if is_low { mid - 10.0 } else { y + 5.0 }, j.title, .Head, .Ink, room)
+    if !is_low { let _ = p.line(if needs { "card-words-$id-0" } else { "job-line-$id" }, WORDS_X, y + 26.0, line, .Mono, if j.state is .Failed { .Danger } else if is_quiet { .Warning } else { .Muted }, room) }
+}
+
+/// What the box in the list would send for `j`: a typed answer to its question, or the next message to a
+/// job that ended. Nothing for a permission, or for a question that needs the card.
+priv fn Rail.reply_to(r: Rail, j: ward.feeds.Job) -> Option<Target> {
+    match j.state {
+        .Asks => {
+            let s = r.session(j.asks[0])?
+            let ask = s.top_ask()?
+            let reply = r.answerable(s)?
+            let is_open = if reply.shape is .Question { custom, .. } { custom } else { false }
+            if is_open && ward.feeds.shows_as_is(ask.summary) && Type.Big.wrap(r.reason(j).0, DOCK_W - 2.0 * PAD).len() <= MOST_WORDS { .Some(.Text(reply)) } else { .None }
+        }
+        .Failed | .Finished => if r.prompt_to(j.key) is .Some(to) { .Some(.Prompt { to, delivery: .Queue }) } else { .None }
+        _ => .None
+    }
+}
+
+/// The job that is open in the list: the one being replied to, else the first.
+priv fn Rail.lead(r: Rail, top: Vec<ward.feeds.Job>) -> u64 {
+    let .Some(open) = r.draft.clone() else { return 0 }
+    top.find_index({ j => if r.reply_to(j) is .Some(t) { t.same_box(open) } else { false } }) ?? 0
+}
+
+/// The open job, from `y` down: whose words, the words, and what to do about them. Its height.
+priv fn Rail.lead_block(r: Rail, mut p: Plan, j: ward.feeds.Job, top: f32) -> f32 {
+    let id = j.key.id.clone()
+    let room = DOCK_W - 2.0 * PAD
+    let first = p.pieces.len()
+    let y = top + 13.0
+    let (words, ink) = r.reason(j)
+    p.pieces.push(Piece { key: "card-$id", x: 0.0, y: top, w: DOCK_W, h: 0.0, look: .Fill { ink: .Tint, strength: 1.0 }, act: .Some(.Job(j.key.clone())), label: "${j.title}, $words" })
+    p.pieces.push(Piece { key: "card-mark-$id", x: PAD, y: y + 1.0, w: 15.0, h: 15.0, look: .Icon { mark: mark_of(j.key.tool), ink: .Ink } })
+    let to = r.reply_to(j)
+    let can_answer = r.can_answer(j)
+    // What stands at the right of its name: the choices of a question, or that its end was seen.
+    let has_choices = if to is .Some(.Text(reply)) && reply.shape is .Question { choices, .. } { !choices.is_empty() } else { false }
+    let aside: Option<(str, Act)> = if has_choices { .Some(("Choices", .Answer(j.asks[0].clone()))) } else if j.state is .Failed | .Finished { .Some(("Got it", .Seen { key: j.key.clone(), since: j.since })) } else { .None }
+    let used: f32 = 0.0
+    if aside is .Some(a) {
+        used = Type.Meta.width(a.0) + 16.0
+        p.pieces.push(Piece { key: if has_choices { "choices-$id" } else { "card-act-$id" }, x: DOCK_W - PAD - used + 8.0, y: y - 4.0, w: used, h: 24.0, look: .Button { text: a.0, face: .Plain }, act: .Some(a.1.clone()) })
+    }
+    let _ = p.line("card-title-$id", PAD + 23.0, y, j.title, .Meta, .Muted, room - 23.0 - used - 6.0)
+    y += 23.0
+    y += p.lines("card-words-$id", PAD, y, Type.Big.fit_lines(words, room, MOST_WORDS), .Big, if j.state is .Failed { ink } else { .Ink }, room) + 11.0
+
+    let request = if to is .Some(.Text(reply)) { reply.request() } else { "" }
+    let is_sending = !request.is_empty() && r.is_sending(request)
+    if r.replies.lookup(request) is .Some(.Failed(why)) { y += failure(mut p, "reply-failure", PAD, y, ANSWER_NOT_SENT, why, room, 1) + 8.0 }
+    if to is .Some(.Prompt { to: key, .. }) {
+        match r.prompts.lookup(key.key()) {
+            .Some(.Failed(why)) => y += failure(mut p, "reply-failure", PAD, y, MESSAGE_NOT_SENT, why, room, 1) + 8.0
+            .Some(.Sending) => is_sending = true
+            _ => {}
+        }
+    }
+    if is_sending { let _ = p.line("reply-status", PAD, y + 5.0, SENDING, .Meta, .Muted, room); y += FIELD_H }
+    else if to is .Some(target) {
+        let w = room - FIELD_H - 6.0
+        let taken = r.draft_slot(mut p, target, PAD, y, 0.0, w)
+        if taken > 0.0 { y += taken } else {
+            let kept = match target { .Text(reply) => r.kept_answers.lookup(reply.request()) ?? "", .Prompt { to: key, .. } => r.kept.lookup(key.key()) ?? "", _ => "" }
+            let act: Act = if target is .Prompt { to: key, .. } { .Message(key.clone()) } else { .Type(target) }
+            p.pieces.push(Piece { key: "reply", x: PAD, y, w, h: FIELD_H, look: .Fill { ink: .Surface, strength: 1.0, border: .Edge, border_strength: 1.0 }, act: .Some(act), label: "Reply to ${j.title}" })
+            let _ = p.line("reply-text", PAD + 9.0, y + (FIELD_H - Type.Field.line()) / 2.0, if kept.is_empty() { "Reply" } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, w - 18.0)
+            y += FIELD_H
+        }
+        p.send_button("reply-send", Area { x: DOCK_W - PAD - FIELD_H, y: y - FIELD_H, w: FIELD_H, h: FIELD_H }, taken > 0.0 && !ward.feeds.is_blank(r.typed))
+    } else {
+        let act: Act = if can_answer { .Answer(j.asks[0].clone()) } else { .Job(j.key.clone()) }
+        let text = if can_answer { "Answer" } else { "Open" }
+        p.pieces.push(Piece { key: if j.state is .Asks { "card-act-$id" } else { "card-open-$id" }, x: PAD, y, w: Type.Title.width(text) + 30.0, h: 30.0, look: .Button { text, face: .Blood }, act: .Some(act) })
+        y += 30.0
+    }
+    y += 16.0
+    p.pieces[first].h = y - top
+    y - top
+}
+
+/// The red square that sends what is typed.
+fn Plan.send_button(mut p: Plan, key: str, at: Area, is_ready: bool) {
+    p.pieces.push(Piece { key: key.clone(), x: at.x, y: at.y, w: at.w, h: at.h, look: .Button { text: "", face: .Blood }, act: if is_ready { .Some(.SendTyped) } else { .None }, label: "Send", strength: if is_ready { 1.0 } else { 0.45 } })
+    p.pieces.push(Piece { key: "$key-mark", x: at.x + (at.w - 18.0) / 2.0, y: at.y + (at.h - 18.0) / 2.0, w: 18.0, h: 18.0, look: .Icon { mark: .Up, ink: .Ink }, strength: if is_ready { 1.0 } else { 0.7 } })
+}
+
+/// What is searched for, in lower case; empty when the search is closed or blank.
+priv fn Rail.query(r: Rail) -> str { if r.draft is .Some(.Find) { std.text.ascii_lower_str(ward.feeds.trim(r.typed)) } else { "" } }
+
+priv fn says(text: str, query: str) -> bool { std.text.ascii_lower_str(text).contains(query) }
+
+/// The jobs whose title, project or helper has the words searched for.
+priv fn Rail.found(r: Rail, query: str) -> Vec<ward.feeds.Job> {
+    r.jobs().filter({ j => says(j.title, query) || says(j.project, query) || j.helpers.any({ h => says(h.title, query) }) })
+}
+
+/// Return in the search opens the first job it found, and stays when there is none.
+fn Rail.open_found(mut r: Rail) {
+    let query = r.query()
+    if query.is_empty() { return }
+    let all = r.found(query)
+    if !all.is_empty() { r.view(all[0].key) }
+}
+
+/// The list moves just enough to show the box that opened in it.
+fn Rail.show_reply(mut r: Rail) {
+    if r.viewing.is_some() { return }
+    let p = r.dock()
+    let .Some(one) = p.find("draft") else { return }
+    if !one.is_listed { return }
+    let over = one.y + one.h + 16.0 - p.view.y - p.view.h
+    if over > 0.0 { r.scroll += over } else if one.y < p.view.y { r.scroll -= p.view.y - one.y }
+}
+
+/// The jobs' list, from 0 down: all of them, or the ones that match `query`.
+priv fn Rail.dock_list(r: Rail, query: str) -> Plan {
     let p = Plan.new(DOCK_W)
-    let all = r.jobs()
     let y: f32 = 0.0
+    if !query.is_empty() {
+        let found = r.found(query)
+        if found.is_empty() { let _ = p.line("find-none", PAD, 14.0, "No job has \"${r.typed}\" in it", .Read, .Muted, DOCK_W - 2.0 * PAD); y = 50.0 }
+        let h = if found.len() > TALL_ROWS { LOW_ROW_H } else { ROW_H }
+        for j in found { r.dock_row(mut p, j, y, h); y += h }
+        p.h = y
+        p.content_h = y
+        return p
+    }
+    let all = r.jobs()
     let top = all.filter({ j => j.state.needs_you() })
-    if top.is_empty() {
-        let _ = p.line("dock-calm", PAD, y, if r.awaits_t3() { "T3 Code is sending your threads." } else { "Go back to what you were doing." }, .Field, .Muted, DOCK_W - 2.0 * PAD)
-        y += 32.0
-    }
-    for i in 0..top.len() {
-        let j = top[i].clone()
-        let id = j.key.id.clone()
-        if i > 0 { p.fill("card-rule-$id", Area { x: PAD, y, w: DOCK_W - 2.0 * PAD, h: 1.0 }, .Line, 1.0, 0.0) }
-        y += 11.0
-        let (words, ink) = r.reason(j)
-        let act: Act = match j.state { .Finished => .Seen { key: j.key.clone(), since: j.since }, .Asks if r.can_answer(j) => .Answer(j.asks[0].clone()), _ => .Job(j.key.clone()) }
-        let button = match act { .Seen { .. } => "Got it", .Answer(_) => "Answer", _ => "Open" }
-        let bw = button_w(button, 0.0)
-        let room = DOCK_W - PAD - bw - 14.0 - WORDS_X
-        let lines = Type.Field.fit_lines(words, room, 3)
-        let h = 20.0 + lines.len().to_f32() * Type.Field.line()
-        p.pieces.push(Piece { key: "card-$id", x: WORDS_X, y, w: room, h, look: .Row, act: .Some(.Job(j.key.clone())), label: "${j.title}, $words" })
-        p.pieces.push(Piece { key: "card-mark-$id", x: PAD, y: y + 1.0, w: 16.0, h: 16.0, look: .Icon { mark: mark_of(j.key.tool), ink: .Ink } })
-        let _ = p.line("card-title-$id", WORDS_X, y, j.title, .Title, .Ink, room)
-        let _ = p.lines("card-words-$id", WORDS_X, y + 20.0, lines, .Field, ink, room)
-        p.pieces.push(Piece { key: "card-act-$id", x: DOCK_W - PAD - bw, y: y + 8.0, w: bw, h: BUTTON_H, look: .Button { text: button, face: if j.state is .Asks { .Submit } else { .Neutral } }, act: .Some(act) })
-        y += h + 11.0
-    }
     let work = all.filter({ j => j.state is .Working })
-    p.fill("work-rule", Area { x: 0.0, y, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
-    let _ = p.line("work-title", PAD, y + 14.0, if work.is_empty() { "Nothing is working" } else { "${work.len()} working" }, .Title, .Ink, 240.0)
-    y += 38.0
-    for j in work { p.job_row(j, y, r.now); y += ROW_H }
     let others = all.filter({ j => j.state is .OnOthers })
-    if !others.is_empty() {
-        p.pieces.push(Piece { key: "others", x: 8.0, y, w: DOCK_W - 16.0, h: 34.0, look: .Row, act: .Some(.Others), label: "${others.len()} waiting on other people" })
-        let _ = p.line("others-title", 53.0, y + 8.0, "${others.len()} waiting on other people", .Meta, .Muted, 260.0)
-        let _ = p.line("others-mark", DOCK_W - PAD - 10.0, y + 8.0, if r.shows_others { "−" } else { "+" }, .Title, .Muted, 14.0)
-        y += 34.0
-        if r.shows_others { for j in others { p.job_row(j, y, r.now); y += ROW_H } }
+    let row_h = if top.len() + work.len() > TALL_ROWS + 1 { LOW_ROW_H } else { ROW_H }
+    if top.is_empty() {
+        let _ = p.line("dock-calm", PAD, y, if r.awaits_t3() { "T3 Code is sending your threads." } else { "Go back to what you were doing." }, .Read, .Muted, DOCK_W - 2.0 * PAD)
+        y += 38.0
+    } else {
+        let lead = r.lead(top)
+        y += r.lead_block(mut p, top[lead], y)
+        y += 4.0
+        for i in 0..top.len() { if i != lead { r.dock_row(mut p, top[i], y, row_h); y += row_h } }
+        y += 6.0
     }
-    p.h = y + 8.0
+    p.fill("work-rule", Area { x: 0.0, y, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
+    let _ = p.line("work-title", PAD, y + 11.0, if work.is_empty() { "nothing is working" } else { "working" }, .Code, .Muted, 240.0)
+    if work.any({ j => !r.beat(j).is_empty() }) { let _ = p.line("trace-title", DOCK_W - PAD - Type.Code.width("last hour"), y + 11.0, "last hour", .Code, .Muted, 100.0) }
+    y += 34.0
+    for j in work { r.dock_row(mut p, j, y, row_h); y += row_h }
+    if !others.is_empty() {
+        let words = if others.len() == 1 { "1 waits on other people" } else { "${others.len()} wait on other people" }
+        p.pieces.push(Piece { key: "others", x: 0.0, y, w: DOCK_W, h: 36.0, look: .Band, act: .Some(.Others), label: words.clone() })
+        let _ = p.line("others-title", WORDS_X, y + 9.0, words, .Meta, .Muted, 260.0)
+        let _ = p.line("others-mark", DOCK_W - PAD - 9.0, y + 8.0, if r.shows_others { "−" } else { "+" }, .Head, .Muted, 14.0)
+        y += 36.0
+        if r.shows_others { for j in others { r.dock_row(mut p, j, y, row_h); y += row_h } }
+    }
+    p.h = y + 10.0
     p.content_h = p.h
     p
+}
+
+/// The search, from `y` down.
+priv fn Rail.find_row(r: Rail, mut p: Plan, y: f32) {
+    p.pieces.push(Piece { key: "find-mark", x: PAD, y: y + 14.0, w: 18.0, h: 18.0, look: .Icon { mark: .Look, ink: .Faint } })
+    let w = DOCK_W - PAD - 46.0 - 32.0
+    if r.draft is .Some(.Find) { p.pieces.push(Piece { key: "draft", x: 46.0, y: y + 9.0, w, h: FIELD_H, look: .Field, label: FIND }) } else {
+        p.pieces.push(Piece { key: "find", x: PAD, y: y + 9.0, w: w + 28.0, h: FIELD_H, look: .Fill { ink: .Surface, strength: 0.0 }, act: .Some(.Type(.Find)), label: FIND })
+        let _ = p.line("find-text", 55.0, y + 14.0, FIND, .Field, .Muted, w)
+    }
+    p.pieces.push(Piece { key: "dock-drop", x: DOCK_W - PAD - 20.0, y: y + 13.0, w: 20.0, h: 20.0, look: .Icon { mark: .Drop, ink: .Ink } })
+    p.fill("find-rule", Area { x: 0.0, y: y + FIND_H - 1.0, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
+}
+
+/// How many jobs need the user, as large as it gets, from `y` down.
+priv fn Rail.head(r: Rail, mut p: Plan, all: Vec<ward.feeds.Job>, y: f32) {
+    let n = all.filter({ j => j.state.needs_you() }).len()
+    let is_loading = r.awaits_t3()
+    let words: (str, str) = if is_loading { ("LOADING", "YOUR JOBS") } else if n == 0 { ("NOTHING", "NEEDS YOU") } else if n == 1 { ("NEEDS", "YOU") } else { ("NEED", "YOU") }
+    let x = PAD
+    if n > 0 && !is_loading { x += p.line("dock-count", PAD, y, if n > 99 { "99+" } else { "$n" }, .Huge, .Ink, 120.0) + 11.0 }
+    let _ = p.line("dock-title-0", x, y + 6.0, words.0, .Cap, .Ink, 200.0)
+    let _ = p.line("dock-title-1", x, y + 31.0, words.1, .Cap, .Ink, 200.0)
+    let (work, others) = (all.filter({ j => j.state is .Working }).len(), all.filter({ j => j.state is .OnOthers }).len())
+    let side: Vec<str> = []
+    if work > 0 { side.push("$work working") }
+    if others > 0 { side.push("$others waiting") }
+    for i in 0..side.len() { let _ = p.line("dock-side-$i", DOCK_W - PAD - Type.Code.width(side[i]), y + 57.0 - (side.len() - i).to_f32() * 18.0, side[i], .Code, .Muted, 160.0) }
 }
 
 /// The open dock.
 pub fn Rail.dock(r: Rail) -> Plan {
     if r.viewing is .Some(v) { return r.job_plan(v) }
-    let list = r.dock_list()
+    let query = r.query()
+    let list = r.dock_list(query)
+    let all = r.jobs()
     let p = Plan.new(DOCK_W)
-    let n = r.jobs().filter({ j => j.state.needs_you() }).len()
-    let is_loading = r.awaits_t3()
-    let top: f32 = 46.0
+    let top: f32 = 0.0
     if r.skin is .Wet {
         p.pieces.push(Piece { key: "pour", x: 0.0, y: 0.0, w: DOCK_W, h: POUR_H, look: .Pour })
-        let _ = p.line("dock-title", PAD, POUR_H - 14.0, if is_loading { "LOADING" } else if n == 0 { "ALL QUIET" } else if n == 1 { "1 NEEDS YOU" } else { "$n NEED YOU" }, .Poster, .Ink, DOCK_W - 2.0 * PAD)
-        top = POUR_H + 48.0
-    } else { let _ = p.line("dock-title", PAD, 14.0, if is_loading { "Loading your jobs" } else { dock_title(n) }, .Big, .Ink, 280.0) }
+        top = POUR_H - 14.0
+        r.head(mut p, all, top)
+        top += 72.0
+        r.find_row(mut p, top)
+        top += FIND_H
+    } else {
+        r.find_row(mut p, 0.0)
+        top = FIND_H + 14.0
+        r.head(mut p, all, top)
+        top += 76.0
+    }
     for f in r.dock_troubles() {
         let _ = p.line("problem-${f.0}", PAD, top, "${f.0.label()} is offline", .Meta, .Warning, DOCK_W - 2.0 * PAD)
         p.pieces[p.pieces.len() - 1].help = f.1.what.clone()
         top += 24.0
     }
-    let view_h = std.num.min(list.content_h, r.view_most())
+    let most = std.num.max(r.room - top, 160.0)
+    // A search leaves the dock as high as it was.
+    let view_h = std.num.min(if query.is_empty() { list.content_h } else { r.dock_list("").content_h }, most)
     p.view = Area { x: 0.0, y: top, w: DOCK_W, h: view_h }
     p.content_h = list.content_h
     let scroll = std.num.clamp(r.scroll, 0.0, std.num.max(list.content_h - view_h, 0.0))
-    p.take(move list, 0.0, top - scroll, true)
+    let shift = top - scroll
+    p.take(move list, 0.0, shift, true)
+    // Where the open question is, so a press on its box waits until it has rested there.
+    if query.is_empty() {
+        for a in p.pieces { if a.key == "reply" && a.act is .Some(.Type(.Text(to))) && r.asking(to.request()) is .Some(s) { p.answers.push(AskAt { request: to.request(), content: r.content(s), y: a.y, h: a.h }) } }
+    }
     if scroll > 0.5 { p.pieces.push(Piece { key: "fade-top", x: 1.0, y: top, w: DOCK_W - 2.0, h: 14.0, look: .Fade { is_top: true } }) }
     if scroll + view_h < p.content_h - 0.5 { p.pieces.push(Piece { key: "fade-bottom", x: 1.0, y: top + view_h - 14.0, w: DOCK_W - 2.0, h: 14.0, look: .Fade { is_top: false } }) }
     p.h = top + view_h

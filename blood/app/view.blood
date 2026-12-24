@@ -58,7 +58,7 @@ pub fn draw(s: State, art: Art, win: Win, mut v: ui.View<Msg>, clock: u64) {
     let plan = s.plan(win, clock)
     let p = s.with_tip(win, move plan, clock)
     let ground: Ink = if win is .Strip { .Strip } else { .Surface }
-    let radius: f32 = match win { .Strip => 8.0, .Box => 4.0, _ => 10.0 }
+    let radius: f32 = match win { .Strip => 8.0, .Box => if s.rail.shows_jobs { 0.0 } else { 4.0 }, _ => 12.0 }
     let shell = v.style(ui.Style { bg: .Some(ground.color(s.dark, 1.0)), border: .Some(Ink.Edge.color(s.dark, 1.0)), border_w: 1.0, radius, clip_children: true })
     let has_margin = p.margin.0 + p.margin.1 > 0.0
     let root = v.open_stack("ward", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), style: if has_margin { ui.StyleId.none() } else { shell } })
@@ -122,10 +122,11 @@ priv fn catch_input(win: Win, mut v: ui.View<Msg>) {
 priv fn State.field(s: State, win: Win, p: Plan, mut v: ui.View<Msg>) {
     let .Some(one) = p.find(if win is .Card { "card-draft" } else { "draft" }) else { return }
     let g = v.open_stack("field-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: one.x, top: one.y } })
-    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Faint } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some(Ink.AccentInk.color(s.dark, 1.0)), border_w: 1.0, radius: 4.0, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
+    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Faint } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some((if s.rail.shows_jobs { Ink.Blood } else { Ink.AccentInk }).color(s.dark, 1.0)), border_w: 1.0, radius: if s.rail.shows_jobs { 0.0 } else { 4.0 }, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
     v.field(FIELD, one.label, s.rail.typed, ui.FieldSpec { w: .Fixed(one.w), h: .Fixed(one.h), font: .Some(Type.Field.font()), style: look }, { move text => .Typed(move text) })
     v.end(move g)
-    // What sends it.
+    // What sends it. In the dock a button does, and a search sends nothing.
+    if !(win is .Card) && s.rail.shows_jobs { return }
     let hint = v.open_stack("field-hint", whole())
     let _ = v.paint_text("↩", ui.PaintText { at: ui.Rect.new(one.x + one.w - 20.0, one.y + 6.0, 14.0, 16.0), color: Ink.Faint.color(s.dark, 1.0), font: Type.Mono.font() })
     v.end(move hint)
@@ -180,9 +181,10 @@ priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v:
         }
         .Button { text, face } => {
             let paint = face.paint(s.dark, s.is_hot(win, a, dy), a.strength)
-            b.rect(mut v, ui.Rect.new(a.x - 0.5, y - 0.5, a.w + 1.0, a.h + 1.0), paint.fill, 5.0, paint.line)
-            let w = Type.Button.width(text)
-            b.text(text, .Button, a.x + (a.w - w) / 2.0, y + 2.0, w, paint.ink)
+            let font = face.font()
+            if paint.fill.a > 0.0 || paint.line.a > 0.0 { b.rect(mut v, ui.Rect.new(a.x - 0.5, y - 0.5, a.w + 1.0, a.h + 1.0), paint.fill, face.radius(), paint.line) }
+            let w = font.width(text)
+            b.text(text, font, a.x + (a.w - w) / 2.0, y + (a.h - font.line()) / 2.0, w, paint.ink)
         }
         .Icon { mark, ink } => {
             if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Hover.color(s.dark, a.strength), 4.0, ui.Color.clear()) }
@@ -196,6 +198,20 @@ priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v:
         }
         .Glyph { dots, ink, pitch, cell } => for gy in 0..5u64 { for gx in 0..dots[gy].len() { if dots[gy].byte(gx) == '#' { b.rect(mut v, ui.Rect.new(a.x + gx.to_f32() * pitch, y + gy.to_f32() * pitch, cell, cell), ink.color(s.dark, a.strength), 0.0, ui.Color.clear()) } } }
         .Row => if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Hover.color(s.dark, 1.0), 8.0, ui.Color.clear()) }
+        .Band => if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Tint.color(s.dark, 1.0), 0.0, ui.Color.clear()) }
+        .Trace { marks, ink } => {
+            let g = b.place(mut v, a.x, y)
+            let color = ink.color(s.dark, a.strength)
+            let ground = Ink.Edge.color(s.dark, a.strength)
+            let points = trace_points(marks, a.w, a.h)
+            v.canvas("trace", ui.Size { w: a.w, h: a.h }) { mut c, _t =>
+                // The hour itself, faint, so a young job's line reads as short.
+                c.line(ui.canvas.Pt.new(0.0, a.h / 2.0), ui.canvas.Pt.new(a.w, a.h / 2.0), ui.canvas.StrokeStyle { width: 1.0, ink: ground })
+                let style = ui.canvas.StrokeStyle { width: 1.4, ink: color, caps: 1 }
+                for i in 1..points.len() { c.line(ui.canvas.Pt.new(points[i - 1].0, points[i - 1].1), ui.canvas.Pt.new(points[i].0, points[i].1), style) }
+            }
+            v.end(move g)
+        }
         .Spinner => {
             let unit = a.w / 16.0
             for gy in 0..5u64 { for gx in 0..5u64 { b.rect(mut v, ui.Rect.new(a.x + (1.0 + gx.to_f32() * 3.0) * unit, y + (1.0 + gy.to_f32() * 3.0) * unit, 2.0 * unit, 2.0 * unit), Ink.Muted.color(s.dark, radar(gx, gy, clock) * a.strength), 0.0, ui.Color.clear()) } }

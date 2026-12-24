@@ -177,13 +177,13 @@ priv fn save(dir: str, name: str, text: str) needs { std.sys.Fs, std.sys.Stdio }
 priv fn dress(mut r: ui.app.Runner<Win, Msg>, mut art: Art, win: Win, res: str, dark: bool) needs { ui.WindowHost, std.sys.Fs } {
     let _ = r.with_window(win) { mut w =>
         install_faces(mut w, "$res/fonts")
-        for one in [(Mark.Claude, "claude", 26u64), (Mark.T3, "t3", 26), (Mark.Rex, "rex", 26), (Mark.Capy, if dark { "capy-dark" } else { "capy-light" }, 26), (Mark.Codex, "codex", 26), (Mark.OpenCode, "opencode", 26), (Mark.Terminal, "terminal", 26), (Mark.Bubble, "bubble", 32), (Mark.Close, "close", 32), (Mark.Drop, "drop", 52)] {
+        for one in [(Mark.Claude, "claude", 26u64), (Mark.T3, "t3", 26), (Mark.Rex, "rex", 26), (Mark.Capy, if dark { "capy-dark" } else { "capy-light" }, 26), (Mark.Codex, "codex", 26), (Mark.OpenCode, "opencode", 26), (Mark.Terminal, "terminal", 26), (Mark.Bubble, "bubble", 32), (Mark.Close, "close", 32), (Mark.Drop, "drop", 52), (Mark.Ring, "ring", 52), (Mark.Cell, "cell", 52), (Mark.Cross, "cross", 52), (Mark.Check, "check", 52), (Mark.Look, "look", 52), (Mark.Up, "up", 52)] {
             let raw = try { std.sys.Fs.read("$res/marks/${one.1}.rgba")? } catch { std.sys.IoError { .. } => continue }
             if raw.len() != one.2 * one.2 * 4 { continue }
             for faint in [false, true] {
                 let px = raw.clone()
-                let is_tinted = !(one.0 is .Claude | .Rex | .Capy | .Drop)
-                if is_tinted { tint(mut px, if one.0 is .Bubble | .Close { 0x80 } else if faint { 0x80 } else if dark { 0xfa } else { 0x16 }) }
+                let is_tinted = !(one.0 is .Claude | .Rex | .Capy | .Drop | .Ring | .Cell | .Cross)
+                if is_tinted { tint(mut px, if one.0 is .Up { if dark { 0x0a } else { 0xff } } else if one.0 is .Bubble | .Close { 0x80 } else if faint { 0x80 } else if dark { 0xfa } else { 0x16 }) }
                 let key = (win, one.0, faint)
                 let old = art.marks.lookup(key) ?? ui.ImageId.none()
                 art.marks.insert(key, w.replace_image(old, px, one.2, one.2))
@@ -201,7 +201,7 @@ priv fn stoke(mut r: ui.app.Runner<Win, Msg>, mut art: Art, flames: Flames, mut 
         let work = s.rail.jobs().filter({ j => j.state is .Working })
         art.pour.step(work, s.rail.hot_job(), s.rail.now, DOCK_W, s.rail.is_reduced)
         s.rail.is_pouring = art.pour.moves()
-        let ground: [f32; 3] = if s.dark { [0.0863, 0.0863, 0.0863] } else { [1.0, 1.0, 1.0] }
+        let ground = surface(s.dark)
         if art.pour.is_new(ground[0]) {
             let px = art.pour.pixels(DOCK_W, ground)
             let old = art.poured
@@ -236,7 +236,7 @@ priv fn work(jobs: std.sync.Channel<ward.plugins.Job>, done: std.sync.Sink<Msg>,
 priv fn wants_caret(s: State) -> Option<(Win, str)> {
     if s.rail.answering is .Some(card) { return if card.is_typing { .Some((.Card, card.request.clone() ?? "")) } else { .None } }
     if !s.shows(.Box) { return .None }
-    .Some((.Box, match s.rail.draft.clone()? { .Prompt { to, .. } => to.key().id, .Reason(to) | .Text(to) => to.request() }))
+    .Some((.Box, match s.rail.draft.clone()? { .Prompt { to, .. } => to.key().id, .Reason(to) | .Text(to) => to.request(), .Find => "find" }))
 }
 
 /// The menu bar app, on the feeds `Link` brings. `start`: a scene's board instead of the user's, whose

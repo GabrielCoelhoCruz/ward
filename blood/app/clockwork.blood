@@ -22,6 +22,7 @@ pub fn Rail.poll(mut r: Rail, clock: u64) {
     r.expire(clock)
     for wait in r.board.take_answered() { r.waits.record(r.day, wait); r.is_waits_new = true }
     r.want_contexts()
+    r.feel()
     r.tend_job(clock)
     r.sync_card()
     r.tend_fires(clock)
@@ -69,6 +70,7 @@ priv fn Rail.expire(mut r: Rail, clock: u64) {
     for id in [k.clone() for k in r.held.items_view()] { if !r.replies.contains(id) { let _ = r.held.remove(id) } }
     for id in [k.clone() for k in r.reviewed.items_view()] { if !asks.contains(id) { let _ = r.reviewed.remove(id) } }
     for id in [k.clone() for k in r.unfolded.items_view()] { if !asks.contains(id) { let _ = r.unfolded.remove(id) } }
+    for id in [k.clone() for k in r.kept_answers.keys_view()] { if !asks.contains(id) { let _ = r.kept_answers.remove(id) } }
     for id in [k.clone() for k in r.contexts.keys_view()] { if !asks.contains(id) { let _ = r.contexts.remove(id) } }
     for key in [k.clone() for k in r.drawn.keys_view()] { if !keys.contains(key) { let _ = r.drawn.remove(key) } }
     for key in [k.clone() for k in r.rests.keys_view()] { if !asks.contains(key.1) { let _ = r.rests.remove(key) } }
@@ -80,6 +82,7 @@ priv fn Rail.expire(mut r: Rail, clock: u64) {
     r.coolings.retain({ c => clock < c.at + COOL_MS })
     if r.draft.clone() is .Some(open) {
         let is_gone = match open {
+            .Find => false
             .Prompt { to, .. } => !takes.contains(to.key()) && r.prompt_to(to.key()).is_none()
             .Reason(to) | .Text(to) => !asks.contains(to.request()) || (if r.asking(to.request()) is .Some(s) { r.answerable(s).is_none() } else { true })
         }

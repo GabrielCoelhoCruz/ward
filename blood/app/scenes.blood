@@ -7,7 +7,7 @@ pub const SCENE_NOW: u64 = 10_000_000
 const WAITS_S: [u64; 14] = [6, 11, 19, 24, 31, 36, 38, 38, 44, 52, 70, 95, 140, 310]
 
 pub fn scene_names() -> Vec<str> {
-    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none", "jobs", "jobs-closed", "jobs-wet", "job", "job-write", "job-failed", "job-ask", "job-wet"]
+    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none", "jobs", "jobs-closed", "jobs-wet", "job", "job-write", "job-failed", "job-ask", "job-wet", "jobs-reply", "jobs-find", "jobs-many"]
 }
 
 priv fn oc(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.OpenCode, id) }
@@ -280,7 +280,14 @@ pub fn jobs_rail() -> Rail {
         threads.push(w)
     }
     ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects, threads, authoritative: true }], SCENE_NOW)
-    ward.feeds.t3_apply_detail(mut r.board, "ask", "r-ask", ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":\"The demo build works. What should it play first?\",\"multiSelect\":false,\"options\":[{\"label\":\"My local files\"}]}]}}") ?? .Null)
+    ward.feeds.t3_apply_detail(mut r.board, "ask", "r-ask", ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":\"The demo build works. What should it play first?\",\"multiSelect\":false,\"allowCustomAnswer\":true,\"options\":[{\"label\":\"My local files\"}]}]}}") ?? .Null)
+    // What ward would have seen of them by now.
+    for one in [("port", 240u64, 20u64), ("quiet", 1860, 660), ("review", 3500, 20), ("big", 3500, 20)] {
+        let (now, first) = ((SCENE_NOW - one.2 * 1_000) / 120_000, (SCENE_NOW - one.1 * 1_000) / 120_000)
+        let steps: Vec<(u64, u64)> = []
+        for at in first..now + 1 { let n = (at * 37 + one.0.len() * 11) % 23; if n > 6 || at == now { steps.push((at, std.num.max(n, 1))) } }
+        r.beats.insert(one.0.clone(), Beats { moved: SCENE_NOW - one.2 * 1_000, from: first, steps })
+    }
     r
 }
 
@@ -450,7 +457,15 @@ pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
         "codex" => codex_rail()
         "t3" | "t3-prompt" | "t3-steer" => t3_rail()
         "capy" => capy_rail()
-        "jobs" | "jobs-closed" | "job" | "job-write" | "job-failed" | "job-ask" => jobs_rail()
+        "jobs" | "jobs-closed" | "jobs-reply" | "jobs-find" | "job" | "job-write" | "job-failed" | "job-ask" => jobs_rail()
+        "jobs-many" => {
+            let r = jobs_rail()
+            for i in 0..18u64 {
+                let name = ["Trim the launch page", "Fix the flaky upload test", "Move settings to one file", "Write the release notes", "Check the backup script", "Shrink the app icon"][i % 6]
+                ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2 + i, thread: thread_at("m$i", "p${1 + i % 2}", name, "running", 600 + i * 400) }], SCENE_NOW)
+            }
+            r
+        }
         "jobs-wet" | "job-wet" => { let r = jobs_rail(); r.skin = .Wet; r }
         _ => return .None
     }
@@ -477,6 +492,8 @@ pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
             s.rail.hear(.Read { key: ward.feeds.Key.new(.T3, id), context: .Some(ward.feeds.Context { asked: .Some(match name { "job" | "job-wet" => "Finish the open specs, split the work between helpers", "job-write" => "Make the photo import faster", "job-failed" => "Update the image tools", _ => "Build a small local music player" }), said: .Some(said), change: .None }) }, at.clock)
             if name == "job-write" { s.rail.open_draft(.Prompt { to: .T3("quiet"), delivery: .Queue }); s.rail.typed = "Try it on the big folder too" }
         }
+        "jobs-reply" => if s.rail.session(ward.feeds.Key.new(.T3, "ask")) is .Some(one) && s.rail.answerable(one) is .Some(to) { s.rail.open_draft(.Text(to)); s.rail.typed = "My local files" }
+        "jobs-find" => { s.rail.open_draft(.Find); s.rail.typed = "photo" }
         "t3-prompt" => s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue })
         "t3-steer" => { s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue }); s.rail.choose(.Some(s.rail.steerable(.T3("t3-d")) ?? "")); s.rail.typed = "Keep the old feed as a fallback" }
         _ => {}
