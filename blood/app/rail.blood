@@ -136,6 +136,8 @@ pub struct Rail {
     pub layout: Layout = .Hud
     /// How the dock looks.
     pub skin: Skin = .Clean
+    /// The Wet look's liquid is on its way somewhere.
+    pub is_pouring: bool = false
     /// The panel lists jobs (`home.blood`) and not threads.
     pub shows_jobs: bool = false
     /// The runs whose end the user has seen here, by thread: the time the run ended.

@@ -195,16 +195,19 @@ priv fn dress(mut r: ui.app.Runner<Win, Msg>, mut art: Art, win: Win, res: str, 
 priv fn tint(mut px: Vec<u8>, grey: u8) { let i: u64 = 0; while i + 3 < px.len() { px[i] = grey; px[i + 1] = grey; px[i + 2] = grey; i += 4 } }
 
 /// Paints the next frame of each fire on screen.
-priv fn stoke(mut r: ui.app.Runner<Win, Msg>, mut art: Art, flames: Flames, s: State, clock: u64) needs { ui.WindowHost } {
+priv fn stoke(mut r: ui.app.Runner<Win, Msg>, mut art: Art, flames: Flames, mut s: State, clock: u64) needs { ui.WindowHost } {
     if !s.rail.is_open { return }
     if s.rail.shows_jobs && s.rail.skin is .Wet {
         let work = s.rail.jobs().filter({ j => j.state is .Working })
-        art.pour.step(work, s.rail.hot_job(), s.rail.now, clock, DOCK_W, s.rail.is_reduced)
+        art.pour.step(work, s.rail.hot_job(), s.rail.now, DOCK_W, s.rail.is_reduced)
+        s.rail.is_pouring = art.pour.moves()
         let ground: [f32; 3] = if s.dark { [0.0863, 0.0863, 0.0863] } else { [1.0, 1.0, 1.0] }
-        let px = art.pour.pixels(DOCK_W, clock, s.rail.is_reduced, ground)
-        let old = art.poured
-        let _ = r.with_window(.Panel) { mut v => art.poured = v.replace_image(old, px, (DOCK_W * POUR_SCALE).to_u64(), (POUR_H * POUR_SCALE).to_u64()) }
-    }
+        if art.pour.is_new(ground[0]) {
+            let px = art.pour.pixels(DOCK_W, ground)
+            let old = art.poured
+            let _ = r.with_window(.Panel) { mut v => art.poured = v.replace_image(old, px, (DOCK_W * POUR_SCALE).to_u64(), (POUR_H * POUR_SCALE).to_u64()) }
+        }
+    } else { s.rail.is_pouring = false }
     if s.rail.is_reduced { return }
     for a in s.plan(.Panel, clock).pieces {
         let .Fire { armed, cooled } = a.look else { continue }
@@ -331,7 +334,7 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
             if !ready.contains(.Card) { s.rail.coming.push(.Card) }
             // Every window reads one state.
             if s.is_changed { r.invalidate_all(); s.is_changed = false }
-            stoke(mut r, mut art, flames, s, at.clock)
+            stoke(mut r, mut art, flames, mut s, at.clock)
 
             let drawn = ready.clone()
             if !r.next(mut s,
@@ -382,7 +385,7 @@ priv fn snap(name: str, path: str, dark: bool, ms: u64) -> u8 needs { ui.WindowH
     for turn in 0..4u64 {
         r.wake_now()
         let _ = r.next(mut s, { s, sh => declare(s, mut sh, win, clock) }, { w, s, mut v => draw(s, art, w, mut v, clock) }, { mut _s, move _m, mut _c => {} })
-        if turn == 0 { dress(mut r, mut art, win, res, dark); for _ in 0..60u64 { if s.rail.skin is .Wet { art.pour.step(s.rail.jobs().filter({ j => j.state is .Working }), "", s.rail.now, clock, DOCK_W, false) } }; stoke(mut r, mut art, flames, s, clock) }
+        if turn == 0 { dress(mut r, mut art, win, res, dark); for _ in 0..60u64 { if s.rail.skin is .Wet { art.pour.step(s.rail.jobs().filter({ j => j.state is .Working }), "", s.rail.now, DOCK_W, false) } }; stoke(mut r, mut art, flames, mut s, clock) }
         r.invalidate_all()
     }
     let saved = false

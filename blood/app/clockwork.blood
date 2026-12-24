@@ -297,8 +297,7 @@ pub fn Rail.frame_ms(r: Rail, clock: u64) -> Option<u64> {
     if r.dissolves.any({ d => clock < d.start + DISSOLVE_MS }) { return .Some(16) }
     if !r.is_open { return .None }
     if r.shows_jobs {
-        // Only the liquid moves by itself, and only while a job works.
-        return if r.skin is .Wet && r.jobs().any({ j => j.state is .Working }) { .Some(33) } else { .None }
+        return if r.is_pouring { .Some(33) } else { .None }
     }
     if r.burning.len() > 0 || !r.coolings.is_empty() { return .Some(33) }
     let fades = false

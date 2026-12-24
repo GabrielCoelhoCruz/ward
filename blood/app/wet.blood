@@ -1,6 +1,6 @@
 /// The Wet look: one drip of blood per working job, hanging over the dock's title. A drip is longer the
 /// longer its job runs and thicker the more helpers it has; it stretches under the pointer, and it lets a
-/// drop fall when its job ends.
+/// drop fall when its job ends. It moves only for one of those: at rest nothing is painted.
 namespace ward.app
 
 /// The room the drips hang in, in points.
@@ -18,9 +18,29 @@ pub struct Drip { pub key: str, pub len: f32, pub speed: f32, pub half: f32 }
 @derive(Copy, Eq, Show)
 pub struct Drop { pub x: f32, pub y: f32, pub speed: f32 }
 
-pub struct Pour { pub drips: Vec<Drip>, pub drops: Vec<Drop> }
+pub struct Pour {
+    pub drips: Vec<Drip>
+    pub drops: Vec<Drop>
+    /// What the last picture showed: each drip's length and width, and the ground.
+    priv shown: Vec<f32> = []
+}
 
 pub fn Pour.new() -> Pour { Pour { drips: [], drops: [] } }
+
+/// Something is on its way, so another frame is due.
+pub fn Pour.moves(p: Pour) -> bool { !p.drops.is_empty() || p.drips.any({ d => d.speed > 0.03 || d.speed < -0.03 }) }
+
+/// The picture on screen no longer shows this: asks once, and takes it as shown.
+pub fn Pour.is_new(mut p: Pour, ground: f32) -> bool {
+    let now: Vec<f32> = [ground]
+    for d in p.drips { now.push(d.len); now.push(d.half) }
+    let same = p.drops.is_empty() && now.len() == p.shown.len()
+    if same { for i in 0..now.len() { let gap = now[i] - p.shown[i]; if gap > 0.15 || gap < -0.15 { same = false } } }
+    if same { return false }
+    // A drop in the air leaves a picture that the next frame must replace.
+    p.shown = if p.drops.is_empty() { now } else { [] }
+    true
+}
 
 /// How far a job's drip hangs, `ms` after its run began.
 pub fn drip_len(ms: u64) -> f32 { 40.0 + std.num.min(std.f32.log2(1.0 + ms.to_f32() / 60_000.0) * 12.0, 80.0) }
@@ -30,14 +50,13 @@ fn drip_x(i: u64, n: u64, w: f32) -> f32 { (i.to_f32() + 0.5) / n.to_f32() * (w 
 
 /// One frame on: `jobs` are the working ones, `hot` the one under the pointer. A drip whose job left lets
 /// a drop go. `still`: everything stands where it ends.
-pub fn Pour.step(mut p: Pour, jobs: Vec<ward.feeds.Job>, hot: str, now: u64, clock: u64, w: f32, still: bool) {
+pub fn Pour.step(mut p: Pour, jobs: Vec<ward.feeds.Job>, hot: str, now: u64, w: f32, still: bool) {
     let n = std.num.min(jobs.len(), MOST_DRIPS)
     let next: Vec<Drip> = []
     for i in 0..n {
         let j = jobs[i].clone()
         let id = j.key.id.clone()
-        let sway: f32 = if still { 0.0 } else { std.f32.sin((clock % 1_000_000).to_f32() / 900.0 + i.to_f32() * 2.1) * 2.2 }
-        let to = drip_len(ward.feeds.since(now, j.since)) + sway + (if id == hot { 26.0 } else { 0.0 })
+        let to = drip_len(ward.feeds.since(now, j.since)) + (if id == hot { 26.0 } else { 0.0 })
         let half = 8.5 + std.num.min(j.helpers.len().to_f32() * 1.6, 8.0)
         let d = if p.drips.find_index({ o => o.key == id }) is .Some(at) { p.drips[at].clone() } else { Drip { key: id.clone(), len: if still { to } else { 18.0 }, speed: 0.0, half } }
         if still { d.len = to; d.speed = 0.0 } else {
@@ -63,9 +82,8 @@ fn melt(a: f32, b: f32, k: f32) -> f32 {
 }
 
 /// `w` by `POUR_H` points of liquid over `ground`, as opaque RGBA at `POUR_SCALE`.
-pub fn Pour.pixels(p: Pour, w: f32, clock: u64, still: bool, ground: [f32; 3]) -> Vec<u8> {
+pub fn Pour.pixels(p: Pour, w: f32, ground: [f32; 3]) -> Vec<u8> {
     let (cols, rows) = ((w * POUR_SCALE).to_u64(), (POUR_H * POUR_SCALE).to_u64())
-    let t: f32 = if still { 0.0 } else { (clock % 1_000_000).to_f32() / 1_000.0 }
     let n = p.drips.len()
     let xs: Vec<f32> = [drip_x(i, n, w) for i in 0..n]
     let far: f32 = 60.0
@@ -78,7 +96,7 @@ pub fn Pour.pixels(p: Pour, w: f32, clock: u64, still: bool, ground: [f32; 3]) -
     let deep: Vec<f32> = Vec.filled(cols * rows, 0.0)
     for ix in 0..cols {
         let x = ix.to_f32() / POUR_SCALE
-        let top = 17.0 + 5.0 * std.f32.sin(x * 0.021 + 1.0) + 3.0 * std.f32.sin(x * 0.057 + t * 0.35)
+        let top = 17.0 + 5.0 * std.f32.sin(x * 0.021 + 1.0) + 3.0 * std.f32.sin(x * 0.057)
         let near: Vec<u64> = []
         for i in 0..n { if x - xs[i] < 46.0 && xs[i] - x < 46.0 { near.push(i) } }
         for iy in 0..last {
@@ -124,7 +142,7 @@ pub fn Pour.pixels(p: Pour, w: f32, clock: u64, still: bool, ground: [f32; 3]) -
                 let (x, y) = (ix.to_f32() / POUR_SCALE, iy.to_f32() / POUR_SCALE)
                 let thick = smooth(0.1, 1.0, deep[at] / 10.5)
                 let day = 0.75 + 0.45 * std.num.max((0.7 * nz - 0.5 * nx - 0.6 * ny) / 1.049, 0.0)
-                let drift = std.f32.sin(x * 0.05 + y * 0.031 + t * 0.3) * 0.05
+                let drift = std.f32.sin(x * 0.05 + y * 0.031) * 0.05
                 let (l, r) = (drift - rx, drift + rx)
                 let key = smooth(0.7, 0.79, l) * (1.0 - smooth(0.86, 0.95, l)) * smooth(-0.6, -0.25, ry) * (1.0 - smooth(0.2, 0.5, ry)) * 0.8
                 let rim = smooth(0.8, 0.88, r) * (1.0 - smooth(0.94, 0.99, r)) * smooth(-0.5, 0.0, ry) * 0.38

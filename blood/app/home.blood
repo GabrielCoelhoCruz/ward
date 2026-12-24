@@ -151,7 +151,8 @@ pub fn Rail.dock(r: Rail) -> Plan {
         top = POUR_H + 48.0
     } else { let _ = p.line("dock-title", PAD, 14.0, if is_loading { "Loading your jobs" } else { dock_title(n) }, .Big, .Ink, 280.0) }
     for f in r.dock_troubles() {
-        let _ = p.line("problem-${f.0}", PAD, top, "${f.0.label()}: ${f.1.what}", .Meta, .Warning, DOCK_W - 2.0 * PAD)
+        let _ = p.line("problem-${f.0}", PAD, top, "${f.0.label()} is offline", .Meta, .Warning, DOCK_W - 2.0 * PAD)
+        p.pieces[p.pieces.len() - 1].help = f.1.what.clone()
         top += 24.0
     }
     let view_h = std.num.min(list.content_h, r.view_most())
