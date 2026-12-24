@@ -168,3 +168,18 @@ test "a file the user makes after an install was cut short stays when ward goes"
         assert flat("$dir/settings.json") == "{}"
     }
 }
+
+test "a file ward made still goes after one of its hooks was taken out and put back" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "$dir/settings.json"
+        let _ = installed(dir, .Claude, COMMAND)
+        let half = ward.feeds.json_of(text_of(file) ?? "") ?? .Null
+        std.sys.write_text(file, put(half, "hooks", .Some(put(half.get("hooks") ?? .Null, "PreToolUse", .None))).encode())?
+        let _ = installed(dir, .Claude, COMMAND)
+        assert commands(file, "PreToolUse") == ["$COMMAND --pre-tool"]
+        let _ = removed(dir, .Claude)
+        assert !std.sys.Fs.exists(file)?
+    }
+}

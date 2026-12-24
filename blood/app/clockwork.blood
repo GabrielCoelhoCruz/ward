@@ -63,6 +63,13 @@ priv fn Rail.expire(mut r: Rail, clock: u64) {
         if is_over { let _ = r.replies.remove(one.0) }
     }
     for one in r.prompts.clone().into_entries() {
+        if one.1 is .Unsure(_) {
+            // Its warning stays as long as its words, which could be sent again: also past a lost
+            // connection.
+            let is_typed = if r.draft is .Some(.Prompt { to, .. }) { to.key() == one.0 && !ward.feeds.is_blank(r.typed) } else { false }
+            if !is_typed && !r.kept.contains(one.0) { let _ = r.prompts.remove(one.0) }
+            continue
+        }
         let is_over = if one.1 is .Sent(until) { clock >= until } else { false }
         if is_over || !(takes.contains(one.0) || r.prompt_to(one.0).is_some()) { let _ = r.prompts.remove(one.0) }
     }

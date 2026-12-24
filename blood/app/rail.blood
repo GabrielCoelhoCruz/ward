@@ -514,7 +514,7 @@ pub fn Rail.open_draft(mut r: Rail, target: Target) {
     if r.draft.clone() is .Some(open) { r.close_draft(); if open.same_box(target) { return } }
     r.answering = .None
     r.notes.clear()
-    if target is .Prompt { to, .. } && r.prompts.lookup(to.key()) is .Some(step) && step.trouble().is_some() { let _ = r.prompts.remove(to.key()) }
+    if target is .Prompt { to, .. } && r.prompts.get_view(to.key()) is .Some(.Failed(_)) { let _ = r.prompts.remove(to.key()) }
     if target is .Find { r.find_h = r.dock().view.h; r.scroll = 0.0 }
     r.draft = .Some(target.clone())
     r.typed = match target { .Prompt { to, .. } => r.kept.lookup(to.key()) ?? "", .Text(to) => r.kept_answers.lookup(to.request()) ?? "", _ => "" }

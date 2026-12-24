@@ -112,11 +112,13 @@ pub fn install_hooks(dir: str, agent: ward.feeds.Agent, command: str) -> Vec<str
     let read = read_settings(file.path)?
     let settings = read ?? .Object { keys: std.buf.new(), values: std.buf.new() }
     if settings.get_view("hooks") is .Some(h) && !h.is_object() { fail Failed { why: "${file.path}: `hooks` is not an object; left unchanged" } }
-    let (changed, replaced) = (false, false)
+    // `ours`: some hook of ward's was there already.
+    let (changed, replaced, ours) = (false, false, false)
     for e in entries(command, agent) {
         let there = ward.feeds.at_path(settings, "/hooks/${e.event}")
         if there is .Some(l) && !l.is_array() { fail Failed { why: "${file.path}: `hooks.${e.event}` is not a list; left unchanged" } }
         let mine: Vec<std.json.Value> = [g.clone() for g in list_of(there) if list_of(g.get_view("hooks")).any({ h => same_hook(h, e.command, e.suffix) })]
+        ours = ours || !mine.is_empty()
         if mine.len() == 1 && mine[0].encode() == e.group.encode() { continue }
         changed = true
         if without_ours(settings, e.event, e.command, e.suffix) is .Some(rest) {
@@ -141,7 +143,7 @@ pub fn install_hooks(dir: str, agent: ward.feeds.Agent, command: str) -> Vec<str
         if read.is_none() {
             std.sys.Fs.make_dir_all(dir)?
             std.sys.Fs.write(file.made, [])?
-        } else if !replaced && std.sys.Fs.exists(file.made)? { std.sys.Fs.remove(file.made)? }
+        } else if !ours && std.sys.Fs.exists(file.made)? { std.sys.Fs.remove(file.made)? }
         write_settings(file.path, settings, read.is_some())?
     } catch {
         std.sys.IoError { kind, path } => fail Failed { why: "$path: ${io_words(kind)}" }
