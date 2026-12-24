@@ -55,6 +55,15 @@ test "Markdown marks do not show, and what they mark does" {
     assert said.contains("• 2 * 3 stays") && said.contains("#1234 is open")
 }
 
+test "a link shows its words and not its address" {
+    assert plain("fix [the VPS](t3-context://v1/environment/e1) and [two](https://a.b/c_(d)) now") == "fix the VPS and two now"
+    for same in ["stays [open", "[ ] todo", "list[i] (see below)", "[]", "![", "[a](b", ""] { assert plain(same) == same }
+    let g = rig(jobs_rail())
+    g.click("job-title-quiet")
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .Some(ward.feeds.Context { asked: .Some("fix it on [the VPS](t3-context://v1/environment/e1)"), said: .Some("Fine."), change: .None }) }))
+    assert g.text("asked-0") == "you: fix it on the VPS"
+}
+
 test "a message typed in the dock goes to that job once, with Return or Send" {
     for with_button in [false, true] {
         let g = job_rig("done", "Split and tested.")
