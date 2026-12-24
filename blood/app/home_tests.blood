@@ -25,7 +25,7 @@ test "Got it clears a finished job until it runs again" {
 }
 
 test "a press on a job or its Open button opens the thread and answers nothing" {
-    for one in ["card-act-ask", "card-title-ask", "job-title-big"] {
+    for one in ["card-act-bad", "card-title-ask", "job-title-big"] {
         let g = rig(jobs_rail())
         g.click(one)
         assert g.s.rail.orders.len() == 1 && g.s.rail.orders[0] is .Open { jump: .T3(_), .. } && g.s.rail.replies.is_empty()
@@ -54,4 +54,27 @@ test "with nothing going on the dock says so" {
     r.shows_jobs = true
     let g = rig(move r)
     assert g.text("dock-title") == "Nothing needs you" && g.text("work-title") == "Nothing is working"
+}
+
+test "Answer opens the answer card on that job's request and sends nothing by itself" {
+    let g = rig(jobs_rail())
+    assert g.text("card-act-ask") == "Answer"
+    g.click("card-act-ask")
+    assert g.s.rail.answering is .Some(card) && card.request == .Some("r-ask") && g.s.rail.replies.is_empty()
+}
+
+test "the closed dock counts what needs the user, and is only a drop when nothing does" {
+    assert closed_rig(jobs_rail()).text("tab-count", .Strip) == "3"
+    let r = first_run()
+    r.shows_jobs = true
+    let g = closed_rig(move r)
+    assert !g.has("tab-count", .Strip) && g.has("tab-drop", .Strip)
+}
+
+test "Got it is kept between runs, and a broken settings file still starts" {
+    let g = rig(jobs_rail())
+    g.click("card-act-done")
+    let kept = Saved.read(g.s.saved().text())
+    assert kept.seen.contains("done") && kept.panel == "jobs"
+    assert Saved.read("{\"seen\":3,\"panel\":7}").panel == "jobs"
 }

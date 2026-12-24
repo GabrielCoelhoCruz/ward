@@ -72,6 +72,8 @@ pub enum Msg {
     OpenSession(ward.feeds.Key)
     Demo
     ToggleAlert
+    /// The panel lists jobs, or every session.
+    ShowJobs(bool)
     /// The panel under the menu bar.
     UseHud
     UseEdge { left: bool }
@@ -89,6 +91,8 @@ pub enum Msg {
 pub fn State.new(saved: Saved, judge: Judge, move folders: Vec<str>) -> State {
     let s = State { rail: Rail.new(judge), plugins: Plugins.new(grants_of(saved.grants)), folders: move folders, jobs: [], alerts: [] }
     s.rail.alert = saved.alert
+    s.rail.shows_jobs = saved.panel == "jobs"
+    s.rail.seen_jobs = saved.seen.clone()
     s.rail.layout = if saved.layout == "edge" { .Edge } else { .Hud }
     s.rail.is_left = saved.edge == "left"
     s.jobs.push(.Load { folders: s.folders.clone() })
@@ -104,13 +108,13 @@ pub fn State.use_edge_once(mut s: State, left: bool) {
 
 pub fn State.saved(s: State) -> Saved {
     let (layout, left) = s.kept ?? (s.rail.layout, s.rail.is_left)
-    Saved { layout: if layout is .Edge { "edge" } else { "hud" }, edge: if left { "left" } else { "right" }, alert: s.rail.alert, grants: names_of(s.plugins.grants) }
+    Saved { layout: if layout is .Edge { "edge" } else { "hud" }, edge: if left { "left" } else { "right" }, alert: s.rail.alert, panel: if s.rail.shows_jobs { "jobs" } else { "sessions" }, seen: s.rail.seen_jobs.clone(), grants: names_of(s.plugins.grants) }
 }
 
 /// What `win` shows now.
 pub fn State.plan(s: State, win: Win, clock: u64) -> Plan {
     match win {
-        .Panel => if s.rail.shows_jobs { s.rail.dock() } else { s.rail.panel(clock, s.plugins.sections()) }
+        .Panel => s.rail.panel(clock, s.plugins.sections())
         .Strip => s.rail.strip(clock)
         .Card => s.rail.card(clock)
         .Box => {
@@ -206,6 +210,7 @@ pub fn update(mut s: State, move msg: Msg, at: At) {
         .OpenSession(key) => s.rail.open_session(key)
         .Demo => s.rail.show_demo(clock)
         .ToggleAlert => { s.rail.alert = !s.rail.alert; s.is_unsaved = true }
+        .ShowJobs(yes) => { if s.rail.is_open { s.rail.close() }; s.rail.shows_jobs = yes; s.is_unsaved = true }
         .UseHud => s.move_to(.Hud, s.rail.is_left)
         .UseEdge { left } => s.move_to(.Edge, left)
         .Reload => { s.plugins.all = []; s.jobs.push(.Load { folders: s.folders.clone() }); s.changed() }
@@ -244,6 +249,7 @@ priv fn State.act(mut s: State, win: Win, act: Act, clock: u64) {
     match act {
         .Grant(g) => if s.plugins.grant(g, clock) { s.is_unsaved = true; s.changed() }
         .Command { plugin, command } => if s.rail.is_open && s.plugins.rested(plugin, clock) { s.jobs.push(.Run { plugin: plugin.clone(), command: command.clone(), grants: s.plugins.grants.clone(), facts: s.rail.facts() }) }
+        .Seen { .. } => { s.rail.act(.Row, act, clock); s.is_unsaved = true }
         _ => s.rail.act(if win is .Card { .Card } else { .Row }, act, clock)
     }
 }

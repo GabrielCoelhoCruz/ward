@@ -25,7 +25,7 @@ priv fn j_board(threads: Vec<Thread>) -> Board {
 
 priv fn j_name(s: JobState) -> str { match s { .Asks => "Asks", .Failed => "Failed", .Finished => "Finished", .Working => "Working", .OnOthers => "OnOthers" } }
 
-priv fn j_list(threads: Vec<Thread>) -> Vec<str> { ["${j.thread} ${j_name(j.state)} ${j.helpers.len()}" for j in jobs(j_board(threads), J_NOW)] }
+priv fn j_list(threads: Vec<Thread>) -> Vec<str> { ["${j.key.id} ${j_name(j.state)} ${j.helpers.len()}" for j in jobs(j_board(threads), J_NOW)] }
 
 test "helpers of helpers fold into the job the user started" {
     assert j_list([j_thread("a", "completed"), j_helper("b", "a", "running"), j_helper("c", "b", "running"), j_helper("d", "a", "completed")]) == ["a Working 2"]
@@ -54,7 +54,7 @@ test "finished and failed show until the user opens the thread" {
     let before = j_thread("before", "completed")
     before.visited_at = j_at(8)
     let b = j_board([done, bad, seen])
-    assert ["${j.thread} ${j_name(j.state)}" for j in jobs(b, J_NOW)] == ["bad Failed", "done Finished"]
+    assert ["${j.key.id} ${j_name(j.state)}" for j in jobs(b, J_NOW)] == ["bad Failed", "done Finished"]
     assert jobs(b, J_NOW)[0].error == .Some("no space left")
     assert j_list([before]) == ["before Finished 0"]
 }
@@ -77,8 +77,8 @@ test "a helper's question makes its job ask, and the longest wait is first" {
     let b = j_thread("b", "running")
     b.pending = .Some(Pending { id: "r", kind: "command", created_at: j_at(3) })
     let all = jobs(j_board([j_thread("a", "completed"), h, b, j_thread("c", "completed")]), J_NOW)
-    assert [j.thread.clone() for j in all] == ["b", "a", "c"]
-    assert all[1].asks == ["h"] && all[1].project == "ward"
+    assert [j.key.id.clone() for j in all] == ["b", "a", "c"]
+    assert all[1].asks == [Key.new(.T3, "h")] && all[1].project == "ward"
 }
 
 test "parents that loop or are gone do not hang or hide the thread" {
@@ -101,4 +101,20 @@ test "a thread carries its model, its open pull requests and its tasks" {
     let t = t3_thread(v)?
     assert t.model == "claude-opus-5-6" && t.parent == .Some("r") && t.tasks == ["monitor"]
     assert [p.number for p in t.pulls] == [14]
+}
+
+test "sessions of the other tools are jobs too, so no request waits unseen" {
+    let b = j_board([j_thread("a", "running")])
+    let ask = Session { key: Key.new(.Claude, "c"), title: "Hook", dir: "/x/api", base: .Running, since: J_NOW - 9_000 }
+    ask.asks.push(Ask { id: "q", kind: .Approval, summary: "Bash: make", since: J_NOW - 5_000 })
+    b.upsert(ask)
+    let bad = Session { key: Key.new(.Codex, "x"), title: "Bad", dir: "", base: .Error, since: J_NOW - 9_000 }
+    bad.detail = .Some("exit 1")
+    b.upsert(bad)
+    b.upsert(Session { key: Key.new(.OpenCode, "old"), title: "Old", dir: "", base: .Done, since: J_NOW - DONE_TTL_MS })
+    let all = jobs(b, J_NOW)
+    assert [j.key.id.clone() for j in all] == ["c", "x", "a"]
+    assert all[0].project == "api" && all[0].asks == [Key.new(.Claude, "c")] && all[1].error == .Some("exit 1")
+    b.dismiss(Key.new(.Codex, "x"))
+    assert jobs(b, J_NOW).len() == 2
 }

@@ -20,7 +20,8 @@ pub fn Rail.act(mut r: Rail, pane: Pane, act: Act, clock: u64) {
         .Steer(now) => r.choose(now)
         .Clear(key) => r.dismiss(key)
         .Thread(id) => r.orders.push(.Open { jump: .T3(id.clone()), title: if r.board.t3_threads.get_view(id) is .Some(t) { t.title.clone() } else { "" } })
-        .Seen { id, since } => r.seen_jobs.insert(id.clone(), since)
+        .Answer(key) => r.answer_one(key)
+        .Seen { key, since } => if key.tool is .T3 { r.seen_jobs.insert(key.id.clone(), since) } else { r.dismiss(key) }
         .Others => r.shows_others = !r.shows_others
         .Undo { key, checkpoint } => r.press_undo(key, checkpoint, clock)
         .Unfold { ask, key } => {
@@ -103,7 +104,7 @@ pub fn Rail.wheel(mut r: Rail, win: Win, dy: f32, clock: u64) {
     }
     if !(win is .Panel) || !r.is_open { return }
     let p = r.panel(clock, Plan.new(PANEL_W))
-    let to = std.num.clamp(r.scroll - dy, 0.0, std.num.max(p.content_h - r.view_most(), 0.0))
+    let to = std.num.clamp(r.scroll - dy, 0.0, std.num.max(p.content_h - p.view.h, 0.0))
     if to == r.scroll { return }
     r.close_draft()
     r.scroll = to

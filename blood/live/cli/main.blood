@@ -240,6 +240,11 @@ priv fn follow(link: ward.live.Link, typed: std.sync.Channel<str>) needs { App }
         if got is .Ok(l) {
             let w = l.split(" ")
             if w[0] == "quit" { return }
+            if w[0] == "jobs" {
+                let all = ward.feeds.jobs(board, now)
+                say("jobs ${all.len()} of ${board.t3_threads.len()} threads\n")
+                for j in all { say("job ${j.state} ${j.key.tool.label()} ${j.key.id} helpers ${j.helpers.len()} prs ${j.pulls.len()}\n") }
+            }
             for s in board.sessions {
                 if w.len() < 2 || s.key.id != w[1] { continue }
                 if s.top_ask() is .Some(a) && a.reply is .Some(to) {

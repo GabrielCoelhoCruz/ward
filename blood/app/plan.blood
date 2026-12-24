@@ -60,8 +60,10 @@ pub enum Act {
     Clear { key: ward.feeds.Key }
     /// Opens a job's thread in T3 Code.
     Thread { id: str }
+    /// Opens the answer card on the request of this session.
+    Answer { key: ward.feeds.Key }
     /// The user has seen how this job ended.
-    Seen { id: str, since: u64 }
+    Seen { key: ward.feeds.Key, since: u64 }
     /// Shows or folds the jobs that wait on other people.
     Others
     Undo { key: ward.feeds.Key, checkpoint: str }

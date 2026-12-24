@@ -27,7 +27,7 @@ pub fn day_of(local_s: i64) -> u32 {
 pub fn place(s: State, win: Win, w: f32, h: f32) -> Option<ui.app.Point> {
     let a = s.anchor?
     if s.rail.layout is .Hud || win is .Box && s.rail.layout is .Hud {
-        let x = std.num.clamp(a.x - PANEL_W / 2.0, a.left + 8.0, std.num.max(a.right - PANEL_W - 8.0, a.left + 8.0))
+        let x = std.num.clamp(a.x - w / 2.0, a.left + 8.0, std.num.max(a.right - w - 8.0, a.left + 8.0))
         let y = a.y - 4.0 - h
         return .Some(ui.app.Point { x, y })
     }
@@ -93,6 +93,8 @@ priv const EDGE_LEFT: u32 = 8
 priv const RELOAD: u32 = 9
 priv const FORGET: u32 = 10
 priv const QUIT: u32 = 11
+priv const JOBS: u32 = 12
+priv const SESSIONS: u32 = 13
 
 /// The menu bar menu. A shortcut another app holds says so.
 pub fn menu(s: State, has_space: bool, has_answer: bool) -> Vec<ward.os.MenuLine> {
@@ -103,6 +105,9 @@ pub fn menu(s: State, has_space: bool, has_answer: bool) -> Vec<ward.os.MenuLine
     out.push(.Item { id: NEXT, title: if hud { OPEN_NEXT.clone() } else { "$OPEN_NEXT  $space" } })
     out.push(.Item { id: ALERT, title: "Alert on new ask or finished run", checked: s.rail.alert })
     out.push(.Item { id: DEMO, title: SHOW_DEMO })
+    out.push(.Separator)
+    out.push(.Item { id: JOBS, title: "List jobs", checked: s.rail.shows_jobs })
+    out.push(.Item { id: SESSIONS, title: "List every session", checked: !s.rail.shows_jobs })
     out.push(.Separator)
     out.push(.Item { id: HUD, title: "Floating HUD (menu bar + hotkey)", checked: hud })
     out.push(.Item { id: EDGE_RIGHT, title: "Screen-edge rail: right", checked: !hud && !s.rail.is_left })
@@ -127,6 +132,8 @@ pub fn chosen(id: u32) -> Option<Msg> {
         EDGE_LEFT => .Some(.UseEdge { left: true })
         RELOAD => .Some(.Reload)
         FORGET => .Some(.ForgetGrants)
+        JOBS => .Some(.ShowJobs(true))
+        SESSIONS => .Some(.ShowJobs(false))
         QUIT => .Some(.Quit)
         _ => .None
     }

@@ -16,6 +16,15 @@ pub fn Rail.answer_oldest(mut r: Rail) {
     r.answer_on_card(r.next_open_ask())
 }
 
+/// Opens the card on `key`'s request, or its session when the card can't take it.
+pub fn Rail.answer_one(mut r: Rail, key: ward.feeds.Key) {
+    let .Some(s) = r.session(key) else { return }
+    let id = if s.top_ask() is .Some(a) { a.id.clone() } else { "" }
+    if !r.open_asks().any({ a => a.id == id }) { r.open_session(key); return }
+    r.close_draft()
+    r.answer_on_card(.Some(id))
+}
+
 /// The asks the card can take, oldest first: answerable, with no answer on its way.
 priv fn Rail.open_asks(r: Rail) -> Vec<ward.feeds.Ask> {
     let out: Vec<ward.feeds.Ask> = []

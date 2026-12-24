@@ -1,4 +1,5 @@
-/// A job is one thread the user started, with every helper that works under it. The panel shows
+/// A job is one thing the user started: a session, or a T3 Code thread with every helper that works
+/// under it. The panel shows
 /// jobs, not threads: a Mac with 5,830 threads had 85 open ones and 14 jobs worth a line.
 namespace ward.feeds
 
@@ -24,13 +25,13 @@ pub struct Helper { pub title: str, pub thread: str, pub model: str, pub moved: 
 
 @derive(Eq, Show)
 pub struct Job {
-    pub thread: str
+    pub key: Key
     pub title: str
     pub project: str
     pub model: str
     pub state: JobState
-    /// The threads that wait for an answer: the job's own, or its helpers'.
-    pub asks: Vec<str>
+    /// The sessions that wait for an answer: the job's own, or its helpers'.
+    pub asks: Vec<Key>
     /// When its state began: the run's start while it works, its end after.
     pub since: u64
     /// The last change of the job or a working helper.
@@ -39,6 +40,10 @@ pub struct Job {
     pub helpers: Vec<Helper>
     pub pulls: Vec<Pull>
     pub error: Option<str>
+    /// What it said last, when its feed sends that.
+    pub said: Option<str> = .None
+    /// Its feed is down, so it may have moved on.
+    pub is_stale: bool = false
 }
 
 priv fn t3_runs(t: Thread) -> bool { t.status == "preparing" || t.status == "queued" || t.status == "starting" || t.status == "running" || t.status == "waiting" }
@@ -78,25 +83,24 @@ pub fn jobs(board: Board, now: u64) -> Vec<Job> {
         }
     }
     // Newest first in each group, except asks: the one that waited longest is first.
-    let order: Vec<(JobState, u64, str)> = []
-    let made: Map<str, Job> = Map.new()
+    let made: Vec<Job> = []
     for id in roots {
         let .Some(t) = threads.get_view(id) else { continue }
         let .Some(j) = job_of(board, t, under.lookup(id) ?? [], now) else { continue }
-        order.push((j.state, if j.state is .Asks { j.since } else { u64.MAX - j.since }, id.clone()))
-        made.insert(id.clone(), j)
+        made.push(j)
     }
+    for s in board.sessions { if !(s.key.tool is .T3) && job_of_session(s, now) is .Some(j) { made.push(j) } }
+    let order: Vec<(JobState, u64, Key, u64)> = []
+    for i in 0..made.len() { order.push((made[i].state, if made[i].state is .Asks { made[i].since } else { std.u64.MAX - made[i].since }, made[i].key.clone(), i)) }
     order.sort()
-    let out: Vec<Job> = []
-    for o in order { if made.remove(o.2) is .Some(j) { out.push(j) } }
-    out
+    [made[o.3].clone() for o in order]
 }
 
 priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job> {
     let started = time_of(t.latest_run_started_at) ?? time_of(t.updated_at) ?? now
     let ended = time_of(t.latest_run_completed_at)
     let moved = time_of(t.updated_at) ?? now
-    let asks: Vec<str> = if t.pending.is_some() { [t.id.clone()] } else { [] }
+    let asks: Vec<Key> = if t.pending.is_some() { [Key.new(.T3, t.id)] } else { [] }
     let asked: Option<u64> = if t.pending is .Some(p) { .Some(time_of(p.created_at) ?? now) } else { .None }
     let helpers: Vec<Helper> = []
     for id in under {
@@ -104,7 +108,7 @@ priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job
         let at = time_of(h.updated_at) ?? now
         moved = std.num.max(moved, at)
         if h.pending is .Some(p) {
-            asks.push(id.clone())
+            asks.push(Key.new(.T3, id))
             let since = time_of(p.created_at) ?? now
             asked = .Some(std.num.min(asked ?? since, since))
         }
@@ -121,7 +125,7 @@ priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job
         else if t.status == "completed" && unseen { .Finished }
         else { return .None }
     .Some(Job {
-        thread: t.id.clone()
+        key: Key.new(.T3, t.id)
         title: filled(trim(t.title)) ?? "T3 Code thread"
         project: board.t3_names.lookup(t.project_id) ?? ""
         model: t.model.clone()
@@ -132,5 +136,33 @@ priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job
         helpers
         pulls: t.pulls.clone()
         error: if t.status == "failed" { t.last_error.clone() } else { .None }
+    })
+}
+
+/// A session of another tool. Those have no helpers, and their rows leave the board by themselves.
+priv fn job_of_session(s: Session, now: u64) -> Option<Job> {
+    if s.dismissed { return .None }
+    let state: JobState = match s.state() {
+        .NeedsApproval | .NeedsInput => .Asks
+        .Error => .Failed
+        .Running => .Working
+        .Done => if since(now, s.since) < DONE_TTL_MS { .Finished } else { return .None }
+        .Idle => return .None
+    }
+    .Some(Job {
+        key: s.key.clone()
+        title: s.title.clone()
+        project: folder_name(s.dir)
+        model: ""
+        state
+        asks: if state is .Asks { [s.key.clone()] } else { [] }
+        since: s.waiting_since() ?? s.since
+        // Its feed does not say when it last moved, so it never reads as quiet.
+        moved: now
+        helpers: []
+        pulls: []
+        error: if state is .Failed { s.detail.clone() } else { .None }
+        said: s.summary.clone()
+        is_stale: s.stale
     })
 }

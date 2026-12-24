@@ -531,6 +531,7 @@ fn Rail.draft_slot(r: Rail, mut p: Plan, target: Target, x: f32, y: f32, gap: f3
 
 /// The open panel. `tail`: what goes under the rows, in list points.
 pub fn Rail.panel(r: Rail, clock: u64, move tail: Plan) -> Plan {
+    if r.shows_jobs { return r.dock() }
     let list = r.list(clock)
     let p = Plan.new(PANEL_W)
     let header = Header.of(r.board, r.now)
@@ -613,6 +614,7 @@ priv fn keycap(mut p: Plan, key: str, x: f32, y: f32, keys: str) -> f32 {
 
 /// The closed rail: how many need you, how long the oldest has waited, and a glyph for each row.
 pub fn Rail.strip(r: Rail, clock: u64) -> Plan {
+    if r.shows_jobs { return r.closed_dock() }
     let p = Plan.new(STRIP_W)
     let y: f32 = 6.0
     let n = r.board.attention()
