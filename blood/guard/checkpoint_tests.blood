@@ -384,3 +384,23 @@ test "a repository whose folder name ends in a space gets its checkpoint, and un
         }?
     }
 }
+
+/// A disk that won't say what stands at a path that ends in `notes`.
+priv layer Fs.Shut: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with("/notes") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "an undo that can't look at a new file says so, and works once it can" {
+    provide { std.sys.Host } {
+        in_repo(true) { r =>
+            let cp = taken(r, "s1", "first", 1_000)?
+            put(r, "notes/new.md", "new\n")?
+            assert (provide { Fs.Shut } { refusal(r, cp.id) }) != "" && text_of(r, "notes/new.md") == "new\n"
+            assert refusal(r, cp.id) == "" && text_of(r, "notes/new.md") == "(none)"
+        }?
+    }
+}

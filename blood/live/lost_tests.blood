@@ -1,0 +1,43 @@
+/// Failure modes: a tool takes a message and its answer gets lost, ward says the message didn't go,
+/// and the user sends it twice; or a message that never left reads as one that may have.
+namespace ward.live
+
+priv const MAYBE: str = "may have arrived: "
+
+test "a message whose answer got lost may have arrived, and one that never left did not" {
+    provide { Machine } {
+        let log = with_fake([], { f =>
+            f.reply("dispatchCommand", ["CLOSE"])
+            f.route("/api/session/ses_a/prompt", 0, "")
+        }, { mut app, link, p, f =>
+            let log: Vec<str> = []
+            for to in [ward.feeds.PromptTo.T3("t9"), .OpenCode("ses_a")] { log.push(app.outcome(link, link.send(.Prompt { to: to.clone(), text: "ship it", delivery: .Queue }))) }
+            log.push("arrived ${f.count("ship it")}")
+            // Nothing listens on port 1.
+            let _ = try std.sys.write_text("${p.t3_home}/userdata/server-runtime.json", "{\"origin\":\"http://127.0.0.1:1\"}")
+            let _ = try std.sys.write_text(opencode_file(p.home), "{\"url\":\"http://127.0.0.1:1\",\"password\":\"pw\"}")
+            for to in [ward.feeds.PromptTo.T3("t9"), .OpenCode("ses_a")] { log.push(app.outcome(link, link.send(.Prompt { to: to.clone(), text: "ship it", delivery: .Queue }))) }
+            log
+        })?
+        dbg(std.text.join(log, " / "))
+        assert log[0].starts_with(MAYBE) && log[1].starts_with(MAYBE) && log[2] == "arrived 2" && log[3].starts_with("failed: ") && log[4].starts_with("failed: ")
+    }
+}
+
+test "a reply Capy took and never confirmed goes again as the same message" {
+    provide { Machine } {
+        let log = with_fake([], { f => f.route("/api/v1/threads/jam_1/message", 0, "") }, { mut app, link, p, f =>
+            let _ = try std.sys.write_text("${p.home}/key", "capy_test_key")
+            for text in ["ship it", "ship it", "ship it now"] {
+                let to = ward.feeds.Reply { route: .Capy { thread: "jam_1", ask: "a1" }, shape: capy_box() }
+                let _ = app.outcome(link, link.send(.Answer { to, answer: .Text(text.clone()) }))
+            }
+            [ward.feeds.str_at(ward.feeds.json_of(s.split("\r\n\r\n")[1]) ?? .Null, "clientKey") ?? "-" for s in f.saw()]
+        })?
+        assert log.len() == 3 && log[0] != "-" && log[0] == log[1] && log[1] != log[2]
+    }
+}
+
+test "a tool ward never reached was sent nothing" {
+    assert failure(.Timeout(.Connect)) == .Refused && failure(.Timeout(.Header)) == .TimedOut
+}

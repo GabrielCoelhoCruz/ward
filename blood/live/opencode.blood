@@ -84,9 +84,9 @@ fn opencode_send(p: Places, out: ward.feeds.Outgoing, within_ms: u64) -> Option<
             else if code == 404 { .Some(.Failed("no such session")) }
             else { .Some(.Failed("HTTP $code")) }
         }
-        CallFailed.TimedOut => .Some(.Failed("timed out"))
+        CallFailed.TimedOut => .Some(lost(out, "timed out"))
         CallFailed.Refused => .Some(.Failed("OpenCode's service refused the connection"))
-        CallFailed.Broken(why) => .Some(.Failed(why.clone()))
+        CallFailed.Broken(why) => .Some(lost(out, why))
         refused => .Some(.Failed(refused.text()))
     }
 }

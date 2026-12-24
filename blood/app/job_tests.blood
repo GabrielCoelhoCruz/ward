@@ -245,6 +245,25 @@ test "a message that fails is kept, whatever was typed since, and a second one w
     }
 }
 
+test "a message that may have arrived says so for as long as its words could go again" {
+    let unsure = "May have arrived. Check before resending."
+    let g = job_rig("done", "Done.")
+    g.click("write")
+    g.type_text("Ship it")
+    g.tell(.Enter)
+    g.tell(.Heard(.Sent { out: .Prompt { to: .T3("done"), text: "Ship it", delivery: .Queue }, failed: .Some("timed out"), is_unsure: true }))
+    assert g.text("prompt-failure-head") == unsure
+    g.s.rail.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
+    g.wait(1_000)
+    g.s.rail.board.set_health(.T3, .Live(0))
+    g.wait(1_000)
+    assert g.text("prompt-failure-head") == unsure
+    g.click("write")
+    assert g.s.rail.typed == "Ship it" && g.text("prompt-failure-head") == unsure
+    g.tell(.Enter)
+    assert g.sent().contains("done>Ship it") && !g.has("prompt-failure-head")
+}
+
 test "a session that is not T3 Code's takes a message only while it is idle" {
     let r = first_run()
     r.shows_jobs = true

@@ -70,7 +70,7 @@ fn call(url: str, auth: str, body: Option<str>, within_ms: u64) -> str needs { W
 
 fn failure(kind: http.RequestError) -> CallFailed {
     match kind {
-        .Connect(_) => .Refused
+        .Connect(_) | .Timeout(.Connect) => .Refused
         .Timeout(_) => .TimedOut
         .Cancelled => .Broken("ward is closing")
         .Transport(detail) | .BodyRead(detail) => .Broken(detail.clone())

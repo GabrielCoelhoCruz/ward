@@ -29,8 +29,8 @@ pub struct Changes { pub stat: str, pub checkpoint: str }
 
 @derive(Eq, Show)
 pub enum Heard {
-    /// `failed`: why it didn't go.
-    Sent { out: ward.feeds.Outgoing, failed: Option<str> = .None }
+    /// `failed`: why it didn't go. `is_unsure`: it left, and no answer says whether it arrived.
+    Sent { out: ward.feeds.Outgoing, failed: Option<str> = .None, is_unsure: bool = false }
     JumpFailed { jump: ward.feeds.Jump, why: str }
     Context { ask: str, context: Option<ward.feeds.Context> }
     Read { key: ward.feeds.Key, context: Option<ward.feeds.Context> }

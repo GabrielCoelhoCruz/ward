@@ -219,6 +219,8 @@ test "a message goes to an idle session, says Sent, then clears" {
     assert !g.has("prompt-status-oc5")
     g.tell(.Heard(.Sent { out, failed: .Some("busy") }))
     assert g.text("prompt-failure-oc5-head") == "Message not sent"
+    g.tell(.Heard(.Sent { out: .Prompt { to: .OpenCode("oc5"), text: "run it again", delivery: .Queue }, failed: .Some("timed out"), is_unsure: true }))
+    assert g.text("prompt-failure-oc5-head") == "May have arrived. Check before resending."
 }
 
 test "one text box at a time, its button closes it, and it goes when its ask does" {

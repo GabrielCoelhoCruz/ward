@@ -254,9 +254,8 @@ priv fn Rail.row(r: Rail, mut p: Plan, s: ward.feeds.Session, y: f32, is_next: b
     if r.jump_errors.lookup(s.key) is .Some(e) { let _ = p.line("jump-error-$id", x, at + 6.0, "Could not open: ${e.0}", .Small, .Danger, DETAIL_W); at += 20.0 }
     if r.notes.lookup(s.key) is .Some(note) { at += 6.0 + p.lines("note-$id", x, at + 6.0, Type.Small.fit_lines(note, DETAIL_W, 2), .Small, .Danger, DETAIL_W) }
     if r.prompts.lookup(s.key) is .Some(step) {
-        match step {
-            .Failed(why) => at += 6.0 + failure(mut p, "prompt-failure-$id", x, at + 6.0, MESSAGE_NOT_SENT, why, DETAIL_W, 1)
-            _ => { let _ = p.line("prompt-status-$id", x, at + 6.0, if step is .Sending { SENDING } else { "Sent" }, .Small, .Muted, DETAIL_W); at += 20.0 }
+        if step.trouble() is .Some(t) { at += 6.0 + failure(mut p, "prompt-failure-$id", x, at + 6.0, t.0, t.1, DETAIL_W, 1) } else {
+            let _ = p.line("prompt-status-$id", x, at + 6.0, if step is .Sending { SENDING } else { "Sent" }, .Small, .Muted, DETAIL_W); at += 20.0
         }
     }
     if to is .Some(t) { at += r.draft_slot(mut p, .Prompt { to: t.clone(), delivery: .Queue }, x, at + 8.0, 8.0, DETAIL_W) }

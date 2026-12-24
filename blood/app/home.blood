@@ -189,9 +189,9 @@ fn Rail.reply_box(r: Rail, mut p: Plan, j: ward.feeds.Job, to: Option<Target>, t
     if r.replies.lookup(request) is .Some(.Failed(why)) { y += failure(mut p, "reply-failure", PAD, y, ANSWER_NOT_SENT, why, room, 1) + 8.0 }
     if to is .Some(.Prompt { to: key, .. }) {
         match r.prompts.lookup(key.key()) {
-            .Some(.Failed(why)) => y += failure(mut p, "reply-failure", PAD, y, MESSAGE_NOT_SENT, why, room, 1) + 8.0
             .Some(.Sending) => is_sending = true
-            _ => {}
+            .Some(step) => if step.trouble() is .Some(t) { y += failure(mut p, "reply-failure", PAD, y, t.0, t.1, room, 1) + 8.0 }
+            .None => {}
         }
     }
     if is_sending || to.is_none() { let _ = p.line("reply-status", PAD, y + 5.0, SENDING, .Meta, .Muted, room); y += FIELD_H + 10.0 }

@@ -3,6 +3,7 @@
 namespace ward.live
 
 /// What the server answers on the newest route that fits: `path` whole, or its start before a `*`.
+/// Status 0 takes the request and hangs up without an answer.
 struct Route { path: str, status: u64 = 200, body: str = "{}" }
 
 /// What a WebSocket client's message gets back: to the first one that holds `when`, `send` with `ID`
@@ -88,6 +89,7 @@ priv fn serve_one(f: Fake, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } f
                     }
                     hit
                 } }
+                if r.status == 0 { return }
                 return std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${r.status} X\r\nContent-Type: application/json\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"))?
             }
         }
