@@ -8,14 +8,18 @@ fn catch_rig() -> Rig { let r = jobs_rail(); r.lists = false; rig(move r) }
 
 fn t3(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.T3, id) }
 
-/// `id`'s last message arrived.
+/// `id`'s last message arrived, once the dock asked for it. What it reads before that has nothing to say.
 fn Rig.says(mut g: Rig, id: str, last: str) {
+    for _ in 0..6u64 {
+        if g.s.rail.reading.contains(t3(id)) { break }
+        for key in [k.clone() for k in g.s.rail.reading.keys_view()] { g.tell(.Heard(.Read { key: key.clone(), context: .None })) }
+    }
     g.tell(.Heard(.Read { key: t3(id), context: .Some(ward.feeds.Context { asked: .None, said: .Some(last.clone()), change: .None, last: .Some(last.clone()) }) }))
     g.wait(1_000)
 }
 
 /// All the words of a text that takes several lines.
-fn Rig.all(g: Rig, key: str) -> str { std.text.join([p.text() for p in g.plan().pieces if p.key.starts_with("$key-")], " ") }
+fn Rig.all(g: Rig, key: str) -> str { std.text.join([p.text() for p in g.plan().pieces if p.key.starts_with("$key-")], " ").replace("  ", " ") }
 
 fn reads(g: Rig) -> u64 { g.s.rail.orders.filter({ o => o is .Read(_) }).len() }
 
@@ -84,6 +88,8 @@ test "a choice that publishes waits until the whole message has shown" {
     assert g.sent() == "" && g.s.rail.scroll > 0.0
     for _ in 0..40u64 { if g.has("deal-unread") { g.click("deal-pick-0") } }
     assert g.sent() == "" && !g.has("deal-unread")
+    // The buttons just opened, so they rest first.
+    g.wait(400)
     g.click("deal-pick-0")
     assert g.sent() == "done>1. Publish now"
 }
@@ -109,7 +115,7 @@ test "Next keeps a job that waits, and Got it clears one that ended" {
     g.click("deal-next")
     assert g.text("deal-title") != "Local music player" && g.s.rail.jobs().any({ j => j.key.id == "ask" }) && g.s.rail.round.done == 1
     g.deal("done")
-    assert g.text("deal-next") == "Got it ›"
+    assert g.label("deal-next") == "Got it ›"
     g.click("deal-next")
     assert !g.s.rail.jobs().any({ j => j.key.id == "done" }) && g.s.saved().seen.contains("done")
 }

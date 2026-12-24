@@ -154,6 +154,15 @@ fn Rail.new_round(mut r: Rail) {
     for one in r.told.clone().into_entries() { if !(one.1.words is .Ready(_)) { let _ = r.told.remove(one.0) } }
 }
 
+/// Deals `id`'s card with `last` as its message, for a picture.
+fn Rail.scene_card(mut r: Rail, id: str, last: str) {
+    let all = r.jobs()
+    let .Some(i) = all.find_index({ j => j.key.id == id }) else { return }
+    r.round.done = 1
+    r.told.insert(all[i].key.clone(), Told { since: all[i].since, words: .Ready(ward.feeds.Context { asked: .None, said: .Some(last.clone()), change: .None, last: .Some(last.clone()) }) })
+    r.turn_to(.Some(Dealt { key: all[i].key.clone(), since: all[i].since }))
+}
+
 // ---------------------------------------------------------------- presses
 
 /// What the card's buttons were drawn for: with other words under them a press waits again.
@@ -260,6 +269,14 @@ priv fn Rail.deal(r: Rail, j: ward.feeds.Job) -> Deal {
     Deal { job: j.clone(), head: gist.head.clone(), rest: gist.rest.clone(), whole, gist, options: [] }
 }
 
+/// The message under its headline, which stands over it already.
+priv fn after_head(whole: str, head: str) -> str {
+    if !whole.starts_with(head) || head.is_empty() { return whole.clone() }
+    let at = head.len()
+    while at < whole.len() && (whole.byte(at) == '.' || whole.byte(at) == ':' || whole.byte(at) == ' ' || whole.byte(at) == '\n') { at += 1 }
+    whole[at..].clone()
+}
+
 /// A question the card shows all of without a press.
 priv fn is_short(words: str) -> bool { Type.Read.wrap(words, DOCK_W - 2.0 * PAD).len() <= REST_LINES }
 
@@ -280,7 +297,7 @@ priv fn headline(text: str) -> (Vec<str>, Type) {
 // ---------------------------------------------------------------- drawing
 
 /// A choice's words: as wide as this, on so many lines.
-priv const PICK_W: f32 = DOCK_W - 24.0 - 28.0
+priv const PICK_W: f32 = DOCK_W - 2.0 * PAD - 24.0
 priv const PICK_LINES: u64 = 4
 
 /// The card's words, from 0 down: what scrolls.
@@ -290,7 +307,7 @@ priv fn Rail.deal_words(r: Rail, d: Deal) -> Plan {
     let (lines, font) = headline(d.head)
     let y = p.lines("deal-head", PAD, 0.0, lines, font, .Ink, room) + 9.0
     let is_whole = r.round.is_whole || (d.gist.is_guarded && !d.gist.picks.is_empty())
-    if is_whole { y += p.lines("deal-rest", PAD, y, Type.Read.wrap(d.whole, room), .Read, .Ink, room) } else if !ward.feeds.is_blank(d.rest) {
+    if is_whole { y += p.lines("deal-rest", PAD, y, Type.Read.wrap(after_head(d.whole, d.head), room), .Read, .Ink, room) } else if !ward.feeds.is_blank(d.rest) {
         let ink: Ink = if d.job.state is .Asks && d.options.is_empty() { .Ink } else { .Muted }
         y += p.lines("deal-rest", PAD, y, Type.Read.fit_lines(d.rest, room, REST_LINES), .Read, ink, room)
     }
@@ -312,10 +329,10 @@ priv fn pick_row(mut p: Plan, i: u64, label: str, y: f32, act: Act, is_best: boo
     // Beside the words when there is room, else under them.
     let is_beside = is_best && lines.len() == 1 && Type.Title.width(lines[0]) + best_w + 14.0 <= PICK_W
     let h = lines.len().to_f32() * Type.Title.line() + 16.0 + (if is_best && !is_beside { Type.Small.line() + 1.0 } else { 0.0 })
-    p.pieces.push(Piece { key: "deal-pick-$i", x: 12.0, y, w: DOCK_W - 24.0, h, look: .Fill { ink: .Tint, strength: 1.0, radius: 10.0 }, act: .Some(act.clone()), label: if is_best { "$label. $BEST" } else { label.clone() }, strength: if is_ready { 1.0 } else { 0.6 } })
+    p.pieces.push(Piece { key: "deal-pick-$i", x: PAD, y, w: DOCK_W - 2.0 * PAD, h, look: .Fill { ink: .Tint, strength: 1.0, radius: 10.0 }, act: .Some(act.clone()), label: if is_best { "$label. $BEST" } else { label.clone() }, strength: if is_ready { 1.0 } else { 0.6 } })
     let ink: Ink = if is_ready { .Ink } else { .Muted }
-    let _ = p.lines("deal-pick-text-$i", 26.0, y + 8.0, lines, .Title, ink, PICK_W)
-    if is_best { let _ = p.line("deal-best", if is_beside { DOCK_W - 26.0 - best_w } else { 26.0 }, if is_beside { y + 10.0 } else { y + h - 8.0 - Type.Small.line() }, BEST, .Small, .Muted, 120.0) }
+    let _ = p.lines("deal-pick-text-$i", PAD + 12.0, y + 8.0, lines, .Title, ink, PICK_W)
+    if is_best { let _ = p.line("deal-best", if is_beside { DOCK_W - PAD - 12.0 - best_w } else { PAD + 12.0 }, if is_beside { y + 10.0 } else { y + h - 8.0 - Type.Small.line() }, BEST, .Small, .Muted, 120.0) }
     h
 }
 

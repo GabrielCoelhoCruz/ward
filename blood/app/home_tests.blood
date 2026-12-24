@@ -48,6 +48,7 @@ test "no text leaves the dock or lies on the age" {
 test "with nothing going on the dock says so" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     let g = rig(move r)
     assert g.head() == "NOTHING NEEDS YOU" && g.text("work-title") == "nothing is working"
 }
@@ -62,6 +63,7 @@ test "the closed dock counts what needs the user, and is only a drop when nothin
     assert closed_rig(jobs_rail()).text("tab-count", .Strip) == "3"
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     let g = closed_rig(move r)
     assert !g.has("tab-count", .Strip) && g.has("tab-drop", .Strip)
 }
@@ -77,6 +79,7 @@ test "Got it is kept between runs, and a broken settings file still starts" {
 test "until T3 Code has sent its threads the dock says it loads, and a feed that is down is named" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.set_health(.T3, .Unknown)
     let g = rig(move r)
     assert g.head() == "LOADING YOUR JOBS"
@@ -100,6 +103,7 @@ test "Wet shows the same jobs and buttons, and rests when nothing works or under
     assert rig(jobs_rail()).s.rail.frame_ms(g.clock).is_none()
     let calm = first_run()
     calm.shows_jobs = true
+    calm.lists = true
     calm.skin = .Wet
     let h = rig(move calm)
     assert h.head() == "NOTHING NEEDS YOU" && h.s.rail.frame_ms(h.clock).is_none()
