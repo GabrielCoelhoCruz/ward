@@ -9,6 +9,7 @@ test "the headline is the message's own opening sentence" {
         ("The gap is fixed and the leftovers are gone. The fix is in [PR #23](https://x.y/23).", "The gap is fixed and the leftovers are gone", "The fix is in PR #23."),
         ("**PR #5** is merged. It took 2 runs.", "PR #5 is merged", "It took 2 runs."),
         ("**Você tinha razão: o `gpt` já funciona.**\n\n## Por quê\nFoi erro meu.", "Você tinha razão: o gpt já funciona", "Por quê"),
+        ("**It opens.**\n\n![The first screen](/tmp/a.png)", "It opens", "The first screen"),
         ("## Done\n\nAll 9 files moved.", "Done", "All 9 files moved."),
     ] {
         let g = Gist.of(c.0)

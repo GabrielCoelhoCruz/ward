@@ -107,7 +107,13 @@ priv fn unlinked(line: str) -> str {
                     if line.byte(end) == '(' { depth += 1 } else if line.byte(end) == ')' { depth -= 1 }
                     end += 1
                 }
-                if depth == 0 { out.push(line[at + 1..shut]); at = end; continue }
+                if depth == 0 {
+                    // A picture has a mark in front.
+                    if out.ends_with("!") { out = out[..out.len() - 1].clone() }
+                    out.push(line[at + 1..shut])
+                    at = end
+                    continue
+                }
             }
         }
         let d = std.text.decode_char(line, at)
@@ -117,7 +123,7 @@ priv fn unlinked(line: str) -> str {
     out
 }
 
-/// Markdown without its marks: headings, bold, code, links and list dashes. The dock draws one face, and the words
+/// Markdown without its marks: headings, bold, code, links, pictures and list dashes. The dock draws one face, and the words
 /// decide nothing here, so what an answer agrees to is never read from this.
 fn plain(text: str) -> str {
     let out: Vec<str> = []
