@@ -1,0 +1,63 @@
+/// Failure modes: a job that stopped while it waited reads as done, or shows nowhere once it was opened; a
+/// closed dock never finds out; each poll reads the threads again; a job that really ended is called stopped.
+namespace ward.app
+
+/// `id`'s read is answered with `last`. False when nobody asked for it.
+fn Rig.hears(mut g: Rig, id: str, last: str) -> bool {
+    let asked = reads_of(g, id) > 0
+    g.tell(.Heard(.Read { key: t3(id), context: .Some(ward.feeds.Context { asked: .None, said: .None, change: .None, last: .Some(last.clone()) }) }))
+    asked
+}
+
+fn reads_of(g: Rig, id: str) -> u64 { g.s.rail.orders.filter({ o => if o is .Read(s) { s.key.id == id } else { false } }).len() }
+
+const POLISH_WAITS: str = "I am running the last screens. Waiting for the first captures."
+
+test "a closed dock counts a job whose helper stopped while it waited" {
+    let g = closed_rig(stalled_rail())
+    let before = g.s.needs()
+    assert g.hears("polish", "The colours are done.") && g.hears("h-polish", POLISH_WAITS)
+    assert g.s.needs() == before
+    let all = g.s.rail.jobs()
+    let .Some(i) = all.find_index({ j => j.key.id == "polish" }) else { assert false; return }
+    assert all[i].state is .Stalled && i == 1
+}
+
+test "it says what it waited for, and Got it puts it away" {
+    let g = rig(stalled_rail())
+    let _ = g.hears("polish", "The colours are done.")
+    let _ = g.hears("h-polish", POLISH_WAITS)
+    g.wait(400)
+    assert g.text("card-words-polish-0") == "Stopped while it waited"
+    g.click("card-act-polish")
+    assert !g.has("card-title-polish") && !g.s.rail.jobs().any({ j => j.key.id == "polish" })
+}
+
+test "a job that ended reads as done, and its words are read once" {
+    let g = rig(stalled_rail())
+    let _ = g.hears("polish", "It is merged.")
+    let _ = g.hears("h-polish", "All tests pass.")
+    g.wait(300_000)
+    assert reads_of(g, "polish") == 1 && reads_of(g, "h-polish") == 1
+    let all = g.s.rail.jobs()
+    assert all.any({ j => j.key.id == "polish" && j.state is .Finished })
+}
+
+test "a read that found nothing is made again, three times in all" {
+    let g = closed_rig(stalled_rail())
+    for _ in 0..6u64 { g.tell(.Heard(.Read { key: t3("polish"), context: .None })); g.wait(61_000) }
+    assert reads_of(g, "polish") == 3
+}
+
+test "its card says that it stopped, what it waited for and what the job said last" {
+    let r = stalled_rail()
+    r.lists = false
+    let g = rig(move r)
+    let _ = g.hears("polish", "The colours are done.")
+    let _ = g.hears("h-polish", POLISH_WAITS)
+    g.wait(400)
+    g.deal("polish")
+    assert g.all("deal-head") == "IT STOPPED WHILE IT WAITED" && g.all("deal-rest").contains("Nothing has run for 41m. It said: Waiting for the first captures.")
+    g.click("deal-next")
+    assert !g.s.rail.jobs().any({ j => j.key.id == "polish" })
+}

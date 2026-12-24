@@ -164,6 +164,8 @@ pub struct Rail {
     pub lists: bool = false
     pub round: Round
     told: Map<ward.feeds.Key, Told>
+    /// The jobs that stopped while they waited (`stalls.blood`).
+    stalls: Stalls
     /// The job that is open in the dock (`job.blood`).
     viewing: Option<Viewing> = .None
     /// What was typed for a session and did not go, by session.
@@ -243,7 +245,7 @@ pub struct Rail {
 
 pub fn Rail.new(judge: Judge) -> Rail {
     Rail {
-        board: ward.feeds.Board.new(), round: Round.new(), told: [], judge: judge.clone(), orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
+        board: ward.feeds.Board.new(), round: Round.new(), told: [], stalls: Stalls.new(), judge: judge.clone(), orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
         contexts: [], unfolded: Set.new(), jump_errors: [], changes: [], kept: [], kept_answers: [], beats: [], reading: [], undo_armed: [], undone: [], repo_lines: [], seen: [], reviewed: Set.new()
         rests: [], coming: [], drawn: [], dissolves: [], burning: [], coolings: [], running: [], asks_known: Set.new(), feeds_known: Set.new(), feeds_down: Set.new()
     }
@@ -625,7 +627,7 @@ pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
         }
         .JumpFailed { jump, why } => for s in r.rows() { if r.board.jump(s) == jump { r.jump_errors.insert(s.key.clone(), (why.clone(), clock + JUMP_ERROR_MS)) } }
         .Context { ask, context } => if r.contexts.contains(ask) { r.contexts.insert(ask.clone(), if context is .Some(c) { .Ready(c.clone()) } else { .Nothing }) }
-        .Read { key, context } => { r.heard_words(key, context); r.heard_job(key, context) }
+        .Read { key, context } => { r.heard_words(key, context); r.heard_job(key, context); r.heard_stall(key, context) }
         .Changed { key, changes } => {
             let _ = r.undone.remove(key)
             let _ = r.repo_lines.remove(key)

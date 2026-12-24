@@ -23,6 +23,7 @@ pub fn Rail.poll(mut r: Rail, clock: u64) {
     for wait in r.board.take_answered() { r.waits.record(r.day, wait); r.is_waits_new = true }
     r.want_contexts()
     r.feel()
+    r.tend_stalls(clock)
     r.tend_job(clock)
     r.tend_round(clock)
     r.sync_card()
@@ -313,6 +314,7 @@ pub fn Rail.next_wake(r: Rail, clock: u64) -> Option<u64> {
     if r.is_open { r.drawn.for_each({ _, at => all.push(at) }) }
     if r.round.read is .Some(s) && s.counts_at() is .Some(at) { all.push(at) }
     if r.is_open && r.viewing is .Some(v) { all.push(v.next_read()) }
+    if r.stalls.next is .Some(at) { all.push(at) }
     for d in r.dissolves { all.push(d.start + DISSOLVE_MS) }
     for c in r.coolings { all.push(c.at + COOL_MS) }
     let next: Option<u64> = .None

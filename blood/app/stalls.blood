@@ -1,0 +1,89 @@
+/// Finds the jobs that stopped while they waited (`ward.feeds`, `stalls.blood`): reads the last words of what
+/// ended, once for each end and one at a time, also while the dock is closed, so its count tells.
+namespace ward.app
+
+/// The threads are looked through at most this often: there can be thousands.
+priv const LOOK_MS: u64 = 60_000
+/// A read that failed is made again, so many times in all.
+priv const MOST_READS: u64 = 3
+
+/// What a thread said last, for the end it was read after.
+@derive(Eq, Show)
+struct Waited { ended: u64, words: Option<str>, is_read: bool, reads: u64, at: u64 }
+
+struct Stalls {
+    suspects: Vec<ward.feeds.Suspect>
+    /// By thread.
+    heard: Map<str, Waited>
+    /// The one being read.
+    out: Option<ward.feeds.Suspect> = .None
+    looked: Option<u64> = .None
+    /// When there is something to do again.
+    next: Option<u64> = .None
+}
+
+fn Stalls.new() -> Stalls { Stalls { suspects: [], heard: Map.new() } }
+
+fn Rail.tend_stalls(mut r: Rail, clock: u64) {
+    if !r.shows_jobs || !(r.board.health(.T3) is .Live(_)) { r.stalls.next = .None; return }
+    let again = if r.stalls.looked is .Some(at) { at + LOOK_MS } else { clock }
+    if clock >= again {
+        let suspects = r.board.suspects(r.now)
+        r.stalls.suspects = suspects
+        r.stalls.looked = .Some(clock)
+        for id in [k.clone() for k in r.stalls.heard.keys_view()] { if !r.stalls.suspects.any({ s => s.thread == id }) { let _ = r.stalls.heard.remove(id) } }
+        r.stalls.next = .None
+    } else { r.stalls.next = .Some(again) }
+    if r.stalls.out.clone() is .Some(s) {
+        let since = if r.stalls.heard.lookup(s.thread) is .Some(w) { w.at } else { 0 }
+        if clock < since + LOST_MS { r.wake_for_stalls(since + LOST_MS); return }
+        r.stalls.out = .None
+    }
+    for s in r.stalls.suspects.clone() {
+        if r.now < s.due() { r.wake_for_stalls(clock + s.due() - r.now); continue }
+        let reads: u64 = 0
+        if r.stalls.heard.lookup(s.thread) is .Some(w) && w.ended == s.ended {
+            if w.is_read || w.reads >= MOST_READS { continue }
+            if clock < w.at + LOST_MS { r.wake_for_stalls(w.at + LOST_MS); continue }
+            reads = w.reads
+        }
+        r.stalls.heard.insert(s.thread.clone(), Waited { ended: s.ended, words: .None, is_read: false, reads: reads + 1, at: clock })
+        r.stalls.out = .Some(s.clone())
+        r.orders.push(.Read(r.board.reading(ward.feeds.Key.new(.T3, s.thread))))
+        r.wake_for_stalls(clock + LOST_MS)
+        return
+    }
+}
+
+priv fn Rail.wake_for_stalls(mut r: Rail, at: u64) { r.stalls.next = .Some(if r.stalls.next is .Some(n) { std.num.min(n, at) } else { at }) }
+
+/// A read of `key` came back.
+fn Rail.heard_stall(mut r: Rail, key: ward.feeds.Key, context: Option<ward.feeds.Context>) {
+    let .Some(s) = r.stalls.out.clone() else { return }
+    if !(key.tool is .T3) || s.thread != key.id { return }
+    r.stalls.out = .None
+    let .Some(c) = context else { return }
+    let .Some(w) = r.stalls.heard.lookup(s.thread) else { return }
+    r.stalls.heard.insert(s.thread.clone(), Waited { words: ward.feeds.waits_for_work(ward.feeds.either(c.last, c.said) ?? ""), is_read: true, ..w })
+}
+
+/// `all` with the stalled jobs after those that ask. A job that runs again or asks is no longer one.
+fn Rail.with_stalled(r: Rail, all: Vec<ward.feeds.Job>) -> Vec<ward.feeds.Job> {
+    let found: Vec<ward.feeds.Job> = []
+    for s in r.stalls.suspects {
+        let .Some(w) = r.stalls.heard.lookup(s.thread) else { continue }
+        let .Some(words) = w.words else { continue }
+        if w.ended != s.ended || found.any({ j => j.key.id == s.job }) || all.any({ j => j.key.tool is .T3 && j.key.id == s.job && !(j.state is .Finished) }) { continue }
+        let .Some(j) = r.board.stalled_job(s, words, r.now) else { continue }
+        if r.seen_jobs.lookup(j.key.id) != .Some(j.since) { found.push(j) }
+    }
+    if found.is_empty() { return all.clone() }
+    let rest = all.filter({ j => !found.any({ f => f.key == j.key }) })
+    let out = rest.filter({ j => j.state is .Asks })
+    for j in found { out.push(j.clone()) }
+    for j in rest { if !(j.state is .Asks) { out.push(j.clone()) } }
+    out
+}
+
+/// How long nothing of it has run.
+fn idle_for(j: ward.feeds.Job, now: u64) -> str { age(now, ward.feeds.since(j.since, ward.feeds.STALL_MS)) }

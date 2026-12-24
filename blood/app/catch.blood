@@ -98,7 +98,7 @@ fn Rail.deck(r: Rail) -> Vec<ward.feeds.Job> {
     for i in 0..left.len() {
         let j = left[i].clone()
         if r.round.later.find_index({ k => k == j.key }) is .Some(n) { order.push((3, n, i)); continue }
-        let rank: u64 = if j.state is .Asks { 0 } else if j.state is .Failed || r.gist(j).wants_answer() { 1 } else { 2 }
+        let rank: u64 = if j.state is .Asks { 0 } else if j.state is .Failed | .Stalled || r.gist(j).wants_answer() { 1 } else { 2 }
         order.push((rank, i, i))
     }
     order.sort()
@@ -283,6 +283,10 @@ priv fn Rail.deal(r: Rail, j: ward.feeds.Job) -> Deal {
         let all = filled_join(error.rest, whole)
         return Deal { job: j.clone(), head: if error.head.is_empty() { "It stopped with an error" } else { error.head }, rest: all.clone(), whole: all, gist, options: [], is_guarded, is_coming }
     }
+    if j.state is .Stalled {
+        let all = filled_join(r.reason(j).0, whole)
+        return Deal { job: j.clone(), head: "It stopped while it waited", rest: all.clone(), whole: all, gist: no_gist(), options: [], is_coming }
+    }
     Deal { job: j.clone(), head, rest, whole, gist, options: [], is_guarded, is_coming }
 }
 
@@ -414,7 +418,7 @@ priv fn Rail.deal_foot(r: Rail, d: Deal, left: u64) -> Plan {
         y += r.reply_box(mut p, j, to, y, hint) + 4.0
     }
     let y0 = y
-    let go = if j.state is .Asks || d.gist.wants_answer() || d.is_coming || j.is_stale { ("Next ›", Pass.Next) } else { ("Got it ›", Pass.Got) }
+    let go = if j.state is .Asks || d.gist.wants_answer() || (d.is_coming && !(j.state is .Stalled)) || j.is_stale { ("Next ›", Pass.Next) } else { ("Got it ›", Pass.Got) }
     let w = Type.Title.width(go.0) + 20.0
     p.pieces.push(Piece { key: "deal-next", x: DOCK_W - PAD - w + 10.0, y: y0 + 4.0, w, h: 28.0, look: .Row, act: .Some(.Pass { on: on.clone(), how: go.1 }), label: go.0.clone() })
     let _ = p.line("deal-next-text", DOCK_W - PAD - w + 20.0, y0 + 9.0, go.0, .Title, .Ink, w)
@@ -457,8 +461,8 @@ fn Rail.round_plan(r: Rail) -> Plan {
     // Whose words. A press opens the job.
     p.pieces.push(Piece { key: "deal-job", x: 8.0, y, w: DOCK_W - 16.0, h: 30.0, look: .Row, act: .Some(.Job(j.key.clone())), label: "Open ${j.title}" })
     let waits = j.state is .Asks || d.gist.wants_answer()
-    p.pieces.push(Piece { key: "deal-shape", x: PAD, y: y + 6.0, w: 18.0, h: 18.0, look: .Icon { mark: if j.state is .Failed { .Cross } else if waits { .Drop } else { .Check }, ink: .Ink } })
-    let old = "${age(r.now, j.since)} ago"
+    p.pieces.push(Piece { key: "deal-shape", x: PAD, y: y + 6.0, w: 18.0, h: 18.0, look: .Icon { mark: if j.state is .Failed { .Cross } else if j.state is .Stalled { .Cell } else if waits { .Drop } else { .Check }, ink: .Ink } })
+    let old = "${if j.state is .Stalled { idle_for(j, r.now) } else { age(r.now, j.since) }} ago"
     let old_w = Type.Meta.width(old)
     let _ = p.line("deal-title", PAD + 27.0, y + 7.0, j.title, .Meta, .Muted, DOCK_W - 2.0 * PAD - 27.0 - old_w - 10.0)
     let _ = p.line("deal-age", DOCK_W - PAD - old_w, y + 7.0, old, .Meta, .Muted, old_w + 1.0)

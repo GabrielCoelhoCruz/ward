@@ -23,7 +23,7 @@ priv fn j_board(threads: Vec<Thread>) -> Board {
     b
 }
 
-priv fn j_name(s: JobState) -> str { match s { .Asks => "Asks", .Failed => "Failed", .Finished => "Finished", .Working => "Working", .OnOthers => "OnOthers" } }
+priv fn j_name(s: JobState) -> str { match s { .Asks => "Asks", .Stalled => "Stalled", .Failed => "Failed", .Finished => "Finished", .Working => "Working", .OnOthers => "OnOthers" } }
 
 priv fn j_list(threads: Vec<Thread>) -> Vec<str> { ["${j.key.id} ${j_name(j.state)} ${j.helpers.len()}" for j in jobs(j_board(threads), J_NOW)] }
 

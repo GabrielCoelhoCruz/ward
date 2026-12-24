@@ -1,0 +1,74 @@
+/// Jobs that stopped while they waited. How this fails: a job that really ended reads as stalled; a wait for
+/// a person or CI does; one whose helper or command still runs does; one the user looked at since comes back;
+/// a helper's old words speak for a job that went on.
+namespace ward.feeds
+
+priv const S_NOW: str = "2026-12-06T08:00:00.000Z"
+
+priv fn s_now() -> u64 { parse_time(S_NOW) ?? 0 }
+
+priv fn s_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// So many minutes ago.
+priv fn s_ago(minutes: u64) -> Option<str> {
+    let m = 480 - minutes
+    .Some("2026-12-06T${s_two(m / 60)}:${s_two(m % 60)}:00.000Z")
+}
+
+priv fn s_thread(id: str, of: str, ended: u64) -> Thread {
+    let t = Thread { id: id.clone(), project_id: "p1", title: "Job $id", status: "completed", updated_at: s_ago(ended), latest_run_started_at: s_ago(ended + 1), latest_run_completed_at: s_ago(ended) }
+    if !of.is_empty() { t.parent = .Some(of.clone()); t.relationship_to_parent = .Some("subagent"); t.settled_at = s_ago(ended) }
+    t
+}
+
+priv fn s_board(threads: Vec<Thread>) -> Board {
+    let b = Board.new()
+    t3_apply(mut b, [.Snapshot { sequence: 1, projects: [Project { id: "p1", title: "ward", workspace_root: "/x/ward" }], threads: threads.clone(), authoritative: true }], s_now())
+    b
+}
+
+priv fn s_list(threads: Vec<Thread>) -> Vec<str> { ["${s.job}<${s.thread}" for s in s_board(threads).suspects(s_now())] }
+
+test "the last words of the three jobs that stopped for hours say that they wait" {
+    assert waits_for_work("I will make both changes after the polish agent returns, because it owns those files now. The polish agent is still running its break-ui E2E test.") == .Some("The polish agent is still running its break-ui E2E test.")
+    assert waits_for_work("O run do layout v4 ainda está rodando. Desta vez ele não travou.") == .Some("O run do layout v4 ainda está rodando.")
+    assert waits_for_work("**One security piece is left:** the new sandbox. Its agent is fixing the named-pipe hang and combining its work with mine.\n\nI don't need anything from you now.") == .Some("Its agent is fixing the named-pipe hang and combining its work with mine.")
+    assert waits_for_work("Waiting for the PR B fixer.").is_some() && waits_for_work("I’m waiting on the full `hosts` suite.").is_some()
+}
+
+test "a wait for people, CI or a pull request is not one, and neither is a report" {
+    let all: Vec<str> = ["8 CI jobs are waiting for a maintainer to approve them.", "I'm still waiting for the PR's checks and will merge if they pass.", "Waiting for your OK.", "Esperando o sim do time.", "It is merged. All 278 tests pass.", "#### 4. Waiting for a guide feels frozen", "| P3 | The run is still running |", "The agent fixed the bug.", "Nothing is running now.", ""]
+    assert all.filter({ text => waits_for_work(text).is_some() }).is_empty()
+}
+
+test "a job and its helper that ended last are read, settled helper or not" {
+    assert s_list([s_thread("a", "", 13), s_thread("orchestrator", "a", 35), s_thread("polish", "orchestrator", 40)]) == ["a<a", "a<orchestrator"]
+}
+
+test "a job with something on is not read" {
+    let runs = s_thread("run", "b", 50)
+    runs.status = "running"
+    let watches = s_thread("c", "", 50)
+    watches.tasks = ["monitor"]
+    let waits = s_thread("d", "", 50)
+    waits.tasks = ["command"]
+    let settled = s_thread("e", "", 50)
+    settled.settled_at = s_ago(40)
+    let failed = s_thread("f", "", 50)
+    failed.status = "failed"
+    let old = s_thread("g", "", 50)
+    old.latest_run_completed_at = .Some("2026-12-04T08:00:00.000Z")
+    assert s_list([s_thread("b", "", 50), runs, watches, waits, settled, failed, old]).is_empty()
+}
+
+test "a stalled job begins when it was due, and opening it since then settles it" {
+    let t = s_thread("a", "", 373)
+    t.visited_at = s_ago(372)
+    let one = Suspect { job: "a", thread: "a", ended: s_now() - 373 * 60_000 }
+    let .Some(j) = s_board([t.clone()]).stalled_job(one, "Its agent is fixing it.", s_now()) else { assert false; return }
+    assert j.state is .Stalled && j.since == one.due() && j.waited == .Some("Its agent is fixing it.") && j.project == "ward"
+    t.visited_at = s_ago(5)
+    assert s_board([t]).stalled_job(one, "x", s_now()).is_none()
+    let fresh = Suspect { job: "a", thread: "a", ended: s_now() - 60_000 }
+    assert s_board([s_thread("a", "", 1)]).stalled_job(fresh, "x", s_now()).is_none()
+}

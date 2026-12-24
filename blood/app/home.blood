@@ -21,9 +21,9 @@ priv const MOST_WORDS: u64 = 5
 /// A working job or helper without a change for this long says so.
 pub const QUIET_MS: u64 = 480_000
 
-/// The jobs the dock shows: a finished or failed one goes once the user has seen that run.
+/// The jobs the dock shows: a finished, failed or stalled one goes once the user has seen that run.
 pub fn Rail.jobs(r: Rail) -> Vec<ward.feeds.Job> {
-    ward.feeds.jobs(r.board, r.now).filter({ j => !((j.state is .Finished | .Failed) && r.seen_jobs.lookup(j.key.id) == .Some(j.since) && j.key.tool is .T3) })
+    r.with_stalled(ward.feeds.jobs(r.board, r.now).filter({ j => !((j.state is .Finished | .Failed) && (r.seen_jobs.lookup(j.key.id) ?? 0) >= j.since && j.key.tool is .T3) }))
 }
 
 /// `4 need you`, or that nothing does, for VoiceOver.
@@ -39,6 +39,7 @@ fn Rail.reason(r: Rail, j: ward.feeds.Job) -> (str, Ink) {
             let who = if j.helpers.find_index({ h => h.thread == from.id }) is .Some(i) { j.helpers[i].title.clone() } else { "A helper" }
             ("$who: $words", .Muted)
         }
+        .Stalled => ("Nothing has run for ${idle_for(j, r.now)}. It said: ${j.waited ?? "it waits"}", .Warning)
         .Failed => (j.error.clone() ?? "Stopped with an error", .Danger)
         _ => (j.said.clone() ?? "Done ${age(r.now, j.since)} ago", .Muted)
     }
@@ -89,7 +90,7 @@ priv fn shape_of(j: ward.feeds.Job, is_quiet: bool) -> Mark {
     match j.state {
         .Failed => .Cross
         .Finished => .Check
-        _ => if is_quiet || j.is_stale || j.state is .OnOthers { .Cell } else if !j.helpers.is_empty() { .Ring } else { .Drop }
+        _ => if is_quiet || j.is_stale || j.state is .OnOthers | .Stalled { .Cell } else if !j.helpers.is_empty() { .Ring } else { .Drop }
     }
 }
 
@@ -98,13 +99,13 @@ fn Rail.dock_row(r: Rail, mut p: Plan, j: ward.feeds.Job, y: f32, h: f32) {
     let id = j.key.id.clone()
     let is_low = h < ROW_H
     let needs = j.state.needs_you()
-    let (line, is_quiet) = if needs { (if j.state is .Finished { "Done ${age(r.now, j.since)} ago" } else { r.reason(j).0 }, false) } else { job_line(j, r.now) }
+    let (line, is_quiet) = if needs { (if j.state is .Finished { "Done ${age(r.now, j.since)} ago" } else if j.state is .Stalled { "Stopped while it waited" } else { r.reason(j).0 }, false) } else { job_line(j, r.now) }
     let name = if needs { "card" } else { "job" }
     p.pieces.push(Piece { key: "$name-$id", x: 0.0, y, w: DOCK_W, h, look: .Band, act: .Some(.Job(j.key.clone())), label: "${j.title}, $line", help: if is_low { line.clone() } else { "" } })
     let mid = y + h / 2.0
     if j.state is .Asks { let _ = p.line("shape-$id", PAD + 6.0, mid - 14.0, "?", .Cap, .Blood, 20.0) } else { p.pieces.push(Piece { key: "shape-$id", x: PAD, y: mid - 11.0, w: 22.0, h: 22.0, look: .Icon { mark: shape_of(j, is_quiet), ink: .Ink } }) }
     let right = DOCK_W - PAD
-    if j.state is .Finished {
+    if j.state is .Finished | .Stalled {
         let w = Type.Meta.width("Got it") + 16.0
         p.pieces.push(Piece { key: "card-act-$id", x: DOCK_W - PAD - w + 8.0, y: mid - 12.0, w, h: 24.0, look: .Button { text: "Got it", face: .Plain }, act: .Some(.Seen { key: j.key.clone(), since: j.since }) })
         right -= w
@@ -120,7 +121,7 @@ fn Rail.dock_row(r: Rail, mut p: Plan, j: ward.feeds.Job, y: f32, h: f32) {
     }
     let room = right - 10.0 - WORDS_X
     let _ = p.line("$name-title-$id", WORDS_X, if is_low { mid - 10.0 } else { y + 5.0 }, j.title, .Head, .Ink, room)
-    if !is_low { let _ = p.line(if needs { "card-words-$id-0" } else { "job-line-$id" }, WORDS_X, y + 26.0, line, .Mono, if j.state is .Failed { .Danger } else if is_quiet { .Warning } else { .Muted }, room) }
+    if !is_low { let _ = p.line(if needs { "card-words-$id-0" } else { "job-line-$id" }, WORDS_X, y + 26.0, line, .Mono, if j.state is .Failed { .Danger } else if is_quiet || j.state is .Stalled { .Warning } else { .Muted }, room) }
 }
 
 /// What the box in the list would send for `j`: a typed answer to its question, or the next message to a
@@ -134,7 +135,7 @@ fn Rail.reply_to(r: Rail, j: ward.feeds.Job) -> Option<Target> {
             let is_open = if reply.shape is .Question { custom, .. } { custom } else { false }
             if is_open && ward.feeds.shows_as_is(ask.summary) && Type.Big.wrap(r.reason(j).0, DOCK_W - 2.0 * PAD).len() <= MOST_WORDS { .Some(.Text(reply)) } else { .None }
         }
-        .Failed | .Finished => if r.prompt_to(j.key) is .Some(to) { .Some(.Prompt { to, delivery: .Queue }) } else { .None }
+        .Failed | .Finished | .Stalled => if r.prompt_to(j.key) is .Some(to) { .Some(.Prompt { to, delivery: .Queue }) } else { .None }
         _ => .None
     }
 }
@@ -158,7 +159,7 @@ priv fn Rail.lead_block(r: Rail, mut p: Plan, j: ward.feeds.Job, top: f32) -> f3
     let can_answer = r.can_answer(j)
     // What stands at the right of its name: the choices of a question, or that its end was seen.
     let has_choices = if to is .Some(.Text(reply)) && reply.shape is .Question { choices, .. } { !choices.is_empty() } else { false }
-    let aside: Option<(str, Act)> = if has_choices { .Some(("Choices", .Answer(j.asks[0].clone()))) } else if j.state is .Failed | .Finished { .Some(("Got it", .Seen { key: j.key.clone(), since: j.since })) } else { .None }
+    let aside: Option<(str, Act)> = if has_choices { .Some(("Choices", .Answer(j.asks[0].clone()))) } else if j.state is .Failed | .Finished | .Stalled { .Some(("Got it", .Seen { key: j.key.clone(), since: j.since })) } else { .None }
     let used: f32 = 0.0
     if aside is .Some(a) {
         used = Type.Meta.width(a.0) + 16.0
