@@ -370,6 +370,82 @@ fn checkpoints_work_in_a_linked_worktree() {
     let _ = fs::remove_dir_all(wt_parent);
 }
 
+/// git prints the folder on one line; only that line's end is not part of the name.
+#[cfg(unix)]
+#[test]
+fn a_repository_whose_folder_name_ends_in_a_blank_checkpoints_and_undoes() {
+    let outer = scratch("ward-ckpt-odd");
+    for name in ["odd ", "odd\t", " odd"] {
+        let dir = outer.join(name);
+        fs::create_dir(&dir).unwrap();
+        git_in(&dir, &["init", "-q"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        assert_eq!(checkpoint::repo_root(&dir).as_deref(), Ok(dir.as_path()));
+        let cp = checkpoint::create(&dir, "s1", "Bash", "x", 1_000).unwrap().expect("a checkpoint");
+        assert_eq!(cp.worktree.as_deref(), dir.to_str());
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+        checkpoint::restore(&dir, None, 2_000).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+    }
+    let _ = fs::remove_dir_all(&outer);
+}
+
+/// git trusts a file's recorded size and time only when the index is newer than the file, so a copy
+/// of the index with a fresh time would hide an edit made in the same tick as the last `git add`.
+#[test]
+fn an_edit_in_the_same_tick_as_the_last_git_add_is_in_the_checkpoint() {
+    let repo = Repo::seeded();
+    repo.git(&["config", "core.trustctime", "false"]);
+    let (file, index) = (repo.path().join("README.md"), repo.path().join(".git/index"));
+    let tick = fs::metadata(&file).unwrap().modified().unwrap();
+    let set = |path: &Path| fs::File::options().append(true).open(path).unwrap().set_modified(tick).unwrap();
+    set(&index);
+    repo.write("README.md", "# DEMO\n");
+    set(&file);
+    let cp = checkpoint::create(repo.path(), "s1", "Bash", "x", 1_000).unwrap().expect("a checkpoint");
+    assert_eq!(repo.git(&["show", &format!("{}:README.md", cp.commit_oid)]), "# DEMO\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_index_still_checkpoints() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::seeded();
+    fs::set_permissions(repo.path().join(".git/index"), fs::Permissions::from_mode(0o444)).unwrap();
+    repo.write("README.md", "# edited\n");
+    checkpoint::create(repo.path(), "s1", "Bash", "x", 1_000).unwrap().expect("a checkpoint");
+}
+
+/// Each way a user can have git convert files: the checkpoint still holds the bytes on disk.
+#[test]
+fn a_checkpoint_holds_the_exact_bytes_whatever_line_ending_setting_staged_them() {
+    for (key, value) in [("core.autocrlf", "true"), ("core.autocrlf", "input"), ("core.attributesFile", "attrs")] {
+        let repo = Repo::empty();
+        let attrs = scratch("ward-ckpt-attrs").join("attrs");
+        fs::write(&attrs, "*.txt text eol=lf\n").unwrap();
+        repo.git(&["config", key, if value == "attrs" { attrs.to_str().unwrap() } else { value }]);
+        repo.write("a.txt", "one\r\ntwo\r\n");
+        repo.commit_all("init");
+        assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one\ntwo\n", "{key}={value}: git converted the staged copy");
+        let cp = checkpoint::create(repo.path(), "s1", "Bash", "x", 1_000).unwrap().expect("a checkpoint");
+        assert_eq!(repo.git(&["cat-file", "blob", &format!("{}:a.txt", cp.commit_oid)]), "one\r\ntwo\r\n", "{key}={value}");
+        let _ = fs::remove_dir_all(attrs.parent().unwrap());
+    }
+}
+
+/// A repository of the other object format has another empty tree.
+#[test]
+fn a_sha256_repository_checkpoints_and_undoes() {
+    let dir = scratch("ward-ckpt-sha256");
+    git_in(&dir, &["init", "-q", "--object-format=sha256"]);
+    let repo = Repo { dir };
+    repo.write("a.txt", "one\n");
+    checkpoint::create(repo.path(), "s1", "Bash", "x", 1_000).unwrap().expect("a checkpoint");
+    repo.write("a.txt", "two\n");
+    checkpoint::restore(repo.path(), None, 2_000).unwrap();
+    assert_eq!(repo.read("a.txt").as_deref(), Some("one\n"));
+}
+
 #[test]
 fn an_unborn_repository_gets_a_root_checkpoint_and_restores() {
     let repo = Repo::empty();

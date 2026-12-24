@@ -3,7 +3,9 @@
 //! destinations, payloads run by other programs, SQL comments, quoted globs, environment dumps and
 //! the bound on work per analysis. Each case asserts the level and the reason a person reads.
 
-use std::time::{Duration, Instant};
+mod support;
+
+use std::time::Duration;
 
 use serde_json::json;
 use ward_core::policy::{PolicyConfig, ToolCall, Verdict};
@@ -53,7 +55,7 @@ const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else
 fn a_command_too_large_to_inspect_is_red_zone_and_quick() {
     let command = "cat a.txt b.txt ../x ~/y ".repeat(16_000);
     assert!(command.len() >= 400_000);
-    let start = Instant::now();
+    let start = support::Work::start();
     red_kind(&command, "too large to inspect");
     assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
     assert!(matches!(verdict(&command), Verdict::Escalate { level: RiskLevel::RedZone, .. }), "a truncated prefix is never approved");
@@ -63,7 +65,7 @@ fn a_command_too_large_to_inspect_is_red_zone_and_quick() {
 fn many_distinct_paths_exhaust_the_budget_and_are_red_zone() {
     let command: String = (0..6_000).map(|i| format!("touch d{i}/f{i}.txt\n")).collect();
     assert!(command.len() < 256 * 1024);
-    let start = Instant::now();
+    let start = support::Work::start();
     let f = findings(&command);
     assert!(start.elapsed() < SLOW, "took {:?}", start.elapsed());
     assert!(f.iter().any(|f| f.level == RiskLevel::RedZone && f.kind == "too large to inspect" && f.detail == "command too large to inspect"), "{f:?}");
@@ -72,7 +74,7 @@ fn many_distinct_paths_exhaust_the_budget_and_are_red_zone() {
 #[test]
 fn the_same_path_repeated_is_resolved_once_and_stays_quiet() {
     let command = "cat src/lib.rs && echo hi > out.txt\n".repeat(3_000);
-    let start = Instant::now();
+    let start = support::Work::start();
     not_red(&command);
     assert!(start.elapsed() < SLOW, "took {:?}", start.elapsed());
 }
@@ -694,7 +696,7 @@ fn many_paths_in_a_folder_mounted_on_demand_are_judged_at_once() {
     // and a hook that runs past its limit lets the call run.
     for prefix in ["/home", "/HOME", "/System/Volumes/Data/home", "/net"] {
         let names: Vec<String> = (0..12).map(|i| format!("{prefix}/ward{}x{i}/x", std::process::id())).collect();
-        let start = Instant::now();
+        let start = support::Work::start();
         let command = format!("cat {}; git -C {} push; echo x > {}; rm -rf src", names.join(" "), names[0], names[1]);
         let found = findings(&command);
         assert!(found.iter().any(|f| f.kind == "rm -r") && found.iter().any(|f| f.level == RiskLevel::RedZone && f.category == RiskCategory::ScopeEscape), "{found:?}");
@@ -720,7 +722,7 @@ fn a_command_built_to_cost_time_is_judged_in_time_that_follows_its_length() {
         ("folders in folders", "cd a;".repeat(n / 5)),
     ];
     for (name, command) in cases {
-        let start = Instant::now();
+        let start = support::Work::start();
         assert!(level(&command) >= RiskLevel::Safe);
         assert!(start.elapsed() < SLOW, "{name}: {:?}", start.elapsed());
     }

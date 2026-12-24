@@ -198,6 +198,15 @@ fn the_median_of_an_even_count_is_the_mean_of_the_two_middle_waits() {
 }
 
 #[test]
+fn the_median_of_two_huge_waits_does_not_overflow() {
+    let mut log = WaitLog::default();
+    for w in [u64::MAX, u64::MAX - 2] {
+        log.record(DAY, w);
+    }
+    assert_eq!(log.median(DAY), Some(u64::MAX - 1));
+}
+
+#[test]
 fn a_new_day_starts_a_new_log_and_yesterday_reads_empty_today() {
     let mut log = WaitLog::default();
     log.record(DAY, 3_000);

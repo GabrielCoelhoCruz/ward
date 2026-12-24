@@ -5,6 +5,8 @@
 //! inside quotes, a routine build or test, an in-repo edit in Guard mode. Broken input: TOML the
 //! parser cannot read, a rule added twice.
 
+mod support;
+
 use serde_json::{Value, json};
 use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, Verdict, add_repo_allow_command, add_repo_allow_path};
 use ward_core::risk::{RiskCategory, RiskLevel, analyze_shell, destructive, kinds, routine};
@@ -894,7 +896,7 @@ fn a_path_rule_with_many_double_stars_is_judged_at_once() {
     let rule = format!("{}zz", "**/".repeat(30));
     let path = format!("{ROOT}/{}f.rs", "a/".repeat(40));
     let config = PolicyConfig { deny_paths: vec![rule], ..guard() };
-    let start = std::time::Instant::now();
+    let start = support::Work::start();
     allowed(&verdict(&config, "Edit", json!({ "file_path": path })));
     assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
 }
@@ -907,7 +909,7 @@ fn a_unicode_escape_takes_only_hex_digits() {
 
 #[test]
 fn a_call_built_to_cost_time_is_judged_at_once_and_stopped() {
-    let start = std::time::Instant::now();
+    let start = support::Work::start();
     let many: String = (0..60_000).map(|i| format!("+++ b/f{i}\n")).collect();
     // A deny rule may match in what a limit left unread, so it is refused and never asked about.
     assert!(matches!(verdict(&guard(), "apply_patch", json!({ "command": many })), Verdict::Deny { .. }));

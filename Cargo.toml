@@ -33,3 +33,7 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "83f6a45b616
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The tests hold the engine to a time limit, so they run it near the speed it ships at.
+[profile.dev.package.ward-core]
+opt-level = 1

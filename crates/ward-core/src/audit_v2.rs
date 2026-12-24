@@ -24,6 +24,9 @@ const EXAMPLES_SHOWN: usize = 50;
 const EXAMPLE_CHARS: usize = 200;
 /// How deep `sh -c "…"` strings are read.
 const SHELL_DEPTH: usize = 4;
+/// How deep commands may nest in substitutions, or in `fd -x fd -x …`, before the audit stops
+/// reading. No real command comes near it; a hostile one would run out of stack.
+const NEST_DEPTH: usize = 100;
 
 pub const FOOTER: &str = "Try ward on one session with zero config edits: ward run claude";
 
@@ -557,6 +560,14 @@ fn escapes(next: char, in_double: bool) -> bool {
 /// outside quotes end one; a heredoc's body is skipped; a `#` starting a word comments out the
 /// rest of the line. An unclosed quote runs to the end.
 fn segments(line: &str) -> Vec<Segment> {
+    nested_segments(line, 0)
+}
+
+fn nested_segments(line: &str, depth: usize) -> Vec<Segment> {
+    if depth > NEST_DEPTH {
+        // One command nobody read: no known risk, and never harmless.
+        return vec![Segment { words: vec!["…".to_owned()], ..Segment::default() }];
+    }
     let chars: Vec<char> = line.chars().collect();
     let mut lx = Lexer::default();
     let mut quote: Option<char> = None;
@@ -577,7 +588,7 @@ fn segments(line: &str) -> Vec<Segment> {
                 _ => None,
             };
             if let Some((body, end)) = sub {
-                lx.out.extend(segments(&body));
+                lx.out.extend(nested_segments(&body, depth + 1));
                 lx.word.get_or_insert_with(String::new).extend(&chars[i..(end + 1).min(chars.len())]);
                 i = end + 1;
                 continue;
@@ -648,7 +659,7 @@ fn segments(line: &str) -> Vec<Segment> {
             '`' => {
                 let (body, end) = backtick(&chars, i + 1);
                 lx.end(false);
-                lx.out.extend(segments(&body));
+                lx.out.extend(nested_segments(&body, depth + 1));
                 i = end;
             }
             ';' | '(' | ')' => lx.end(false),
@@ -865,6 +876,9 @@ fn loopback_only(args: &[&str]) -> bool {
 /// Adds the findings of one simple command, run in `base`. `next`: the command its output is
 /// piped into.
 fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, out: &mut Vec<Finding>, depth: usize) {
+    if depth > NEST_DEPTH {
+        return;
+    }
     let write_target = |path: &str, out: &mut Vec<Finding>| write_target_in(path, base, cwd, out);
     for target in &seg.writes {
         write_target(target, out);

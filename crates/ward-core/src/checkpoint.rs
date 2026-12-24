@@ -24,6 +24,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, Scope, ScopedJoinHandle};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -148,7 +149,7 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf> {
     if !out.status.success() {
         return Err(CheckpointError::NotAGitRepo);
     }
-    let top = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let top = line(&out);
     if top.is_empty() {
         return Err(CheckpointError::NotAGitRepo);
     }
@@ -286,7 +287,8 @@ fn preflight(root: &Path, target: &Checkpoint, current: &Snapshot, changes: &[Ch
         let why = "undo would write into these nested git repositories, which no checkpoint can hold, so the undo could not itself be undone";
         return Err(CheckpointError::Unsafe { why: why.to_owned(), paths: nested });
     }
-    if let Some(info) = info_attributes(root)? {
+    let info = git_path(root, "info/attributes")?;
+    if sets_attributes(&root.join(&info)) {
         let written: Vec<String> = changes.iter().filter(|c| !c.removed).map(|c| c.path.clone()).collect();
         let changed = transformed(root, &written)?;
         if !changed.is_empty() {
@@ -429,7 +431,7 @@ pub fn diff_stats(cwd: &Path) -> Result<DiffStats> {
     let root = repo_root(cwd)?;
     let base = match head(&root)? {
         Some(head) => head,
-        None => text(run_with_input(git(&root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?),
+        None => empty_tree(&root)?,
     };
     let mut stats = DiffStats { branch: branch(&root)?, ..DiffStats::default() };
     add_numstat(&mut stats, &run(raw(&root)?.args(["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv", &base]))?);
@@ -472,6 +474,10 @@ struct Meta {
 struct Snapshot {
     tree: String,
     uncovered: Vec<Uncovered>,
+    /// What [`record`] needs of the repository, read while the snapshot was taken: every worktree's
+    /// checkpoints and `HEAD`'s commit.
+    checkpoints: Vec<Checkpoint>,
+    head: Option<String>,
 }
 
 const NESTED_REPO: &str = "nested git repository: its files are not saved";
@@ -505,13 +511,20 @@ impl Drop for TempIndex {
 /// no commit); a submodule git tracks stays a pointer. Both are named in `uncovered`.
 fn snapshot(root: &Path) -> Result<Snapshot> {
     let index = TempIndex::new();
-    let real = root.join(text(run(git(root).args(["rev-parse", "--git-path", "index"]))?));
-    if real.is_file() {
-        fs::copy(&real, &index.0)?;
-    }
-    let mut uncovered = nested_repos(root)?;
+    let Layout { index: real, info, empty_tree } = layout(root)?;
+    copy_index(&root.join(real), &index.0)?;
+    let info_file = root.join(&info);
+    // Each of these only reads, and none reads what `git add` below writes.
+    let (mut uncovered, attribute_files, converting_config, checkpoints, head) = thread::scope(|s| {
+        let nested = at_once(s, || nested_repos(root))?;
+        let files = at_once(s, || attribute_files(root))?;
+        let config = at_once(s, || converting_config(root))?;
+        let checkpoints = at_once(s, || all(root))?;
+        let head = head(root)?;
+        Ok::<_, CheckpointError>((done(nested)?, done(files)?, done(config)?, done(checkpoints)?, head))
+    })?;
     let mut converted = Vec::new();
-    if let Some(info) = info_attributes(root)? {
+    if sets_attributes(&info_file) {
         let tracked = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]))?;
         let paths: Vec<String> = tracked.stdout.split(|&b| b == 0).filter(|p| !p.is_empty() && !p.ends_with(b"/")).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
         for (path, attr) in transformed(root, &paths)? {
@@ -521,7 +534,7 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
     }
     let excludes: Vec<u8> = uncovered.iter().flat_map(|u| format!(":(exclude,literal){}", u.path).into_bytes().into_iter().chain([0])).collect();
     let add = |args: &[&str]| -> Result<()> {
-        let mut cmd = raw(root)?;
+        let mut cmd = raw_with(root, &empty_tree);
         cmd.env("GIT_INDEX_FILE", &index.0).args(args);
         if excludes.is_empty() {
             run(&mut cmd)?;
@@ -531,7 +544,7 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
         Ok(())
     };
     add(&["add", "-A"])?;
-    if may_convert(root)? {
+    if attribute_files || converting_config || info_file.is_file() {
         // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
         add(&["add", "-u", "--renormalize"])?;
     }
@@ -539,24 +552,85 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
         // The copy of the real index still has their staged blobs; the checkpoint holds none.
         run_with_input(git(root).env("GIT_INDEX_FILE", &index.0).args(["update-index", "-z", "--force-remove", "--stdin"]), &converted)?;
     }
-    let staged = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-s", "-z"]))?;
+    let (staged, tree) = thread::scope(|s| {
+        let tree = at_once(s, || run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree")))?;
+        let staged = run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-s", "-z"]))?;
+        Ok::<_, CheckpointError>((staged, text(done(tree)?)))
+    })?;
     for entry in staged.stdout.split(|&b| b == 0).filter_map(|e| e.strip_prefix(b"160000 ")) {
         if let Some(path) = String::from_utf8_lossy(entry).split_once('\t').map(|(_, p)| p.to_owned()) {
             uncovered.push(Uncovered { path, why: SUBMODULE.to_owned() });
         }
     }
     uncovered.sort_by(|a, b| a.path.cmp(&b.path));
-    let tree = text(run(git(root).env("GIT_INDEX_FILE", &index.0).arg("write-tree"))?);
-    Ok(Snapshot { tree, uncovered })
+    Ok(Snapshot { tree, uncovered, checkpoints, head })
 }
 
-/// `$GIT_DIR/info/attributes` as git names it, when it has a line that could set an attribute.
-/// No flag turns that file off, so [`raw`] still reads it.
-fn info_attributes(root: &Path) -> Result<Option<String>> {
-    let rel = text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?);
-    let lines = fs::read(root.join(&rel)).unwrap_or_default();
-    let active = String::from_utf8_lossy(&lines).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with('#'));
-    Ok(active.then_some(rel))
+/// Runs `read` on a thread of its own in `s`, so independent git calls overlap; [`done`] waits for it.
+fn at_once<'s, T: Send + 's>(s: &'s Scope<'s, '_>, read: impl FnOnce() -> Result<T> + Send + 's) -> Result<ScopedJoinHandle<'s, Result<T>>> {
+    Ok(thread::Builder::new().spawn_scoped(s, read)?)
+}
+
+fn done<T>(read: ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+    read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Copies the real index, if there is one, with its time: git reads a file again only when the index
+/// is no newer than the file, so a copy with a fresh time would hide an edit made in the same tick.
+fn copy_index(real: &Path, to: &Path) -> Result<()> {
+    if real.is_file() {
+        let written = fs::metadata(real)?.modified()?;
+        fs::copy(real, to)?;
+        // Its mode comes along too, so it may be read-only; only Windows needs more than that here.
+        fs::File::options().read(true).append(cfg!(windows)).open(to)?.set_modified(written)?;
+    }
+    Ok(())
+}
+
+/// Where git keeps this worktree's `index` and `info/attributes`, from the root or absolute, and the
+/// id of the tree with nothing in it.
+struct Layout {
+    index: String,
+    info: String,
+    empty_tree: String,
+}
+
+fn layout(root: &Path) -> Result<Layout> {
+    let out = git(root).args(["rev-parse", "--git-path", "index", "--git-path", "info/attributes", "--show-object-format"]).output()?;
+    let answers = line(&out);
+    if out.status.success()
+        && let [index, info, format] = answers.split('\n').collect::<Vec<_>>()[..]
+        && let Some(empty) = empty_tree_in(format)
+    {
+        return Ok(Layout { index: index.to_owned(), info: info.to_owned(), empty_tree: empty.to_owned() });
+    }
+    // A git too old for the last question, or a folder with a line break in its name.
+    Ok(Layout { index: git_path(root, "index")?, info: git_path(root, "info/attributes")?, empty_tree: empty_tree(root)? })
+}
+
+/// Where git keeps `name` for this worktree, from `root` or absolute.
+fn git_path(root: &Path, name: &str) -> Result<String> {
+    Ok(line(&run(git(root).args(["rev-parse", "--git-path", name]))?))
+}
+
+/// The empty tree's id: the hash of nothing, the same in every repository of one object format.
+fn empty_tree_in(format: &str) -> Option<&'static str> {
+    match format {
+        "sha1" => Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+        "sha256" => Some("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"),
+        _ => None,
+    }
+}
+
+fn empty_tree(root: &Path) -> Result<String> {
+    Ok(text(run_with_input(git(root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?))
+}
+
+/// The attributes file at `path` has a line that could set one. No flag turns `info/attributes` off,
+/// so [`raw`] still reads it.
+fn sets_attributes(path: &Path) -> bool {
+    let lines = fs::read(path).unwrap_or_default();
+    String::from_utf8_lossy(&lines).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
 /// Which of `paths` an attribute would convert on the way into or out of git (with
@@ -612,25 +686,33 @@ fn noted(summary: &str, uncovered: &[Uncovered]) -> String {
 /// filter. `$GIT_DIR/info/attributes` still applies: [`snapshot`] leaves out the files it would
 /// convert, and [`restore`] refuses to write them.
 fn raw(root: &Path) -> Result<Command> {
-    let empty_tree = text(run_with_input(git(root).args(["hash-object", "-t", "tree", "--stdin"]), b"")?);
-    let mut cmd = git(root);
-    cmd.args(["-c", &format!("attr.tree={empty_tree}"), "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
-    Ok(cmd)
+    Ok(raw_with(root, &empty_tree(root)?))
 }
 
-/// Whether git may have converted files on their way into the real index: a `.gitattributes` in
-/// the work tree (tracked or not: git reads both when it stages), an attributes file in the
-/// config or `$GIT_DIR/info`, or `core.autocrlf`.
-fn may_convert(root: &Path) -> Result<bool> {
-    let tracked = run(git(root).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]))?;
-    if !tracked.stdout.is_empty() || root.join(".gitattributes").exists() {
-        return Ok(true);
-    }
-    let autocrlf = text(git(root).args(["config", "--type=bool-or-str", "core.autocrlf"]).output()?);
-    let info = root.join(text(run(git(root).args(["rev-parse", "--git-path", "info/attributes"]))?));
-    let user_file = !text(git(root).args(["config", "core.attributesFile"]).output()?).is_empty()
+/// [`raw`], where `empty_tree` is the empty tree's id.
+fn raw_with(root: &Path, empty_tree: &str) -> Command {
+    let mut cmd = git(root);
+    cmd.args(["-c", &format!("attr.tree={empty_tree}"), "-c", "core.attributesFile=/dev/null", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    cmd
+}
+
+/// A `.gitattributes` in the work tree, tracked or not: git reads both when it stages, so it may have
+/// converted files on their way into the real index. So may [`converting_config`] and
+/// `$GIT_DIR/info/attributes`.
+fn attribute_files(root: &Path) -> Result<bool> {
+    let found = run(git(root).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.gitattributes"]))?;
+    Ok(!found.stdout.is_empty() || root.join(".gitattributes").exists())
+}
+
+/// `core.autocrlf`, or an attributes file of the user's.
+fn converting_config(root: &Path) -> Result<bool> {
+    let out = git(root).args(["config", "-z", "--type=bool-or-str", "--get-regexp", r"^core\.(autocrlf|attributesfile)$"]).output()?;
+    let out = String::from_utf8_lossy(&out.stdout);
+    // `<key>`, a line end, `<value>`; the last one of a key wins.
+    let last = |key: &str| out.split('\0').filter_map(|e| e.split_once('\n')).rfind(|(k, _)| *k == key).map_or("", |(_, value)| value);
+    let user_file = !last("core.attributesfile").trim().is_empty()
         || std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| std::env::home_dir().map(|h| h.join(".config")), |x| Some(x.into())).is_some_and(|c| c.join("git/attributes").is_file());
-    Ok(matches!(autocrlf.as_str(), "true" | "input") || info.is_file() || user_file)
+    Ok(matches!(last("core.autocrlf"), "true" | "input") || user_file)
 }
 
 /// Commits the snapshot's tree as a checkpoint on top of `HEAD`, unless this worktree's newest
@@ -638,7 +720,7 @@ fn may_convert(root: &Path) -> Result<bool> {
 /// any session), so each session's run keeps its own starting point.
 fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
     let tree = snap.tree.as_str();
-    let existing = all(root)?;
+    let existing = &snap.checkpoints;
     let worktree = worktree_name(root);
     let mine: Vec<Checkpoint> = existing.iter().filter(|c| c.worktree.as_deref() == Some(worktree.as_str())).cloned().collect();
     if mine.first().is_some_and(|c| c.tree_oid == tree && (tool == UNDO_TOOL || c.session == session)) {
@@ -652,8 +734,8 @@ fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str
 
     let mut commit = git(root);
     commit.args(["commit-tree", "--no-gpg-sign", tree]);
-    if let Some(head) = head(root)? {
-        commit.args(["-p", &head]);
+    if let Some(head) = &snap.head {
+        commit.args(["-p", head]);
     }
     for (var, value) in [("GIT_AUTHOR_NAME", "ward"), ("GIT_AUTHOR_EMAIL", "ward@local"), ("GIT_COMMITTER_NAME", "ward"), ("GIT_COMMITTER_EMAIL", "ward@local")] {
         commit.env(var, value);
@@ -676,7 +758,7 @@ fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str
     // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
     let mine: Vec<Checkpoint> = std::iter::once(cp.clone()).chain(mine).collect();
     let _ = prune_mine(root, &mine, DEFAULT_KEEP);
-    let _ = prune_orphans(root, &existing, DEFAULT_KEEP);
+    let _ = prune_orphans(root, existing, DEFAULT_KEEP);
     Ok(Some(cp))
 }
 
@@ -840,6 +922,12 @@ fn checked(cmd: &Command, out: Output) -> Result<Output> {
     }
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     Err(CheckpointError::GitFailed(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())))
+}
+
+/// git's answer without its line end, so a path that ends in a blank stays whole.
+fn line(out: &Output) -> String {
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
 }
 
 fn text(out: Output) -> String {

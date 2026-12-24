@@ -3,7 +3,9 @@
 //! commands run through `cargo` and `open`, wrappers, writes after a `cd` nobody can follow, and
 //! commands built to outlast the hook. Each case asserts what the policy decides.
 
-use std::time::{Duration, Instant};
+mod support;
+
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use ward_core::policy::{PolicyConfig, ToolCall, Verdict, add_repo_allow_command};
@@ -576,7 +578,7 @@ const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 20 } else
 
 #[track_caller]
 fn quick(name: &str, judge: impl FnOnce() -> Verdict) -> Verdict {
-    let start = Instant::now();
+    let start = support::Work::start();
     let v = judge();
     let took = start.elapsed();
     if std::env::var_os("SHOW_TIMES").is_some() {
@@ -615,7 +617,7 @@ fn commands_built_to_outlast_the_hook_stop_in_time() {
 #[test]
 fn file_tools_and_rules_built_to_outlast_the_hook_stop_in_time() {
     let patch: String = (0..4_096).map(|i| format!("*** Update File: {}f{i}.txt\n", "a/".repeat(60))).collect();
-    let start = Instant::now();
+    let start = support::Work::start();
     let v = call_in(ROOT, &guard(), "apply_patch", &json!({ "command": patch }));
     assert!(matches!(v, Verdict::Allow { .. }), "{v:?}");
     assert!(start.elapsed() < SLOW, "{:?}", start.elapsed());
