@@ -74,6 +74,7 @@ pub enum Msg {
     ToggleAlert
     /// The panel lists jobs, or every session.
     ShowJobs(bool)
+    Wear(Skin)
     /// The panel under the menu bar.
     UseHud
     UseEdge { left: bool }
@@ -93,6 +94,7 @@ pub fn State.new(saved: Saved, judge: Judge, move folders: Vec<str>) -> State {
     s.rail.alert = saved.alert
     s.rail.shows_jobs = saved.panel == "jobs"
     s.rail.seen_jobs = saved.seen.clone()
+    s.rail.skin = if saved.look == "wet" { .Wet } else { .Clean }
     s.rail.layout = if saved.layout == "edge" { .Edge } else { .Hud }
     s.rail.is_left = saved.edge == "left"
     s.jobs.push(.Load { folders: s.folders.clone() })
@@ -108,7 +110,7 @@ pub fn State.use_edge_once(mut s: State, left: bool) {
 
 pub fn State.saved(s: State) -> Saved {
     let (layout, left) = s.kept ?? (s.rail.layout, s.rail.is_left)
-    Saved { layout: if layout is .Edge { "edge" } else { "hud" }, edge: if left { "left" } else { "right" }, alert: s.rail.alert, panel: if s.rail.shows_jobs { "jobs" } else { "sessions" }, seen: s.rail.seen_jobs.clone(), grants: names_of(s.plugins.grants) }
+    Saved { layout: if layout is .Edge { "edge" } else { "hud" }, edge: if left { "left" } else { "right" }, alert: s.rail.alert, panel: if s.rail.shows_jobs { "jobs" } else { "sessions" }, look: if s.rail.skin is .Wet { "wet" } else { "clean" }, seen: s.rail.seen_jobs.clone(), grants: names_of(s.plugins.grants) }
 }
 
 /// What `win` shows now.
@@ -210,6 +212,7 @@ pub fn update(mut s: State, move msg: Msg, at: At) {
         .OpenSession(key) => s.rail.open_session(key)
         .Demo => s.rail.show_demo(clock)
         .ToggleAlert => { s.rail.alert = !s.rail.alert; s.is_unsaved = true }
+        .Wear(skin) => { s.rail.skin = skin; s.is_unsaved = true }
         .ShowJobs(yes) => { if s.rail.is_open { s.rail.close() }; s.rail.shows_jobs = yes; s.is_unsaved = true }
         .UseHud => s.move_to(.Hud, s.rail.is_left)
         .UseEdge { left } => s.move_to(.Edge, left)

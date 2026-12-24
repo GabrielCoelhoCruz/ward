@@ -432,6 +432,7 @@ pub fn t3_apply(mut board: Board, items: Vec<Item>, now: u64) {
                     board.t3_projects = Map.new()
                     board.t3_names = Map.new()
                     board.t3_threads = Map.new()
+                    board.t3_open = Set.new()
                 }
                 for p in projects { t3_put_project(mut board, p) }
                 if !authoritative { continue }
@@ -448,6 +449,7 @@ pub fn t3_apply(mut board: Board, items: Vec<Item>, now: u64) {
             }
             .ThreadRemoved { thread, .. } => {
                 let _ = board.t3_threads.remove(thread)
+                let _ = board.t3_open.remove(thread)
                 board.remove(Key.new(.T3, thread))
             }
             .Project(p) => t3_put_project(mut board, p)
@@ -467,7 +469,10 @@ priv fn t3_put_project(mut board: Board, p: Project) {
 
 /// Keeps every thread that still exists, rows or not: a helper's job is found through its parents.
 priv fn t3_keep(mut board: Board, t: Thread) {
-    if t.archived_at.is_some() || t.deleted_at.is_some() { let _ = board.t3_threads.remove(t.id) } else { board.t3_threads.insert(t.id.clone(), t.clone()) }
+    let _ = board.t3_open.remove(t.id)
+    if t.archived_at.is_some() || t.deleted_at.is_some() { let _ = board.t3_threads.remove(t.id); return }
+    board.t3_threads.insert(t.id.clone(), t.clone())
+    if t.settled_at.is_none() || t.pending.is_some() || t3_busy(t) { let _ = board.t3_open.insert(t.id.clone()) }
 }
 
 fn time_of(at: Option<str>) -> Option<u64> { parse_time(at ?? "") }

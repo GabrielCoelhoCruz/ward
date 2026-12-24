@@ -24,6 +24,10 @@ pub enum Layout {
     Edge
 }
 
+/// The dock's looks. They show the same things and do the same.
+@derive(Copy, Eq, Show)
+pub enum Skin { Clean, Wet }
+
 /// Where an ask shows: its row in the panel, or the answer card. Each lays it out at its own height.
 @derive(Copy, Eq, Hash, Show)
 pub enum Pane { Row, Card }
@@ -130,6 +134,8 @@ pub struct Rail {
     pub now: u64 = 0
     pub is_open: bool = false
     pub layout: Layout = .Hud
+    /// How the dock looks.
+    pub skin: Skin = .Clean
     /// The panel lists jobs (`home.blood`) and not threads.
     pub shows_jobs: bool = false
     /// The runs whose end the user has seen here, by thread: the time the run ended.

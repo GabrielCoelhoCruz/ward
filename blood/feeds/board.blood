@@ -389,12 +389,14 @@ pub struct Board {
     pub t3_names: Map<str, str>
     /// Every T3 Code thread that is not archived, by id. `jobs` reads them.
     pub t3_threads: Map<str, Thread>
+    /// Those that work, ask or are not settled: the few `jobs` looks at.
+    pub t3_open: Set<str>
     /// T3 Code cards already read, for asks that show after their card or come back.
     pub t3_cards: Vec<Card>
 }
 
 pub fn Board.new() -> Board {
-    Board { sessions: [], health: Map.new(), gone: Set.new(), rex_cwd: Map.new(), answered: [], partial: Map.new(), hooks: Hooks {}, t3_projects: Map.new(), t3_names: Map.new(), t3_threads: Map.new(), t3_cards: [] }
+    Board { sessions: [], health: Map.new(), gone: Set.new(), rex_cwd: Map.new(), answered: [], partial: Map.new(), hooks: Hooks {}, t3_projects: Map.new(), t3_names: Map.new(), t3_threads: Map.new(), t3_open: Set.new(), t3_cards: [] }
 }
 
 /// Where `key` stands in `sessions`, or where it would go.

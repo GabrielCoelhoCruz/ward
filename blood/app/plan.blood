@@ -37,6 +37,8 @@ pub enum Look {
     /// The answered ask's glyph, breaking into dots.
     Crumbs { is_question: bool, start: u64, pitch: f32, cell: f32 }
     Fire { armed: u64, cooled: Option<u64> }
+    /// The Wet look's drips (`wet.blood`).
+    Pour
     /// The empty panel's dot grid.
     Dots
     /// The list fades out at the edge where it goes on.

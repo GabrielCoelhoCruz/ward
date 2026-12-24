@@ -11,6 +11,8 @@ pub struct Saved {
     pub alert: bool = true
     /// `jobs`, or `sessions` for a row per session.
     pub panel: str = "jobs"
+    /// The dock's look: `clean`, or `wet`.
+    pub look: str = "clean"
     /// The T3 Code runs whose end the user has seen here, by thread.
     pub seen: Map<str, u64> = Map.new()
     pub grants: Map<str, Vec<str>>
@@ -25,6 +27,7 @@ pub fn Saved.read(text: str) -> Saved {
     if ward.feeds.str_at(v, "edge") == .Some("left") { out.edge = "left" }
     if v.get_view("alert") is .Some(.Bool(on)) { out.alert = on }
     if ward.feeds.str_at(v, "panel") == .Some("sessions") { out.panel = "sessions" }
+    if ward.feeds.str_at(v, "look") == .Some("wet") { out.look = "wet" }
     if v.get_view("seen") is .Some(seen) && seen is .Object { keys, .. } { for i in 0..seen.len() { if ward.feeds.u64_at(seen, keys[i]) is .Some(at) { out.seen.insert(keys[i].clone(), at) } } }
     if v.get_view("grants") is .Some(grants) && grants is .Object { keys, .. } { for i in 0..grants.len() { out.grants.insert(keys[i].clone(), ward.feeds.strs_at(grants, keys[i])) } }
     out

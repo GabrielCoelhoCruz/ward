@@ -34,6 +34,25 @@ priv fn Rail.reason(r: Rail, j: ward.feeds.Job) -> (str, Ink) {
     }
 }
 
+/// T3 Code has not sent its threads yet. The first time takes a while with thousands of them, and until
+/// then nobody can say that nothing needs the user.
+fn Rail.awaits_t3(r: Rail) -> bool { r.board.health(.T3) is .Unknown }
+
+/// Every feed that is down, since its jobs may be out of date, and those off for a reason the user can fix.
+priv fn Rail.dock_troubles(r: Rail) -> Vec<(ward.feeds.Tool, ward.feeds.Problem)> {
+    let out = r.board.problems()
+    for tool in ward.feeds.feed_tools() { if r.board.health(tool) is .Down { reason, .. } && !out.any({ f => f.0 == tool }) { out.push((tool, reason.clone())) } }
+    out
+}
+
+/// The working job under the pointer.
+fn Rail.hot_job(r: Rail) -> str {
+    let .Some(at) = r.pointer else { return "" }
+    if !(at.win is .Panel) { return "" }
+    let .Some(one) = r.dock().hit(at.x, at.y) else { return "" }
+    if one.key.starts_with("job-") { one.key[4..].clone() } else { "" }
+}
+
 /// Where a press on the job itself goes.
 fn open_act(j: ward.feeds.Job) -> Act { if j.key.tool is .T3 { .Thread(j.key.id.clone()) } else { .Session(j.key.clone()) } }
 
@@ -79,7 +98,7 @@ priv fn Rail.dock_list(r: Rail) -> Plan {
     let y: f32 = 0.0
     let top = all.filter({ j => j.state.needs_you() })
     if top.is_empty() {
-        let _ = p.line("dock-calm", PAD, y, "Go back to what you were doing.", .Field, .Muted, DOCK_W - 2.0 * PAD)
+        let _ = p.line("dock-calm", PAD, y, if r.awaits_t3() { "T3 Code is sending your threads." } else { "Go back to what you were doing." }, .Field, .Muted, DOCK_W - 2.0 * PAD)
         y += 32.0
     }
     for i in 0..top.len() {
@@ -124,8 +143,17 @@ pub fn Rail.dock(r: Rail) -> Plan {
     let list = r.dock_list()
     let p = Plan.new(DOCK_W)
     let n = r.jobs().filter({ j => j.state.needs_you() }).len()
-    let _ = p.line("dock-title", PAD, 14.0, dock_title(n), .Big, .Ink, 280.0)
+    let is_loading = r.awaits_t3()
     let top: f32 = 46.0
+    if r.skin is .Wet {
+        p.pieces.push(Piece { key: "pour", x: 0.0, y: 0.0, w: DOCK_W, h: POUR_H, look: .Pour })
+        let _ = p.line("dock-title", PAD, POUR_H - 14.0, if is_loading { "LOADING" } else if n == 0 { "ALL QUIET" } else if n == 1 { "1 NEEDS YOU" } else { "$n NEED YOU" }, .Poster, .Ink, DOCK_W - 2.0 * PAD)
+        top = POUR_H + 48.0
+    } else { let _ = p.line("dock-title", PAD, 14.0, if is_loading { "Loading your jobs" } else { dock_title(n) }, .Big, .Ink, 280.0) }
+    for f in r.dock_troubles() {
+        let _ = p.line("problem-${f.0}", PAD, top, "${f.0.label()}: ${f.1.what}", .Meta, .Warning, DOCK_W - 2.0 * PAD)
+        top += 24.0
+    }
     let view_h = std.num.min(list.content_h, r.view_most())
     p.view = Area { x: 0.0, y: top, w: DOCK_W, h: view_h }
     p.content_h = list.content_h

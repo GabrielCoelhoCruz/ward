@@ -4,11 +4,12 @@ namespace ward.app
 
 /// One style of text. Sans is Inter; the rest is OpenMono.
 @derive(Copy, Eq, Hash, Show)
-pub enum Type { Big, Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
+pub enum Type { Poster, Big, Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
 
 /// Its size and its line's height, in points.
 pub fn Type.size(t: Type) -> f32 {
     match t {
+        .Poster => 46.0
         .Big => 17.0
         .Count => 16.0
         .Head => 14.0
@@ -21,6 +22,7 @@ pub fn Type.size(t: Type) -> f32 {
 
 pub fn Type.line(t: Type) -> f32 {
     match t {
+        .Poster => 54.0
         .Big => 22.0
         .Count | .Head => 20.0
         .Title | .Field => 18.0
@@ -48,6 +50,8 @@ priv fn cells(c: u32) -> u64 { if c == '\t' { 4 } else if c >= 0x1100 { 2 } else
 pub fn is_wider(c: u32) -> bool { (c >= 0xFDF0 && c <= 0xFDFF) || (c >= 0x12000 && c <= 0x12543) }
 
 pub fn Type.char_width(t: Type, c: u32) -> f32 {
+    // Anton, set only in capitals: its widest are under this.
+    if t is .Poster { return 0.5 * t.size() }
     if t.is_mono() { return cells(c).to_f32() * CELL * t.size() }
     if c >= 32 && c < 127 {
         let at = (c - 32).to_u64()

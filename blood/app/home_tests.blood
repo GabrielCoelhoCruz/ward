@@ -78,3 +78,51 @@ test "Got it is kept between runs, and a broken settings file still starts" {
     assert kept.seen.contains("done") && kept.panel == "jobs"
     assert Saved.read("{\"seen\":3,\"panel\":7}").panel == "jobs"
 }
+
+test "until T3 Code has sent its threads the dock says it loads, and a feed that is down is named" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.set_health(.T3, .Unknown)
+    let g = rig(move r)
+    assert g.text("dock-title") == "Loading your jobs"
+    g.s.rail.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
+    assert g.text("dock-title") == "Nothing needs you" && g.plan().pieces.any({ p => p.text() == "T3 Code: connection refused" })
+    let down = jobs_rail()
+    down.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
+    assert rig(move down).text("job-line-port") == "T3 Code is offline"
+}
+
+test "Wet shows the same jobs and buttons, and rests when nothing works or under Reduce Motion" {
+    let r = jobs_rail()
+    r.skin = .Wet
+    let g = rig(move r)
+    assert g.text("dock-title") == "3 NEED YOU" && g.has("pour") && g.text("work-title") == "4 working"
+    assert g.s.rail.frame_ms(g.clock) == .Some(33)
+    g.s.rail.is_reduced = true
+    assert g.s.rail.frame_ms(g.clock).is_none()
+    assert rig(jobs_rail()).s.rail.frame_ms(g.clock).is_none()
+    let calm = first_run()
+    calm.shows_jobs = true
+    calm.skin = .Wet
+    let h = rig(move calm)
+    assert h.text("dock-title") == "ALL QUIET" && h.s.rail.frame_ms(h.clock).is_none()
+}
+
+test "a drip per working job, thicker with helpers, and a drop when its job ends" {
+    let r = jobs_rail()
+    let work = r.jobs().filter({ j => j.state is .Working })
+    let p = Pour.new()
+    for f in 0..90u64 { p.step(work, "", SCENE_NOW, f * 33, DOCK_W, false) }
+    assert p.drips.len() == 4 && p.drops.is_empty()
+    let big = p.drips.find_index({ d => d.key == "big" }) ?? 9
+    assert p.drips.all({ d => d.key == "big" || d.half < p.drips[big].half })
+    let before = p.drips[0].len
+    for f in 90..150u64 { p.step(work, p.drips[0].key.clone(), SCENE_NOW, f * 33, DOCK_W, false) }
+    assert p.drips[0].len > before + 15.0
+    p.step(work.slice(1, work.len()), "", SCENE_NOW, 5_000, DOCK_W, false)
+    assert p.drops.len() == 1
+    for f in 0..60u64 { p.step(work.slice(1, work.len()), "", SCENE_NOW, 5_000 + f * 33, DOCK_W, false) }
+    assert p.drops.is_empty()
+    let px = p.pixels(DOCK_W, 5_000, false, [0.0863, 0.0863, 0.0863])
+    assert px.len() == 570 * 285 * 4 && px[0] > 60 && px[px.len() - 4] < 40
+}

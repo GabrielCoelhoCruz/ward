@@ -6,12 +6,16 @@ namespace ward.app
 pub struct Art {
     pub marks: Map<(Win, Mark, bool), ui.ImageId>
     pub fires: Map<(Win, str), ui.ImageId>
+    /// The Wet look's liquid, and its picture in the panel.
+    pub pour: Pour
+    pub poured: ui.ImageId
 }
 
-pub fn Art.new() -> Art { Art { marks: [], fires: [] } }
+pub fn Art.new() -> Art { Art { marks: [], fires: [], pour: Pour.new(), poured: ui.ImageId.none() } }
 
 /// The window is gone, and its pictures with it.
 pub fn Art.forget(mut a: Art, win: Win) {
+    if win is .Panel { a.poured = ui.ImageId.none(); a.pour = Pour.new() }
     for key in [k for k in a.marks.keys_view()] { if key.0 == win { let _ = a.marks.remove(key) } }
     for key in [k.clone() for k in a.fires.keys_view()] { if key.0 == win { let _ = a.fires.remove(key) } }
 }
@@ -202,6 +206,11 @@ priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v:
         .Fire { .. } => if art.fires.lookup((win, a.key.clone())) is .Some(id) {
             let g = b.place(mut v, a.x + 1.0, y)
             v.image("fire", ui.Size { w: a.w - 2.0, h: a.h - 1.0 }, id)
+            v.end(move g)
+        }
+        .Pour => {
+            let g = b.place(mut v, a.x, y)
+            v.image("pour", ui.Size { w: a.w, h: a.h }, art.poured)
             v.end(move g)
         }
         .Dots => {

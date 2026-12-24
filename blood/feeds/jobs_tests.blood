@@ -118,3 +118,9 @@ test "sessions of the other tools are jobs too, so no request waits unseen" {
     b.dismiss(Key.new(.Codex, "x"))
     assert jobs(b, J_NOW).len() == 2
 }
+
+test "a settled job with a helper still at work is one job, under its own name" {
+    let a = j_thread("a", "completed")
+    a.settled_at = j_at(9)
+    assert j_list([a, j_helper("h", "a", "running")]) == ["a Working 1"]
+}

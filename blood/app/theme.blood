@@ -87,9 +87,11 @@ const TEXT: u8 = ui.FACE_USER
 const STRONG: u8 = ui.FACE_USER + 1
 const MONO: u8 = ui.FACE_USER + 2
 const MONO_BOLD: u8 = ui.FACE_USER + 3
+const POSTER: u8 = ui.FACE_USER + 4
 
 fn Type.font(t: Type) -> ui.Font {
     let face = match t {
+        .Poster => POSTER
         .Big | .Head | .Title | .Section | .Button => STRONG
         .Meta | .Prose | .Small | .Field => TEXT
         .Count | .Badge | .StripCount => MONO_BOLD
@@ -102,6 +104,7 @@ fn Type.font(t: Type) -> ui.Font {
 fn install_faces(mut w: ui.Window, fonts: str) needs { ui.WindowHost } {
     if !w.font(TEXT, "$fonts/Inter-Text.ttf", 0) { let _ = w.font(TEXT, "Helvetica Neue", 0) }
     if !w.font(STRONG, "$fonts/Inter-Strong.ttf", 0) { let _ = w.font(STRONG, "Helvetica Neue", 1) }
+    if !w.font(POSTER, "$fonts/Anton-Regular.ttf", 0) { let _ = w.font(POSTER, "Impact", 0) }
     if w.font(MONO, "$fonts/OpenMono-Regular.ttf", 0) { let _ = w.font_features(MONO, "-calt,-liga") } else { let _ = w.font(MONO, "Menlo", 0) }
     if !w.font(MONO_BOLD, "$fonts/OpenMono-Bold.ttf", 3) { let _ = w.font(MONO_BOLD, "Menlo", 3) }
 }

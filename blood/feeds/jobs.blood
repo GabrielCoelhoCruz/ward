@@ -49,7 +49,7 @@ pub struct Job {
 priv fn t3_runs(t: Thread) -> bool { t.status == "preparing" || t.status == "queued" || t.status == "starting" || t.status == "running" || t.status == "waiting" }
 
 /// It runs, or waits for a helper or a command of its own.
-priv fn t3_busy(t: Thread) -> bool { t3_runs(t) || t.tasks.find_index({ k => k != "monitor" }).is_some() }
+fn t3_busy(t: Thread) -> bool { t3_runs(t) || t.tasks.find_index({ k => k != "monitor" }).is_some() }
 
 /// The thread the user started. A parent that is gone ends the walk, and so does a loop.
 priv fn t3_root(threads: Map<str, Thread>, id: str) -> str {
@@ -70,13 +70,15 @@ priv fn t3_root(threads: Map<str, Thread>, id: str) -> str {
 pub fn jobs(board: Board, now: u64) -> Vec<Job> {
     let threads = board.t3_threads
     let under: Map<str, Vec<str>> = Map.new()
-    let roots: Vec<str> = []
-    for id in threads.keys() {
+    let roots: Set<str> = Set.new()
+    for id in board.t3_open.items_view() {
         let .Some(t) = threads.get_view(id) else { continue }
         let root = t3_root(threads, id)
         if root == id {
-            roots.push(id.clone())
+            let _ = roots.insert(id.clone())
         } else if t3_busy(t) || t.pending.is_some() {
+            // Its job may be settled already.
+            let _ = roots.insert(root.clone())
             let list = under.lookup(root) ?? []
             list.push(id.clone())
             under.insert(root, list)
@@ -84,7 +86,7 @@ pub fn jobs(board: Board, now: u64) -> Vec<Job> {
     }
     // Newest first in each group, except asks: the one that waited longest is first.
     let made: Vec<Job> = []
-    for id in roots {
+    for id in roots.items_view() {
         let .Some(t) = threads.get_view(id) else { continue }
         let .Some(j) = job_of(board, t, under.lookup(id) ?? [], now) else { continue }
         made.push(j)
@@ -136,6 +138,7 @@ priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job
         helpers
         pulls: t.pulls.clone()
         error: if t.status == "failed" { t.last_error.clone() } else { .None }
+        is_stale: board.health(.T3) is .Down { .. }
     })
 }
 

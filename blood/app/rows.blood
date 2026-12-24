@@ -94,7 +94,7 @@ pub fn request_text(summary: str, dir: str) -> str {
 }
 
 /// The most the list shows at once.
-pub fn Rail.view_most(r: Rail) -> f32 { std.num.max(r.room - CHROME, 160.0) }
+pub fn Rail.view_most(r: Rail) -> f32 { std.num.max(r.room - CHROME - (if r.shows_jobs && r.skin is .Wet { POUR_H } else { 0.0 }), 160.0) }
 
 /// The session the next decision is in; one on an offline feed may have moved on.
 fn Rail.next_live(r: Rail) -> Option<ward.feeds.Session> { if r.board.next_decision() is .Some(s) && !s.stale { .Some(s) } else { .None } }
