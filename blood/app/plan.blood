@@ -14,13 +14,21 @@ pub enum Win {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Ink { Surface, Strip, Raised, Hover, Ink, Muted, Faint, Line, Edge, Accent, AccentInk, Danger, Warning, Success, Foreign }
+pub enum Ink { Blood, Tint, Surface, Strip, Raised, Hover, Ink, Muted, Faint, Line, Edge, Accent, AccentInk, Danger, Warning, Success, Foreign }
 
 @derive(Copy, Eq, Show)
-pub enum Face { Neutral, Submit, Contrast, Ghost }
+pub enum Face {
+    Neutral, Submit, Contrast, Ghost
+    /// The dock's own: its one red button, and words that press.
+    Blood, Plain
+}
+
+/// The dock's buttons are larger and have square corners.
+fn Face.font(f: Face) -> Type { if f is .Blood { .Title } else if f is .Plain { .Meta } else { .Button } }
+fn Face.radius(f: Face) -> f32 { if f is .Blood | .Plain { 0.0 } else { 5.0 } }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Mark { OpenCode, Claude, Rex, T3, Codex, Capy, Terminal, Bubble, Close, Drop }
+pub enum Mark { OpenCode, Claude, Rex, T3, Codex, Capy, Terminal, Bubble, Close, Drop, Ring, Cell, Cross, Check, Look, Up }
 
 @derive(Eq, Show)
 pub enum Look {
@@ -33,6 +41,10 @@ pub enum Look {
     Glyph { dots: [str; 5], ink: Ink, pitch: f32, cell: f32 }
     /// Nothing but a wash under the pointer.
     Row
+    /// The same from edge to edge, in the dock's tint.
+    Band
+    /// A job's last hour: how high each step's spike stands, 0 to 1, oldest first. The newest is on the right.
+    Trace { marks: Vec<f32>, ink: Ink }
     Spinner
     /// The answered ask's glyph, breaking into dots.
     Crumbs { is_question: bool, start: u64, pitch: f32, cell: f32 }

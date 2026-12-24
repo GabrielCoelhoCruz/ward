@@ -12,7 +12,7 @@ fn job_rig(id: str, said: str) -> Rig {
     g
 }
 
-fn Rig.said(g: Rig) -> str { std.text.join([p.text() for p in g.plan().pieces if p.key.starts_with("said-")], " ") }
+fn Rig.said(g: Rig) -> str { std.text.join([p.text() for p in g.plan().pieces if p.key.starts_with("said-")], " ").replace("  ", " ") }
 
 /// `words` are inside the view, not only in the list.
 fn Rig.shows_words(g: Rig, words: str) -> bool {
@@ -23,7 +23,7 @@ fn Rig.shows_words(g: Rig, words: str) -> bool {
 fn Rig.reads(g: Rig) -> u64 { g.s.rail.orders.filter({ o => o is .Read { .. } }).len() }
 
 test "a press on a job opens it in the dock, not in T3 Code" {
-    for one in ["card-act-bad", "card-title-ask", "job-title-big"] {
+    for one in ["card-title-bad", "card-title-ask", "job-title-big"] {
         let g = rig(jobs_rail())
         g.click(one)
         assert g.has("view-title-0") && !g.has("work-title") && g.opened().is_empty() && g.s.rail.replies.is_empty()
@@ -35,7 +35,7 @@ test "a press on a job opens it in the dock, not in T3 Code" {
 
 test "the open job shows what it said, and its own button opens the tool" {
     let g = job_rig("quiet", "The import reads each file twice. I will cache the first read.")
-    assert g.text("view-title-0") == "Speed up the photo import" && g.said().contains("I will cache the first read.")
+    assert g.text("view-title-0") == "SPEED UP THE PHOTO IMPORT" && g.said().contains("I will cache the first read.")
     assert g.text("asked-0").contains("Make the import faster")
     // Another job's words, late.
     g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "big"), context: .Some(ward.feeds.Context { asked: .None, said: .Some("Not this one"), change: .None }) }))
@@ -53,6 +53,15 @@ test "Markdown marks do not show, and what they mark does" {
     let said = g.said()
     assert said.contains("Result") && said.contains("Two tests of import_all pass.") && !said.contains("##") && !said.contains("**") && !said.contains("`")
     assert said.contains("• 2 * 3 stays") && said.contains("#1234 is open")
+}
+
+test "a link shows its words and not its address" {
+    assert plain("fix [the VPS](t3-context://v1/environment/e1) and [two](https://a.b/c_(d)) now") == "fix the VPS and two now"
+    for same in ["stays [open", "[ ] todo", "list[i] (see below)", "[]", "![", "[a](b", ""] { assert plain(same) == same }
+    let g = rig(jobs_rail())
+    g.click("job-title-quiet")
+    g.tell(.Heard(.Read { key: ward.feeds.Key.new(.T3, "quiet"), context: .Some(ward.feeds.Context { asked: .Some("fix it on [the VPS](t3-context://v1/environment/e1)"), said: .Some("Fine."), change: .None }) }))
+    assert g.text("asked-0") == "you: fix it on the VPS"
 }
 
 test "a message typed in the dock goes to that job once, with Return or Send" {
@@ -212,7 +221,7 @@ test "a short list still opens a job in a dock tall enough to read and write in,
     let h = g.plan().h
     g.tell(.Heard(.Read { key: ward.feeds.Key.new(.OpenCode, "o1"), context: .Some(ward.feeds.Context { asked: .None, said: .Some(long_words(200)), change: .None }) }))
     g.wait(100)
-    assert g.plan().h == h && h >= 360.0 && h <= 520.0
+    assert g.plan().h == h && h >= 360.0 && h <= 560.0
 }
 
 fn failed_send(id: str, text: str) -> Msg { .Heard(.Sent { out: .Prompt { to: .T3(id.clone()), text: text.clone(), delivery: .Queue }, failed: .Some("timed out") }) }
@@ -315,7 +324,7 @@ test "the menu bar counts what the dock counts" {
     g.click("card-act-done")
     g.click("card-title-bad")
     g.click("view-act")
-    assert g.text("dock-title") == "1 needs you" && g.s.needs() == 1
+    assert g.head() == "1 NEEDS YOU" && g.s.needs() == 1
 }
 
 test "nothing is read from a tool that is gone" {

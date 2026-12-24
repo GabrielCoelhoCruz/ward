@@ -22,6 +22,7 @@ const SHOW_DEMO: str = "Show a demo ask"
 
 const STEER_NOW: str = "Steer now"
 const QUEUE_LATER: str = "Queue for later"
+const FIND: str = "Find a job"
 const NOTE_STEER_STALE: str = "That run ended or changed. Nothing was sent. Pick Steer now or Queue for later."
 
 const CARD_KEYS: str = "Tab moves · Return presses · Esc closes"
@@ -62,6 +63,7 @@ fn Target.placeholder(t: Target, choice: bool) -> str {
     match t {
         .Reason { .. } => "Tell it what to do instead"
         .Text { .. } => "Type your answer"
+        .Find => FIND
         .Prompt { to, delivery } => if delivery is .Steer(_) { "Tell it what to change now" } else if choice { "A message to send after this run" } else if to is .T3(_) { "Message this thread (queued if busy)" } else { "Message this session" }
     }
 }

@@ -2,7 +2,7 @@
 # /// script
 # dependencies = ["fonttools", "resvg-py", "pillow"]
 # ///
-"""Makes the app's font and mark files, and `app/inter.blood` with Inter's widths.
+"""Makes the app's font and mark files, and `app/inter.blood` with Inter's and Anton's widths.
 
     scripts/assets.py THEME    THEME: Rune's themes/opencode folder
 
@@ -18,8 +18,27 @@ import resvg_py
 theme, app = Path(sys.argv[1]), Path(__file__).resolve().parent.parent / "app"
 marks = app.parent.parent / "assets/marks"
 
-# A job in the panel. Its number is drawn over it.
-DROP = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26"><path d="M13 1C16 7 22 12 22 18A9 9 0 0 1 4 18C4 12 10 7 13 1Z" fill="#ff3a44"/></svg>'
+# What a job does, as a shape: a drop works, a ring has helpers, a flat cell went quiet.
+GLOSS = '<radialGradient id="g" cx=".36" cy=".5" r=".72"><stop offset="0" stop-color="#ff8d98"/><stop offset=".22" stop-color="#f3405a"/><stop offset=".62" stop-color="#c0132f"/><stop offset="1" stop-color="#5c0716"/></radialGradient>'
+
+
+def shape(body: str) -> str:
+    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><defs>{GLOSS}</defs>{body}</svg>'
+
+
+def drawn(path: str, width: float, ink: str = "#fff") -> str:
+    return shape(f'<path d="{path}" stroke="{ink}" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"/>')
+
+
+SHAPES = {
+    "drop": shape('<path d="M12 1.5c1.2 4.3 7 8.4 7 13.9a7 7 0 0 1-14 0C5 9.9 10.8 5.8 12 1.5z" fill="url(#g)"/>'),
+    "ring": shape('<path fill-rule="evenodd" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 5.6a3.4 3.4 0 1 1 0 6.8 3.4 3.4 0 0 1 0-6.800z" fill="url(#g)"/>'),
+    "cell": shape('<ellipse cx="12" cy="12" rx="10.5" ry="4.2" transform="rotate(-9 12 12)" fill="#6f6260"/>'),
+    "cross": drawn("M6 6l12 12M18 6 6 18", 3, "#e8213f"),
+    "check": drawn("m4 13 5 5L20 6", 3),
+    "look": drawn("M17 10.5a6.500 6.500 0 1 1-13 0 6.500 6.500 0 0 1 13 0zM15.500 15.500l5 5", 2),
+    "up": drawn("M12 19V5m-6 6 6-6 6 6", 2.4),
+}
 
 # Characters ward's own words use beside ASCII.
 OTHERS = [0xB7, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2212]
@@ -38,13 +57,17 @@ for name, weight in (("Inter-Text", 440), ("Inter-Strong", 530)):
     widths[name] = [hmtx[cmap[c]][0] for c in range(32, 127)]
     others[name] = [hmtx[cmap[c]][0] for c in OTHERS]
 
+anton = TTFont(app / "assets/fonts/Anton-Regular.ttf")
+cmap, hmtx = anton.getBestCmap(), anton["hmtx"]
+widths["Anton"] = [hmtx[cmap[c]][0] for c in range(32, 127)]
+
 lines = [
-    "/// How wide Inter's ASCII characters are, in 1/2048 of the font's size, from the space on.",
+    "/// How wide Inter's and Anton's ASCII characters are, in 1/2048 of the font's size, from the space on.",
     "/// Made by `scripts/assets.py`.",
     "namespace ward.app",
     "",
 ]
-for const, name in (("TEXT_WIDTHS", "Inter-Text"), ("STRONG_WIDTHS", "Inter-Strong")):
+for const, name in (("TEXT_WIDTHS", "Inter-Text"), ("STRONG_WIDTHS", "Inter-Strong"), ("POSTER_WIDTHS", "Anton")):
     lines.append(f"const {const}: [u16; 95] = [{', '.join(map(str, widths[name]))}]")
 lines += [
     "",
@@ -72,7 +95,7 @@ for name, svg, side in (
     ("capy-dark", own("capy-dark"), 26), ("capy-light", own("capy-light"), 26),
     ("codex", of_theme("provider_icons.rs", "openai"), 26), ("opencode", of_theme("provider_icons.rs", "opencode"), 26),
     ("terminal", of_theme("icons.rs", "terminal"), 26), ("bubble", of_theme("icons.rs", "comment"), 32), ("close", of_theme("icons.rs", "close"), 32),
-    ("drop", DROP, 52),
+    *((name, svg, 52) for name, svg in SHAPES.items()),
 ):
     # A mark that is wider than high keeps its shape, in the middle.
     png = Image.open(io.BytesIO(bytes(resvg_py.svg_to_bytes(svg_string=svg, width=side * 4)))).convert("RGBA")
