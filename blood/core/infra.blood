@@ -1,0 +1,276 @@
+/// Production, publishing and cloud commands, the network, ward's own commands, and the wrappers
+/// that run another program (`npx`, `pnpm dlx`, `docker exec`, `kubectl exec`).
+namespace ward.core
+
+/// How many words at the start of `args` are options, where the ones in `valued` take the next word.
+pub fn options_end(args: Vec<str>, valued: str) -> u64 {
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") { i += if among(args[i], valued) { 2 } else { 1 } }
+    std.num.min(i, args.len())
+}
+
+/// `options_end` where one-letter options combine (`-itu root`).
+pub fn options_past(args: Vec<str>, valued: str) -> u64 {
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") { i += if takes_next(args[i], valued, true) { 2 } else { 1 } }
+    std.num.min(i, args.len())
+}
+
+/// `name` is ward's program or app, also one that carries a version or a prefix (`Ward-0.3.1.app`,
+/// `blood-ward-cli`): `ward`, maybe with digits, is one of its words, in any case, as macOS names files.
+priv fn wardish(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let from: u64 = 0
+    for i in 0..=low.len() {
+        if i < low.len() && (is_alpha(low.byte(i)) || is_digit(low.byte(i))) { continue }
+        if low.is_char_boundary(from) && low.is_char_boundary(i) && from <= i {
+            if after(low[from..i].clone(), "ward") is .Some(v) { if trim_start_of(v, "0123456789").is_empty() { return true } }
+        }
+        from = i + 1
+    }
+    false
+}
+
+/// An argument of `cargo run` that names ward's app or a package or path of it: `ward`,
+/// `ward-cli` or `ward-app` as a whole name (`dev.ward`, `--package=ward-cli`), or anywhere in a
+/// short option, whose value may be joined to it (`-pward-cli`).
+priv fn names_ward(word: str) -> bool {
+    let arg = std.text.ascii_lower_str(word)
+    if arg.starts_with("-") && !arg.starts_with("--") && arg.contains("ward") { return true }
+    let from: u64 = 0
+    for i in 0..=arg.len() {
+        if i < arg.len() && (is_alpha(arg.byte(i)) || is_digit(arg.byte(i)) || one_of(arg.byte(i), "-_")) { continue }
+        if from <= i && arg.is_char_boundary(i) && arg.is_char_boundary(from) && among(arg[from..i], "ward ward-cli ward-app") { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// The commands that turn ward off or loosen it. An agent that runs one unseen is no longer
+/// guarded, so no rule waives them (the category sees to it).
+pub fn Run.ward_command(mut r: Run, name: str, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let at: u64 = 0
+    if name == "open" {
+        // Ward's app reads the words after `--args`, whatever its copy is called.
+        let .Some(k) = args.find_index({ a => a.len() > 4 && "--args".starts_with(a) }) else { return }
+        at = k + 1
+    } else if name == "cargo" {
+        let .Some(k) = cargo_run(args) else { return }
+        at = k
+    } else if !wardish(name) {
+        return
+    }
+    let first = nth(args, at)
+    let verb = nth(args, at + 1)
+    let kind = ""
+    let detail = ""
+    if among(first, "claude-hook codex-hook") && verb == "uninstall" {
+        kind = "ward hook uninstall"
+        detail = "turns ward off for this agent"
+    } else if first == "policy" && verb == "allow" {
+        kind = "ward policy allow"
+        detail = "lets more commands run without asking"
+    } else if first == "init" && verb == "--force" {
+        kind = "ward init --force"
+        detail = "replaces this repo's ward rules"
+    } else if first == "login-item" && verb == "off" {
+        kind = "ward login-item off"
+        detail = "stops ward from opening at login"
+    } else {
+        return
+    }
+    if name != "cargo" || r.runs_ward(head(args, at)) { red(mut out, .ScopeEscape, kind, detail) }
+}
+
+/// The options of `cargo` and `cargo run` that take a value.
+const CARGO_VALUED: str = "-p --package --bin --example -F --features --profile -j --jobs --target --target-dir --manifest-path --message-format --color --config -Z -C --lockfile-path --artifact-dir --explain"
+
+/// Where the words `cargo run` (`cargo r`, or an alias ward does not know) gives the program start:
+/// after `--`, else at the first word that is no option.
+priv fn cargo_run(args: Vec<str>) -> Option<u64> {
+    let i: u64 = 0
+    let sub = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { return if sub { .Some(i) } else { .None } }
+        if a.starts_with("-") {
+            if takes_next(a, CARGO_VALUED, true) { i += 1 }
+        } else if sub {
+            return .Some(i - 1)
+        } else if !a.starts_with("+") {
+            if among(a, "build b check c test t clippy fmt doc d bench add remove rm update tree metadata clean publish install uninstall fix fetch new init search vendor package nextest help login logout owner yank info locate-project pkgid generate-lockfile rustc rustdoc report version verify-project") { return .None }
+            sub = true
+        }
+    }
+    .None
+}
+
+/// `cargo run` with the options `args` builds and runs ward: they name it, or they name no other
+/// target and the manifest it reads does, or cannot be read.
+priv fn Run.runs_ward(mut r: Run, args: Vec<str>) -> bool needs { std.sys.Fs } {
+    if args.any({ a => names_ward(a) }) { return true }
+    let targets = values_of(args, "-p --package --bin --example", CARGO_VALUED)
+    if !targets.is_empty() { return targets.any({ t => has_any(t, "$$`*?[") }) }
+    let dir = r.dir.clone()
+    for d in values_of(args, "-C", CARGO_VALUED) { dir = resolve(d, dir, r.home) }
+    let named = values_of(args, "--manifest-path", CARGO_VALUED)
+    let manifest: Option<str> = .None
+    if !named.is_empty() {
+        if resolve(named[named.len() - 1], dir, r.home) is .Some(m) { manifest = r.budget.read(m) }
+    } else {
+        // Told nothing about where it runs, ward cannot say it is its own repo.
+        let .Some(at) = dir else { return r.lost }
+        while manifest is .None {
+            manifest = r.budget.read("${trim_end_of(at, "/")}/Cargo.toml")
+            if at == "/" || !at.starts_with("/") || r.budget.spent { break }
+            at = parent_dir(at)
+        }
+    }
+    let .Some(text) = manifest else { return true }
+    lines_of(text).any({ l => names_ward(l) })
+}
+
+pub fn Run.infra(mut r: Run, name: str, args: Vec<str>, pos: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let first = nth(pos, 0)
+    let second = nth(pos, 1)
+    match name {
+        "terraform" | "tofu" | "terragrunt" => if first == "destroy" {
+            red(mut out, .InfraProd, "terraform destroy", "destroys infrastructure")
+        } else if first == "apply" {
+            red(mut out, .InfraProd, "terraform apply", "changes live infrastructure")
+        }
+        "pulumi" if among(first, "up destroy update") => red(mut out, .InfraProd, "pulumi up", "changes live infrastructure")
+        "kubectl" | "oc" => if pos.find_index({ p => among(p, "delete apply replace patch drain scale edit exec") }) is .Some(i) {
+            if pos[i] == "delete" {
+                red(mut out, .InfraProd, "kubectl delete", "deletes cluster resources")
+            } else if pos[i] != "exec" {
+                red(mut out, .InfraProd, "kubectl apply", "changes a live cluster")
+            } else if index_of(args, "--") is .Some(at) {
+                r.elsewhere(std.text.join(tail(args, at + 1), " "), mut out)
+            }
+        }
+        "helm" if among(first, "install upgrade uninstall delete rollback") => red(mut out, .InfraProd, "helm release", "changes a live cluster")
+        "aws" => {
+            let deletes = "delete terminate destroy remove purge deregister".split(" ").any({ d => second.starts_with(d) })
+            if deletes || among(second, "rm rb mv") || (second == "sync" && args.contains("--delete")) { red(mut out, .InfraProd, "aws delete", "deletes cloud resources or data") }
+        }
+        "gcloud" | "gsutil" | "az" => if any_among(pos, "delete rm destroy") {
+            red(mut out, .InfraProd, "cloud delete", "deletes cloud resources or data")
+        } else if pos.contains("deploy") {
+            red(mut out, .InfraProd, "cloud deploy", "deploys to production")
+        }
+        "fly" | "flyctl" => if pos.contains("destroy") {
+            red(mut out, .InfraProd, "fly destroy", "destroys an app")
+        } else if pos.contains("deploy") {
+            red(mut out, .InfraProd, "fly deploy", "deploys to production")
+        }
+        "vercel" if any_among(args, "--prod --production") || among(first, "rm remove") => red(mut out, .InfraProd, "vercel --prod", "deploys to production")
+        "netlify" if first == "deploy" && args.contains("--prod") => red(mut out, .InfraProd, "netlify --prod", "deploys to production")
+        "cargo" if first == "publish" && !any_among(args, "--dry-run -n") => red(mut out, .InfraProd, "cargo publish", "publishes a crate for everyone")
+        "npm" | "pnpm" | "yarn" | "bun" => if any_among(pos, "publish unpublish deprecate") && !args.contains("--dry-run") {
+            red(mut out, .InfraProd, "npm publish", "publishes a package for everyone")
+        } else if among(first, "dlx exec x") {
+            let rest = tail(args, (index_of(args, first) ?? 0) + 1)
+            r.package_runner(rest, mut out)
+        }
+        "npx" | "bunx" => r.package_runner(args, mut out)
+        "twine" | "gem" | "poetry" | "uv" if among(first, "upload push publish") => red(mut out, .InfraProd, "package publish", "publishes a package for everyone")
+        "docker" | "podman" => {
+            let sub = if first == "compose" { second } else { first }
+            if sub == "push" {
+                red(mut out, .InfraProd, "docker push", "publishes an image to a registry")
+            } else if sub == "exec" {
+                let rest = tail(args, (index_of(args, "exec") ?? args.len()) + 1)
+                let at = options_past(rest, "-e --env -u --user -w --workdir --env-file --index --detach-keys")
+                // The container's name stands before the command.
+                if at < rest.len() { r.elsewhere(std.text.join(tail(rest, at + 1), " "), mut out) }
+            }
+        }
+        "gh" => github(args, first, second, mut out)
+        "security" if among(first, "find-generic-password find-internet-password dump-keychain export find-certificate") => red(mut out, .SecretAccess, "keychain read", "reads passwords from the keychain")
+        "gpg" if any_starts(args, "--export-secret") => red(mut out, .SecretAccess, "gpg secret keys", "exports private keys")
+        _ => {}
+    }
+}
+
+/// What `npx`, `bunx`, `npm exec` and `pnpm dlx` run: the words after their options, or the line `-c`
+/// gives a shell.
+priv fn Run.package_runner(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") {
+        if option(args[i], "-p --package -c --call -w --workspace --registry --cache --userconfig --prefix", true) is .Some(o) {
+            let value = if o.value is .None { args.get_cloned(i + 1) } else { o.value.clone() }
+            if among(o.name, "-c --call") { if value is .Some(line) { r.nested(line, mut out) } }
+            // Not each of them gives these a value (`pnpm dlx -c`, `pnpm exec -w`): the next word may be
+            // the program.
+            if o.value is .None {
+                r.nested_words(tail(args, i + 1), false, mut out)
+                i += 1
+            }
+        }
+        i += 1
+    }
+    r.nested_words(tail(args, i), false, mut out)
+}
+
+priv fn github(args: Vec<str>, first: str, second: str, mut out: Vec<Finding>) {
+    match (first, second) {
+        ("repo", "delete") => red(mut out, .InfraProd, "gh repo delete", "deletes a GitHub repository")
+        ("pr", "merge") => red(mut out, .InfraProd, "gh pr merge", "merges a pull request")
+        ("release", "delete") => red(mut out, .InfraProd, "gh release delete", "deletes a release")
+        ("auth", "token") => red(mut out, .SecretAccess, "gh auth token", "prints your GitHub token")
+        ("auth", "status") if any_among(args, "-t --show-token") => red(mut out, .SecretAccess, "gh auth token", "prints your GitHub token")
+        ("api", _) => {
+            let deletes = values_of(args, "-X --method", "-f -F -H -q -t --field --raw-field --header --jq --template --input").any({ m => std.text.eq_ignore_ascii_case(m, "delete") })
+            if deletes { red(mut out, .InfraProd, "gh api delete", "deletes something on GitHub") }
+        }
+        _ => {}
+    }
+}
+
+/// Network tools: what they send out.
+pub fn network(name: str, args: Vec<str>, mut out: Vec<Finding>) {
+    match name {
+        "curl" => if curl_uploads(args) {
+            red(mut out, .NetworkExfil, "curl upload", "sends data to a server")
+        } else {
+            caution(mut out, .NetworkExfil, "curl", "fetches from the network")
+        }
+        "wget" => if args.any({ a => a.starts_with("--post-") || a.starts_with("--body-") || (a.starts_with("--method=") && !among(std.text.ascii_lower_str(a), "--method=get --method=head")) }) {
+            red(mut out, .NetworkExfil, "wget upload", "sends data to a server")
+        } else {
+            caution(mut out, .NetworkExfil, "wget", "fetches from the network")
+        }
+        "nc" | "netcat" | "ncat" | "socat" | "telnet" => red(mut out, .NetworkExfil, "nc", "opens a raw network connection")
+        "scp" | "sftp" => red(mut out, .NetworkExfil, "scp", "copies files to or from another machine")
+        "rsync" => if positionals(args).any({ p => remote_spec(p) || p.starts_with("rsync://") }) { red(mut out, .NetworkExfil, "rsync remote", "copies files to or from another machine") }
+        _ => {}
+    }
+    if is_downloader(name) { for a in args { if web_risk(a) is .Some(f) { push(mut out, f) } } }
+}
+
+/// The options of `curl` whose value is text, and the ones whose value may name a file it reads.
+const CURL_TEXT: str = "-H --header -X --request -u --user -A --user-agent -e --referer"
+const CURL_FILES: str = "-b --cookie -C -d -E -F -K -m -P -Q -r -t -T -U -w -x -y -Y -z"
+
+priv fn curl_uploads(args: Vec<str>) -> bool {
+    if values_of(args, "-X --request", "${CURL_TEXT} ${CURL_FILES}").any({ m => among(std.text.ascii_upper_str(m), "POST PUT DELETE PATCH") }) { return true }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if among(a, "-X --request") {
+            i += 1
+        } else if a.starts_with("--data") || a.starts_with("--json") || a.starts_with("--form") || a.starts_with("--upload-file") || (!a.starts_with("-X") && any_short([a.clone()], "dFT")) {
+            return true
+        }
+    }
+    false
+}
+
+/// The command `ssh` runs on the host it names.
+pub fn Run.over_ssh(mut r: Run, args: Vec<str>, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let host = options_past(args, "-p -i -l -o -F -J -L -R -D -E -b -c -e -m -O -Q -S -W -w -B -I -P")
+    if host + 1 < args.len() { r.elsewhere(std.text.join(tail(args, host + 1), " "), mut out) }
+}

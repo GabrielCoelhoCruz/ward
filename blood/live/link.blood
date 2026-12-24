@@ -1,0 +1,315 @@
+/// The app's side of `ward.live`, and all it needs of it.
+///
+/// Start: make a `Link`, and run `run` on a worker for as long as the app lives.
+///
+///     let link = ward.live.Link.new()
+///     scope {
+///         let live = fork { ward.live.run(link, places, ward.live.Feeds.all()) }
+///         loop {
+///             // … when `Wake.wake` woke this loop:
+///             for n in link.take(mut board, now, { change => fits(change) }) { … }
+///         }
+///         link.stop()
+///         let _ = live.join()
+///     }
+///     link.close()
+///
+/// Provide `OnMac`, `KeyStore.Login(KEY_SERVICE)`, the policy's `ward.guard.Rules` and the app's own
+/// `Wake`. `live/cli/main.blood` (`watch`) is a whole small app on this interface.
+///
+/// - The board belongs to the thread that calls `take`. No other thread sees it: the feeds queue
+///   `Event`s, and `take` applies them.
+/// - `send`, `open`, `explain` and `read` return at once. What came of them is a `News` from a later `take`:
+///   a `Sent` with the ticket `send` gave, a `JumpFailed`, a `Why` or a `Read`.
+/// - Which tools take an answer or a message: `can_send`. A steer goes to T3 Code only.
+/// - `Wake` is the app's: `run` calls it from its workers after it queues an event.
+/// - `stop` ends every feed, revokes the T3 Code token and closes each held hook with no answer, so
+///   the tool's own dialog decides.
+namespace ward.live
+
+/// What the app asks for.
+pub enum Order {
+    Send { ticket: u64, out: ward.feeds.Outgoing }
+    /// Hooks whose asks the board let go of without an answer.
+    Pass { asks: Vec<str> }
+    Open { jump: ward.feeds.Jump, title: str }
+    Explain { session: ward.feeds.Session }
+    Read { session: ward.feeds.Session }
+    /// OpenCode sessions that finished while the stream was down.
+    Summaries { sessions: Vec<str> }
+}
+
+/// What the app hears back.
+pub enum News {
+    /// The tool took send `ticket`, or why it didn't. The board already shows the outcome.
+    Sent { ticket: u64, failed: Option<NotSent> }
+    /// `ward try` put the demo ask on the board: show the panel.
+    Demo
+    /// `open` didn't bring the session of `jump` forward.
+    JumpFailed { jump: ward.feeds.Jump, why: str }
+    /// Why the session `key` asks `ask`; `.None` when its tool keeps nothing ward can read.
+    Why { key: ward.feeds.Key, ask: Option<str>, context: Option<ward.feeds.Context> }
+    /// The last turn of the session `key`, longer than `Why` gives it.
+    Read { key: ward.feeds.Key, context: Option<ward.feeds.Context> }
+}
+
+pub struct Link {
+    priv orders: std.sync.Channel<Order>
+    priv events: std.sync.Channel<Event>
+    priv tickets: std.sync.Atomic<u64>
+}
+
+pub fn Link.new() -> Link { Link { orders: std.sync.Channel.unbounded(), events: std.sync.Channel.unbounded(), tickets: std.sync.Atomic.new(1) } }
+
+/// The rail can answer `tool`'s asks: the one table of who takes what is `sender`.
+pub fn can_send(tool: ward.feeds.Tool) -> bool { (tool is .Demo) || !(sender(tool) is .Nobody) }
+
+/// Who takes an answer or a message for a tool.
+@derive(Copy, Eq, Show)
+pub enum Sender {
+    Nobody
+    /// Answers go over the hook that holds the ask; a message is typed into the terminal.
+    Claude
+    /// Answers only.
+    Codex
+    OpenCode
+    T3
+    Capy
+}
+
+pub fn sender(tool: ward.feeds.Tool) -> Sender {
+    match tool {
+        .OpenCode => .OpenCode
+        .Claude => .Claude
+        .T3 => .T3
+        .Capy => .Capy
+        .Codex => .Codex
+        // The demo's answer never leaves ward: `take` settles it on the board.
+        .Rex | .Demo => .Nobody
+    }
+}
+
+/// Sends an answer or a message, and gives the ticket its `News.Sent` will carry.
+pub fn Link.send(l: Link, out: ward.feeds.Outgoing) -> u64 {
+    let ticket = l.tickets.fetch_add(1, .Relaxed)
+    if out is .Answer { to: ward.feeds.Reply { route: .Demo(ask), .. }, answer } {
+        let _ = l.events.send(.DemoAnswered { ticket, ask: ask.clone(), answer: answer.clone() })
+    } else {
+        let _ = l.orders.send(.Send { ticket, out: out.clone() })
+    }
+    ticket
+}
+
+/// Brings the session of a row titled `title` forward, or opens it. One at a time.
+pub fn Link.open(l: Link, jump: ward.feeds.Jump, title: str) { let _ = l.orders.send(.Open { jump: jump.clone(), title: title.clone() }) }
+
+/// Reads why `session` asks. Ask once per ask: it can read a megabyte or call the tool.
+pub fn Link.explain(l: Link, session: ward.feeds.Session) { let _ = l.orders.send(.Explain(session.clone())) }
+
+/// Reads `session`'s last turn, for a job the user opened. It can cost as much as `explain`.
+pub fn Link.read(l: Link, session: ward.feeds.Session) { let _ = l.orders.send(.Read(session.clone())) }
+
+/// Applies what the feeds sent to `board`, and gives the app its news. `shows`: whether the row can
+/// show a Codex patch whole; one it can't goes back to Codex.
+pub fn Link.take(l: Link, mut board: ward.feeds.Board, now: u64, shows: ward.feeds.Change -> bool) -> Vec<News> needs { std.sys.Fs } {
+    let heard: Vec<Event> = []
+    let _ = l.events.drain(mut heard)
+    let news: Vec<News> = []
+    let pass: Vec<str> = []
+    for e in move heard {
+        match move e {
+            .Asked { req, id } => {
+                let arrival = if req.agent is .Codex { ward.feeds.codex_arrive(mut board, req, id, now, shows) } else { ward.feeds.hook_arrive(mut board, req, id, now) }
+                if arrival is .Pass { pass.push(id) }
+            }
+            .HookAnswered { id, rejected } => ward.feeds.hook_answered(mut board, id, rejected, now)
+            .HookGone(id) => ward.feeds.hook_closed(mut board, id)
+            .Demo => {
+                ward.feeds.demo_show(mut board, now)
+                news.push(.Demo)
+            }
+            .DemoAnswered { ticket, ask, answer } => {
+                let took = ward.feeds.demo_answer(mut board, ask, answer, now)
+                news.push(.Sent { ticket, failed: if took { .None } else { .Some(.AlreadyAnswered) } })
+            }
+            .Health { tool, problem } => set_health(mut board, tool, problem, now)
+            .Off { tool, reason } => set_off(mut board, tool, reason)
+            .Sent { ticket, failed } => news.push(.Sent { ticket, failed })
+            .OpenCodeSync { active, details } => {
+                ward.feeds.opencode_reconcile(mut board, active, details, now)
+                set_health(mut board, .OpenCode, .None, now)
+                let _ = l.orders.send(.Summaries(ward.feeds.opencode_done_without_summary(board)))
+            }
+            .OpenCodeLine(line) => ward.feeds.opencode_line(mut board, line, now)
+            .OpenCodeSummary { session, messages } => ward.feeds.opencode_summary(mut board, session, messages)
+            .OpenCodeInfo(info) => { let _ = ward.feeds.opencode_info(mut board, info, now) }
+            // The board judges the read as of when it was taken: an ask that came after is news it
+            // couldn't show.
+            .ClaudeRead { reads, hidden, taken } => {
+                let r = try ward.feeds.claude_apply(mut board, reads, hidden, std.num.min(taken, now))
+                set_health(mut board, .Claude, if r.err() is .Some(e) { .Some(ward.feeds.Problem.plain(e.why)) } else { .None }, now)
+            }
+            .RexSync(blocks) => {
+                ward.feeds.rex_reconcile(mut board, blocks, now)
+                set_health(mut board, .Rex, .None, now)
+            }
+            .RexLine(line) => ward.feeds.rex_line(mut board, line, now)
+            .T3Items { items, first } => {
+                ward.feeds.t3_apply(mut board, items, now)
+                if first { set_health(mut board, .T3, .None, now) }
+            }
+            .T3Card { thread, request, value } => ward.feeds.t3_apply_detail(mut board, thread, request, value)
+            .Capy { threads, projects, answered, live } => {
+                ward.feeds.capy_apply(mut board, threads, projects, answered, live, now)
+                set_health(mut board, .Capy, .None, now)
+            }
+            .JumpFailed { jump, why } => news.push(.JumpFailed { jump, why })
+            .Why { key, ask, context } => news.push(.Why { key, ask, context })
+            .Read { key, context } => news.push(.Read { key, context })
+        }
+    }
+    // Asks answered in the terminal: their hooks exit with no output.
+    for id in ward.feeds.hook_take_dropped(mut board) { pass.push(id.clone()) }
+    if !pass.is_empty() { let _ = l.orders.send(.Pass(pass)) }
+    news
+}
+
+/// Records a feed's health: the first failure time while it stays down, and the newest reason.
+pub fn set_health(mut board: ward.feeds.Board, tool: ward.feeds.Tool, problem: Option<ward.feeds.Problem>, now: u64) {
+    let was = board.health(tool)
+    let .Some(reason) = problem else {
+        if !(was is .Live(_)) { board.set_health(tool, .Live(now)) }
+        return
+    }
+    if was is .Down { since, reason: old } {
+        if old != reason { board.set_health(tool, .Down { since, reason: reason.clone() }) }
+    } else { board.set_health(tool, .Down { since: now, reason: reason.clone() }) }
+}
+
+/// Marks a feed off. Its rows go, because the tool isn't there.
+pub fn set_off(mut board: ward.feeds.Board, tool: ward.feeds.Tool, reason: ward.feeds.Problem) {
+    if !(board.health(tool) is .Off(_)) { board.set_health(tool, .Off(reason.clone())) }
+}
+
+/// Ends `run`.
+pub fn Link.stop(l: Link) { l.orders.close() }
+
+/// After `run` ended.
+pub fn Link.close(move l: Link) {
+    let Link { orders, events, .. } = move l
+    let _ = std.sync.Channel.into_vec(move orders)
+    let _ = std.sync.Channel.into_vec(move events)
+}
+
+/// The feeds to run. `optional`: the user named none, so a Mac without Rex or T3 Code hears nothing
+/// about them.
+pub struct Feeds { pub tools: Vec<ward.feeds.Tool>, pub optional: bool = false }
+
+pub fn Feeds.all() -> Feeds { Feeds { tools: ward.feeds.feed_tools(), optional: true } }
+pub fn Feeds.none() -> Feeds { Feeds { tools: [] } }
+
+/// What `run` may use.
+pub bundle Host = { HookHost, Socket, std.sys.Fs, std.sys.Process, std.sys.Stdio, ward.guard.Rules, KeyStore, std.tasks.Tasks }
+
+/// The real layers of `Host` and of the commands, but for three the program picks: `Wake`,
+/// `KeyStore` (`KeyStore.Login(KEY_SERVICE)`) and `ward.guard.Rules`.
+pub bundle OnMac = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemStdio,
+    std.sys.Random.Live, std.tasks.PoolTasks, std.os.Libc, ModeSys, Sock.Live, KeySys
+}
+
+/// Lines are judged on this many threads: a turn can ask several times at once, and each look runs
+/// `git` for its folder.
+priv const JUDGES: u64 = 3
+/// A tool can take seconds to take an answer; another answer needn't wait for it.
+priv const SENDERS: u64 = 3
+priv const READERS: u64 = 2
+
+/// Runs everything until `Link.stop`. Fails at once when another ward listens on the socket. The
+/// calling thread serves the hooks; the feeds and senders get their own.
+pub fn run(link: Link, places: Places, feeds: Feeds) needs { Host } fails { Failed } { run_as(link, places, feeds, .None)? }
+
+/// `run` that hears hooks run by `uid` only.
+fn run_as(link: Link, places: Places, feeds: Feeds, uid: Option<u32>) needs { Host } fails { Failed } {
+    let server = HookServer.open(places.socket, uid)?
+    let waker = server.waker()?
+    let jobs: std.sync.Channel<HookJob> = std.sync.Channel.unbounded()
+    let lines: std.sync.Channel<ToJudge> = std.sync.Channel.unbounded()
+    let out = link.events.sink()
+    let hub = Hub.new(places, link.events.sink())
+    scope {
+        let orders = fork { route_orders(link, hub, jobs, waker) }
+        let work: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..SENDERS { work.push_linear(fork { do_sends(hub) }) }
+        for _ in 0..READERS { work.push_linear(fork { do_chores(hub) }) }
+        work.push_linear(fork { do_jumps(hub) })
+        if feeds.tools.contains(.OpenCode) { work.push_linear(fork { opencode_feed(hub) }) }
+        if feeds.tools.contains(.Claude) { work.push_linear(fork { claude_feed(hub) }) }
+        if feeds.tools.contains(.Rex) { work.push_linear(fork { rex_feed(hub, feeds.optional) }) }
+        if feeds.tools.contains(.T3) { work.push_linear(fork { t3_feed(hub, feeds.optional) }) }
+        if feeds.tools.contains(.Capy) { work.push_linear(fork { capy_feed(hub) }) }
+        let judges: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..JUDGES { judges.push_linear(fork { provide { std.sys.Env.Fixed(places.env.clone()) } { judge_lines(lines, jobs, waker, places.policy) } }) }
+        server.serve(jobs, lines, out)
+        lines.close()
+        // Wakes every feed that sleeps or waits for its tool.
+        std.tasks.scope_token().cancel()
+        let _ = orders.join()
+        judges.drain_with { move t => let _ = t.join() }
+        work.drain_with { move t => let _ = t.join() }
+    }
+    hub.close()
+    waker.release()
+    out.release()
+    let _ = std.sync.Channel.into_vec(move jobs)
+    let _ = std.sync.Channel.into_vec(move lines)
+}
+
+/// Hands each order to whoever does it, until the app stops.
+priv fn route_orders(link: Link, hub: Hub, jobs: std.sync.Channel<HookJob>, waker: std.sys.Waker) needs { Wake } {
+    loop {
+        let order = try { link.orders.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match move order {
+            .Pass(asks) => {
+                for ask in asks { let _ = jobs.send(.Pass(ask.clone())) }
+                waker.wake()
+            }
+            .Open { jump, title } => {
+                if hub.jumping.swap(true, .AcqRel) { hub.tell(.JumpFailed { jump: jump.clone(), why: "another session is still opening" }) }
+                else { let _ = hub.jumps.send(ToOpen { jump: jump.clone(), title: title.clone() }) }
+            }
+            .Explain(session) => { let _ = hub.chores.send(.Explain(session.clone())) }
+            .Read(session) => { let _ = hub.chores.send(.Read(session.clone())) }
+            .Summaries(sessions) => for s in sessions { let _ = hub.chores.send(.OpenCodeSummary(s.clone())) }
+            .Send { ticket, out: what } => {
+                // Only T3 Code can steer a running turn; no other tool gets the message at all.
+                if what is .Prompt { delivery: .Steer(_), .. } && !(what.tool() is .T3) {
+                    hub.tell(.Sent { ticket, failed: .Some(.Unsupported(what.tool())) })
+                    continue
+                }
+                match hook_answer(what) {
+                    .Some(.Ok(a)) => {
+                        let _ = jobs.send(.Answer { ticket, ask: a.0.clone(), reply: a.1.clone(), rejected: a.2 })
+                        waker.wake()
+                    }
+                    .Some(.Err(why)) => hub.tell(.Sent { ticket, failed: .Some(.Failed(why.clone())) })
+                    .None => { let _ = hub.sends.send(ToSend { ticket, out: what.clone() }) }
+                }
+            }
+        }
+    }
+    hub.stop()
+    let _ = jobs.send(.Stop)
+    waker.wake()
+}
+
+/// The hook's line for an answer to an ask a hook holds: the ask, the reply and whether it denies.
+/// `.None` for anything else.
+priv fn hook_answer(out: ward.feeds.Outgoing) -> Option<Result<(str, ward.feeds.HookReply, bool), str>> {
+    let .Answer { to, answer } = out else { return .None }
+    let ask = match to.route {
+        .Claude { ask, .. } | .Codex { ask, .. } => ask.clone()
+        _ => return .None
+    }
+    try { .Some(.Ok((ask, ward.feeds.hook_reply(to, answer)?, answer is .Deny(_)))) } catch { ward.feeds.Misfit { why } => .Some(.Err(why)) }
+}

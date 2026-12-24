@@ -1,0 +1,138 @@
+/// Failure modes: an install drops or reorders the user's settings, loses the only backup, widens a
+/// private file, turns a symlink into a file, or takes over another program's hook; an uninstall
+/// leaves ward's hook behind, in the file or in a backup.
+namespace ward.live
+
+priv const SETTINGS: str = """
+    {
+      "model": "opus",
+      "permissions": { "allow": ["Bash(ls:*)"] },
+      "hooks": {
+        "PermissionRequest": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "/usr/local/bin/other-hook" } ] } ],
+        "Stop": [ { "hooks": [ { "type": "command", "command": "say done" } ] } ]
+      },
+      "env": { "A": "1" }
+    }
+
+    """
+
+priv const COMMAND: str = "/Applications/ward-blood hook claude"
+
+/// The file's JSON on one line, so two files compare whatever their layout.
+priv fn flat(path: str) -> str needs { std.sys.Fs } { if ward.feeds.json_of(text_of(path) ?? "") is .Some(v) { v.encode() } else { "(not JSON)" } }
+
+/// The commands on `event`, in order.
+priv fn commands(path: str, event: str) -> Vec<str> needs { std.sys.Fs } {
+    let v = ward.feeds.json_of(text_of(path) ?? "") ?? .Null
+    let hooks = v.get("hooks") ?? .Null
+    let out: Vec<str> = []
+    for i in 0..ward.feeds.count_at(hooks, event) {
+        let .Some(g) = ward.feeds.item_at(hooks, event, i) else { break }
+        for k in 0..ward.feeds.count_at(g, "hooks") { if ward.feeds.item_at(g, "hooks", k) is .Some(h) { out.push(ward.feeds.str_at(h, "command") ?? "") } }
+    }
+    out
+}
+
+priv fn report(lines: Result<Vec<str>, Failed>) -> str { match lines { .Ok(l) => std.text.join(l, "\n"), .Err(e) => "failed: ${e.why}" } }
+
+priv fn installed(dir: str, agent: ward.feeds.Agent, command: str) -> str needs { std.sys.Fs, Sock } { report(try install_hooks(dir, agent, command)) }
+priv fn removed(dir: str, agent: ward.feeds.Agent) -> str needs { std.sys.Fs, Sock } { report(try uninstall_hooks(dir, agent, COMMAND.replace("claude", agent_word(agent)))) }
+
+test "install adds two entries, backs up once, and uninstall restores the rest" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "$dir/settings.json"
+        std.sys.write_text(file, SETTINGS)?
+        let original = flat(file)
+        assert installed(dir, .Claude, COMMAND) == "$file.ward-blood-backup: saved a copy of the file before the first change\n$file: added PreToolUse and PermissionRequest hooks for `$COMMAND`"
+        assert text_of("$file.ward-blood-backup") == .Some(SETTINGS)
+        assert flat(file) == "{\"model\":\"opus\",\"permissions\":{\"allow\":[\"Bash(ls:*)\"]},\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"/usr/local/bin/other-hook\"}]},{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$COMMAND\",\"timeout\":3600}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"say done\"}]}],\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"$COMMAND --pre-tool\",\"timeout\":3600}]}]},\"env\":{\"A\":\"1\"}}"
+        let written = text_of(file)
+        assert installed(dir, .Claude, COMMAND) == "$file: the ward hook is already installed"
+        assert text_of(file) == written
+
+        assert installed(dir, .Claude, "/elsewhere/ward-blood hook claude").contains("updated")
+        assert commands(file, "PermissionRequest") == ["/usr/local/bin/other-hook", "/elsewhere/ward-blood hook claude"]
+        assert commands(file, "PreToolUse") == ["/elsewhere/ward-blood hook claude --pre-tool"]
+        assert text_of("$file.ward-blood-backup") == .Some(SETTINGS)
+        assert removed(dir, .Claude).contains("removed the ward hooks")
+        assert flat(file) == original
+        assert removed(dir, .Claude) == "$file: no ward hook to remove"
+    }
+}
+
+test "the shipped app's hook, and one that only sounds like ward's, stay" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "$dir/settings.json"
+        let theirs = ["/Applications/Ward.app/Contents/MacOS/ward hook claude", "/usr/local/bin/forward-blood hook claude"]
+        std.sys.write_text(file, "{\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"${theirs[0]}\"},{\"type\":\"command\",\"command\":\"${theirs[1]}\"}]}]}}")?
+        let _ = installed(dir, .Claude, COMMAND)
+        assert commands(file, "PermissionRequest") == [theirs[0].clone(), theirs[1].clone(), COMMAND]
+        let _ = removed(dir, .Claude)
+        assert commands(file, "PermissionRequest") == [theirs[0].clone(), theirs[1].clone()]
+    }
+}
+
+test "Codex's entries go in hooks.json with its matcher and status, and leave with no trace" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "$dir/hooks.json"
+        let out = installed(dir, .Codex, "/x/ward-blood hook codex")
+        assert out.contains("/hooks") && !out.contains("backup")
+        assert flat(file) == "{\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"^(Bash|apply_patch)$\",\"hooks\":[{\"type\":\"command\",\"command\":\"/x/ward-blood hook codex\",\"timeout\":660,\"statusMessage\":\"Waiting for your answer in ward\"}]}],\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"/x/ward-blood hook codex --pre-tool\",\"timeout\":660,\"statusMessage\":\"Checking with ward\"}]}]}}"
+        assert removed(dir, .Claude) == "$dir/settings.json: no ward hook to remove"
+        assert removed(dir, .Codex).contains("removed the file")
+        assert names_in(dir).is_empty()
+
+        // What the user added to a file ward made stays, and no backup holds ward's hook.
+        let _ = installed(dir, .Codex, "/x/ward-blood hook codex")
+        std.sys.write_text(file, flat(file).replace("{\"hooks\"", "{\"model\":\"opus\",\"hooks\""))?
+        assert removed(dir, .Codex).contains("removed the ward hooks")
+        assert flat(file) == "{\"model\":\"opus\"}"
+        assert names_in(dir) == ["hooks.json"]
+    }
+}
+
+test "a symlinked private file stays a link, private, and changes where it points" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/dot")?
+        std.sys.Fs.make_dir_all("$dir/config")?
+        std.sys.write_text("$dir/dot/real.json", SETTINGS)?
+        Sock.set_mode("$dir/dot/real.json", 0o600)?
+        std.sys.Fs.symlink("$dir/dot/real.json", "$dir/config/settings.json")?
+        for turn in [installed("$dir/config", .Claude, COMMAND), removed("$dir/config", .Claude)] { assert !turn.contains("failed") }
+        assert std.sys.Fs.read_link("$dir/config/settings.json")? == "$dir/dot/real.json"
+        assert std.sys.Fs.stat("$dir/dot/real.json")?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat("$dir/config/settings.json.ward-blood-backup")?.mode & 0o777 == 0o600
+        assert names_in("$dir/dot") == ["real.json"]
+        assert names_in("$dir/config") == ["settings.json", "settings.json.ward-blood-backup"]
+    }
+}
+
+test "settings ward can't read are left alone" {
+    provide { Machine } {
+        let dir = short_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for text in ["{ not json", "[1, 2]", "{ \"hooks\": 3 }", "{ \"hooks\": { \"PermissionRequest\": {} } }", "{ \"hooks\": { \"PreToolUse\": 1 } }"] {
+            std.sys.write_text("$dir/settings.json", text)?
+            assert installed(dir, .Claude, COMMAND).contains("left unchanged")
+            assert text_of("$dir/settings.json") == .Some(text.clone())
+        }
+        assert names_in(dir) == ["settings.json"]
+        assert hook_command("/opt/ward-blood", .Claude) == "/opt/ward-blood hook claude"
+        assert hook_command("/Users/me/My Apps/ward-blood", .Codex) == "'/Users/me/My Apps/ward-blood' hook codex"
+        assert hook_program("'/Users/me/My Apps/ward-blood' hook codex", " hook codex") == .Some("ward-blood")
+    }
+}
+
+test "the hooks end before either tool kills them" {
+    // The hold, then the terminal's own 50 s, then room to spare.
+    assert HOLD / SECOND + 55 <= CODEX_TIMEOUT_S
+    assert HOLD / SECOND + 55 <= CLAUDE_TIMEOUT_S
+}

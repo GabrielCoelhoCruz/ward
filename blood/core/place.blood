@@ -1,0 +1,254 @@
+/// Where a word points: paths with `.`, `..`, `~` and links applied, and what they are inside.
+namespace ward.core
+
+/// `path` with `.` and `..` applied, keeping a leading `/` or `~/`.
+pub fn normalize(path: str) -> str {
+    let lead = if path.starts_with("/") { "/" } else if path == "~" || path.starts_with("~/") { "~/" } else { "" }
+    let rest = if path == "~" { "" } else { path[lead.len()..].clone() }
+    let parts: Vec<str> = []
+    for p in rest.split("/") {
+        if p.is_empty() || p == "." {
+        } else if p == ".." {
+            let n = parts.len()
+            if n > 0 && parts[n - 1] != ".." { parts.truncate(n - 1) } else if lead.is_empty() { parts.push("..") }
+        } else {
+            parts.push(p.clone())
+        }
+    }
+    let joined = std.text.join(parts, "/")
+    if joined.is_empty() { return if lead == "/" { "/" } else if lead.is_empty() { "." } else { "~" } }
+    "${lead}${joined}"
+}
+
+/// Where `word` points, from `cwd`, with `~` and `$HOME` as `home` (or kept as `~/…` when home is
+/// unknown). `.None` when a variable or substitution hides it, or a relative path has no `cwd`.
+pub fn resolve(word: str, cwd: Option<str>, home: Option<str>) -> Option<str> {
+    let w = at_home(word)
+    if has_any(w, "$$`") { return .None }
+    resolve_plain(w, cwd, home)
+}
+
+/// `resolve` for a word whose `$` and backticks are letters of its name.
+pub fn resolve_literal(word: str, cwd: Option<str>, home: Option<str>) -> Option<str> { resolve_plain(word, cwd, home) }
+
+priv fn at_home(word: str) -> str {
+    if after(word, "$${HOME}") is .Some(rest) { return "~${rest}" }
+    if after(word, "$$HOME") is .Some(rest) { return "~${rest}" }
+    word.clone()
+}
+
+priv fn resolve_plain(w: str, cwd: Option<str>, home: Option<str>) -> Option<str> {
+    if w == "~" || w.starts_with("~/") {
+        return .Some(if home is .Some(h) { normalize("${h}/${w[1..]}") } else { normalize(w) })
+    }
+    // `~+` is the working folder, `~name` the home of user `name`, beside the user's own.
+    if after(w, "~") is .Some(named) {
+        let user = until(named, "/")
+        let rest = if user.len() < named.len() { named[user.len() + 1..].clone() } else { "" }
+        if user == "+" { return if cwd is .Some(c) { .Some(normalize("${c}/${rest}")) } else { .None } }
+        if user == "-" || user.is_empty() { return .None }
+        // No user has such a name: the shell left a quoted `~$x` as it is.
+        if has_any(user, "$$`") { return if cwd is .Some(c) { .Some(normalize("${c}/${w}")) } else { .None } }
+        return if home is .Some(h) { .Some(normalize("${parent_dir(h)}/${user}/${rest}")) } else { .None }
+    }
+    if w.starts_with("/") { return .Some(normalize(w)) }
+    if cwd is .Some(c) { .Some(normalize("${c}/${w}")) } else { .None }
+}
+
+/// The last path component.
+pub fn base(word: str) -> str {
+    let at = word.len()
+    while at > 0 && word.byte(at - 1) != '/' { at -= 1 }
+    word[at..].clone()
+}
+
+/// The folder that holds `path`; `.None` when it names no folder.
+pub fn folder_of(path: str) -> Option<str> {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 { .None } else if at == 1 { .Some("/") } else { .Some(path[..at - 1].clone()) }
+}
+
+pub fn parent_dir(path: str) -> str { folder_of(path) ?? "." }
+
+/// The home folder that holds `path` (`/Users/me/code/app` gives `/Users/me`).
+pub fn home_of(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() < 2 || !parts[0].is_empty() { return .None }
+    if parts[1] == "root" { return .Some("/root") }
+    if among(parts[1], "Users home") && parts.len() > 2 && !parts[2].is_empty() { return .Some("/${parts[1]}/${parts[2]}") }
+    .None
+}
+
+/// The part of `path` under a home folder: `~/.zshrc`, `/Users/me/.zshrc` and `/home/me/.zshrc`
+/// all give `.zshrc`.
+pub fn home_rest(path: str) -> Option<str> {
+    if path == "~" { return .Some("") }
+    if after(path, "~/") is .Some(rest) { return .Some(rest) }
+    if after(path, "/root") is .Some(rest) {
+        return if rest.is_empty() { .Some("") } else { after(rest, "/") }
+    }
+    let .Some(home) = home_of(path) else { return .None }
+    .Some(if path.len() > home.len() { path[home.len() + 1..].clone() } else { "" })
+}
+
+/// `path` is `root` or inside it.
+pub fn within(path: str, root: str) -> bool {
+    root == "/" || (path.starts_with(root) && (path.len() == root.len() || path.byte(root.len()) == '/'))
+}
+
+/// Scratch places any command may use: temp folders, `/dev/null`, the terminal.
+pub fn is_temp(path: str) -> bool {
+    let places = "/tmp /private/tmp /var/tmp /var/folders /private/var/folders /dev/null /dev/stdout /dev/stderr /dev/stdin /dev/fd /dev/tty /dev/zero /dev/random /dev/urandom"
+    places.split(" ").any({ t => within(path, t) })
+}
+
+/// The most file system calls one analysis makes; past it the command is Red Zone as too large.
+const FS_BUDGET: u64 = 4096
+
+/// A path longer than this names nothing on any system ward runs on.
+const PATH_MAX: u64 = 4096
+
+/// The most work one judgement does, in characters read (or steps that cost about as much), however
+/// often it reads the same ones: nested command lines, calls inside calls, globs and rules. Past it
+/// the command is Red Zone as too large. A release build does it all in about a second.
+const WORK: u64 = 33554432
+
+/// What it costs to check one word as a path, in the same steps.
+const WORD: u64 = 96
+
+/// The work one judgement may do, and what it has resolved so far. Every check that could read the same
+/// text again and again asks here first, so no input makes the hook outlast its limit.
+pub struct Budget {
+    limit: u64
+    /// Whose folder may sit where the system mounts on demand.
+    root: Option<str>
+    used: u64 = 0
+    work: u64 = 0
+    /// The analysis asked for more than it may do.
+    pub spent: bool = false
+    reals: Map<str, Option<str>>
+    files: Map<str, Option<str>>
+    folders: Map<str, Vec<str>>
+    /// Folders and files that do not exist, so what is under them is not looked for again.
+    missing: Set<str>
+}
+
+/// A budget of `limit` calls, for the repo at `root`.
+pub fn Budget.new(limit: u64, root: Option<str>) -> Budget { Budget { limit, root: root.clone(), reals: Map.new(), files: Map.new(), folders: Map.new(), missing: Set.new() } }
+
+/// Takes `n` steps of work from the budget; false once it is spent.
+pub fn Budget.spend(mut b: Budget, n: u64) -> bool {
+    b.work += n
+    if b.work > WORK { b.spent = true }
+    !b.spent
+}
+
+/// The work left.
+pub fn Budget.left(b: Budget) -> u64 { if b.spent || b.work > WORK { 0 } else { WORK - b.work } }
+
+/// Takes one file system call from the budget; false once it is spent.
+priv fn Budget.take(mut b: Budget) -> bool {
+    if b.spent || b.used >= b.limit {
+        b.spent = true
+        return false
+    }
+    b.used += 1
+    true
+}
+
+/// `path` (absolute) with the links in the part of it that exists resolved, so a link in the repo
+/// (`h -> ~`) cannot make a write outside it (`h/.zshrc`) look inside. `.None` when the path ends in
+/// a link whose target does not exist yet, so where a write lands cannot be told. Past the budget
+/// the path stays as it is, and the analysis ends Red Zone.
+pub fn Budget.real(mut b: Budget, path: str) -> Option<str> needs { std.sys.Fs } {
+    if b.reals.get_view(path) is .Some(hit) { return hit.to_owned() }
+    let out = b.follow(path)
+    if !b.spent { b.reals.insert(path.clone(), out.clone()) }
+    out
+}
+
+priv fn Budget.follow(mut b: Budget, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || b.on_demand(path) { return .Some(path.clone()) }
+    // The part of `path` still to find; what follows it does not exist.
+    let to = path.len()
+    loop {
+        if to <= PATH_MAX {
+            let head = if to == 0 { "/" } else { path[..to].clone() }
+            if !b.spend(to) { return .Some(path.clone()) }
+            if !b.missing.contains(head) {
+                if !b.take() { return .Some(path.clone()) }
+                if b.canonical(head) is .Some(found) { return .Some(normalize("${found}/${path[to..]}")) }
+                if !b.take() { return .Some(path.clone()) }
+                if to > 0 && stands(head) { return .None }
+                let _ = b.missing.insert(head)
+            }
+        }
+        if to == 0 { return .Some(path.clone()) }
+        to -= 1
+        while path.byte(to) != '/' { to -= 1 }
+    }
+}
+
+/// `path` is in a folder where macOS asks its automounter about each new name, which takes a third
+/// of a second or more, so a command that names many would hold the hook past its limit. Ward does
+/// not look there, unless the repo is there too.
+priv fn Budget.on_demand(b: Budget, path: str) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    let low = std.text.ascii_lower_str(path)
+    let root = std.text.ascii_lower_str(b.root ?? "")
+    "/home /net /network/servers /system/volumes/data/home".split(" ").any({ m => within(low, m) && !within(root, m) })
+}
+
+priv fn stands(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// `path` with every link in it followed and named as the disk names it; `.None` when it does not exist.
+priv fn Budget.canonical(mut b: Budget, path: str) -> Option<str> needs { std.sys.Fs } {
+    let found = try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        std.sys.Fs.resolve(path)?
+    } catch { std.sys.IoError { .. } => return .None }
+    if std.os.target() is .Linux { return .Some(found) }
+    // This disk may hold `Users` for a path that says `users`, and the rules compare names exactly.
+    let out = ""
+    for name in found.split("/") {
+        if name.is_empty() { continue }
+        let named = b.entry(if out.is_empty() { "/" } else { out }, name)
+        out.push("/")
+        out.push(named)
+    }
+    .Some(if out.is_empty() { "/" } else { out })
+}
+
+/// `name` in `folder` in the letter case the disk holds it.
+priv fn Budget.entry(mut b: Budget, folder: str, name: str) -> str needs { std.sys.Fs } {
+    if !b.folders.contains(folder) {
+        let names: Vec<str> = try { [e.name.clone() for e in std.sys.Fs.list(folder)?] } catch { std.sys.IoError { .. } => [] }
+        b.folders.insert(folder.clone(), names)
+    }
+    let .Some(names) = b.folders.get_view(folder) else { return name.clone() }
+    if names.contains(name) { return name.clone() }
+    if names.find_index({ n => std.text.eq_ignore_ascii_case(n, name) }) is .Some(i) { names.get_cloned(i) ?? name.clone() } else { name.clone() }
+}
+
+/// The text of the small file at `path` (absolute). `.None` when it is missing, is a folder, is over
+/// 1 MiB, or the budget is spent.
+pub fn Budget.read(mut b: Budget, path: str) -> Option<str> needs { std.sys.Fs } {
+    if b.files.get_view(path) is .Some(hit) {
+        let text: Option<str> = hit.to_owned()
+        return if b.spend((text.clone() ?? "").len()) { text } else { .None }
+    }
+    if !path.starts_with("/") || b.on_demand(path) || !b.take() { return .None }
+    let text: Option<str> = try {
+        let at = std.path.OsPath.from_str(path)
+        let st = std.sys.Fs.stat_follow_os(at)?
+        if st.kind == std.sys.FileKind.File && st.len <= 1048576 { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    b.files.insert(path.clone(), text.clone())
+    if b.spend((text.clone() ?? "").len()) { text } else { .None }
+}

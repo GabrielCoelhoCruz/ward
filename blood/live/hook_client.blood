@@ -1,0 +1,171 @@
+/// The hooks themselves: `ward hook claude`, `ward hook codex`, and the `PreToolUse` escalation.
+/// Each sends its tool's ask to ward as one line and waits for one line back. No ward, a ward that
+/// goes away or a late answer all mean no answer: the tool, or the policy, decides.
+namespace ward.live
+
+/// The longest line either side reads: a `Write` ask carries the whole file.
+pub const LINE_CAP: u64 = 33_554_432
+
+/// How long `ward hook codex` and a `PreToolUse` escalation wait. Codex shows its own prompt only
+/// after the hook returns, so past this the hook prints nothing and Codex asks in the terminal.
+pub const HOLD: u64 = 600 * SECOND
+
+/// What a hook may use to reach ward.
+pub bundle Wire = { Sock, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Sends `req` to the ward at `socket` and reads its one reply: a line that ends in a newline, whole
+/// before `until` (on `Clock.now`) when there is one. It covers the send and every read.
+fn ask_ward(socket: str, req: ward.feeds.HookRequest, until: Option<u64>) -> Option<ward.feeds.HookReply> needs { Wire } {
+    let fd = (try Sock.connect(socket)).ok()?
+    defer std.sys.Net.close_quiet(move fd)
+    let line = exchange(fd, "${req.to_json()}\n", until)?
+    (try ward.feeds.HookReply.from_json(line)).ok()
+}
+
+/// Writes `out` to `fd` and returns the next line, without its newline.
+fn exchange(fd: std.os.Fd, out: str, until: Option<u64>) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = (try std.sys.Poll.open()).ok()?
+    let line = try { exchange_on(mut poller, fd, out, until)? } catch { std.sys.IoError { .. } => .None }
+    let _ = try std.sys.Poll.close(mut poller)
+    line
+}
+
+priv fn exchange_on(mut poller: std.sys.Poller, fd: std.os.Fd, out: str, until: Option<u64>) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(out)
+    let sent: u64 = 0
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), CONN, std.sys.Interest.of(.Writable))?
+    while sent < tx.len() {
+        if !ready(mut poller, until)? { return .None }
+        sent += try { std.sys.Net.send_from(fd, tx, sent)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+    }
+    std.sys.Poll.modify_fd(mut poller, fd.borrow(), CONN, std.sys.Interest.of(.Readable))?
+    let rx = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    loop {
+        if !ready(mut poller, until)? { return .None }
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 65_536)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => continue, _ => ? }
+        if n == 0 { return .None }
+        if newline_from(rx, seen) is .Some(end) {
+            // A line whole only by now is late.
+            if until is .Some(t) && std.sys.Clock.now() >= t { return .None }
+            return (try rx.to_str_range(0, end)).ok()
+        }
+        seen = rx.len()
+        if seen > LINE_CAP { return .None }
+    }
+}
+
+const CONN: std.sys.Token = std.sys.Token { raw: 7 }
+
+/// Waits for `poller`'s one descriptor. False once `until` passes.
+fn ready(mut poller: std.sys.Poller, until: Option<u64>) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let left: Option<u64> = .None
+        if until is .Some(t) {
+            let now = std.sys.Clock.now()
+            if now >= t { return false }
+            left = .Some(t - now)
+        }
+        if std.sys.Poll.wait(mut poller, mut events, left)? > 0 { return true }
+        if std.tasks.scope_cancelled() { return false }
+    }
+}
+
+/// Where the first newline at or after `from` is.
+fn newline_from(b: std.bytes.Bytes, from: u64) -> Option<u64> {
+    let all = b.view_of()
+    for i in from..all.len() { if all[i] == '\n' { return .Some(i) } }
+    .None
+}
+
+/// `ward hook claude`: what to print, or `.None` to print nothing, which leaves the ask to Claude's
+/// own dialog. A session not run in a terminal (T3 Code, `claude -p`, the SDK, an IDE) never shows
+/// `waiting` to `claude agents`, so ward couldn't tell when its ask ends; it is left alone.
+pub fn hook_claude(stdin: str, env: ward.guard.HookEnv, socket: str) -> Option<str> needs { Wire } {
+    if env.entrypoint is .Some(e) && e != "cli" { return .None }
+    let req = (try ward.feeds.HookRequest.from_json(stdin)).ok()?
+    req.agent = .Claude
+    req.config = env.config.clone()
+    req.pid = env.pid
+    ward.feeds.hook_decision(req.tool_input, ask_ward(socket, req, .None)?)
+}
+
+/// The longest first line of a rollout the Codex hook reads.
+priv const META_CAP: u64 = 1_048_576
+/// The tail of `session_index.jsonl` it reads for the thread's name.
+priv const INDEX_TAIL: u64 = 262_144
+
+/// `ward hook codex`, waiting at most `hold`. `parent` is the Codex process that runs the hook. A
+/// session outside Codex's terminal UI (its rollout says so) is left alone. Codex takes only an
+/// allow, a deny with its reason, or a pass.
+pub fn hook_codex(stdin: str, places: Places, parent: Option<u32>, hold: u64) -> Option<str> needs { Wire, std.sys.Fs } {
+    let until = std.sys.Clock.now() + hold
+    let req = (try ward.feeds.HookRequest.from_json(stdin)).ok()?
+    let first = first_line(req.transcript_path.clone()?, META_CAP)?
+    if !ward.feeds.codex_terminal_session(ward.feeds.trim(first)) { return .None }
+    req.agent = .Codex
+    req.pid = parent
+    req.config = .None
+    req.title = .None
+    if tail(std.path.join(places.codex_home, "session_index.jsonl"), INDEX_TAIL) is .Some(index) { req.title = ward.feeds.codex_thread_name(index, req.session_id) }
+    let reply = ask_ward(places.socket, req, .Some(until))?
+    match reply {
+        .Answer(_) => return .None
+        .Deny(message) => if ward.feeds.is_blank(message) { return .None }
+        .Allow | .Pass => {}
+    }
+    ward.feeds.hook_decision(req.tool_input, reply)
+}
+
+/// The first line of the file at `path`, or its first `cap` bytes.
+fn first_line(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    let b = piece(path, false, cap)?
+    let end = newline_from(b, 0) ?? b.len()
+    .Some(std.text.from_utf8_lossy(b.view_of()[..end]))
+}
+
+/// The last `cap` bytes of the file at `path`.
+fn tail(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } { .Some(std.text.from_utf8_lossy(piece(path, true, cap)?)) }
+
+/// The first or last `cap` bytes of the file at `path`.
+fn piece(path: str, last: bool, cap: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if !is_file(path) { return .None }
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let from = if last && size > cap { size - cap } else { 0 }
+        let b = std.bytes.Bytes.new()
+        while b.len() < cap { if std.sys.Fs.read_at(fd, from + b.len(), cap - b.len(), mut b)? == 0 { break } }
+        .Some(b)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The running ward, for the `PreToolUse` firewall. It waits at most `hold`, well inside the hook's
+/// timeout, so the policy decides before the tool could kill the hook and run the call.
+pub layer RailAt(socket: str, hold: u64): ward.guard.Rail needs { Wire } {
+    fn ask(req: ward.guard.Request) -> Option<ward.guard.RailAnswer> {
+        let ask = ward.feeds.HookRequest {
+            agent: if req.agent is .Codex { .Codex } else { .Claude }
+            session_id: req.session_id.clone(), cwd: req.cwd.clone(), tool_name: req.tool_name.clone(), tool_input: req.tool_input.clone()
+            config: req.config.clone(), pid: req.pid, transcript_path: req.transcript_path.clone(), title: req.title.clone()
+        }
+        match ask_ward(socket, ask, .Some(std.sys.Clock.now() + hold))? {
+            .Allow => .Some(.Allow)
+            .Deny(message) => .Some(.Deny(message.clone()))
+            .Pass | .Answer(_) => .Some(.Pass)
+        }
+    }
+}
+
+/// `ward try`: asks the running ward to show the demo ask. Fails with what to tell the user.
+pub fn try_demo(socket: str) needs { Wire } fails { Failed } {
+    let closed = "Ward Blood is not running. Open it, then run: ward-blood try"
+    let fd = (try Sock.connect(socket)).ok() ?? fail Failed { why: closed }
+    defer std.sys.Net.close_quiet(move fd)
+    let line = exchange(fd, "${ward.feeds.Control.Demo.to_json()}\n", .Some(std.sys.Clock.now() + 2 * SECOND)) ?? fail Failed { why: closed }
+    if !(ward.feeds.Control.from_json(line) is .Some(.Shown)) { fail Failed { why: "the running ward did not show the demo; quit it from the menu bar icon, open it again, then run: ward-blood try" } }
+}

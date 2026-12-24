@@ -1,0 +1,503 @@
+/// The boards the pictures and the tests use, under the names the Rust app gives its own (`demo.rs`), so
+/// both can be drawn side by side.
+namespace ward.app
+
+pub const SCENE_NOW: u64 = 10_000_000
+/// Fourteen asks cleared today; the median waited 38 s.
+const WAITS_S: [u64; 14] = [6, 11, 19, 24, 31, 36, 38, 38, 44, 52, 70, 95, 140, 310]
+
+pub fn scene_names() -> Vec<str> {
+    ["open", "closed", "empty", "first-run", "no-opencode", "connecting", "stale", "wait-7m", "idle-strip", "hero", "hud", "stakes-open", "armed-rm", "confirm", "fire", "always", "not-sent", "finished-diff", "undone", "red-zone-policy", "question", "prompt-draft", "reason-draft", "context", "review", "edits", "long-edit", "row-command", "worst", "claude", "codex", "t3", "t3-prompt", "t3-steer", "capy", "demo", "answer", "answer-rm", "answer-edit", "answer-wrapped", "answer-question", "answer-none", "jobs", "jobs-closed", "jobs-wet", "job", "job-write", "job-failed", "job-ask", "job-wet"]
+}
+
+priv fn oc(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.OpenCode, id) }
+priv fn cc(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.Claude, id) }
+
+/// A session; an OpenCode one takes a message, as the live feed sets it.
+fn sess(tool: ward.feeds.Tool, id: str, title: str, dir: str, base: ward.feeds.Base, ago_s: u64) -> ward.feeds.Session {
+    ward.feeds.Session { key: ward.feeds.Key.new(tool, id), title: title.clone(), dir: dir.clone(), base, since: SCENE_NOW - ago_s * 1_000, prompt: if tool is .OpenCode { .Some(.OpenCode(id.clone())) } else { .None } }
+}
+
+/// `s` with an ask. An OpenCode permission can be answered from the rail.
+fn asking(move s: ward.feeds.Session, kind: ward.feeds.AskKind, summary: str, ago_s: u64) -> ward.feeds.Session {
+    let id = "${s.key.id}-a"
+    let reply: Option<ward.feeds.Reply> = if s.key.tool is .OpenCode && kind is .Approval { .Some(ward.feeds.opencode_permission(s.key.id, id, [])) } else { .None }
+    s.asks.push(ward.feeds.Ask { id, kind, summary: summary.clone(), since: SCENE_NOW - ago_s * 1_000, live: true, reply })
+    s
+}
+
+/// `s` with an OpenCode question.
+fn questioning(move s: ward.feeds.Session, summary: str, options: Vec<str>, custom: bool, ago_s: u64) -> ward.feeds.Session {
+    let out = asking(move s, .Input, summary, ago_s)
+    let i = out.asks.len() - 1
+    let choices = [ward.feeds.Choice { value: lower(o), label: o.clone() } for o in options]
+    out.asks[i].reply = .Some(ward.feeds.Reply { route: .OpenCode { session: out.key.id.clone(), request: out.asks[i].id.clone() }, shape: .Question { question: summary.clone(), field: "q0", choices, custom } })
+    out
+}
+
+priv fn lower(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if d.c >= 'A' && d.c <= 'Z' { out.push("abcdefghijklmnopqrstuvwxyz"[(d.c - 'A').to_u64()..(d.c - 'A').to_u64() + 1]) } else { out.push(s[at..at + d.len]) }
+        at += d.len
+    }
+    out
+}
+
+/// A rail with these tools live and every other feed quiet.
+fn quiet_rail(live: Vec<ward.feeds.Tool>) -> Rail {
+    let r = Rail.new(.Demo)
+    r.now = SCENE_NOW
+    r.day = 19_700_101
+    r.board.set_health(.T3, .Off(ward.feeds.Problem.plain("T3 Code is not running")))
+    for t in live { r.board.set_health(t, .Live(0)) }
+    r
+}
+
+priv fn both() -> Vec<ward.feeds.Tool> { [.OpenCode, .Claude] }
+
+priv fn working(mut b: ward.feeds.Board) {
+    b.upsert(sess(.Claude, "cc2", "Glyph flight under Reduce Motion", "~/code/ward", .Running, 75))
+    b.upsert(sess(.OpenCode, "oc3", "Ligatures off in the diff view", "~/code/openmono", .Running, 30))
+    b.upsert(sess(.Claude, "cc3", "Bump wgpu to 27 in rune-render", "~/code/rune", .Done, 180))
+}
+
+fn failed_row() -> ward.feeds.Session {
+    let s = sess(.OpenCode, "oc2", "Reconnect the event stream after sleep", "~/code/opencode", .Error, 420)
+    s.detail = .Some("provider error: 429 rate limited")
+    s
+}
+
+/// Feeds connected, no session yet.
+fn first_run() -> Rail {
+    let r = quiet_rail(both())
+    r.board.set_health(.Rex, .Off(ward.feeds.Problem.plain("turned off with --feeds")))
+    r
+}
+
+fn launch_rail() -> Rail {
+    let r = first_run()
+    r.board.upsert(asking(sess(.OpenCode, "oc1", "Verify the reconnect path", "~/code/ward", .Running, 300), .Approval, "shell: cargo test -p ward-core", 40))
+    r.board.upsert(questioning(sess(.OpenCode, "oc4", "Pick the rail's default edge", "~/code/ward", .Running, 240), "Should the rail start on the left or the right screen edge?", ["Left", "Right"], false, 25))
+    r.board.upsert(failed_row())
+    r.board.upsert(sess(.OpenCode, "oc3", "Collapse the match in opencode.rs", "~/code/ward", .Running, 30))
+    let done = sess(.OpenCode, "oc5", "Bump wgpu to 27 in rune-render", "~/code/rune", .Done, 180)
+    done.summary = .Some("Bumped wgpu to 27; all rune-render tests pass.")
+    r.board.upsert(done)
+    for w in WAITS_S { r.waits.record(r.day, w * 1_000) }
+    r
+}
+
+/// The launch board without its failure.
+fn control_rail() -> Rail { let r = launch_rail(); r.board.remove(oc("oc2")); r }
+
+/// A routine permission over a destructive one, and the two quiet rows.
+pub fn stakes_rail() -> Rail {
+    let r = control_rail()
+    r.board.remove(oc("oc4"))
+    r.board.upsert(asking(sess(.OpenCode, "rm1", "Start the release from a clean tree", "~/code/ward", .Running, 120), .Approval, "shell: rm -rf target && git reset --hard", 20))
+    r
+}
+
+/// A hook's request from Claude Code, or Codex.
+fn hooked(agent: ward.feeds.Agent, session: str, cwd: str, tool: str, input: str) -> ward.feeds.HookRequest {
+    ward.feeds.HookRequest { agent, session_id: session.clone(), cwd: cwd.clone(), tool_name: tool.clone(), tool_input: ward.feeds.json_of(input) ?? .Null, pid: .Some(4242) }
+}
+
+fn js(text: str) -> str { std.json.encode<str>(text) }
+
+fn edit_input(path: str, old: str, new: str) -> str { "{\"file_path\":${js(path)},\"old_string\":${js(old)},\"new_string\":${js(new)}}" }
+
+fn titled(mut r: Rail, key: ward.feeds.Key, title: str) { if r.board.find(key) is .Some(i) { r.board.sessions[i].title = title.clone() } }
+
+/// The stakes rows, a Claude Code edit, and a command too long for its two lines.
+fn context_rail() -> Rail needs { std.sys.Fs } {
+    let r = stakes_rail()
+    r.board.remove(oc("oc3"))
+    let dir = "/Users/me/code/ward"
+    let old = "    let reset = args.flag(\"--hard\");\n    let dry = args.flag(\"--dry-run\");\n    if reset {\n        // --hard: drop the work tree\n        git(&[\"reset\", \"--hard\"])?;"
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "cc-e", dir, "Edit", edit_input("$dir/crates/ward-app/src/cli.rs", old, old.replace("flag(\"--hard\")", "flag(\"--hard-reset\")").replace("// --hard:", "// --hard-reset:"))), "cc-5", SCENE_NOW - 8_000)
+    titled(mut r, cc("cc-e"), "Rename the --hard flag")
+    r.board.upsert(asking(sess(.OpenCode, "long1", "Install the pinned toolchain", "~/code/ward", .Running, 60), .Approval, "shell: curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh && sh /tmp/rustup.sh -y --default-toolchain 1.92.0 --profile minimal && rm /tmp/rustup.sh; curl -s https://get.example.dev/setup | sh", 12))
+    r
+}
+
+/// A Claude Code edit that shows whole, one with no diff, an OpenCode edit whose diff never comes, an ask
+/// with no buttons and a row that did not open.
+fn edits_rail() -> Rail needs { std.sys.Fs } {
+    let r = quiet_rail(both())
+    let dir = "/Users/me/code/ward"
+    let long = "    let message = format!(\"ward could not reach {tool}: {reason}. Run ward doctor for the fix, then try again from the rail\");"
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "ce-ok", dir, "Edit", edit_input("$dir/crates/ward-app/src/doctor.rs", "    let message = reason.to_string();", long)), "ce-ok-a", SCENE_NOW - 6_000)
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "ce-none", dir, "Edit", "{\"file_path\":\"$dir/README.md\"}"), "ce-none-a", SCENE_NOW - 9_000)
+    titled(mut r, cc("ce-ok"), "Explain the doctor's failures")
+    titled(mut r, cc("ce-none"), "Tidy the README")
+    r.board.upsert(asking(sess(.OpenCode, "oe1", "Rename the edge setting", "~/code/ward", .Running, 60), .Approval, "edit: crates/ward-app/src/settings.rs", 4))
+    let q = asking(sess(.Claude, "cc-q", "Pick the release name", "~/code/ward", .Running, 300), .Input, "Which name and which version should the release use?", 20)
+    q.jump = .ClaudeSession { session: "cc-q", cwd: dir.clone(), pid: .Some(4245), config: .None }
+    r.board.upsert(q)
+    let done = sess(.OpenCode, "oc-j", "Port the feed to T3 Code", "~/code/ward", .Done, 120)
+    done.jump = .OpenCode { session: "oc-j", dir: dir.clone() }
+    done.summary = .Some("Ported the feed; 12 tests pass.")
+    r.board.upsert(done)
+    r
+}
+
+/// An edit whose last change falls past the lines a row shows.
+fn long_edit_rail() -> Rail needs { std.sys.Fs } {
+    let r = quiet_rail(both())
+    let (old, new): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..44u64 { old.push("    edge_$i: Edge::Right,"); new.push("    edge_$i: Edge::${if i < 6 || i == 40 { "Left" } else { "Right" }},") }
+    let dir = "/Users/me/code/ward"
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "ce-long", dir, "Edit", edit_input("$dir/crates/ward-app/src/settings.rs", std.text.join(old, "\n"), std.text.join(new, "\n"))), "ce-long-a", SCENE_NOW - 3_000)
+    titled(mut r, cc("ce-long"), "Flip every edge default")
+    let _ = r.unfolded.insert("ce-long-a")
+    r
+}
+
+/// A Codex patch of 12 long lines, each wrapping to four.
+fn wrapped_patch_rail() -> Rail {
+    let r = quiet_rail(both())
+    let added = ""
+    for i in 0..12u64 { added.push("+    Route { name: \"shard-${two(i)}\", upstream: \"https://shard-${two(i)}.internal.example.dev/api/v2\", retries: $i, timeout_ms: 2_500, fallback: Some(\"shard-${two((i + 1) % 12)}\") },\n") }
+    let req = hooked(.Codex, "cx-wrap", "/Users/me/code/api", "apply_patch", "{\"command\":${js("*** Begin Patch\n*** Add File: src/routes.rs\n$added*** End Patch")}}")
+    req.title = .Some("Split the routes table into shards")
+    let _ = ward.feeds.codex_arrive(mut r.board, req, "cx-wrap-a", SCENE_NOW - 8_000, { c => shows_whole(c) })
+    r
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A 41-line script whose last line removes a folder: taller than the panel's view and the card's.
+fn long_command_rail() -> Rail {
+    let r = quiet_rail(both())
+    let script = ""
+    for i in 0..40u64 { script.push("echo step $i\n") }
+    let s = asking(sess(.OpenCode, "sh1", "Run the setup", "/w", .Running, 0), .Approval, "shell: ${script}rm -rf ~/work", 0)
+    s.prompt = .None
+    r.board.upsert(s)
+    r
+}
+
+/// Claude Code rows through the hook: a routine permission, a destructive one, a choice, and a session
+/// that refused a message while it was busy.
+fn claude_rail() -> Rail needs { std.sys.Fs } {
+    let r = first_run()
+    r.home = "/Users/me"
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "cc-a", "/Users/me/code/ward", "Bash", "{\"command\":\"cargo test -p ward-core\"}"), "cc-1", SCENE_NOW - 40_000)
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "cc-b", "/Users/me/code/api", "Bash", "{\"command\":\"rm -rf target && git clean -fdx\"}"), "cc-2", SCENE_NOW - 25_000)
+    let _ = ward.feeds.hook_arrive(mut r.board, hooked(.Claude, "cc-c", "/Users/me/code/ward", "AskUserQuestion", "{\"questions\":[{\"question\":\"Which edge should the rail use?\",\"header\":\"Edge\",\"multiSelect\":false,\"options\":[{\"label\":\"Left\"},{\"label\":\"Right\"}]}]}"), "cc-3", SCENE_NOW - 12_000)
+    titled(mut r, cc("cc-a"), "Fix the hook timeout")
+    titled(mut r, cc("cc-b"), "Release build from a clean tree")
+    titled(mut r, cc("cc-c"), "Rail settings")
+    let busy = sess(.Claude, "cc-d", "Migrate the settings file", "~/code/ward", .Running, 300)
+    let to: ward.feeds.PromptTo = .Claude { session: "cc-d", pid: .Some(4243), config: .None }
+    busy.prompt = .Some(to.clone())
+    r.board.upsert(busy)
+    r.prompts.insert(to.key(), .Failed("The session is working. Send it once it is idle."))
+    r
+}
+
+/// Codex asks: a routine command, a destructive one and a patch, beside a Claude Code row.
+fn codex_rail() -> Rail needs { std.sys.Fs } {
+    let r = claude_rail()
+    for id in ["cc-b", "cc-c", "cc-d"] { r.board.remove(cc(id)) }
+    let patch = "*** Begin Patch\n*** Update File: src/retry.rs\n@@ pub fn retry\n pub fn retry<T>(op: impl FnMut() -> Result<T>) -> Result<T> {\n-    let attempts = 3;\n+    let attempts = config().retries.unwrap_or(3);\n     for n in 1..=attempts {\n*** End Patch"
+    let all: Vec<(str, str, str, str, str, u64, str)> = [
+        ("cx-a", "/Users/me/code/api", "Bash", "{\"command\":\"cargo test -p api\"}", "cx-1", 30, "Fix the API tests after the serde upgrade")
+        ("cx-b", "/Users/me/code/site", "Bash", "{\"command\":\"rm -rf target && git reset --hard\"}", "cx-2", 18, "Release from a clean tree")
+        ("cx-c", "/Users/me/code/worker", "apply_patch", "{\"command\":${js(patch)}}", "cx-3", 6, "Configurable retry count")
+    ]
+    for a in all {
+        let req = hooked(.Codex, a.0, a.1, a.2, a.3)
+        req.title = .Some(a.6.clone())
+        let _ = ward.feeds.codex_arrive(mut r.board, req, a.4, SCENE_NOW - a.5 * 1_000, { c => shows_whole(c) })
+    }
+    r
+}
+
+/// `ago_s` before now, as the tools write times.
+fn stamp(ago_s: u64) -> str {
+    let s = SCENE_NOW / 1_000 - ago_s
+    "1970-01-01T${two(s / 3_600)}:${two(s / 60 % 60)}:${two(s % 60)}.000Z"
+}
+
+/// T3 Code threads: a command to approve, a choice, a file change with no buttons, one at work in run
+/// `run:t3-d:7` and one that just finished.
+fn t3_rail() -> Rail {
+    let r = first_run()
+    r.board.set_health(.T3, .Live(0))
+    let threads: Vec<ward.feeds.Thread> = []
+    for t in [("t3-a", "Clean the build output", 200u64, "r-a", "command", 45u64), ("t3-b", "Rail settings", 150, "r-b", "user_input", 20), ("t3-c", "Tidy the README", 120, "r-c", "file-change", 10), ("t3-d", "Port the feed to T3 Code", 90, "", "", 0), ("t3-e", "Bump tungstenite", 240, "", "", 0)] {
+        let one = ward.feeds.Thread { id: t.0.clone(), project_id: "p1", title: t.1.clone(), status: if t.0 == "t3-e" { "completed" } else { "running" }, latest_run_started_at: .Some(stamp(t.2)) }
+        if t.0 == "t3-e" { one.latest_run_completed_at = .Some(stamp(t.2)) }
+        if t.0 == "t3-d" { one.active_run_id = .Some("run:t3-d:7") }
+        if t.3 != "" { one.pending = .Some(ward.feeds.Pending { id: t.3.clone(), kind: t.4.clone(), created_at: .Some(stamp(t.5)) }) }
+        threads.push(one)
+    }
+    ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects: [ward.feeds.Project { id: "p1", title: "ward", workspace_root: "/Users/me/code/ward" }], threads, authoritative: true }], SCENE_NOW)
+    for d in [("t3-a", "r-a", "{\"item\":{\"type\":\"approval_request\",\"requestKind\":\"command\",\"prompt\":\"rm -rf target/debug/incremental\"}}"), ("t3-b", "r-b", "{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"Which edge should the rail use?\",\"header\":\"Edge\",\"question\":\"Which edge should the rail use?\",\"multiSelect\":false,\"options\":[{\"label\":\"Left\",\"description\":\"l\"},{\"label\":\"Right\",\"description\":\"r\"}]}]}}"), ("t3-c", "r-c", "{\"item\":{\"type\":\"approval_request\",\"requestKind\":\"file-change\",\"prompt\":\"README.md\"}}")] {
+        ward.feeds.t3_apply_detail(mut r.board, d.0, d.1, ward.feeds.json_of(d.2) ?? .Null)
+    }
+    r
+}
+
+/// A thread whose last run began a minute before `ago` seconds and, if it ended, ended then.
+priv fn thread_at(id: str, project: str, title: str, status: str, ago: u64) -> ward.feeds.Thread {
+    ward.feeds.Thread { id: id.clone(), project_id: project.clone(), title: title.clone(), status: status.clone(), latest_run_started_at: .Some(stamp(ago + 60)), latest_run_completed_at: .Some(stamp(ago)), updated_at: .Some(stamp(std.num.min(ago, 20))) }
+}
+
+/// The user's evening of 2026-12-23, with other names: jobs with helpers, one that asks, one that failed,
+/// two that finished and two that wait for reviews.
+pub fn jobs_rail() -> Rail {
+    let r = first_run()
+    r.board.set_health(.T3, .Live(0))
+    r.shows_jobs = true
+    let projects: Vec<ward.feeds.Project> = [ward.feeds.Project { id: "p0", title: "No project" }, ward.feeds.Project { id: "p1", title: "ward" }, ward.feeds.Project { id: "p2", title: "photos" }]
+    let threads: Vec<ward.feeds.Thread> = []
+    let ask = thread_at("ask", "p0", "Local music player", "running", 360)
+    ask.pending = .Some(ward.feeds.Pending { id: "r-ask", kind: "user_input", created_at: .Some(stamp(300)) })
+    let bad = thread_at("bad", "p2", "Update the image tools", "failed", 540)
+    bad.last_error = .Some("The disk is full, so the build could not finish")
+    let big = thread_at("big", "p1", "Finish the open specs and docs", "completed", 7200)
+    big.tasks = ["subagent"]
+    let quiet = thread_at("quiet", "p2", "Speed up the photo import", "running", 1860)
+    quiet.updated_at = .Some(stamp(660))
+    let review = thread_at("review", "p1", "Build the guided review", "running", 3600)
+    review.pulls = [ward.feeds.Pull { repository: "me/review", number: 51, url: "u" }, ward.feeds.Pull { repository: "me/review", number: 49, url: "u" }]
+    for t in [ask, bad, big, quiet, review, thread_at("done", "p1", "Split the history by project", "completed", 960), thread_at("port", "p0", "Port feasibility", "running", 240)] { threads.push(t.clone()) }
+    for n in ["Rename the package", "Fast paths", "Crypto and LAN", "Review PR #149", "Review PR #150"] {
+        let h = thread_at("h-$n", "p1", n, "running", 300)
+        h.parent = .Some("big")
+        h.relationship_to_parent = .Some("subagent")
+        threads.push(h)
+    }
+    for n in ["Parallel project threads", "Link previews"] {
+        let w = thread_at("w-$n", "p0", n, "completed", 9_000)
+        w.tasks = ["monitor"]
+        threads.push(w)
+    }
+    ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects, threads, authoritative: true }], SCENE_NOW)
+    ward.feeds.t3_apply_detail(mut r.board, "ask", "r-ask", ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":\"The demo build works. What should it play first?\",\"multiSelect\":false,\"options\":[{\"label\":\"My local files\"}]}]}}") ?? .Null)
+    r
+}
+
+/// Capy threads: two that wait for a reply, a failed run and one at work.
+fn capy_rail() -> Rail {
+    let r = first_run()
+    r.board.set_health(.Capy, .Live(0))
+    let all: Vec<ward.feeds.Fetched> = []
+    for t in [("jam_retry", "Fix the flaky retry test", ward.feeds.CapyStatus.Idle, 95u64), ("jam_docs", "Document the hook socket", .Idle, 30), ("jam_queue", "Migrate the queue to Postgres", .Failed, 400), ("jam_notes", "Write the release notes", .Working, 60)] {
+        let one = ward.feeds.Fetched { thread: ward.feeds.CapyThread { id: t.0.clone(), project_id: .Some("project_ward"), title: .Some(t.1.clone()), status: t.2, last_activity_at: .Some(stamp(t.3)), has_unreads: true, member: true, needs_you: t.2 is .Idle } }
+        if t.0 == "jam_retry" { one.reply = .Some(ward.feeds.CapyMessage { id: "evt_retry", source: "assistant", text: "The test raced the retry timer. I made the timer injectable and opened PR #42.\n\nShould I also raise the timeout from 2 s to 5 s, so slow CI machines stop failing it?" }) }
+        all.push(one)
+    }
+    let projects: Map<str, str> = []
+    projects.insert("project_ward", "ward")
+    ward.feeds.capy_apply(mut r.board, all, projects, Set.new(), true, SCENE_NOW)
+    r
+}
+
+/// Long titles without spaces, Chinese and Arabic, an emoji, a long path and a 300-line write.
+fn worst_rail() -> Rail {
+    let r = first_run()
+    let dir = "~/code/an-extremely-long-monorepo-folder-name/packages/sub-package-with-a-long-name"
+    r.board.upsert(asking(sess(.OpenCode, "w1", "Refactor_the_RailPanelLayoutEngineIntoSmallerModulesWithoutChangingBehaviour", dir, .Running, 4_000), .Approval, "shell: find . -name '*.orig' -delete && git clean -fdx -e .env && git checkout -- .", 7_300))
+    r.board.upsert(asking(sess(.OpenCode, "w2", "修复中文输入法在终端里重复输入的问题 🐛", "~/code/终端", .Running, 90), .Approval, "shell: cargo test -p 输入法 -- --nocapture", 45))
+    r.board.upsert(questioning(sess(.OpenCode, "w3", "ترجمة واجهة الإعدادات إلى العربية", "~/code/settings", .Running, 30), "هل نستخدم الأرقام العربية أم الهندية في الواجهة؟", ["العربية", "الهندية", "Both, per locale 🌍"], true, 12))
+    let failed = sess(.OpenCode, "w4", "x", "~", .Error, 3)
+    failed.detail = .Some("Error: ENOSPC: no space left on device, write '/private/var/folders/xx/T/opencode-snapshot-0f9a8b7c6d5e4f3a2b1c/objects/pack/tmp_pack_ABCDEF'")
+    r.board.upsert(failed)
+    r
+}
+
+/// Red Zone where it runs, though no command in it destroys anything: a write outside the repo and a push
+/// to `main`.
+fn policy_rail() -> Rail needs { std.sys.Fs } {
+    let r = quiet_rail(both())
+    for a in [("rz-out", "Write", "{\"file_path\":\"/Users/me/.zshrc\",\"content\":\"export PATH=\\\"$$HOME/bin:$$PATH\\\"\\n\"}", "scope escape", "rz-out-a", 6u64, "Put ~/bin on the PATH"), ("rz-push", "Bash", "{\"command\":\"git push origin main\"}", "protected branch push", "rz-push-a", 12, "Ship the release")] {
+        let req = hooked(.Claude, a.0, "/Users/me/code/ward", a.1, a.2)
+        req.red_zone = .Some(a.3.clone())
+        let _ = ward.feeds.hook_arrive(mut r.board, req, a.4, SCENE_NOW - a.5 * 1_000)
+        titled(mut r, cc(a.0), a.6)
+    }
+    let _ = r.unfolded.insert("rz-out-a")
+    r
+}
+
+/// Each with Undo: a finished run and a failed one.
+fn finished_rail() -> Rail {
+    let r = stakes_rail()
+    r.board.remove(oc("rm1"))
+    r.board.upsert(failed_row())
+    r.changes.insert(oc("oc5"), Changes { stat: "+142 -38 · 4f", checkpoint: "1765800000000-0" })
+    r.changes.insert(oc("oc2"), Changes { stat: "+12 -3 · 1f", checkpoint: "1765800004000-0" })
+    r
+}
+
+/// OpenCode offers to always allow the routine permissions, one of them with two patterns.
+fn always_rail() -> Rail {
+    let r = stakes_rail()
+    r.board.upsert(asking(sess(.OpenCode, "lg1", "Run the whole suite one thread at a time", "~/code/ward", .Running, 90), .Approval, "shell: cargo test --workspace --all-targets --no-fail-fast -- --include-ignored --test-threads 1", 10))
+    offers(mut r, "oc1", ["cargo test *"])
+    offers(mut r, "rm1", ["rm *", "git reset *"])
+    offers(mut r, "lg1", ["cargo test *", "cargo nextest run --workspace --all-targets *"])
+    r
+}
+
+priv fn offers(mut r: Rail, id: str, always: Vec<str>) { if r.board.find(oc(id)) is .Some(i) { r.board.sessions[i].asks[0].reply = .Some(ward.feeds.opencode_permission(id, "$id-a", always)) } }
+
+fn hero_rail() -> Rail needs { std.sys.Fs } {
+    let r = codex_rail()
+    r.board.remove(ward.feeds.Key.new(.Codex, "cx-a"))
+    r.board.remove(ward.feeds.Key.new(.Codex, "cx-c"))
+    for t in [ward.feeds.Tool.OpenCode, .Claude, .Codex, .T3] { r.board.set_health(t, .Live(0)) }
+    let t3 = t3_rail()
+    if t3.board.get(ward.feeds.Key.new(.T3, "t3-a")) is .Some(s) { r.board.upsert(s.to_owned()) }
+    r.board.upsert(asking(sess(.OpenCode, "oc1", "TUI scrollback jumps on resize", "~/code/opencode", .Running, 600), .Approval, "shell: bun test packages/tui", 70))
+    r
+}
+
+/// The last turn behind each ask, as a session's record gives it. Boards reuse ask ids, so the request
+/// must match too.
+pub fn scene_context(ask: str, summary: str) -> Option<ward.feeds.Context> {
+    let (asked, said) = match ask {
+        "oc1-a" if summary.ends_with("cargo test -p ward-core") => ("the event stream never comes back after the laptop sleeps, find out why", "The backoff never reset after a resync, so the stream waited 5 minutes. I reset it on every successful read.\n\nRunning the ward-core tests to check the reconnect cases.")
+        "rm1-a" => ("cut the 0.2 release from a clean tree", "The release script refuses a dirty tree, and target/ holds artifacts from the old toolchain.\n\nI'll delete target/ and reset the tree to HEAD, which drops your uncommitted changes.")
+        "long1-a" => ("the build fails on CI with an old rustc", "CI pins Rust 1.92 and this machine has 1.89. Installing the pinned toolchain with rustup.")
+        "cx-1" => ("the API tests fail after the serde upgrade, fix them", "Two tests compared error strings that serde 1.0.229 words differently. I matched on the error kind instead.\n\nRunning the api tests to check.")
+        "cx-2" => ("start the release from a clean tree", "target/ holds builds from the old toolchain and the tree has stray edits.\n\nI'll delete target/ and reset the tree to HEAD.")
+        "cx-3" => ("make the retry count configurable", "The retry count is hard-coded in src/retry.rs. I'll read it from the config with the old value as the default.")
+        "cc-5" => ("rename --hard to --hard-reset everywhere in the CLI", "The flag is parsed in cli.rs and named again in its help text; both change.")
+        "w1-a" => ("https://github.com/example/an-extremely-long-monorepo-folder-name/pull/123456789/files#diff-0123456789abcdef0123456789abcdef", "https://github.com/example/an-extremely-long-monorepo-folder-name/blob/main/packages/sub-package-with-a-long-name/src/layout/engine.rs#L1-L4000")
+        "w2-a" => ("中文输入法在终端里会重复输入最后一个字", "问题出在组合输入结束时我们又提交了一次预编辑文本。我先运行这个包的测试 🧪")
+        _ => return .None
+    }
+    let change: Option<ward.feeds.Change> = .None
+    if ask == "w1-a" {
+        let long = ""
+        for i in 0..300u64 { long.push("pub const LINE_$i: &str = \""); for _ in 0..i % 90 { long.push("w") }; long.push("\";\n") }
+        change = .Some(ward.feeds.change_of("/Users/me/code/an-extremely-long-monorepo-folder-name/packages/sub-package-with-a-long-name/src/layout/engine_with_a_really_long_file_name_that_does_not_fit.rs", [("", long)]))
+    }
+    .Some(ward.feeds.Context { asked: .Some(asked.clone()), said: .Some(said.clone()), change })
+}
+
+/// The time a scene starts at, and `ms` later.
+pub fn scene_at(ms: u64) -> At { At { clock: 100_000 + ms, now: SCENE_NOW, day: 19_700_101 } }
+
+/// Reads the contexts the rail asked for from the scene's own.
+pub fn play_contexts(mut s: State, at: At) {
+    for order in move std.mem.replace(mut s.rail.orders, []) {
+        match order {
+            .Context { session, ask } => { let summary = if session.top_ask() is .Some(a) { a.summary.clone() } else { "" }; update(mut s, .Heard(.Context { ask: ask.clone(), context: scene_context(ask, summary) }), at) }
+            _ => s.rail.orders.push(order.clone())
+        }
+    }
+}
+
+/// Lets `ms` pass from `from`, waking when the rail asks to.
+pub fn pass(mut s: State, from: u64, ms: u64) {
+    let clock = scene_at(from).clock
+    let end = clock + ms
+    while clock < end {
+        update(mut s, .Tick, At { clock, ..scene_at(0) })
+        play_contexts(mut s, At { clock, ..scene_at(0) })
+        clock = std.num.min(s.next_wake(clock) ?? end, end)
+    }
+    update(mut s, .Tick, At { clock: end, ..scene_at(0) })
+}
+
+/// The board, open or closed, of `name`, `ms` after it came up; `.None` for a scene there isn't.
+pub fn scene(name: str, ms: u64) -> Option<State> needs { std.sys.Fs } {
+    let r = match name {
+        "open" | "closed" | "not-sent" => launch_rail()
+        "stale" => { let r = launch_rail(); r.board.set_health(.OpenCode, .Down { since: SCENE_NOW - 30_000, reason: ward.feeds.Problem.plain("service not running") }); r }
+        "empty" | "first-run" | "demo" | "answer-none" => first_run()
+        "no-opencode" => { let r = first_run(); r.board.set_health(.OpenCode, .Down { since: SCENE_NOW, reason: ward.feeds.opencode_no_service() }); r }
+        "connecting" => { let r = first_run(); r.board.set_health(.OpenCode, .Unknown); r.board.set_health(.Claude, .Unknown); r }
+        "idle-strip" | "wait-7m" => {
+            let r = quiet_rail([.OpenCode, .Claude, .Rex, .Capy])
+            working(mut r.board)
+            if name == "wait-7m" { r.board.upsert(asking(sess(.OpenCode, "wt1", "Verify the reconnect path", "~/code/ward", .Running, 480), .Approval, "shell: cargo test -p ward-core", 420)) }
+            r
+        }
+        "hero" | "hud" => hero_rail()
+        "stakes-open" | "armed-rm" | "confirm" | "fire" | "answer" => stakes_rail()
+        "answer-rm" => { let r = stakes_rail(); r.board.remove(oc("oc1")); r }
+        "always" => always_rail()
+        "finished-diff" => finished_rail()
+        "undone" => { let r = finished_rail(); let _ = r.changes.remove(oc("oc5")); r.hear(.Undone { key: oc("oc5"), result: .Ok(.Some("1765800090000-0")) }, 0); r }
+        "red-zone-policy" => policy_rail()
+        "question" => {
+            let r = control_rail()
+            r.board.upsert(questioning(sess(.OpenCode, "oc6", "Choose a theme for the rail", "~/code/ward", .Running, 200), "Which theme should the rail follow?", ["System", "OpenCode dark", "OpenCode light", "High contrast", "Solarized"], false, 12))
+            r.board.upsert(questioning(sess(.OpenCode, "oc7", "Name the release", "~/code/ward", .Running, 150), "What should the first release be called?", [], true, 8))
+            r
+        }
+        "prompt-draft" | "reason-draft" => control_rail()
+        "answer-question" => { let r = control_rail(); r.board.remove(oc("oc1")); r }
+        "context" => context_rail()
+        "review" => { let r = context_rail(); for id in ["oc1", "rm1", "long1", "oc5"] { r.board.remove(oc(id)) }; r }
+        "edits" => { let r = edits_rail(); let _ = r.unfolded.insert("ce-ok-a"); r.hear(.JumpFailed { jump: .OpenCode { session: "oc-j", dir: "/Users/me/code/ward" }, why: "Ghostty did not answer; is it running?" }, scene_at(0).clock); r }
+        "answer-edit" => { let r = edits_rail(); r.board.remove(cc("ce-none")); r }
+        "long-edit" => long_edit_rail()
+        "row-command" => long_command_rail()
+        "answer-wrapped" => wrapped_patch_rail()
+        "worst" => worst_rail()
+        "claude" => claude_rail()
+        "codex" => codex_rail()
+        "t3" | "t3-prompt" | "t3-steer" => t3_rail()
+        "capy" => capy_rail()
+        "jobs" | "jobs-closed" | "job" | "job-write" | "job-failed" | "job-ask" => jobs_rail()
+        "jobs-wet" | "job-wet" => { let r = jobs_rail(); r.skin = .Wet; r }
+        _ => return .None
+    }
+    let s = scene_state(move r)
+    s.rail.layout = if name is "hud" | "t3-steer" { .Hud } else { .Edge }
+    let at = scene_at(0)
+    if name.starts_with("answer") { update(mut s, .Answer, at) } else if name == "demo" { update(mut s, .Demo, at) } else if !(name is "closed" | "idle-strip" | "wait-7m" | "jobs-closed") { s.rail.open(at.clock); update(mut s, .Tick, at) }
+    play_contexts(mut s, at)
+    if name == "worst" { for id in ["w1-a", "w2-a"] { let _ = s.rail.unfolded.insert(id.clone()) } }
+    if name == "not-sent" { s.rail.replies.insert("oc1-a", .Failed("POST /permission/oc1-a/reply: connection refused")) }
+    match name {
+        "armed-rm" | "confirm" => s.rail.replies.insert("rm1-a", .Confirm { until: at.clock + 600_000, content: if s.rail.session(oc("rm1")) is .Some(one) { s.rail.content(one) } else { "" } })
+        "prompt-draft" => { s.rail.open_draft(.Prompt { to: .OpenCode("oc3"), delivery: .Queue }); s.rail.typed = "Run the tests again, then stop" }
+        "reason-draft" => { s.rail.open_draft(.Reason(ward.feeds.opencode_permission("oc1", "oc1-a", []))); s.rail.typed = "Use cargo clean instead" }
+        "job" | "job-write" | "job-failed" | "job-ask" | "job-wet" => {
+            let id = match name { "job" | "job-wet" => "big", "job-write" => "quiet", "job-failed" => "bad", _ => "ask" }
+            s.rail.view(ward.feeds.Key.new(.T3, id))
+            let said = match name {
+                "job" | "job-wet" => "Three of the five specs are merged.\n\nThe two left are the import format and the sync rules. Both have a helper on them, and I review each one before it lands.\n\nI found one conflict: the sync spec says the newest change wins, and the import spec keeps both copies. I will write it as \"keep both\" unless you want the other."
+                "job-write" => "The import reads every photo twice, once for its date and once for its thumbnail.\n\nI am changing it to one read. The first test folder went from 41 s to 22 s."
+                "job-failed" => "I built the first two tools.\n\nThe third one stopped while it wrote its cache."
+                _ => "The demo build works on this Mac: it finds the library, plays and skips."
+            }
+            s.rail.hear(.Read { key: ward.feeds.Key.new(.T3, id), context: .Some(ward.feeds.Context { asked: .Some(match name { "job" | "job-wet" => "Finish the open specs, split the work between helpers", "job-write" => "Make the photo import faster", "job-failed" => "Update the image tools", _ => "Build a small local music player" }), said: .Some(said), change: .None }) }, at.clock)
+            if name == "job-write" { s.rail.open_draft(.Prompt { to: .T3("quiet"), delivery: .Queue }); s.rail.typed = "Try it on the big folder too" }
+        }
+        "t3-prompt" => s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue })
+        "t3-steer" => { s.rail.open_draft(.Prompt { to: .T3("t3-d"), delivery: .Queue }); s.rail.choose(.Some(s.rail.steerable(.T3("t3-d")) ?? "")); s.rail.typed = "Keep the old feed as a fallback" }
+        _ => {}
+    }
+    if name == "fire" {
+        // Pressed the way a user does, 900 ms before the picture.
+        pass(mut s, 0, 500)
+        let p = s.plan(.Panel, scene_at(500).clock).find("allow-rm1")
+        if p is .Some(one) { let on = Pointer { win: .Panel, x: one.x + 10.0, y: one.y + 10.0 }; update(mut s, .Down(on), scene_at(500)); update(mut s, .Up(on), scene_at(500)) }
+        pass(mut s, 500, 900)
+        s.tip = .None
+        return .Some(s)
+    }
+    pass(mut s, 0, ms)
+    .Some(s)
+}
+
+/// `r` in an app with no plugins.
+pub fn scene_state(move r: Rail) -> State {
+    let s = State.new(Saved { grants: [] }, r.judge, [])
+    s.jobs.clear()
+    s.rail = r
+    s
+}

@@ -1,0 +1,123 @@
+/// The Codex hook and the `PreToolUse` escalation. Codex shows its prompt only after its hook returns,
+/// so the failure modes are a hook that waits past its hold, on a send as on a read, and a late,
+/// partial or odd reply taken as an allow.
+namespace ward.live
+
+priv fn codex_input(dir: str, originator: str, command: str) -> str needs { std.sys.Fs } {
+    let rollout = "$dir/rollout-$originator.jsonl"
+    let _ = try std.sys.write_text(rollout, "${j("{'type':'session_meta','payload':{'id':'x1','originator':'$originator'}}")}\n")
+    "{\"session_id\":\"x1\",\"turn_id\":\"t1\",\"transcript_path\":\"$rollout\",\"cwd\":\"/work/api\",\"hook_event_name\":\"PermissionRequest\",\"permission_mode\":\"default\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$command\"}}"
+}
+
+test "Codex takes an allow and a deny with its reason, never Always, and its prompt comes back at the hold" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, p =>
+            let log: Vec<str> = []
+            let input = codex_input(p.home, "codex-tui", "touch b.txt")
+            scope {
+                let hook = fork { hook_codex(input, p, .Some(77), HOLD) }
+                log.push(app.wait_ask(link, .Codex, "x1"))
+                for s in app.board.sessions { log.push("${s.asks[0].summary} ${s.jump is .Codex(.Some(77))}") }
+                let to = app.reply(.Codex, "x1") ?? nowhere()
+                log.push("Always goes: ${app.outcome(link, link.send(.Answer { to: to.clone(), answer: .AllowAlways })) == "sent"}")
+                let _ = link.send(.Answer { to, answer: .Allow })
+                log.push(decision(hook.join_ok()))
+                log.push(came(app.until(link, { a => a.board.sessions.is_empty() }, 5 * SECOND), "the row to go"))
+
+                let second = fork { hook_codex(input, p, .Some(77), HOLD) }
+                log.push(app.wait_ask(link, .Codex, "x1"))
+                let _ = link.send(.Answer { to: app.reply(.Codex, "x1") ?? nowhere(), answer: .Deny(.Some("use cargo clean")) })
+                log.push(decision(second.join_ok()))
+                let _ = app.until(link, { a => a.board.sessions.is_empty() }, 5 * SECOND)
+
+                let held = fork { hook_codex(input, p, .Some(77), 700_000_000) }
+                log.push(app.wait_ask(link, .Codex, "x1"))
+                let late = app.reply(.Codex, "x1") ?? nowhere()
+                log.push(decision(held.join_ok()))
+                log.push(came(app.until(link, { a => a.board.sessions.is_empty() }, 5 * SECOND), "the row to go"))
+                log.push(app.outcome(link, link.send(.Answer { to: late, answer: .Allow })))
+            }
+            for o in ["codex_exec", "t3code"] { log.push(decision(hook_codex(codex_input(p.home, o, "ls"), p, .Some(77), HOLD))) }
+            log.push("rows: ${app.board.sessions.len()}")
+            log
+        })?
+        assert log == [
+            "ok", "shell: touch b.txt true", "Always goes: false", "allow", "ok", "ok", "deny: use cargo clean", "ok", "nothing", "ok", "already answered", "nothing", "nothing", "rows: 0"
+        ]
+    }
+}
+
+/// A ward that reads the hook's line, then says each part of `script` at its time (ms from the read)
+/// and closes. With `deaf` it never reads.
+priv fn scripted(listener: view std.os.Fd, script: Vec<(u64, str)>, deaf: bool) needs { Sock, std.sys.Net, std.sys.Clock } {
+    let fd = (try Sock.accept(listener)).ok() ?? return
+    if deaf { std.sys.Clock.sleep(std.time.millis(900)) } else {
+        let rx = std.bytes.Bytes.new()
+        while newline_from(rx, 0).is_none() { if ((try std.sys.Net.recv_upto(fd, mut rx, 65_536)).ok() ?? 0) == 0 { break } }
+        let start = std.sys.Clock.now()
+        for s in script {
+            let at = start + s.0 * 1_000_000
+            if std.sys.Clock.now() < at { std.sys.Clock.sleep(std.time.nanos(at - std.sys.Clock.now())) }
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(s.1))
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What the Codex hook decides with that ward, and that it was back within 700 ms.
+priv fn against(script: Vec<(u64, str)>, hold_ms: u64, deaf: bool) -> str needs { Live } fails { std.sys.IoError } {
+    let p = Places.under(short_dir()?)
+    defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+    let listener = Sock.listen(p.socket)?
+    defer std.sys.Net.close_quiet(move listener)
+    let input = codex_input(p.home, "codex-tui", if deaf { "x".repeat(8_388_608) } else { "ls" })
+    let hold = hold_ms * 1_000_000
+    scope {
+        let ward = fork { scripted(listener, script, deaf) }
+        let from = std.sys.Clock.now()
+        let said = decision(hook_codex(input, p, .Some(77), hold))
+        let took = std.sys.Clock.now() - from
+        let _ = ward.join()
+        if deaf && took > 850_000_000 { "late" } else { said }
+    }
+}
+
+test "a late, partial, odd or missing reply leaves Codex's own prompt to decide" {
+    provide { Machine } {
+        let allow = j("{'decision':'allow'}")
+        assert against([(0, "$allow\n")], 5_000, false)? == "allow"
+        assert against([(60, "{\"decision\":"), (400, "\"allow\"}\n")], 200, false)? == "nothing"
+        assert against([(0, allow.clone())], 5_000, false)? == "nothing"
+        assert against([(0, j("{'decision':'answer','answers':{'q':'a'}}\n"))], 5_000, false)? == "nothing"
+        assert against([(0, j("{'decision':'deny','message':'  '}\n"))], 5_000, false)? == "nothing"
+        assert against([(0, "$allow\n${j("{'decision':'deny','message':'x'}")}\n")], 5_000, false)? == "allow"
+        assert against([(0, j("{'decision':'pass'}\n"))], 5_000, false)? == "nothing"
+        assert against([], 200, true)? == "nothing"
+    }
+}
+
+priv fn escalated(p: Places, hold: u64) -> str needs { Wire } {
+    let req = ward.guard.Request { agent: .Claude, session_id: "s1", cwd: "/w", tool_name: "Bash", tool_input: ward.feeds.json_of(j("{'command':'git push --force'}")) ?? .Null }
+    provide { RailAt(p.socket, hold) } { match ward.guard.Rail.ask(req) { .Some(.Allow) => "allow", .Some(.Deny(m)) => "deny: $m", .Some(.Pass) => "pass", .None => "nobody" } }
+}
+
+test "the firewall's escalation gets the user's answer, or nobody's once its hold ends or ward is closed" {
+    provide { Machine } {
+        let log = with_ward({ mut app, link, p =>
+            let log: Vec<str> = []
+            scope {
+                for a in [ward.feeds.Answer.Allow, .Deny(.Some("not on main"))] {
+                    let ask = fork { escalated(p, 5 * SECOND) }
+                    log.push(app.wait_ask(link, .Claude, "s1"))
+                    let _ = link.send(.Answer { to: app.reply(.Claude, "s1") ?? nowhere(), answer: a.clone() })
+                    log.push(ask.join_ok())
+                    let _ = app.until(link, { x => x.asks(.Claude, "s1") == 0 }, 5 * SECOND)
+                }
+            }
+            log.push(escalated(p, 200_000_000))
+            log.push(escalated(Places.under("/nowhere"), HOLD))
+            log
+        })?
+        assert log == ["ok", "allow", "ok", "deny: not on main", "nobody", "nobody"]
+    }
+}

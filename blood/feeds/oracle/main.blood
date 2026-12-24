@@ -1,0 +1,523 @@
+/// Runs the same steps as `crates/ward-core/examples/feeds_oracle.rs` and prints the same JSON.
+namespace ward.feeds_oracle
+
+priv fn n() -> std.json.Value { .Null }
+priv fn s(t: str) -> std.json.Value { .Str(t.clone()) }
+priv fn num(x: u64) -> std.json.Value { ward.feeds.json_num(x) }
+priv fn yes(b: bool) -> std.json.Value { .Bool(b) }
+priv fn os(t: Option<str>) -> std.json.Value { if t is .Some(x) { s(x) } else { .Null } }
+priv fn on(t: Option<u64>) -> std.json.Value { if t is .Some(x) { num(x) } else { .Null } }
+priv fn pid(t: Option<u32>) -> std.json.Value { if t is .Some(x) { num(x.to_u64()) } else { .Null } }
+priv fn arr(move v: Vec<std.json.Value>) -> std.json.Value { ward.feeds.json_list(move v) }
+priv fn strs(v: Vec<str>) -> std.json.Value { ward.feeds.json_strs(v) }
+priv fn obj(move v: Vec<(str, std.json.Value)>) -> std.json.Value { ward.feeds.json_obj(move v) }
+
+priv fn tools() -> Vec<ward.feeds.Tool> { [.OpenCode, .Claude, .Rex, .T3, .Codex, .Demo, .Capy] }
+
+priv fn tool(name: str) -> ward.feeds.Tool {
+    for t in tools() { if t.label() == name { return t } }
+    .OpenCode
+}
+
+priv fn problem(p: ward.feeds.Problem) -> std.json.Value { obj([("what", s(p.what)), ("fix", os(p.fix)), ("state", os(p.state))]) }
+priv fn problem_opt(p: Option<ward.feeds.Problem>) -> std.json.Value { if p is .Some(x) { problem(x) } else { .Null } }
+
+priv fn route(r: ward.feeds.Route) -> std.json.Value {
+    let where_ = match r {
+        .OpenCode { session, .. } | .Claude { session, .. } | .Codex { session, .. } => session.clone()
+        .T3 { thread, .. } | .Capy { thread, .. } => thread.clone()
+        .Demo(_) => ""
+    }
+    arr([s(r.tool().label()), s(where_), s(r.request()), s(r.request()), s(r.key().id)])
+}
+
+priv fn shape(x: ward.feeds.Shape) -> std.json.Value {
+    match x {
+        .Permission { always } => obj([("always", strs(always))])
+        .Question { question, field, choices, custom } => obj([("question", s(question)), ("field", s(field)), ("custom", yes(custom)), ("choices", arr([arr([s(c.value), s(c.label)]) for c in choices]))])
+    }
+}
+
+priv fn jump(j: ward.feeds.Jump) -> std.json.Value {
+    match j {
+        .None => arr([s("none")])
+        .OpenCode { session, dir } => arr([s("opencode"), s(session), s(dir)])
+        .ClaudeAttach { id, config } => arr([s("attach"), s(id), os(config)])
+        .ClaudeSession { session, cwd, pid: p, config } => arr([s("claude"), s(session), s(cwd), pid(p), os(config)])
+        .Rex { session, block } => arr([s("rex"), s(session), s(block)])
+        .T3 { thread } => arr([s("t3"), s(thread)])
+        .Codex { pid: p } => arr([s("codex"), pid(p)])
+        .Capy { thread } => arr([s("capy"), s(thread)])
+    }
+}
+
+priv fn diff_line(l: ward.feeds.DiffLine) -> std.json.Value {
+    match l {
+        .Same(t) => arr([s(" "), s(t)])
+        .Add(t) => arr([s("+"), s(t)])
+        .Del(t) => arr([s("-"), s(t)])
+        .Gap => arr([s("gap")])
+        .Hunk(t) => arr([s("@@"), s(t)])
+    }
+}
+
+priv fn change(c: Option<ward.feeds.Change>) -> std.json.Value {
+    let .Some(x) = c else { return .Null }
+    obj([("path", s(x.path)), ("lines", arr([diff_line(l) for l in x.lines])), ("added", num(x.added)), ("removed", num(x.removed))])
+}
+
+priv fn context(c: Option<ward.feeds.Context>) -> std.json.Value {
+    let .Some(x) = c else { return .Null }
+    obj([("asked", os(x.asked)), ("said", os(x.said)), ("change", change(x.change))])
+}
+
+priv fn state(x: ward.feeds.State) -> str {
+    match x {
+        .NeedsApproval => "approval"
+        .NeedsInput => "input"
+        .Error => "error"
+        .Running => "running"
+        .Done => "done"
+        .Idle => "idle"
+    }
+}
+
+priv fn base(b: ward.feeds.Base) -> str {
+    match b {
+        .Idle => "idle"
+        .Running => "running"
+        .Done => "done"
+        .Error => "error"
+    }
+}
+
+priv fn call(r: Result<ward.feeds.Request, ward.feeds.Refused>) -> std.json.Value {
+    match r {
+        .Ok(q) => arr([s(q.path), q.body.clone()])
+        .Err(e) => s(e.text())
+    }
+}
+
+/// What each sender makes of `out`: the call, or why it stays.
+priv fn sent(out: ward.feeds.Outgoing) -> std.json.Value {
+    let t3 = try ward.feeds.t3_command(out, "ward-1")
+    let t3_said = match t3 {
+        .Ok(v) => v.clone()
+        .Err(e) => s(e.text())
+    }
+    arr([s(out.tool().label()), call(try ward.feeds.opencode_request(out)), t3_said, call(try ward.feeds.capy_message(out, "ward-1"))])
+}
+
+/// Every kind of answer to `reply`, through each sender and the hook.
+priv fn answers(reply: ward.feeds.Reply) -> std.json.Value {
+    let all: Vec<ward.feeds.Answer> = [
+        .Allow, .AllowAlways, .Deny(.None), .Deny(.Some(" \u{a0}")), .Deny(.Some(" use cargo clean\n")),
+        .Choose("not offered"), .Text(" typed \u{2003}"), .Text("\t"),
+    ]
+    if reply.shape is .Question { choices, .. } { for c in choices { all.push(.Choose(c.value.clone())) } }
+    let input = obj([("questions", arr([num(1)])), ("answers", s("old"))])
+    let out: Vec<std.json.Value> = []
+    for a in all {
+        let hook = n()
+        let printed = n()
+        let r = try ward.feeds.hook_reply(reply, a)
+        match r {
+            .Ok(h) => {
+                hook = ward.feeds.json_of(h.to_json()) ?? .Null
+                if ward.feeds.hook_decision(input, h) is .Some(t) { printed = ward.feeds.json_of(t) ?? .Null }
+            }
+            .Err(e) => hook = s(e.why)
+        }
+        out.push(arr([sent(.Answer { to: reply.clone(), answer: a.clone() }), hook, printed]))
+    }
+    arr(out)
+}
+
+priv fn ask(b: ward.feeds.Board, a: ward.feeds.Ask) -> std.json.Value {
+    let reply = n()
+    if a.reply is .Some(r) { reply = arr([route(r.route), shape(r.shape), s(r.request()), answers(r)]) }
+    obj([
+        ("id", s(a.id)), ("approval", yes(a.kind is .Approval)), ("summary", s(a.summary)), ("since", num(a.since)), ("live", yes(a.live)), ("edits", yes(a.edits_file())),
+        ("danger", strs(a.danger(b, { _ => [] }))), ("change", change(ward.feeds.hook_change(b, a.id))), ("reply", reply),
+    ])
+}
+
+priv fn prompts(p: ward.feeds.PromptTo) -> std.json.Value {
+    let at = match p {
+        .Claude { session, pid: x, config } => arr([s(session), pid(x), os(config)])
+        .OpenCode(_) | .T3(_) => arr([s(p.key().id)])
+    }
+    arr([
+        at,
+        sent(.Prompt { to: p.clone(), text: " go on ", delivery: .Queue }),
+        sent(.Prompt { to: p.clone(), text: "now", delivery: .Steer("run-1") }),
+        sent(.Prompt { to: p.clone(), text: "now", delivery: .Steer("") }),
+        sent(.Prompt { to: p.clone(), text: " ", delivery: .Queue }),
+    ])
+}
+
+priv fn session(b: ward.feeds.Board, x: ward.feeds.Session) -> std.json.Value {
+    let denied = n()
+    if x.denied is .Some(d) { denied = arr([s(d.command), os(d.reason), s(d.line())]) }
+    obj([
+        ("tool", s(x.key.tool.label())), ("id", s(x.key.id)), ("title", s(x.title)), ("dir", s(x.dir)), ("base", s(base(x.base))), ("state", s(state(x.state()))), ("since", num(x.since)),
+        ("asks", arr([ask(b, a) for a in x.asks])), ("top", if x.top_ask() is .Some(a) { s(a.id) } else { n() }), ("waiting", on(x.waiting_since())), ("detail", os(x.detail)),
+        ("jump", jump(x.jump)), ("click", jump(b.jump(x))), ("stale", yes(x.stale)), ("app", os(x.app)), ("pid", pid(x.pid)), ("dismissed", yes(x.dismissed)), ("summary", os(x.summary)), ("run", os(x.run)),
+        ("denied", denied), ("prompt", if x.prompt is .Some(p) { prompts(p) } else { n() }), ("transcript", os(x.transcript)),
+    ])
+}
+
+priv fn health(h: ward.feeds.Health) -> std.json.Value {
+    match h {
+        .Unknown => s("unknown")
+        .Live(since) => arr([s("live"), num(since)])
+        .Down { since, reason } => arr([s("down"), num(since), problem(reason)])
+        .Off(reason) => arr([s("off"), problem(reason)])
+    }
+}
+
+priv fn name_of(x: ward.feeds.Session) -> std.json.Value { arr([s(x.key.tool.label()), s(x.key.id)]) }
+
+priv fn board(mut b: ward.feeds.Board, now: u64) -> std.json.Value {
+    let out = obj([
+        ("sessions", arr([session(b, x) for x in b.sessions])), ("rows", arr([name_of(x) for x in b.rows(now)])), ("attention", num(b.attention())), ("stale", num(b.stale_waits())),
+        ("next", if b.next_decision() is .Some(x) { name_of(x) } else { n() }), ("problems", arr([arr([s(p.0.label()), problem(p.1)]) for p in b.problems()])),
+        ("health", arr([arr([health(b.health(t)), problem_opt(b.partial(t))]) for t in tools()])), ("no_summary", strs(ward.feeds.opencode_done_without_summary(b))),
+    ])
+    let answered = b.take_answered()
+    let dropped = ward.feeds.hook_take_dropped(mut b)
+    arr([out, arr([num(w) for w in answered]), strs(dropped)])
+}
+
+priv fn thread(t: ward.feeds.Thread) -> std.json.Value {
+    let pending = n()
+    if t.pending is .Some(p) { pending = arr([s(p.id), s(p.kind), os(p.created_at)]) }
+    arr([
+        s(t.id), s(t.project_id), s(t.title), s(t.status), pending, os(t.relationship_to_parent), os(t.worktree_path), os(t.latest_run_started_at), os(t.latest_run_completed_at),
+        os(t.last_error), os(t.updated_at), os(t.archived_at), os(t.deleted_at), os(t.active_run_id),
+    ])
+}
+
+priv fn project(p: ward.feeds.Project) -> std.json.Value { arr([s(p.id), s(p.title), s(p.workspace_root)]) }
+
+priv fn item(i: ward.feeds.Item) -> std.json.Value {
+    match i {
+        .Snapshot { sequence, projects, threads, authoritative } => arr([s("snapshot"), num(sequence), arr([project(p) for p in projects]), arr([thread(t) for t in threads]), yes(authoritative)])
+        .Thread { sequence, thread: t } => arr([s("thread"), num(sequence), thread(t)])
+        .Unreadable { sequence } => arr([s("unreadable"), num(sequence)])
+        .ThreadRemoved { sequence, thread: t } => arr([s("removed"), num(sequence), s(t)])
+        .Project(p) => arr([s("project"), project(p)])
+        .ProjectRemoved(id) => arr([s("project removed"), s(id)])
+        .Other => arr([s("other")])
+    }
+}
+
+priv fn failure(e: ward.feeds.Failure) -> str {
+    match e {
+        .AlreadyAnswered => "already answered"
+        .NoThread => "no thread"
+        .Other(why) => why.clone()
+    }
+}
+
+priv fn frame(f: ward.feeds.Frame) -> std.json.Value {
+    match f {
+        .Chunk { request, items } => arr([s("chunk"), s(request), arr([item(i) for i in items]), on(ward.feeds.t3_last_sequence(items)), arr([arr([s(p.0), s(p.1)]) for p in ward.feeds.t3_pending_requests(items)])])
+        .Exit { request, result } => if result is .Ok(v) { arr([s("exit"), s(request), v.clone()]) } else if result is .Err(e) { arr([s("failed"), s(request), s(failure(e))]) } else { n() }
+        .Pong => arr([s("pong")])
+        .Ping => arr([s("ping")])
+        .Other => arr([s("other")])
+    }
+}
+
+priv fn capy_status(x: ward.feeds.CapyStatus) -> str {
+    match x {
+        .Working => "working"
+        .Waiting => "waiting"
+        .Idle => "idle"
+        .Failed => "failed"
+        .Archived => "archived"
+        .Other => "other"
+    }
+}
+
+priv fn capy_thread(t: ward.feeds.CapyThread, now: u64) -> std.json.Value {
+    let a = n()
+    if t.ask is .Some(q) { a = arr([os(q.key), os(q.kind), os(q.text)]) }
+    arr([
+        s(t.id), os(t.project_id), os(t.title), s(capy_status(t.status)), yes(t.archived), os(t.last_activity_at), os(t.updated_at), yes(t.has_unreads), yes(t.member), yes(t.needs_you),
+        a, yes(ward.feeds.capy_wants_reply(t, now)), yes(ward.feeds.capy_needs_you(t, now)),
+    ])
+}
+
+priv fn capy_message(m: ward.feeds.CapyMessage) -> std.json.Value { arr([s(m.id), s(m.source), s(m.text)]) }
+
+/// One poll: every page of threads, one transcript for the threads that want a reply, the projects.
+priv fn capy_poll(mut b: ward.feeds.Board, step: std.json.Value, now: u64) -> std.json.Value {
+    let said: Vec<std.json.Value> = []
+    let threads: Vec<ward.feeds.CapyThread> = []
+    for page in ward.feeds.strs_at(step, "pages") {
+        let read = try ward.feeds.capy_threads(page)
+        match read {
+            .Ok(p) => {
+                said.push(arr([arr([capy_thread(t, now) for t in p.items]), os(p.cursor)]))
+                for t in p.items { threads.push(t.clone()) }
+            }
+            .Err(e) => said.push(s(e.why))
+        }
+    }
+    let reply: Option<ward.feeds.CapyMessage> = .None
+    let messages = try ward.feeds.capy_messages(text(step, "messages"))
+    match messages {
+        .Ok(m) => {
+            reply = ward.feeds.capy_last_reply(m.items)
+            let last = if reply is .Some(r) { capy_message(r) } else { n() }
+            said.push(arr([arr([capy_message(x) for x in m.items]), os(m.cursor), last]))
+        }
+        .Err(e) => said.push(s(e.why))
+    }
+    let projects: Map<str, str> = Map.new()
+    let read = try ward.feeds.capy_projects(text(step, "projects"))
+    match read {
+        .Ok(p) => projects = p.clone()
+        .Err(e) => said.push(s(e.why))
+    }
+    let fetched: Vec<ward.feeds.Fetched> = []
+    for t in threads { fetched.push(ward.feeds.Fetched { thread: t.clone(), reply: if ward.feeds.capy_wants_reply(t, now) { reply.clone() } else { .None } }) }
+    said.push(strs([ward.feeds.capy_ask_id(f) for f in fetched]))
+    let answered: Set<str> = Set.new()
+    for a in ward.feeds.strs_at(step, "answered") { let _ = answered.insert(a.clone()) }
+    ward.feeds.capy_apply(mut b, fetched, projects, answered, ward.feeds.is_true(step, "live"), now)
+    arr(said)
+}
+
+priv fn text(v: std.json.Value, k: str) -> str { ward.feeds.str_at(v, k) ?? "" }
+priv fn field(v: std.json.Value, k: str) -> std.json.Value { if v.get_view(k) is .Some(x) { x.to_owned() } else { .Null } }
+priv fn list(v: std.json.Value, k: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..ward.feeds.count_at(v, k) { if ward.feeds.item_at(v, k, i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+/// One hook line, as the rail's server reads it.
+priv fn hook(mut b: ward.feeds.Board, step: std.json.Value, now: u64) -> std.json.Value needs { std.sys.Fs } {
+    let read = try ward.feeds.HookRequest.from_json(text(step, "line"))
+    let .Ok(req) = read else { return s("unread") }
+    let id = text(step, "id")
+    let arrival = if req.agent is .Codex { ward.feeds.codex_arrive(mut b, req, id, now, { c => c.lines.len() < 12 }) } else { ward.feeds.hook_arrive(mut b, req, id, now) }
+    arr([s(if arrival is .Shown { "Shown" } else { "Pass" }), ward.feeds.json_of(req.to_json()) ?? .Null])
+}
+
+priv fn wait_log(l: ward.feeds.WaitLog, day: u32) -> std.json.Value {
+    let small = l.waits.find_index({ w => w >= 1u64 << 62 }).is_none()
+    arr([num(l.day.to_u64()), arr([num(w) for w in l.waits]), num(l.count(day)), if small { on(l.median(day)) } else { n() }, ward.feeds.json_of(l.to_json()) ?? .Null])
+}
+
+priv fn finding(f: ward.feeds.Finding) -> std.json.Value { arr([s(f.kind.key()), s(f.kind.label()), s(f.label)]) }
+
+priv fn decision(key: str) -> ward.feeds.Decision {
+    for d in ward.feeds.all_decisions() { if d.key() == key { return d } }
+    .Unknown
+}
+
+priv fn audit(x: std.json.Value) -> std.json.Value {
+    let since = ward.feeds.u64_at(x, "since") ?? 0
+    let claude = ward.feeds.AuditTally.new(.ClaudeCode)
+    let codex = ward.feeds.AuditTally.new(.Codex)
+    let open = ward.feeds.AuditTally.new(.OpenCode)
+    for f in ward.feeds.strs_at(x, "claude") {
+        let one = ward.feeds.AuditTally.new(.ClaudeCode)
+        ward.feeds.scan_claude_jsonl("file", f, since, mut one)
+        claude.merge(one)
+    }
+    for f in ward.feeds.strs_at(x, "codex") { ward.feeds.scan_codex_jsonl("file", f, since, mut codex) }
+    let records: Vec<ward.feeds.OpenCodeRecord> = []
+    for r in list(x, "opencode") {
+        records.push(ward.feeds.OpenCodeRecord { session_id: text(r, "session"), tool: text(r, "tool"), input: field(r, "input"), cwd: text(r, "cwd"), time_ms: ward.feeds.u64_at(r, "at") ?? 0, decision: decision(text(r, "decision")) })
+    }
+    ward.feeds.scan_opencode_records(records, since, mut open)
+    let incomplete: Vec<ward.feeds.Unscanned> = []
+    if ward.feeds.u64_at(x, "unscanned") is .Some(files) { incomplete.push(ward.feeds.Unscanned { source: .Codex, files }) }
+    let report = ward.feeds.AuditReport { days: 30, tallies: [claude, codex, open], notes: ward.feeds.strs_at(x, "notes"), incomplete }
+    let home = ward.feeds.str_at(x, "home")
+    let read = [ward.feeds.json_of(report.render_json(true, home)) ?? .Null, ward.feeds.json_of(report.render_json(false, .None)) ?? .Null]
+    arr([s(report.render_text(true, home)), read[0].clone(), s(report.render_text(false, .None)), read[1].clone()])
+}
+
+priv fn answer_text(step: std.json.Value) -> ward.feeds.Answer { .Deny(ward.feeds.str_at(step, "text")) }
+
+priv fn step_of(mut b: ward.feeds.Board, x: std.json.Value, now: u64) -> std.json.Value needs { std.sys.Fs } {
+    let t = text(x, "text")
+    let id = text(x, "id")
+    match text(x, "do") {
+        "opencode line" => ward.feeds.opencode_line(mut b, t, now)
+        "opencode event" => ward.feeds.opencode_event(mut b, field(x, "event"), now)
+        "opencode info" => return if ward.feeds.opencode_info(mut b, field(x, "info"), now) is .Some(i) { s(b.sessions[i].key.id) } else { n() }
+        "opencode reconcile" => {
+            let details: Vec<ward.feeds.OpenCodeDetail> = []
+            for d in list(x, "details") { details.push(ward.feeds.OpenCodeDetail { info: field(d, "info"), permissions: field(d, "permissions"), forms: field(d, "forms") }) }
+            ward.feeds.opencode_reconcile(mut b, field(x, "active"), details, now)
+        }
+        "opencode summary" => {
+            ward.feeds.opencode_summary(mut b, id, field(x, "messages"))
+            return os(ward.feeds.last_brief(field(x, "messages")))
+        }
+        "opencode context" => {
+            let source: Option<std.json.Value> = if x.get_view("source") is .Some(v) { .Some(v.to_owned()) } else { .None }
+            return context(ward.feeds.context_from_opencode(field(x, "messages"), source, text(x, "dir")))
+        }
+        "rex line" => ward.feeds.rex_line(mut b, t, now)
+        "rex reconcile" => {
+            let blocks: Vec<ward.feeds.BlockSnapshot> = []
+            for k in list(x, "blocks") { blocks.push(ward.feeds.BlockSnapshot { session: text(k, "session"), block: text(k, "block"), process: field(k, "process"), status: field(k, "status") }) }
+            ward.feeds.rex_reconcile(mut b, blocks, now)
+        }
+        "rex cli" => {
+            let v = field(x, "value")
+            let pids = ward.feeds.rex_process_pids(v)
+            let found = ward.feeds.rex_block_for_chain([7, 8256], [ward.feeds.BlockPids { session: "s", block: "b", pids: pids.clone() }])
+            return arr([arr([arr([s(p.0), s(p.1)]) for p in ward.feeds.rex_sessions(v)]), strs(ward.feeds.rex_blocks(v)), arr([num(p.to_u64()) for p in pids]), if found is .Some(j) { jump(j) } else { n() }])
+        }
+        "claude" => {
+            let reads: Vec<ward.feeds.ClaudeRead> = []
+            for r in list(x, "reads") {
+                let out: Result<str, str> = if ward.feeds.str_at(r, "out") is .Some(o) { .Ok(o.clone()) } else { .Err(text(r, "error")) }
+                reads.push(ward.feeds.ClaudeRead { config: ward.feeds.str_at(r, "config"), out })
+            }
+            let done = try ward.feeds.claude_apply(mut b, reads, ward.feeds.strs_at(x, "hidden"), now)
+            return if done is .Err(e) { s(e.why) } else { n() }
+        }
+        "claude config dirs" => {
+            let found: Vec<ward.feeds.HomeEntry> = []
+            for f in ward.feeds.strs_at(x, "found") { found.push(ward.feeds.HomeEntry { name: ward.feeds.trim_start_set(f, "!"), sessions: !f.starts_with("!") }) }
+            return arr([os(d) for d in ward.feeds.claude_config_dirs(text(x, "home"), ward.feeds.str_at(x, "env"), found)])
+        }
+        "claude session file" => return if ward.feeds.claude_session_file(t) is .Some(f) { arr([s(f.session_id), os(f.entrypoint), os(f.status)]) } else { n() }
+        "claude context" => return context(ward.feeds.context_from_claude(t))
+        "claude change" => return change(ward.feeds.claude_change(text(x, "tool"), field(x, "input"), text(x, "cwd")))
+        "hook" => return hook(mut b, x, now)
+        "hook answered" => ward.feeds.hook_answered(mut b, id, ward.feeds.is_true(x, "rejected"), now)
+        "hook closed" => ward.feeds.hook_closed(mut b, id)
+        "hook reply" => {
+            let read = try ward.feeds.HookReply.from_json(t)
+            return if read is .Ok(r) { ward.feeds.json_of(r.to_json()) ?? .Null } else { n() }
+        }
+        "control" => return if ward.feeds.Control.from_json(t) is .Some(c) { ward.feeds.json_of(c.to_json()) ?? .Null } else { n() }
+        "codex context" => return context(ward.feeds.context_from_codex(t))
+        "codex index" => return arr([os(ward.feeds.codex_thread_name(t, id)), yes(ward.feeds.codex_terminal_session(t))])
+        "codex patch" => return change(ward.feeds.codex_patch_change(t, text(x, "cwd")))
+        "t3" => {
+            let read = try ward.feeds.t3_message(t)
+            match read {
+                .Err(e) => return s(e.why)
+                .Ok(frames) => {
+                    let said = arr([frame(f) for f in frames])
+                    for f in frames { if f is .Chunk { items, .. } { ward.feeds.t3_apply(mut b, items, now) } }
+                    return said
+                }
+            }
+        }
+        "t3 detail" => ward.feeds.t3_apply_detail(mut b, text(x, "thread"), id, field(x, "value"))
+        "t3 context" => return context(ward.feeds.t3_context(field(x, "value"), id))
+        "t3 frames" => {
+            let sent_text = [ward.feeds.t3_ack(id), ward.feeds.t3_subscribe(.None), ward.feeds.t3_subscribe(.Some(now)), ward.feeds.t3_detail_request("2", t, id), ward.feeds.t3_projection_request(id, t)]
+            let out: Vec<std.json.Value> = []
+            for f in sent_text { out.push(ward.feeds.json_of(f) ?? .Null) }
+            out.push(s(ward.feeds.t3_link(t, id)))
+            return arr(out)
+        }
+        "capy" => return capy_poll(mut b, x, now)
+        "capy error" => return match ward.feeds.capy_error(t) {
+            .Unauthorized => s("unauthorized")
+            .RateLimited(after) => arr([s("limited"), on(after)])
+            .Other(why) => arr([s("other"), s(why)])
+        }
+        "capy key" => {
+            let key = try ward.feeds.ApiKey.parse(t)
+            return match key {
+                .Ok(k) => arr([s(k.expose()), s(k.bearer()), s("$k")])
+                .Err(e) => s(e.text())
+            }
+        }
+        "capy window" => return yes(ward.feeds.capy_older_than_window(t, now))
+        "health" => {
+            let reason = if ward.feeds.is_true(x, "fixable") { ward.feeds.rex_missing() } else { ward.feeds.Problem.plain(t) }
+            let h: ward.feeds.Health = match text(x, "health") {
+                "live" => .Live(now)
+                "down" => .Down { since: now, reason }
+                "off" => .Off(reason)
+                _ => .Unknown
+            }
+            b.set_health(tool(text(x, "tool")), h)
+        }
+        "report" => {
+            let to: ward.feeds.Base = match text(x, "base") {
+                "running" => .Running
+                "done" => .Done
+                "error" => .Error
+                _ => .Idle
+            }
+            let fresh = ward.feeds.Session { key: ward.feeds.Key.new(tool(text(x, "tool")), id), title: "t", dir: "/w", base: to, since: now }
+            let .Some(i) = b.entry(move fresh) else { return .Null }
+            b.sessions[i].set_base(to, now)
+            b.sessions[i].pid = if ward.feeds.u64_at(x, "pid") is .Some(p) { .Some(p.to_u32()) } else { .None }
+            let kind = text(x, "ask")
+            b.sessions[i].asks = if kind.is_empty() { [] } else { [ward.feeds.Ask { id: "a$id", kind: if kind == "approval" { .Approval } else { .Input }, summary: t, since: now, live: true }] }
+        }
+        "dismiss" => b.dismiss(ward.feeds.Key.new(tool(text(x, "tool")), id))
+        "forget" => b.forget(ward.feeds.Key.new(tool(text(x, "tool")), id))
+        "restore" => b.restore(ward.feeds.Key.new(tool(text(x, "tool")), id))
+        "demo" => ward.feeds.demo_show(mut b, now)
+        "demo answer" => return arr([yes(ward.feeds.demo_answer(mut b, id, answer_text(x), now)), context(.Some(ward.feeds.demo_context()))])
+        "brief" => return os(ward.feeds.brief(t))
+        "place" => return strs([ward.feeds.place_name(t), ward.feeds.folder_name(t), ward.feeds.place_name_among(t, ward.feeds.strs_at(x, "paths")), ward.feeds.rex_session_label(t, t)])
+        "diff" => return arr([diff_line(l) for l in ward.feeds.diff(t, text(x, "new"))])
+        "shows" => return yes(ward.feeds.shows_as_is(t))
+        "problem" => {
+            let all = [ward.feeds.opencode_no_service(), ward.feeds.opencode_bad_service_file(), ward.feeds.opencode_not_local(t), ward.feeds.claude_missing(), ward.feeds.rex_missing(), ward.feeds.t3_missing(), ward.feeds.t3_not_running(), ward.feeds.t3_not_local(t), ward.feeds.t3_no_token(t)]
+            let why: Vec<ward.feeds.Unreachable> = [.Refused, .TimedOut, .Unauthorized, .Status(503)]
+            return arr([arr([problem(p) for p in all]), arr([problem(ward.feeds.opencode_unreachable(t, w)) for w in why])])
+        }
+        "waits" => {
+            let day = (ward.feeds.u64_at(x, "day") ?? 0).to_u32()
+            let l = ward.feeds.WaitLog.from_json(t)
+            let read = wait_log(l, day)
+            l.record(day, now)
+            return arr([read, wait_log(l, day)])
+        }
+        "audit" => return audit(x)
+        "audit call" => {
+            let name = text(x, "tool")
+            let input = field(x, "input")
+            let cwd = text(x, "cwd")
+            let found = arr([finding(f) for f in ward.feeds.audit_findings(name, input, cwd)])
+            let signal = match ward.feeds.audit_signal(name, input, cwd) {
+                .Harmless => "harmless"
+                .Other => "other"
+                .Danger { kind } => kind.key()
+            }
+            return arr([yes(ward.feeds.audit_tracks(name)), found, s(signal)])
+        }
+        "redact" => return s(ward.feeds.redact(t, ward.feeds.str_at(x, "home")))
+        "patch paths" => return strs(ward.feeds.patch_paths(t))
+        _ => return s("no such step")
+    }
+    .Null
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    for line in ward.feeds.lines(input.to_str() ?? "") {
+        let case = ward.feeds.json_of(line) ?? .Null
+        let b = ward.feeds.Board.new()
+        let now = ward.feeds.u64_at(case, "now") ?? 0
+        let said: Vec<std.json.Value> = []
+        for x in list(case, "steps") {
+            now = ward.feeds.u64_at(x, "now") ?? now + 1
+            said.push(step_of(mut b, x, now))
+        }
+        said.push(board(mut b, now))
+        std.sys.Stdio.write_out("${arr(move said).encode()}\n")?
+    }
+}

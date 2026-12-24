@@ -1,0 +1,82 @@
+/// The hook around a child that dies, stalls or talks nonsense. `sh` plays the child: what it prints is
+/// what the judge said. `scripts/blood-guard-parity` makes the real one crash in every way.
+namespace ward.guard
+
+const JUDGED: str = "{\"verdict\":{\"Allow\":{\"reason\":\"fine\"}},\"strict\":false,\"sound\":true,\"saves\":false}"
+
+layer Fault.Hurried: Fault {
+    fn at(_step: str) {}
+    fn save_ms() -> Option<u64> { .Some(300) }
+}
+
+/// The decision when the child that judges is the shell script `child`, and the one asked whether the
+/// call could run unseen says `unseen`.
+priv fn with_child(mode: str, child: str, unseen: str) -> str needs { Firewall, Fault } {
+    let stdin = call_in("/", mode, "Bash", "{\"command\":\"make\"}")
+    let script = "read head; case $$head in '?'*) echo $unseen; exit;; esac; $child"
+    shown(supervised(.Claude, stdin, terminal_env("/"), ["/bin/sh", "-c", script]))
+}
+
+test "a judge that dies or talks nonsense denies the call that could run unseen, and leaves the other to the tool" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent, Fault.Hurried } {
+        for child in ["exit 0", "exit 1", "kill -9 $$$$", "kill -SEGV $$$$", "echo no JSON", "echo '{\"verdict\":1}'", "echo", "printf '{'"] {
+            assert with_child("bypassPermissions", child, "true") == "deny ward blocked: it could not finish judging this call, and the call could run unseen."
+            assert with_child("default", child, "false") == "(nothing)"
+        }
+        // With no answer to that either, or no child at all, the call could run unseen.
+        assert with_child("default", "exit 1", "").starts_with("deny ward blocked: it could not finish judging")
+        assert shown(supervised(.Claude, "{}", terminal_env("/"), ["/no/such/ward"])).starts_with("deny ward blocked: it could not finish judging")
+        assert shown(supervised(.Claude, "{}", terminal_env("/"), [])).starts_with("deny ward blocked: it could not finish judging")
+    }
+}
+
+test "a judge that answers is heard, and its checkpoint decides whether the call runs" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent, Fault.Hurried } {
+        assert with_child("bypassPermissions", "echo '$JUDGED'", "true") == "allow fine"
+        assert with_child("bypassPermissions", "echo null", "true") == "deny ward blocked: it could not read this call, and the call could run unseen."
+        // The input ends with no newline, so `save` follows it on the same line.
+        let saves = JUDGED.replace("\"saves\":false", "\"saves\":true")
+        let first = "echo '$saves'; read line"
+        assert with_child("bypassPermissions", "$first; echo '{\"failed\":null}'", "true") == "allow fine"
+        assert with_child("bypassPermissions", "$first; echo '{\"failed\":\"no disk\"}'", "true").starts_with("deny ward blocked: Undo unavailable: no disk. Fix")
+        for say in ["exit 1", "echo x", "sleep 20"] {
+            assert with_child("bypassPermissions", "$first; $say", "true") == "deny ward blocked: it could not finish saving the work tree, and the call could run unseen."
+            assert with_child("default", "$first; $say", "false") == "(nothing)"
+        }
+    }
+}
+
+test "a child that reads nothing or never answers is stopped in time" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent, Fault.Hurried } {
+        let started = std.sys.Clock.now()
+        let child = start_child(["/bin/sh", "-c", "sleep 20 & sleep 20"])?
+        let heard = std.bytes.Bytes.new()
+        // More than a pipe holds.
+        assert hear(mut child, std.text.repeat("x", 1000000), mut heard, 300) == ""
+        assert hear(mut child, "", mut heard, 300) == ""
+        std.sys.IoChild.abort(move child)
+        assert std.sys.Clock.now() - started < 10_000_000_000
+    }
+}
+
+test "a child a judgement is done with is stopped, with what it started" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent, Fault.Hurried } {
+        let child = start_child(["/bin/sh", "-c", "sleep 60 & echo $$$$ $$!; wait"])?
+        let heard = std.bytes.Bytes.new()
+        let pids = hear(mut child, "", mut heard, 20000)
+        assert pids.split(" ").len() == 2
+        std.sys.IoChild.abort(move child)
+        // The system reaps the program it started, a moment later. A dead child nobody reaped would
+        // still answer.
+        let until = std.sys.Clock.now() + 10_000_000_000
+        while alive(pids)? && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+        assert !alive(pids)?
+    }
+}
+
+/// One of the processes `pids` answers.
+priv fn alive(pids: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "for p in $pids; do kill -0 $$p 2>/dev/null && echo yes; done; true"]
+    std.sys.Process.run(cmd)?.stdout.contains("yes")
+}

@@ -1,0 +1,380 @@
+/// The `PreToolUse` firewall that `ward hook claude|codex --pre-tool` runs: the effective policy
+/// (`~/.config/ward/policy.toml` merged with `<repo>/.ward.toml`), a shadow checkpoint before a call
+/// that may write (in a git repo, a call whose checkpoint fails is denied: "Undo unavailable"), and
+/// the answer for a call the policy escalates. Ported from `crates/ward-cli/src/policy_eval.rs`.
+///
+/// An escalated call goes to the `Rail` first. With no answer there, a Red Zone call that the tool
+/// would run unseen (a bypass session, or Codex) is denied, and so is any escalated call in strict
+/// mode, unless it runs under `ward run` in a terminal: then the terminal asks. `claude -p`,
+/// `dontAsk`, CI and a session with no terminal stay denied.
+namespace ward.guard
+
+/// What the rail answered about an escalated call.
+pub enum RailAnswer {
+    Allow
+    Deny { message: str }
+    /// It leaves the decision to ward and the tool.
+    Pass
+}
+
+/// The app's rail. `None` when no rail answered.
+pub service Rail { fn ask(req: Request) -> Option<RailAnswer> }
+
+/// `ward-cli` has no rail.
+pub layer Rail.Absent: Rail { fn ask(_req: Request) -> Option<RailAnswer> { .None } }
+
+/// What the firewall may use.
+pub bundle Firewall = { Machine, Rules, Rail, std.sys.Stdio }
+
+/// What the hooks read from their environment.
+pub struct HookEnv {
+    /// `CLAUDE_CODE_ENTRYPOINT`: `cli` in a terminal, `t3-code` for T3 Code, `sdk-cli` for `claude -p`.
+    pub entrypoint: Option<str> = .None
+    /// `CLAUDE_CONFIG_DIR`, unless it is the default `~/.claude`.
+    pub config: Option<str> = .None
+    /// `CLAUDE_PID`, or for Codex the process that ran the hook.
+    pub pid: Option<u32> = .None
+    /// `WARD_POLICY_MODE` (`guard` | `strict`), which `ward run --strict` sets.
+    pub policy_mode: Option<str> = .None
+    /// The user's policy file.
+    pub global_policy: str
+    /// Where a Red Zone call no rail answered may ask: `/dev/tty` under `ward run`
+    /// (`WARD_EPHEMERAL=1`) outside CI, `None` elsewhere.
+    pub terminal: Option<str> = .None
+}
+
+/// The variable `name`, when it is set to something.
+priv fn var(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { .Some(v.clone()) } else { .None }
+}
+
+/// `path` in its plain form: no doubled or trailing `/`, no `.` parts.
+priv fn plain_path(path: str) -> str {
+    let parts: Vec<str> = [p.clone() for p in path.split("/") if !p.is_empty() && p != "."]
+    "${if path.starts_with("/") { "/" } else { "" }}${std.text.join(parts, "/")}"
+}
+
+pub fn HookEnv.from_env() -> HookEnv needs { std.sys.Env } {
+    let config = var("CLAUDE_CONFIG_DIR")
+    if config is .Some(c) && plain_path(c) == plain_path(std.path.join(home(), ".claude")) { config = .None }
+    let ward_run = var("WARD_EPHEMERAL") == .Some("1") && var("CI").is_none()
+    let pid = std.num.parse_u64(var("CLAUDE_PID") ?? "") ?? 0
+    HookEnv {
+        entrypoint: var("CLAUDE_CODE_ENTRYPOINT"), config
+        pid: if pid > 0 && pid <= 0xFFFF_FFFF { .Some(pid.to_u32()) } else { .None }
+        policy_mode: var("WARD_POLICY_MODE"), global_policy: global_policy_path()
+        terminal: if ward_run { .Some("/dev/tty") } else { .None }
+    }
+}
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// The user's global policy file: `$XDG_CONFIG_HOME/ward/policy.toml`, else
+/// `~/.config/ward/policy.toml`.
+pub fn global_policy_path() -> str needs { std.sys.Env } {
+    if var("XDG_CONFIG_HOME") is .Some(xdg) { std.path.join(xdg, "ward/policy.toml") } else { std.path.join(home(), ".config/ward/policy.toml") }
+}
+
+/// A policy with the repository it is for.
+pub struct Effective { pub policy: Policy, pub root: Option<str> }
+
+/// The policy for `cwd`: `global` merged with `<repo>/.ward.toml` (the repo file may not open paths
+/// outside the repo or drop a protected branch), then `mode` (`guard` | `strict`). A `strict` mode
+/// counts as the user's own, so the repo's allow rules are ignored under it; any other changes
+/// nothing, so a plain `ward run` never loosens a strict file. `extra_rule` reads as if it were in
+/// the repo's `allow_commands`: whether `ward policy allow <rule>` would change anything.
+///
+/// A missing global file reads as the defaults. One that exists but cannot be read or parsed sets
+/// `broken`, so nothing runs unasked until it is fixed; an invalid repo file is ignored with a
+/// message on stderr.
+pub fn load_policy(global: str, cwd: str, mode: Option<str>, extra_rule: Option<str>) -> Effective needs { Firewall } {
+    let root = (try repo_root(cwd)).ok()
+    let strict = if mode is .Some(m) { std.text.eq_ignore_ascii_case(m, "strict") } else { false }
+    let base = try { load_policy_file(global)? } catch {
+        BadPolicy { why } => Policy { broken: .Some("your policy file $why. Fix it, or move it away to use the defaults; until then ward asks before every call"), ..Rules.defaults() }
+    }
+    if strict { base.strict = true }
+    let .Some(top) = root else { return Effective { policy: base, root: .None } }
+    let repo = try { load_policy_file(std.path.join(top, ".ward.toml"))? } catch {
+        BadPolicy { why } => {
+            std.sys.Stdio.eprintln("ward: ignoring invalid policy $why")
+            Rules.defaults()
+        }
+    }
+    if extra_rule is .Some(rule) { repo.allow_commands.push(rule.clone()) }
+    let policy = Rules.merge(base, repo, top)
+    if strict { policy.strict = true }
+    Effective { policy, root: .Some(top.clone()) }
+}
+
+/// The policy in `path`: the defaults when there is no file, `<file> …: <why>` when it exists but
+/// cannot be read or parsed.
+priv fn load_policy_file(path: str) -> Policy needs { Firewall } fails { BadPolicy } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return Rules.defaults() }
+            fail BadPolicy { why: "$path cannot be read: ${io_text(std.sys.io(kind, at))}" }
+        }
+        std.Malformed { .. } => fail BadPolicy { why: "$path cannot be read: stream did not contain valid UTF-8" }
+    }
+    let policy = try { Rules.parse(text)? } catch { BadPolicy { why } => fail BadPolicy { why: "$path is invalid: $why" } }
+    policy.warnings = ["$path: $w" for w in policy.warnings]
+    for w in policy.warnings { std.sys.Stdio.eprintln("ward: $w") }
+    policy
+}
+
+/// Why a rule was not saved.
+pub struct BadRule { pub why: str }
+
+/// The rule `save_repo_allow_command` saves for `command` (a bare command, or a summary such as
+/// `shell: docker compose up`): the command alone, trimmed. Refuses an empty command, one made only
+/// of wildcards, a Red Zone one, and one a repo file may not hold (`python *`).
+pub fn repo_allow_rule(command: str) -> str needs { Rules, std.sys.Env } fails { BadRule } {
+    let cmd = trimmed(command)
+    if (try std.text.split_once(command, ": ")).ok() is .Some(cut) && Rules.kind(cut.before) is .Shell { cmd = trimmed(cut.after) }
+    if cmd.is_empty() { fail BadRule { why: "empty command" } }
+    if Rules.only_wildcards(cmd) { fail BadRule { why: "`$cmd` is only wildcards and would allow every command; name the program, as in `docker compose *`" } }
+    if Rules.destructive(cmd) { fail BadRule { why: "`$cmd` is Red Zone, and a rule in .ward.toml never allows it" } }
+    if Rules.repo_rule_problem(cmd) is .Some(why) {
+        fail BadRule { why: "$why, and a repo's .ward.toml may not hold it. If you trust it everywhere, add it to allow_commands in ${global_policy_path()}" }
+    }
+    cmd
+}
+
+/// Adds `command` to `allow_commands` in the repo's `.ward.toml`, writing a starter file when there
+/// is none, under the checks of `repo_allow_rule`. The file it wrote.
+pub fn save_repo_allow_command(cwd: str, command: str) -> str needs { Firewall } fails { BadRule } {
+    let cmd = repo_allow_rule(command)?
+    let root = (try repo_root(cwd)).ok() ?? cwd.clone()
+    let path = std.path.join(root, ".ward.toml")
+    let existing = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .NotFound) { fail BadRule { why: "$path: ${io_text(std.sys.io(kind, at))}" } }
+            default_repo_policy_toml(repo_name(root))
+        }
+        std.Malformed { .. } => fail BadRule { why: "$path: stream did not contain valid UTF-8" }
+    }
+    let updated = Rules.add_repo_allow(existing, cmd)
+    // A file it cannot read is left as it is.
+    let read = try { Rules.parse(updated)? } catch { BadPolicy { why } => fail BadRule { why: "$path: $why" } }
+    if !read.allow_commands.contains(cmd) { fail BadRule { why: "$path: `allow_commands` must be a list of strings" } }
+    try { write_in_place(path, updated)? } catch { std.sys.IoError { kind, path: at } => fail BadRule { why: "$path: ${io_text(std.sys.io(kind, at))}" } }
+    path
+}
+
+priv fn repo_name(root: str) -> str {
+    let name = leaf(root)
+    if name.is_empty() { "repo" } else { name }
+}
+
+/// Writes `text` over the file at `path`, through a link when it is one.
+priv fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// True when a call may change files, so the hook saves the work tree before it runs: every file
+/// edit, and every shell command that is not known to only read.
+pub fn should_checkpoint_tool(tool: str, input: std.json.Value) -> bool needs { Rules } {
+    match Rules.kind(tool) {
+        .Edit => true
+        .Shell => if Rules.shell_command(input) is .Some(c) { !Rules.read_only(c) } else { true }
+        .Read | .Web | .Todo | .Other => false
+    }
+}
+
+/// What the policy decides about a call, and what the rest of the hook reads from the policy.
+@derive(Eq, Show, std.Json)
+pub struct Judged {
+    pub verdict: Verdict
+    /// The effective policy at the call's folder is strict.
+    pub strict: bool
+    /// The user's policy file was read, so a rule in it can take effect.
+    pub sound: bool
+    /// The call may change files, so a checkpoint comes first when it runs.
+    pub saves: bool
+}
+
+/// `ward hook claude|codex --pre-tool`: what to print for the hook's input, `None` for nothing, with
+/// every step in this process. The hook itself runs them in a child (`supervised`).
+pub fn evaluate_pre_tool(agent: Agent, stdin: str, env: HookEnv) -> Option<str> needs { Firewall } {
+    let .Some(req) = parse_request(stdin, agent) else { return output(agent, unread(agent, stdin)) }
+    let e = judge(req, env)
+    let reply = answer(agent, stdin, env, e.call)
+    if !e.call.saves || (reply is .Deny(_)) { return output(agent, reply) }
+    output(agent, after_save(reply, save(req, e.root), env))
+}
+
+/// `reply` as `agent` reads it.
+fn output(agent: Agent, reply: Reply) -> Option<str> { if agent is .Codex { codex_output(reply) } else { claude_output(reply) } }
+
+/// The reply to hook input that reads as no tool call.
+fn unread(agent: Agent, stdin: str) -> Reply {
+    if unreadable_may_run_unseen(stdin, agent) { .Deny("ward blocked: it could not read this call, and the call could run unseen.") } else { .Pass }
+}
+
+/// A judged call. `root`: the git repo its folder is in.
+struct Weighed { call: Judged, root: Option<str> }
+
+fn judge(req: Request, env: HookEnv) -> Weighed needs { Firewall } {
+    let e = load_policy(env.global_policy, req.cwd, env.policy_mode, .None)
+    let verdict = Rules.judge(e.policy, ToolCall { tool: req.tool_name.clone(), input: req.tool_input.clone(), cwd: req.cwd.clone(), root: e.root.clone() })
+    let writes = match verdict {
+        .Allow(_) => should_checkpoint_tool(req.tool_name, req.tool_input)
+        .Escalate { checkpoint, .. } => checkpoint || should_checkpoint_tool(req.tool_name, req.tool_input)
+        .Deny { .. } => false
+    }
+    Weighed { call: Judged { verdict, strict: e.policy.strict, sound: e.policy.broken.is_none(), saves: writes && e.policy.checkpoint }, root: e.root.clone() }
+}
+
+/// Takes the checkpoint before a call runs; why it could not. Outside git there is nothing to snapshot.
+fn save(req: Request, root: Option<str>) -> Option<str> needs { Machine, Rules } {
+    try {
+        // The root is where the policy looked; asking git for it again would say the same.
+        let _ = create_at(root ?? repo_root(req.cwd)?, req.session_id, req.tool_name, label(req.tool_name, req.tool_input), now_ms())?
+        .None
+    } catch { why => if root.is_some() { .Some(why.message()) } else { .None } }
+}
+
+/// The reply to the hook input `stdin`, judged as `call`, before any checkpoint.
+fn answer(agent: Agent, stdin: str, env: HookEnv, call: Judged) -> Reply needs { Firewall } {
+    // Read here only once the judge has read it and lived.
+    let .Some(req) = parse_request(stdin, agent) else { return unread(agent, stdin) }
+    req.pid = env.pid
+    if agent is .Claude { req.config = env.config.clone() }
+    decide(req, env, call)
+}
+
+/// `reply` once the checkpoint is taken, or `failed` for a reason: a call that may change files runs only
+/// once undo can put them back.
+fn after_save(reply: Reply, failed: Option<str>, env: HookEnv) -> Reply {
+    let .Some(why) = failed else { return reply.clone() }
+    .Deny("ward blocked: Undo unavailable: $why. Fix the repository so ward can snapshot it, or turn checkpoints off in ${env.global_policy}.")
+}
+
+/// A Red Zone call no rail answered, as the terminal shows it, or (at `Caution`) a call strict mode
+/// holds.
+pub struct Held {
+    pub level: RiskLevel
+    pub category: Category
+    /// The command, or the call's summary.
+    pub summary: str
+    pub reason: str
+}
+
+priv fn decide(req: Request, env: HookEnv, call: Judged) -> Reply needs { Firewall } {
+    match call.verdict {
+        .Allow(reason) => .Allow(.Some(reason.clone()))
+        .Deny { reason, .. } => .Deny("ward blocked: $reason")
+        .Escalate { level, category, reason, rule, .. } => {
+            let command: Option<str> = if Rules.kind(req.tool_name) is .Shell { Rules.shell_command(req.tool_input) } else { .None }
+            let held = Held { level, category: category.clone(), summary: command ?? req.summary(), reason: reason.clone() }
+            // A denied Red Zone call may name the global exception that would allow it, when one can.
+            escalated(req, env, held, call.sound && rule.is_some(), call.strict)
+        }
+    }
+}
+
+priv fn escalated(req: Request, env: HookEnv, held: Held, waivable: bool, strict: bool) -> Reply needs { Firewall } {
+    // A Claude session outside a terminal (T3 Code, `claude -p`, the SDK) cannot be held for the
+    // rail or a prompt: nothing tells when its ask ends.
+    let interactive = (req.agent is .Codex) || env.entrypoint.is_none() || env.entrypoint == .Some("cli")
+    if interactive {
+        match Rail.ask(req) {
+            .Some(.Allow) => return .Allow(.Some("allowed from ward"))
+            .Some(.Deny(message)) => return .Deny(message.clone())
+            .Some(.Pass) => ()
+            .None => ()
+        }
+    }
+    let red = held.level is .RedZone
+    // Strict mode asks before every edit and unknown command: one the session would run unseen is
+    // held like a Red Zone call, so it never runs without an answer.
+    if ((req.agent is .Codex) || req.may_run_unseen()) && (red || strict) {
+        if interactive && !(req.mode() is .DontAsk) && env.terminal is .Some(tty) { return ask_terminal(tty, held) }
+        return if waivable || !red { blocked(held) } else { .Deny("ward blocked: ${held.reason}") }
+    }
+    if (req.agent is .Claude) && !req.is_autonomous() { .Ask(.Some(held.reason.clone())) } else { .Pass }
+}
+
+priv fn blocked(held: Held) -> Reply needs { std.sys.Env } {
+    let global = global_policy_path()
+    if held.level is .RedZone {
+        .Deny("ward blocked (${held.reason}). Open Ward, or allow the exact command in $global.")
+    } else {
+        .Deny("ward blocked (${held.reason}): strict mode never runs an unanswered call unseen. Open Ward, or add an allow rule to .ward.toml or $global.")
+    }
+}
+
+// ---- The terminal -----------------------------------------------------------------------------
+
+/// The three lines the terminal shows for `held`. There is no "Allow for repo": a rule in the repo's
+/// `.ward.toml` never waives a Red Zone call.
+pub fn prompt_text(held: Held) -> str {
+    let heading = if held.level is .RedZone { "RedZone" } else { "Strict mode" }
+    "[ward] $heading (${held.category.label}): ${printable(held.summary)}\n[ward] ${printable(held.reason)}\n[ward] Allow once [y] or Deny [N]? "
+}
+
+/// What the typed `line` decides: `y` or `yes` allows once; anything else denies.
+pub fn prompt_reply(line: str, held: Held) -> Reply {
+    let said = std.text.ascii_lower_str(trimmed(line))
+    if said == "y" || said == "yes" { .Allow(.Some("allowed once at the terminal")) } else { .Deny("ward blocked (${held.reason}): denied at the terminal.") }
+}
+
+/// `text` with control characters escaped, so a command cannot drive the terminal it shows on.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !is_control(c) { out.push(std.text.from_scalar(c)) }
+        else if c == 9 { out.push("\\t") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
+    }
+    out
+}
+
+/// How long the terminal waits for an answer before it denies, under the hook's own timeout so a
+/// call never runs because the hook was killed.
+priv const TERMINAL_WAIT_S: u64 = 50
+
+/// Asks at `tty`. Denies when the terminal cannot be opened or no answer comes in time.
+priv fn ask_terminal(tty: str, held: Held) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    try {
+        let input = std.sys.Fs.open(tty, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move input)
+        let out = std.sys.Fs.open(tty, .Append)?
+        defer std.sys.Fs.close_quiet(move out)
+        let _ = try std.sys.Fs.write_all(out, prompt_text(held))
+        let .Some(line) = read_answer(input) else {
+            let _ = try std.sys.Fs.write_all(out, "\n[ward] No answer in $TERMINAL_WAIT_S s. Denied.\n")
+            return blocked(held)
+        }
+        let reply = prompt_reply(line, held)
+        let _ = try std.sys.Fs.write_all(out, if reply is .Allow(_) { "\n[ward] Allowed once.\n" } else { "\n[ward] Denied.\n" })
+        reply
+    } catch {
+        std.sys.IoError { .. } => blocked(held)
+    }
+}
+
+/// One line from `input`, up to Enter or end of input; `None` when none comes in time. An agent's
+/// full-screen UI keeps the terminal raw, where Enter sends `\r`.
+priv fn read_answer(input: std.os.Fd) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + TERMINAL_WAIT_S * 1_000_000_000
+    loop {
+        let n = try { std.sys.Fs.read_some(input, mut got)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return .Some("") }
+                if std.sys.Clock.now() >= until { return .None }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        let typed = std.text.from_utf8_lossy(got)
+        for i in 0..typed.len() { if typed.byte(i) == '\n' || typed.byte(i) == '\r' { return .Some(typed[..i].clone()) } }
+        if n == 0 { return .Some(typed) }
+    }
+}

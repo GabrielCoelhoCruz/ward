@@ -1,0 +1,41 @@
+/// Failure modes: a part of a request is lost where a line breaks; a flag is split after its dashes; a
+/// long word runs out of its box; a cut line doesn't say it is cut.
+namespace ward.app
+
+priv const ROOM: f32 = 284.0
+
+/// `text` as its lines join back: nothing may be lost.
+priv fn joined(t: Type, text: str) -> str { std.text.join(t.wrap(text, ROOM), "") }
+
+test "a command wraps at spaces and never inside a flag" {
+    let lines = Type.Code.wrap("$$ cargo test --workspace --all-targets --no-fail-fast -- --include-ignored", ROOM)
+    for l in lines { assert Type.Code.width(ward.feeds.trim_end(l)) <= ROOM }
+    for word in ["--workspace", "--all-targets", "--no-fail-fast", "--include-ignored"] { assert lines.any({ l => l.contains(word) }) }
+}
+
+test "a word longer than a line breaks where the line is full" {
+    let long = "x".repeat(200)
+    let lines = Type.Code.wrap(long, ROOM)
+    assert lines.len() == 6
+    for l in lines { assert Type.Code.width(l) <= ROOM }
+}
+
+test "no character is lost at a break" {
+    for text in ["rm -rf ${"a/".repeat(90)} && echo done", "日本語 ".repeat(30), "a  b   c", " ${"é".repeat(120)}"] {
+        assert joined(.Code, text) == text
+        assert joined(.Prose, text) == text
+    }
+    assert Type.Code.wrap("a\n\nb", ROOM) == ["a", "", "b"]
+}
+
+test "a hidden character shows as a mark, and a tab as spaces" {
+    assert Type.Code.wrap("a\u{202E}b\tc", ROOM) == ["a\u{FFFD}b    c"]
+}
+
+test "text that doesn't fit ends with an ellipsis inside its room" {
+    let cut = Type.Title.fit("Refactor the rail's panel layout into smaller modules without a change", 200.0)
+    assert cut.ends_with("…") && Type.Title.width(cut) <= 200.0
+    assert Type.Title.fit("Short", 200.0) == "Short"
+    let two = Type.Prose.fit_lines("one two three four five six seven eight nine ten eleven twelve", 100.0, 2)
+    assert two.len() == 2 && two[1].ends_with("…") && !two[0].ends_with("…")
+}

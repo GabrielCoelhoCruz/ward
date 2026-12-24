@@ -1,0 +1,159 @@
+/// Runs `git` in one repository, deaf to any repository the calling process was pointed at and
+/// without the optional index lock, so a poll never blocks the user's own git.
+namespace ward.guard
+
+pub enum CheckpointError {
+    NotAGitRepo
+    NotFound { id: str }
+    GitFailed { why: str }
+    Io { why: str }
+    /// The undo would lose or misstate what is at `paths`, so it changed nothing.
+    Unsafe { why: str, paths: Vec<str> }
+}
+
+pub fn CheckpointError.message(e: CheckpointError) -> str {
+    match e {
+        .NotAGitRepo => "not inside a git repository"
+        .NotFound(id) => "no checkpoint $id"
+        .GitFailed(why) => "git failed: $why"
+        .Io(why) => why.clone()
+        .Unsafe { why, paths } => "Undo unavailable until safe: $why: ${std.text.join(paths, ", ")}. Nothing was changed."
+    }
+}
+
+/// Variables that point git at another repository.
+priv const GIT_VARS: [str; 7] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"]
+
+/// One git call: where it runs, its arguments, the variables it adds and what it reads.
+pub struct Call {
+    pub dir: str
+    pub args: Vec<str>
+    pub vars: Vec<(str, str)> = []
+    pub input: Option<Vec<u8>> = .None
+}
+
+pub struct Answer { pub code: Option<u8>, pub out: Vec<u8>, pub err: str }
+
+pub fn Answer.ok(a: Answer) -> bool { a.code is .Some(0) }
+pub fn Answer.lossy(a: Answer) -> str { std.text.from_utf8_lossy(a.out) }
+/// Its output in one piece, without the blanks around it.
+pub fn Answer.text(a: Answer) -> str { trimmed(a.lossy()) }
+/// Its NUL-separated entries, the empty ones left out.
+pub fn Answer.entries(a: Answer) -> Vec<str> { nul_split(a.lossy()) }
+
+priv fn nul_split(s: str) -> Vec<str> { [p.clone() for p in s.split("\u{0}") if !p.is_empty()] }
+
+/// `items`, each ended by a NUL.
+priv fn nul_list(items: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in items {
+        b.push_str(i)
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// This process's environment with `vars` set and `drop` left out. An entry that is not UTF-8 is
+/// left out too: `std` hands a child only text.
+priv fn environment(vars: Vec<(str, str)>, drop: [str]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() ?? ""
+        let set = false
+        for d in drop { if d == key { set = true } }
+        for v in vars { if v.0 == key { set = true } }
+        if key.is_empty() || set { continue }
+        if (try e.value.to_str()).ok() is .Some(value) { out.push("$key=$value") }
+    }
+    for v in vars { out.push("${v.0}=${v.1}") }
+    out
+}
+
+/// Its output but for the line's end, so a path that ends in a blank stays whole.
+pub fn Answer.line(a: Answer) -> str {
+    let s = a.lossy()
+    if s.ends_with("\n") { s[..s.len() - 1].clone() } else { s }
+}
+
+fn Call.command(c: Call) -> std.sys.Command needs { std.sys.Env } fails { CheckpointError } {
+    // An empty folder would run git in this process's own.
+    if c.dir.is_empty() { fail .Io(io_text(std.sys.io(.NotFound, ""))) }
+    let cmd = std.sys.command("git")
+    cmd.args = c.args.clone()
+    cmd.cwd = c.dir.clone()
+    let vars = c.vars.clone()
+    vars.push(("GIT_OPTIONAL_LOCKS", "0"))
+    cmd.env = .Some(environment(vars, GIT_VARS))
+    cmd
+}
+
+/// Runs calls that take no input and don't touch what another of them reads, all at the same time.
+/// Their answers, in the calls' order.
+fn at_once(calls: Vec<Call>) -> Vec<Answer> needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
+    let cmds: Vec<std.sys.Command> = []
+    for c in calls { cmds.push(c.command()?) }
+    let done = try { std.sys.run_capture_batch(cmds, cmds.len())? } catch {
+        std.sys.IoError { kind, path } => fail .Io(io_text(std.sys.io(kind, path)))
+    }
+    let out: Vec<Answer> = []
+    for i in 0..calls.len() {
+        let r = done[i].clone()
+        // Output too long for a batch, or git that didn't start: alone, it has no limit and says why.
+        if r.truncated || r.spawn.is_some() { out.push(calls[i].answer()?) } else { out.push(Answer { code: code_of(r.status), out: r.stdout.clone(), err: std.text.from_utf8_lossy(r.stderr) }) }
+    }
+    out
+}
+
+/// Runs `c` to its end, whatever its exit code.
+pub fn Call.answer(c: Call) -> Answer needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
+    let cmd = c.command()?
+    try {
+        if c.input is .Some(input) { feed(cmd, input)? } else { capture(cmd)? }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io(io_text(std.sys.io(kind, path)))
+    }
+}
+
+priv fn code_of(status: std.sys.Exit) -> Option<u8> { if status is .Code { code } { .Some(code) } else { .None } }
+
+/// More than any tree listing or diff: git's own output is never cut.
+priv const NO_LIMIT: u64 = 1 << 40
+
+priv fn capture(cmd: std.sys.Command) -> Answer needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = std.sys.run_bytes(cmd, NO_LIMIT)?
+    if r.truncated { fail std.sys.io_of(std.os.EFBIG, "git") }
+    Answer { code: code_of(r.status), out: r.stdout.clone(), err: std.text.from_utf8_lossy(r.stderr) }
+}
+
+priv fn feed(cmd: std.sys.Command, input: Vec<u8>) -> Answer needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // A write error means git exited early; its status and stderr say why.
+    let _ = try child.write_all(input)
+    let r = std.sys.IoChild.close(move child)?
+    Answer { code: code_of(r.status), out: std.bytes.of_str(r.stdout), err: r.stderr.clone() }
+}
+
+/// Runs `c`, which must succeed.
+pub fn Call.run(c: Call) -> Answer needs { std.sys.Process, std.sys.Env } fails { CheckpointError } {
+    let a = c.answer()?
+    c.must(a)?
+    a
+}
+
+/// Fails when `a`, the answer to `c`, is not a success.
+fn Call.must(c: Call, a: Answer) fails { CheckpointError } {
+    if !a.ok() { fail .GitFailed("git ${std.text.join(c.args, " ")}: ${trimmed(a.err)}") }
+}
+
+priv fn git(dir: str, args: Vec<str>) -> Call { Call { dir: dir.clone(), args: args.clone() } }
+
+priv fn git_in(dir: str, args: Vec<str>, move input: Vec<u8>) -> Call {
+    Call { dir: dir.clone(), args: args.clone(), input: .Some(input) }
+}
+
+/// The same call through the index file at `index`.
+pub fn Call.through(c: Call, index: str) -> Call {
+    let vars = c.vars.clone()
+    vars.push(("GIT_INDEX_FILE", index.clone()))
+    Call { vars, ..c.clone() }
+}

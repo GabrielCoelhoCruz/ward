@@ -1,0 +1,320 @@
+/// Capy feed: cloud coding threads read through Capy's REST API (docs.capy.ai/api-reference), turned
+/// into rows; and the reply the rail sends to an idle thread.
+///
+/// A thread needs you when Capy says so (`needsYou`, with its `ask`), or when its last run failed
+/// and you have not read it, and it moved in the last week: older asks stay in Capy. An idle thread
+/// Capy does not flag stays quiet. `working` and `waiting` threads you are a member of show as
+/// working; `archived` never shows.
+namespace ward.feeds
+
+/// Every call goes here, over HTTPS.
+pub const CAPY_API: str = "https://api.capy.ai/api/v1"
+
+/// The longest reply text kept for a row; the rest is in Capy.
+priv const REPLY_CHARS: u64 = 4000
+
+/// How far back the rail looks.
+pub const CAPY_WINDOW_MS: u64 = 604_800_000
+
+// ---------------------------------------------------------------- the key
+
+/// A Capy API key (`capy_…`). It shows as `ApiKey(…)`: never in a log or an error. `expose` is the
+/// one way to read it, for the `Authorization` header and the Keychain.
+@derive(Eq)
+pub struct ApiKey { priv raw: str }
+
+impl std.Show for ApiKey {
+    fn show(_k: ApiKey, mut out: str) { out.push("ApiKey(…)") }
+}
+
+/// Why a pasted key was refused. The text names no part of the key.
+@derive(Copy, Eq, Show)
+pub enum KeyError { Empty, NotCapy, BadCharacter }
+
+pub fn KeyError.text(e: KeyError) -> str {
+    match e {
+        .Empty => "no key given"
+        .NotCapy => "that is not a Capy API key (they start with capy_)"
+        .BadCharacter => "the key has a space or another character a key cannot have"
+    }
+}
+
+/// A pasted key, trimmed. Only `capy_` keys with no space or control character: a line break would
+/// add a header to every request.
+pub fn ApiKey.parse(text: str) -> ApiKey fails { KeyError } {
+    let key = trim(text)
+    if key.is_empty() { fail .Empty }
+    if skip_chars(key, 0, { c => c > 0x20 && c < 0x7F }) != key.len() { fail .BadCharacter }
+    if !key.starts_with("capy_") { fail .NotCapy }
+    ApiKey { raw: key }
+}
+
+pub fn ApiKey.expose(k: ApiKey) -> str { k.raw.clone() }
+
+/// The `Authorization` header's value.
+pub fn ApiKey.bearer(k: ApiKey) -> str { "Bearer ${k.raw}" }
+
+// ---------------------------------------------------------------- what the API sends
+
+@derive(Copy, Eq, Show)
+pub enum CapyStatus {
+    Working
+    Waiting
+    Idle
+    Failed
+    Archived
+    /// A status Capy added after this rail: no row.
+    Other
+}
+
+/// The part of a thread the rail reads.
+@derive(Eq, Show)
+pub struct CapyThread {
+    pub id: str
+    pub project_id: Option<str> = .None
+    pub title: Option<str> = .None
+    pub status: CapyStatus = .Other
+    pub archived: bool = false
+    pub last_activity_at: Option<str> = .None
+    pub updated_at: Option<str> = .None
+    /// Capy marks the thread unread for the key's user.
+    pub has_unreads: bool = false
+    /// The key's user is in the thread, not only able to see it.
+    pub member: bool = false
+    /// Capy says the thread waits on the key's user: its `ask` says for what.
+    pub needs_you: bool = false
+    pub ask: Option<CapyAsk> = .None
+}
+
+/// What the thread waits on, when Capy says.
+@derive(Eq, Show)
+pub struct CapyAsk {
+    /// Stable while the thread waits on this ask.
+    pub key: Option<str> = .None
+    /// `conversation` takes a typed reply; another kind (`environment`: a secret or a setting) is
+    /// settled in Capy.
+    pub kind: Option<str> = .None
+    pub text: Option<str> = .None
+}
+
+/// One transcript entry.
+@derive(Eq, Show)
+pub struct CapyMessage { pub id: str, pub source: str, pub text: str = "" }
+
+/// A thread as the feed read it, with its last assistant reply when it needs one.
+@derive(Eq, Show)
+pub struct Fetched { pub thread: CapyThread, pub reply: Option<CapyMessage> = .None }
+
+/// `at` (RFC 3339) is older than the window before `now`. An unreadable time is not.
+pub fn capy_older_than_window(at: str, now: u64) -> bool { parse_time(at) is .Some(t) && since(now, t) > CAPY_WINDOW_MS }
+
+/// One page of a list, and the cursor of the next one (`.None` on the last).
+pub struct Page<T> { pub items: Vec<T>, pub cursor: Option<str> }
+
+priv struct RawPage { items: Vec<std.json.Value> = [], cursor: Option<str> = .None }
+
+/// A page's items as sent. `what` names the list in the error.
+priv fn capy_page(text: str, what: str) -> RawPage fails { JsonError } {
+    try { read_page(text)? } catch { JsonError { why } => fail JsonError { why: "Capy sent $what the rail cannot read: $why" } }
+}
+
+priv fn read_page(text: str) -> RawPage fails { JsonError } {
+    let page = RawPage {}
+    let found = false
+    let r = JsonReader.new(text)
+    let f = r.open_record()?
+    while r.next_field(mut f, ["items", "cursor"])? is .Some(k) {
+        if k == "cursor" {
+            page.cursor = r.maybe_text(k)?
+            continue
+        }
+        found = true
+        r.need_list(k)?
+        while r.item(page.items.is_empty())? { page.items.push(r.value()?) }
+    }
+    r.end()?
+    if !found { fail wrong("items") }
+    page
+}
+
+/// `GET /threads`. One odd thread is left out; it does not fail its page.
+pub fn capy_threads(text: str) -> Page<CapyThread> fails { JsonError } {
+    let raw = capy_page(text, "a thread list")?
+    let items: Vec<CapyThread> = []
+    for v in raw.items { if (try capy_thread(v)).ok() is .Some(t) { items.push(t.clone()) } }
+    Page { items, cursor: raw.cursor }
+}
+
+/// `GET /threads/{id}/messages`: one page of the transcript.
+pub fn capy_messages(text: str) -> Page<CapyMessage> fails { JsonError } {
+    let raw = capy_page(text, "a transcript")?
+    let items: Vec<CapyMessage> = []
+    for v in raw.items { if (try capy_message_of(v)).ok() is .Some(m) { items.push(m.clone()) } }
+    Page { items, cursor: raw.cursor }
+}
+
+/// `GET /projects`: project names by id, for the rows' subtitles.
+pub fn capy_projects(text: str) -> Map<str, str> fails { JsonError } {
+    let out: Map<str, str> = Map.new()
+    for v in capy_page(text, "a project list")?.items {
+        let read = try record_of(v, ["id", "name"])
+        let .Ok(p) = read else { continue }
+        if str_at(p, "id") is .Some(id) && str_at(p, "name") is .Some(name) { out.insert(id.clone(), name.clone()) }
+    }
+    out
+}
+
+pub fn capy_thread(value: std.json.Value) -> CapyThread fails { JsonError } {
+    let v = record_of(value, ["id", "projectId", "title", "status", "archived", "lastActivityAt", "updatedAt", "hasUnreads", "member", "needsYou", "ask"])?
+    let status: CapyStatus = .Other
+    if v.get_view("status") is .Some(s) {
+        let .Some(name) = unit_name(s) else { fail wrong("status") }
+        status = match name {
+            "working" => .Working
+            "waiting" => .Waiting
+            "idle" => .Idle
+            "failed" => .Failed
+            "archived" => .Archived
+            _ => .Other
+        }
+    }
+    let ask: Option<CapyAsk> = .None
+    if v.get_view("ask") is .Some(a) && !a.is_null() {
+        let q = record_of(a, ["key", "kind", "text"])?
+        ask = .Some(CapyAsk { key: opt_str(q, "key")?, kind: opt_str(q, "kind")?, text: opt_str(q, "text")? })
+    }
+    CapyThread {
+        id: need_str(v, "id")?
+        project_id: opt_str(v, "projectId")?
+        title: opt_str(v, "title")?
+        status
+        archived: bool_or_false(v, "archived")?
+        last_activity_at: opt_str(v, "lastActivityAt")?
+        updated_at: opt_str(v, "updatedAt")?
+        has_unreads: bool_or_false(v, "hasUnreads")?
+        member: bool_or_false(v, "member")?
+        needs_you: !absent(v, "needsYou") && bool_or_false(v, "needsYou")?
+        ask
+    }
+}
+
+priv fn capy_message_of(value: std.json.Value) -> CapyMessage fails { JsonError } {
+    let v = record_of(value, ["id", "source", "text"])?
+    CapyMessage { id: need_str(v, "id")?, source: need_str(v, "source")?, text: text_or_empty(v, "text")? }
+}
+
+/// The newest assistant reply in `messages`, oldest first as Capy sends them.
+pub fn capy_last_reply(messages: Vec<CapyMessage>) -> Option<CapyMessage> {
+    let last: Option<CapyMessage> = .None
+    for m in messages { if m.source == "assistant" && !is_blank(m.text) { last = .Some(m.clone()) } }
+    last
+}
+
+/// How a call failed, from its `_tag` body.
+@derive(Eq, Show)
+pub enum ApiError {
+    Unauthorized
+    RateLimited { retry_after_s: Option<u64> }
+    Other { why: str }
+}
+
+pub fn capy_error(body: str) -> ApiError {
+    let unread: ApiError = .Other("an answer the rail cannot read")
+    let .Some(v) = json_of(body) else { return unread }
+    let .Some(tag) = str_at(v, "_tag") else { return unread }
+    match tag {
+        "capy/Unauthorized" => .Unauthorized
+        "capy/RateLimited" => .RateLimited(u64_at(v, "retryAfterSeconds"))
+        _ => .Other(tag)
+    }
+}
+
+// ---------------------------------------------------------------- what the rail sends
+
+/// Where a row click goes. The API names no link to a thread, so it opens Capy's threads page.
+pub const CAPY_LINK: str = "https://capy.ai/threads"
+
+/// The call that sends a typed reply to an idle thread: `POST /threads/{id}/message`, queued so it
+/// never cuts a run that started meanwhile. `client_key` makes a retried send post once.
+pub fn capy_message(out: Outgoing, client_key: str) -> Request fails { Refused } {
+    let .Answer { to, answer } = out else { fail .OtherTool }
+    let .Capy { thread, .. } = to.route else { fail .OtherTool }
+    if !is_plain_id(thread) { fail .BadId }
+    let .Text(typed) = answer else { fail .DoesNotFit }
+    let text = text_to_send(typed)?
+    Request { path: "/threads/$thread/message", body: json_obj([("text", json_str(text)), ("delivery", json_str("queue")), ("clientKey", json_str(client_key))]) }
+}
+
+// ---------------------------------------------------------------- onto the board
+
+/// What a thread's row is, or `.None` for no row.
+priv fn capy_row_base(t: CapyThread, now: u64) -> Option<Base> {
+    if t.archived || t.status is .Archived || capy_older_than_window(t.last_activity_at ?? "", now) { return .None }
+    if t.status is .Failed && (t.has_unreads || t.needs_you) { return .Some(.Error) }
+    if t.needs_you { return .Some(.Idle) }
+    if t.status is .Working | .Waiting && t.member { .Some(.Running) } else { .None }
+}
+
+/// The id a reply answers: Capy's ask, else the assistant message it follows, else the thread's
+/// last activity.
+pub fn capy_ask_id(f: Fetched) -> str {
+    if f.thread.ask is .Some(a) && a.key is .Some(k) && !k.is_empty() { return k.clone() }
+    if f.reply is .Some(m) { return m.id.clone() }
+    "${f.thread.id}@${f.thread.last_activity_at ?? ""}"
+}
+
+/// Sets the whole Capy board from one poll. `answered`: asks the rail replied to, which stay off
+/// while the thread still reads `idle` before the agent picks the reply up. `live`: the rail saw
+/// these threads change (not its first poll), so a new ask alerts.
+pub fn capy_apply(mut board: Board, threads: Vec<Fetched>, projects: Map<str, str>, answered: Set<str>, live: bool, now: u64) {
+    let keep: Set<str> = Set.new()
+    for f in threads {
+        let .Some(base) = capy_row_base(f.thread, now) else { continue }
+        let id = capy_ask_id(f)
+        if base is .Idle && answered.contains(id) { continue }
+        let t = f.thread.clone()
+        let at = time_of(either(t.last_activity_at, t.updated_at)) ?? now
+        let .Some(i) = board.entry(Session { key: Key.new(.Capy, t.id), title: "", dir: "", base, since: at }) else { continue }
+        let _ = keep.insert(t.id.clone())
+        board.sessions[i].title = filled(trim(t.title ?? "")) ?? "Capy thread"
+        board.sessions[i].dir = if t.project_id is .Some(p) { projects.lookup(p) ?? "" } else { "" }
+        board.sessions[i].jump = .Capy(t.id.clone())
+        board.sessions[i].set_base(base, at)
+        board.sessions[i].detail = if base is .Error { .Some("The last run ended with an error") } else { .None }
+        if !(base is .Idle) {
+            board.sessions[i].asks.clear()
+            continue
+        }
+        if board.sessions[i].has_ask(id) { continue }
+        let summary = capy_summary(f)
+        let shape: Shape = .Question { question: summary.clone(), field: "", choices: [], custom: true }
+        // A typed reply settles a `conversation`; any other ask opens Capy.
+        let typed = !(t.ask is .Some(a) && a.kind is .Some(k) && k != "conversation")
+        let reply: Option<Reply> = if typed { .Some(Reply { route: .Capy { thread: t.id.clone(), ask: id.clone() }, shape }) } else { .None }
+        board.sessions[i].asks = [Ask { id, kind: .Input, summary, since: at, live, reply }]
+    }
+    for key in board.keys(.Capy) { if !keep.contains(key.id) { board.remove(key) } }
+}
+
+/// What the thread waits on: Capy's own words, else the last reply's last paragraph.
+priv fn capy_summary(f: Fetched) -> str {
+    let said = if f.reply is .Some(m) { last_paragraph(m.text) } else { "" }
+    let asked = if f.thread.ask is .Some(a) { trim(a.text ?? "") } else { "" }
+    let text = if asked.is_empty() { said } else { asked }
+    if text.is_empty() { "Waiting for your reply" } else { take_chars(text, REPLY_CHARS) }
+}
+
+/// A reply's last paragraph: a row shows two lines, and a reply ends with its question or result.
+priv fn last_paragraph(text: str) -> str {
+    let last = ""
+    for p in text.split("\n\n") { if !is_blank(p) { last = trim(p) } }
+    last
+}
+
+/// The thread needs you and Capy's ask has no text, so the rail reads its last reply instead.
+pub fn capy_wants_reply(t: CapyThread, now: u64) -> bool {
+    capy_row_base(t, now) == .Some(Base.Idle) && !(t.ask is .Some(a) && a.text is .Some(x) && !is_blank(x))
+}
+
+/// The thread waits on you or failed unread, within the window.
+pub fn capy_needs_you(t: CapyThread, now: u64) -> bool { capy_row_base(t, now) is .Some(.Idle) | .Some(.Error) }

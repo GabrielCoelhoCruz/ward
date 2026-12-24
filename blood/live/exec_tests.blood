@@ -1,0 +1,30 @@
+/// Failure modes: a program hangs, floods its output, fails quietly, or isn't there.
+namespace ward.live
+
+priv fn sh(script: str) -> std.sys.Command { program("/bin/sh", ["-c", script.clone()]) }
+
+/// What running it said: its output, or why it failed.
+priv fn said(cmd: std.sys.Command, deadline: u64, cap: u64) -> str needs { std.sys.Process } {
+    try {
+        let d = run_within(cmd, deadline, cap)?
+        if d.ok() { d.out.clone() } else { "${d.status()}: ${d.err}" }
+    } catch { Failed { why } => "failed: $why" }
+}
+
+test "a program that finishes in time gives its output, and a failing one its error text" {
+    provide { std.sys.Host } {
+        assert said(sh("echo hi"), 5 * SECOND, OUTPUT_CAP) == "hi\n"
+        assert said(sh("echo no >&2; exit 3"), 5 * SECOND, OUTPUT_CAP) == "exit status: 3: no\n"
+        assert said(program("/nope/nothing", []), 5 * SECOND, OUTPUT_CAP) == "failed: No such file or directory"
+    }
+}
+
+test "a hung program is killed at its deadline, and one that prints past the cap is stopped" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        assert said(sh("sleep 5"), 3 * SECOND / 10, OUTPUT_CAP) == "failed: no answer in 0.3 s"
+        assert said(sh("sleep 5 & echo x; wait"), 3 * SECOND / 10, OUTPUT_CAP) == "failed: no answer in 0.3 s"
+        assert said(sh("yes"), 5 * SECOND, 1000) == "failed: printed more than 1000 bytes"
+        assert std.sys.Clock.now() - start < 2 * SECOND
+    }
+}

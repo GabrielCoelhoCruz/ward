@@ -1,0 +1,136 @@
+/// What the behaviour tests share: a rail in its windows, a pointer and keys, the words on screen and
+/// what was sent. A press goes where the button is drawn, never to a function.
+namespace ward.app
+
+struct Rig { s: State, clock: u64 }
+
+fn Rig.at(g: Rig) -> At { At { clock: g.clock, ..scene_at(0) } }
+
+/// An open panel on `r`, rested.
+fn rig(move r: Rail) -> Rig {
+    let s = scene_state(move r)
+    s.rail.layout = .Edge
+    let g = Rig { s, clock: scene_at(0).clock }
+    g.s.rail.open(g.clock)
+    g.wait(1_000)
+    g
+}
+
+/// The same with the panel closed.
+fn closed_rig(move r: Rail) -> Rig {
+    let s = scene_state(move r)
+    s.rail.layout = .Edge
+    let g = Rig { s, clock: scene_at(0).clock }
+    g.wait(1_000)
+    g
+}
+
+/// The answer card open on `r`, rested.
+fn card_rig(move r: Rail) -> Rig {
+    let g = closed_rig(move r)
+    g.tell(.Answer)
+    g.wait(1_000)
+    g
+}
+
+fn Rig.tell(mut g: Rig, move msg: Msg) { update(mut g.s, move msg, g.at()); play_contexts(mut g.s, g.at()) }
+
+/// Time passes, with a tick whenever the app asks for one.
+fn Rig.wait(mut g: Rig, ms: u64) {
+    let end = g.clock + ms
+    g.tell(.Tick)
+    while g.clock < end {
+        g.clock = std.num.min(g.s.next_wake(g.clock) ?? end, end)
+        g.tell(.Tick)
+    }
+}
+
+fn Rig.plan(g: Rig, win: Win = Win.Panel) -> Plan { g.s.plan(win, g.clock) }
+
+/// Where `key` is drawn; traps when it isn't.
+fn Rig.piece(g: Rig, key: str, win: Win = Win.Panel) -> Piece {
+    let found = g.plan(win).find(key)
+    if found.is_none() { let _ = dbg(key.clone()) }
+    let all: Vec<Piece> = if found is .Some(p) { [p.clone()] } else { [] }
+    all[0].clone()
+}
+
+fn Rig.has(g: Rig, key: str, win: Win = Win.Panel) -> bool { g.plan(win).find(key).is_some() }
+
+/// The words on a text or a button.
+fn Rig.text(g: Rig, key: str, win: Win = Win.Panel) -> str { if g.plan(win).find(key) is .Some(p) { p.text() } else { "" } }
+fn Rig.help(g: Rig, key: str, win: Win = Win.Panel) -> str { if g.plan(win).find(key) is .Some(p) { p.help.clone() } else { "" } }
+fn Rig.label(g: Rig, key: str, win: Win = Win.Panel) -> str { if g.plan(win).find(key) is .Some(p) { p.label.clone() } else { "" } }
+
+fn Rig.is_red(g: Rig, key: str) -> bool { if g.plan().find(key) is .Some(p) && p.look is .Fill { border, border_strength, .. } { border is .Danger && border_strength > 0.0 } else { false } }
+
+fn Rig.over(g: Rig, key: str, win: Win = Win.Panel) -> Pointer { let p = g.piece(key, win); Pointer { win, x: p.x + p.w / 2.0, y: p.y + std.num.min(p.h / 2.0, 14.0) } }
+
+fn Rig.move_to(mut g: Rig, key: str) { g.tell(.Point(g.over(key))) }
+
+fn Rig.press_at(mut g: Rig, at: Pointer) { g.tell(.Down(at)); g.clock += 60; g.tell(.Up(at)) }
+
+/// A click in the middle of `key`, then a moment.
+fn Rig.click(mut g: Rig, key: str, win: Win = Win.Panel) { g.press_at(g.over(key, win)); g.wait(400) }
+
+fn Rig.type_text(mut g: Rig, text: str) { g.tell(.Typed(text.clone())) }
+
+/// Tab until the keyboard is on `key`, then Return.
+fn Rig.enter_on(mut g: Rig, key: str) {
+    let turns: u64 = 0
+    while g.focus() != key && turns < 9 { g.tell(.Tab { back: false }); turns += 1 }
+    g.tell(.Enter)
+    g.wait(400)
+}
+
+fn Rig.focus(g: Rig) -> str { if g.s.rail.answering is .Some(c) { c.focus.clone() } else { "" } }
+
+/// What was sent to the tools, each as `request:answer` or `session>text`.
+fn Rig.sent(g: Rig) -> str {
+    let out: Vec<str> = []
+    for o in g.s.rail.orders {
+        if o is .Send(.Answer { to, answer }) {
+            out.push("${to.request()}:${match answer { .Allow => "allow", .AllowAlways => "always", .Deny(why) => if why is .Some(w) { "deny($w)" } else { "deny" }, .Choose(v) => "choose($v)", .Text(t) => "text($t)" }}")
+        }
+        if o is .Send(.Prompt { to, text, delivery }) { out.push("${to.key().id}>$text${if delivery is .Steer(run) { "@$run" } else { "" }}") }
+    }
+    std.text.join(out, " ")
+}
+
+/// The titles of the sessions it opened.
+fn Rig.opened(g: Rig) -> str { std.text.join([title_of(o) for o in g.s.rail.orders if o is .Open { .. }], ", ") }
+
+priv fn title_of(o: Order) -> str { if o is .Open { title, .. } { title.clone() } else { "" } }
+
+/// The tool took the answer: its ask leaves the board.
+fn Rig.answered(mut g: Rig, id: str) {
+    if g.s.rail.board.find(ward.feeds.Key.new(.OpenCode, id)) is .Some(i) { g.s.rail.board.sessions[i].asks.clear() }
+    g.wait(50)
+}
+
+fn Rig.remove(mut g: Rig, id: str) { g.s.rail.board.remove(ward.feeds.Key.new(.OpenCode, id)); g.wait(50) }
+
+/// Another command under the request `id-a`.
+fn Rig.change_command(mut g: Rig, id: str, summary: str) {
+    if g.s.rail.board.find(ward.feeds.Key.new(.OpenCode, id)) is .Some(i) { g.s.rail.board.sessions[i].asks[0].summary = summary.clone() }
+    g.wait(20)
+}
+
+fn only(id: str) -> Rail {
+    let r = stakes_rail()
+    for one in ["oc1", "rm1", "oc3", "oc5"] { if one != id { r.board.remove(ward.feeds.Key.new(.OpenCode, one)) } }
+    r
+}
+
+/// A board with one OpenCode permission, `x1`.
+fn one_ask(summary: str) -> Rail { let r = first_run(); r.board.upsert(asking(sess(.OpenCode, "x1", "One", "~/code/ward", .Running, 60), .Approval, summary, 30)); r }
+
+/// The test board: a permission, a question, a failure and three quiet rows.
+fn board_rail() -> Rail {
+    let r = quiet_rail(both())
+    r.board.upsert(asking(sess(.OpenCode, "oc1", "TUI scrollback jumps on resize", "~/code/opencode", .Running, 900), .Approval, "shell: bun test packages/tui", 260))
+    r.board.upsert(asking(sess(.Claude, "cc1", "Overlay keeps focus after wake", "~/code/rune", .Running, 600), .Input, "Keep the old focus path behind a flag, or remove it?", 95))
+    r.board.upsert(failed_row())
+    working(mut r.board)
+    r
+}

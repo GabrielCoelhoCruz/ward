@@ -1,0 +1,27 @@
+/// Failure modes: a fire that never goes out; dots that stay on the row.
+namespace ward.app
+
+test "the fire catches, holds, and cools to nothing in time" {
+    assert heat(1_000, .None, 1_000) == 0.0 && heat(1_000, .None, 1_000 + WARM_MS / 2) > 0.5
+    assert heat(1_000, .None, 9_000) == 1.0 && heat(1_000, .Some(3_000), 3_000) == 1.0
+    assert heat(1_000, .Some(3_000), 3_000 + COOL_MS) == 0.0
+    let caught = heat(1_000, .Some(1_000 + WARM_MS / 2), 1_000 + WARM_MS / 2)
+    assert caught > 0.0 && caught < 1.0
+}
+
+test "the flames leave the card's own colour at their edges and burn at their foot" {
+    let f = Flames.new()
+    let px = f.pixels(338, 64, 1.0, 4_000, true)
+    assert px.len() == 338 * 64 * 4
+    assert px[0] == 36 && px[(63 * 338 + 0) * 4] == 36
+    let hot: u64 = 0
+    for x in 60..280u64 { if px[(45 * 338 + x) * 4] > 120 { hot += 1 } }
+    assert hot > 60
+    assert f.pixels(338, 64, 0.0, 4_000, true)[(45 * 338 + 170) * 4] == 36
+}
+
+test "a breaking glyph starts whole and ends as nothing" {
+    let first = crumbs(QUESTION, 0, 2.0, 2.0)
+    assert first.len() == 7 && first[0] == Crumb { x: 3.0, y: 1.0, half: 1.0, round: 0.0, greyed: 0.0, alpha: 1.0 }
+    assert crumbs(QUESTION, DISSOLVE_MS, 2.0, 2.0).is_empty()
+}

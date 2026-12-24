@@ -1,0 +1,142 @@
+/// The real tools behind `Link`: `ward.live` for the feeds and what goes back to them, `ward.guard` for
+/// the checkpoints and the policy.
+namespace ward.app
+
+/// What `Link.Live` holds. `main` makes one for the app's life and closes it after.
+pub struct Tools {
+    link: ward.live.Link
+    places: ward.live.Places
+    feeds: ward.live.Feeds
+    /// Each send on its way, by the ticket its news will carry.
+    sent: std.sync.Mutex<Map<u64, ward.feeds.Outgoing>>
+    /// The finished sessions whose last words are being read.
+    ended: std.sync.Mutex<Map<ward.feeds.Key, ward.feeds.Session>>
+    /// Work on a repo: one at a time, so an undo never crosses a read of the same tree.
+    repo: std.sync.Channel<Order>
+    heard: std.sync.Channel<Heard>
+}
+
+pub fn Tools.new(places: ward.live.Places, feeds: ward.live.Feeds) -> Tools {
+    Tools {
+        link: ward.live.Link.new(), places: places.clone(), feeds: feeds.clone(), sent: std.sync.Mutex.new(Map.new()), ended: std.sync.Mutex.new(Map.new())
+        repo: std.sync.Channel.unbounded(), heard: std.sync.Channel.unbounded()
+    }
+}
+
+pub fn Tools.close(move t: Tools) {
+    let Tools { link, sent, ended, repo, heard, .. } = move t
+    link.close()
+    let _ = std.sync.Mutex.into_inner(move sent)
+    let _ = std.sync.Mutex.into_inner(move ended)
+    let _ = std.sync.Channel.into_vec(move repo)
+    let _ = std.sync.Channel.into_vec(move heard)
+}
+
+/// Rings the app's bell for `ward.live`.
+layer ward.live.Wake.Rings(port: ward.os.Port): ward.live.Wake needs { ward.os.Bell } { fn wake() { ward.os.Bell.ring(port) } }
+
+/// What the link's own threads may use.
+bundle Outside = { ward.live.Sock, std.sys.Net, std.sys.Poll, ward.live.Socket, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ward.guard.Rules, ward.live.KeyStore, std.tasks.Tasks, ward.os.Bell }
+
+pub layer Link.Live(tools: Tools): Link needs { Outside } {
+    fn perform(order: Order) {
+        match order {
+            .Send(out) => {
+                let ticket = tools.link.send(out)
+                tools.sent.with { mut all => all.insert(ticket, out.clone()) }
+            }
+            .Open { jump, title } => tools.link.open(jump, title)
+            .Context { session, .. } => tools.link.explain(session)
+            .Read(session) => tools.link.read(session)
+            .LastWords { session } => {
+                tools.ended.with { mut all => all.insert(session.key.clone(), session.clone()) }
+                tools.link.explain(session)
+            }
+            .Changes { .. } | .Undo { .. } | .AllowRepo { .. } => { let _ = tools.repo.send(order.clone()) }
+        }
+    }
+    fn drain(mut board: ward.feeds.Board, now: u64) -> Vec<Heard> {
+        if !tools.feeds.optional {
+            for t in ward.feeds.feed_tools() { if !tools.feeds.tools.contains(t) { ward.live.set_off(mut board, t, ward.feeds.Problem.plain("turned off with --feeds")) } }
+        }
+        let out: Vec<Heard> = []
+        for n in move tools.link.take(mut board, now, { c => shows_whole(c) }) {
+            match n {
+                .Sent { ticket, failed } => if tools.sent.with({ mut all => all.remove(ticket) }) is .Some(what) {
+                    out.push(.Sent { out: what, failed: if failed is .Some(f) { .Some(f.text()) } else { .None } })
+                }
+                .Demo => out.push(.ShowDemo)
+                .JumpFailed { jump, why } => out.push(.JumpFailed { jump: jump.clone(), why: why.clone() })
+                .Read { key, context } => out.push(.Read { key: key.clone(), context: context.clone() })
+                .Why { key, ask, context } => {
+                    if tools.ended.with({ mut all => all.remove(key) }) is .Some(session) { out.push(.LastWords { session, said: if context is .Some(c) { c.said.clone() } else { .None } }) }
+                    if ask is .Some(id) { out.push(.Context { ask: id.clone(), context: context.clone() }) }
+                }
+            }
+        }
+        let _ = tools.heard.drain(mut out)
+        out
+    }
+    fn judge(command: str) -> Judged {
+        provide { std.sys.Env.Fixed(tools.places.env.clone()) } { Judged { kinds: ward.core.kinds(command), rule: (try ward.guard.repo_allow_rule(command)).ok() } }
+    }
+    fn serve(port: ward.os.Port) {
+        scope {
+            let repo = fork { provide { std.sys.Env.Fixed(tools.places.env.clone()) } { do_repo(tools, port) } }
+            try { provide { ward.live.Wake.Rings(port) } { ward.live.run(tools.link, tools.places, tools.feeds)? } } catch {
+                ward.live.Failed { why } => std.sys.Stdio.eprintln("ward: no tool is connected: $why")
+            }
+            tools.repo.close()
+            let _ = repo.join()
+        }
+    }
+    fn stop() { tools.link.stop() }
+}
+
+/// Does the work on repos until the app stops, and ends what it started: an undo is never cut short.
+priv fn do_repo(tools: Tools, port: ward.os.Port) needs { Outside, std.sys.Env } {
+    loop {
+        let order = try { tools.repo.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if repo_work(order, ward.guard.now_ms()) is .Some(h) {
+            let _ = tools.heard.send(move h)
+            ward.os.Bell.ring(port)
+        }
+    }
+}
+
+const NO_FOLDER: str = "the session has no folder"
+
+/// Reads or changes the session's repo, and says what came of it.
+fn repo_work(order: Order, now: u64) -> Option<Heard> needs { ward.guard.Machine, ward.guard.Rules, std.sys.Stdio } {
+    match order {
+        .Changes { key, dir, started } => .Some(.Changed { key: key.clone(), changes: if dir.is_empty() { .None } else { changes(dir, key.id, started) } })
+        .Undo { key, dir, checkpoint } => {
+            let result: Result<Option<str>, str> = if dir.is_empty() { .Err(NO_FOLDER) } else {
+                try {
+                    let done = ward.guard.restore(dir, .Some(checkpoint.clone()), now)?
+                    .Ok(if done.safety is .Some(c) { .Some(c.id.clone()) } else { .None })
+                } catch { e => .Err(e.message()) }
+            }
+            .Some(.Undone { key: key.clone(), result })
+        }
+        .AllowRepo { key, dir, command } => {
+            let result: Result<str, str> = if dir.is_empty() { .Err(NO_FOLDER) } else {
+                try {
+                    let _ = provide { ward.guard.Rail.Absent } { ward.guard.save_repo_allow_command(dir, command)? }
+                    .Ok(ward.guard.repo_allow_rule(command)?)
+                } catch { ward.guard.BadRule { why } => .Err(why.clone()) }
+            }
+            .Some(.RepoSaved { key: key.clone(), result })
+        }
+        .Send(_) | .Open { .. } | .Context { .. } | .Read { .. } | .LastWords { .. } => .None
+    }
+}
+
+/// What `session` changed since the first checkpoint ward took for it in this run: the state its row's Undo
+/// puts back.
+priv fn changes(dir: str, session: str, started: u64) -> Option<Changes> needs { ward.guard.Machine } {
+    let found = (try ward.guard.first_for_session(dir, session, started)).ok()?
+    let first = found?
+    let stat = (try ward.guard.stats_since(dir, first.id)).ok()?.compact()
+    if stat == "clean" { .None } else { .Some(Changes { stat, checkpoint: first.id.clone() }) }
+}

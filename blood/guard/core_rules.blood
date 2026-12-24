@@ -1,0 +1,65 @@
+/// The policy engine, `ward.core`, behind the `Rules` service.
+namespace ward.guard
+
+pub layer Rules.Core: Rules needs { std.sys.Fs } {
+    fn defaults() -> Policy { from_core(ward.core.PolicyConfig {}) }
+    fn parse(toml: str) -> Policy fails { BadPolicy } {
+        try { from_core(ward.core.PolicyConfig.parse_toml(toml)?) } catch { ward.core.BadPolicy { why } => fail BadPolicy { why } }
+    }
+    fn merge(base: Policy, repo: Policy, root: str) -> Policy {
+        from_core(ward.core.PolicyConfig.merge(to_core(base), to_core(repo), root))
+    }
+    fn judge(policy: Policy, call: ToolCall) -> Verdict {
+        let asked = ward.core.ToolCall { tool: call.tool.clone(), input: call.input.clone(), cwd: call.cwd.clone(), root: call.root.clone() }
+        match to_core(policy).evaluate(asked) {
+            .Allow(reason) => .Allow(reason.clone())
+            .Escalate { level, category, reason, rule, checkpoint } => .Escalate { level: level_of(level), category: named(category), reason: reason.clone(), rule: rule.clone(), checkpoint }
+            .Deny { category, reason } => .Deny { category: named(category), reason: reason.clone() }
+        }
+    }
+    fn kind(tool: str) -> ToolKind {
+        match ward.core.ToolKind.of(tool) { .Read => .Read, .Edit => .Edit, .Shell => .Shell, .Web => .Web, .Todo => .Todo, .Other => .Other }
+    }
+    fn shell_command(input: std.json.Value) -> Option<str> { ward.core.shell_command(input) }
+    fn read_only(command: str) -> bool { ward.core.read_only(command) }
+    fn destructive(command: str) -> bool { ward.core.destructive(command) }
+    fn only_wildcards(rule: str) -> bool { ward.core.only_wildcards(rule) }
+    fn repo_rule_problem(rule: str) -> Option<str> { ward.core.repo_rule_problem(rule) }
+    fn add_repo_allow(toml: str, rule: str) -> str { ward.core.add_repo_allow_command(toml, rule) }
+}
+
+priv fn level_of(l: ward.core.RiskLevel) -> RiskLevel { match l { .Safe => .Safe, .Caution => .Caution, .RedZone => .RedZone } }
+
+priv fn named(c: ward.core.RiskCategory) -> Category {
+    let name = match c {
+        .DestructiveFs => "DestructiveFs"
+        .DestructiveGit => "DestructiveGit"
+        .ProtectedBranchPush => "ProtectedBranchPush"
+        .ScriptDestructive => "ScriptDestructive"
+        .DatabaseDestructive => "DatabaseDestructive"
+        .InfraProd => "InfraProd"
+        .SecretAccess => "SecretAccess"
+        .NetworkExfil => "NetworkExfil"
+        .ScopeEscape => "ScopeEscape"
+        .Unclassified => "Unclassified"
+    }
+    Category { name, label: c.label() }
+}
+
+priv fn from_core(c: ward.core.PolicyConfig) -> Policy {
+    Policy {
+        strict: c.mode is .Strict, checkpoint: c.checkpoint
+        protected_branches: c.protected_branches.clone(), sets_branches: c.sets_branches
+        allow_commands: c.allow_commands.clone(), repo_allow_commands: c.repo_allow_commands.clone(), deny_commands: c.deny_commands.clone()
+        allow_paths: c.allow_paths.clone(), deny_paths: c.deny_paths.clone(), warnings: c.warnings.clone(), broken: c.broken.clone()
+    }
+}
+
+priv fn to_core(p: Policy) -> ward.core.PolicyConfig {
+    ward.core.PolicyConfig {
+        mode: if p.strict { .Strict } else { .Guard }, checkpoint: p.checkpoint
+        protected_branches: p.protected_branches.clone(), sets_branches: p.sets_branches
+        allow_commands: p.allow_commands.clone(), repo_allow_commands: p.repo_allow_commands.clone(), deny_commands: p.deny_commands.clone()
+        allow_paths: p.allow_paths.clone(), deny_paths: p.deny_paths.clone(), warnings: p.warnings.clone(), broken: p.broken.clone()
+    }
+}

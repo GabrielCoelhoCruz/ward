@@ -1,0 +1,7 @@
+/// `ward.core`: the pure model, ported from `crates/ward-core`. It judges commands and tool calls.
+/// It reads files only to follow links and read git config, and runs nothing.
+Package {
+    name: "ward.core"
+    caps: []
+    test_caps: [.Fs]
+}

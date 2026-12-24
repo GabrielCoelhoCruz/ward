@@ -1,0 +1,408 @@
+/// The `PreToolUse` hook protocol (`ward hook claude|codex --pre-tool`), ported from
+/// `crates/ward-core/src/pre_tool.rs`: it reads the hook's stdin, prints the decision each tool
+/// reads, and edits settings as JSON values. It does no I/O.
+///
+/// A `Pass` prints nothing. Under `PermissionRequest` that leaves the decision to the tool's own
+/// dialog; under `PreToolUse` in a bypass session there is no dialog, so the call runs. A hook that
+/// must not let a bypass call through unseen sends `Deny`, which Claude Code documents as blocking
+/// in every mode. `Ask` asks Claude Code to prompt; in `dontAsk` or a `-p` run no one can answer.
+///
+/// Codex takes less: it rejects `allow` without an `updatedInput` and rejects `ask` outright, so the
+/// only decision it reads from `PreToolUse` is a block.
+namespace ward.guard
+
+/// The tool whose hook sent a request.
+@derive(Copy, Eq, Show)
+pub enum Agent { Claude, Codex }
+
+/// The session's permission mode, as the hook input names it.
+@derive(Eq, Show)
+pub enum PermissionMode {
+    Default
+    AcceptEdits
+    Plan
+    /// Claude Code's auto mode: a classifier approves calls without asking.
+    Auto
+    DontAsk
+    BypassPermissions
+    /// A mode this version does not know, by its name.
+    Unknown { name: str }
+}
+
+pub fn PermissionMode.parse(name: str) -> PermissionMode {
+    if name == "default" { .Default }
+    else if name == "acceptEdits" { .AcceptEdits }
+    else if name == "plan" { .Plan }
+    else if name == "auto" { .Auto }
+    else if name == "dontAsk" { .DontAsk }
+    else if name == "bypassPermissions" { .BypassPermissions }
+    else { .Unknown(name.clone()) }
+}
+
+/// The tool runs some calls without asking in this mode, so only a `PreToolUse` hook sees them.
+pub fn PermissionMode.is_autonomous(m: PermissionMode) -> bool { m is .BypassPermissions | .DontAsk | .AcceptEdits | .Auto }
+
+/// A tool call from a hook: the fields of the tool's hook input that ward reads, plus what the hook
+/// knows from its environment.
+@derive(Eq)
+pub struct Request {
+    /// Set by the parser, never read from the tool's input.
+    pub agent: Agent
+    pub session_id: str
+    pub cwd: str = ""
+    pub tool_name: str
+    pub tool_input: std.json.Value = .Null
+    pub transcript_path: Option<str> = .None
+    /// `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` or `bypassPermissions`; see `mode`.
+    pub permission_mode: Option<str> = .None
+    /// `PreToolUse` or `PermissionRequest`.
+    pub hook_event_name: Option<str> = .None
+    /// The tool's id for this call.
+    pub tool_use_id: Option<str> = .None
+    /// The tool's process: Claude Code's `CLAUDE_PID`, or the Codex process that ran the hook.
+    pub pid: Option<u32> = .None
+    /// The session's `CLAUDE_CONFIG_DIR`; `None` for the default `~/.claude`.
+    pub config: Option<str> = .None
+    /// The session's name, when the hook finds one.
+    pub title: Option<str> = .None
+}
+
+/// The session's permission mode; `Default` when the input names none.
+pub fn Request.mode(r: Request) -> PermissionMode {
+    if r.permission_mode is .Some(m) { PermissionMode.parse(m) } else { .Default }
+}
+
+pub fn Request.is_autonomous(r: Request) -> bool { r.mode().is_autonomous() }
+
+/// No prompt from the tool can be counted on for this call: an autonomous mode, or a mode the input
+/// does not name or this version does not know, which counts as bypass for a Red Zone call.
+pub fn Request.may_run_unseen(r: Request) -> bool {
+    r.permission_mode.is_none() || r.is_autonomous() || (r.mode() is .Unknown(_))
+}
+
+/// The call in one line.
+pub fn Request.summary(r: Request) -> str { target_summary(r.tool_name, r.tool_input) }
+
+/// `v[key]` as text: `.Ok(.None)` when it is absent or null, `.Err` when it is something else.
+priv fn optional(v: std.json.Value, key: str) -> Result<Option<str>, ()> {
+    match v.get_view(key) {
+        .None => .Ok(.None)
+        .Some(.Null) => .Ok(.None)
+        .Some(.Str(s)) => .Ok(.Some(s.clone()))
+        .Some(_) => .Err(())
+    }
+}
+
+/// A request from `agent`'s hook input. `None` for input that is not a JSON object, that names no
+/// session or tool, or that comes from a hook on an event other than a tool call.
+pub fn parse_request(stdin: str, agent: Agent) -> Option<Request> {
+    let v = known(stdin)
+    let session_id = field(v, "session_id")?
+    let tool_name = field(v, "tool_name")?
+    if session_id.is_empty() || tool_name.is_empty() { return .None }
+    if v.get_view("cwd") is .Some(c) && !c.is_str() { return .None }
+    let texts: Vec<Option<str>> = []
+    for key in ["transcript_path", "permission_mode", "hook_event_name", "tool_use_id", "config", "title"] {
+        let .Ok(text) = optional(v, key) else { return .None }
+        texts.push(text)
+    }
+    if texts[2] is .Some(event) && event != "PreToolUse" && event != "PermissionRequest" { return .None }
+    .Some(Request {
+        agent, session_id, tool_name, cwd: field(v, "cwd") ?? ""
+        tool_input: v.get("tool_input") ?? .Null
+        transcript_path: texts[0].clone(), permission_mode: texts[1].clone(), hook_event_name: texts[2].clone()
+        tool_use_id: texts[3].clone(), config: texts[4].clone(), title: texts[5].clone()
+    })
+}
+
+/// Hook input that `parse_request` could not read may be a tool call its session runs without asking,
+/// so the hook must refuse it. False for a hook on another event, and for a Claude session whose mode
+/// asks on its own.
+pub fn unreadable_may_run_unseen(stdin: str, agent: Agent) -> bool {
+    let v = known(stdin)
+    if field(v, "hook_event_name") is .Some(event) && event != "PreToolUse" && event != "PermissionRequest" { return false }
+    if agent is .Codex { return true }
+    let .Some(mode) = field(v, "permission_mode") else { return true }
+    !(PermissionMode.parse(mode) is .Default | .Plan)
+}
+
+/// What ward decides about a tool call before it runs.
+@derive(Eq, Show)
+pub enum Reply {
+    Allow { reason: Option<str> }
+    /// Run the call; ward also saved `rule`, so matching calls run without asking.
+    AllowAndSave { rule: str, reason: Option<str> }
+    /// Do not run the call; the reason reaches the agent.
+    Deny { reason: str }
+    /// Leave the call to the tool's own prompt.
+    Ask { reason: Option<str> }
+    /// Ward does not decide: the hook prints nothing.
+    Pass
+}
+
+/// A deny's reason, never blank: Codex rejects a block with no reason.
+priv fn deny_reason(reason: str) -> str { filled(.Some(reason.clone())) ?? "The user denied this from ward." }
+
+/// What Claude Code's `PreToolUse` hook prints for `reply`. `None` on a pass.
+pub fn claude_output(reply: Reply) -> Option<str> {
+    match reply {
+        .Allow(reason) => .Some(claude_decision("allow", filled(reason)))
+        .AllowAndSave { reason, .. } => .Some(claude_decision("allow", filled(reason)))
+        .Deny(reason) => .Some(claude_decision("deny", .Some(deny_reason(reason))))
+        .Ask(reason) => .Some(claude_decision("ask", filled(reason)))
+        .Pass => .None
+    }
+}
+
+priv fn claude_decision(decision: str, reason: Option<str>) -> str {
+    let why = if reason is .Some(r) { ",\"permissionDecisionReason\":${js(r)}" } else { "" }
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\"$why}}"
+}
+
+/// What Codex's `PreToolUse` hook prints for `reply`: a block for a deny, else nothing, so Codex
+/// goes on with its own approval flow.
+pub fn codex_output(reply: Reply) -> Option<str> {
+    if reply is .Deny(reason) { .Some("{\"decision\":\"block\",\"reason\":${js(deny_reason(reason))}}") } else { .None }
+}
+
+/// What Codex's `PermissionRequest` hook prints for `reply`. An ask or a pass prints nothing, so
+/// Codex's own prompt decides.
+pub fn codex_permission_output(reply: Reply) -> Option<str> {
+    let decision = match reply {
+        .Allow(_) => "{\"behavior\":\"allow\"}"
+        .AllowAndSave { .. } => "{\"behavior\":\"allow\"}"
+        .Deny(reason) => "{\"behavior\":\"deny\",\"message\":${js(deny_reason(reason))}}"
+        .Ask(_) => return .None
+        .Pass => return .None
+    }
+    .Some("{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":$decision}}")
+}
+
+// ---- Settings ---------------------------------------------------------------------------------
+
+/// The settings event ward's entry goes under.
+priv const EVENT: str = "PreToolUse"
+
+/// The settings entry that runs `command` (`<ward> hook claude --pre-tool`) before every tool call,
+/// for at most `timeout_s` seconds. Codex also shows a status line while it runs.
+pub fn pre_tool_entry(agent: Agent, command: str, timeout_s: u64) -> std.json.Value {
+    let status = if agent is .Codex { ",\"statusMessage\":\"Checking with ward\"" } else { "" }
+    known("{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":${js(command)},\"timeout\":$timeout_s$status}]}")
+}
+
+/// Settings ward cannot change, and why.
+pub struct BadSettings { pub why: str }
+
+/// `v` with `key` set to `value`: in its place when the key is there, else last.
+priv fn with_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    let set = false
+    if v is .Object { keys: ks, values: vs } {
+        for i in 0..ks.len() {
+            if ks.get(i) != key {
+                std.buf.push(mut keys, ks.get(i).clone())
+                std.buf.push(mut values, vs.get(i).clone())
+            } else if !set {
+                std.buf.push(mut keys, key.clone())
+                std.buf.push(mut values, value.clone())
+                set = true
+            }
+        }
+    }
+    if !set {
+        std.buf.push(mut keys, key.clone())
+        std.buf.push(mut values, value.clone())
+    }
+    .Object { keys, values }
+}
+
+priv fn without_key(v: std.json.Value, key: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    if v is .Object { keys: ks, values: vs } {
+        for i in 0..ks.len() {
+            if ks.get(i) == key { continue }
+            std.buf.push(mut keys, ks.get(i).clone())
+            std.buf.push(mut values, vs.get(i).clone())
+        }
+    }
+    .Object { keys, values }
+}
+
+priv fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+priv fn listed(all: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for v in all { std.buf.push(mut items, v.clone()) }
+    .List { items }
+}
+
+/// The value at `v[a][b]`.
+priv fn at2(v: std.json.Value, a: str, b: str) -> Option<std.json.Value> {
+    (try { v.get(a)?.get(b)? }).ok()
+}
+
+/// A hook ward installed for `agent`, from any binary path: `<…/ward> hook <agent> --pre-tool`, or
+/// the `agent-rail` binary from before the rename, so an install replaces that one in place.
+priv fn ours(hook: std.json.Value, agent: Agent) -> bool {
+    let .Some(command) = field(hook, "command") else { return false }
+    let suffix = if agent is .Codex { " hook codex --pre-tool" } else { " hook claude --pre-tool" }
+    let c = trimmed("x$command")
+    if !c.ends_with(suffix) { return false }
+    let name = leaf(std.text.trim_matches(trimmed(c[1..c.len() - suffix.len()].clone()), "'"))
+    name == "ward" || name == "agent-rail"
+}
+
+/// Puts ward's `PreToolUse` entry in the tool's `settings`, in place of any earlier ward entry, and
+/// changes nothing else: the user's keys keep their order and their hooks stay. `None` when it is
+/// there already, unchanged; `BadSettings` when they are not in the usual shape.
+pub fn install_pre_tool(settings: std.json.Value, agent: Agent, command: str, timeout_s: u64) -> Option<std.json.Value> fails { BadSettings } {
+    if !settings.is_object() { fail BadSettings { why: "the settings are not a JSON object; left unchanged" } }
+    if settings.get_view("hooks") is .Some(h) && !h.is_object() { fail BadSettings { why: "`hooks` is not an object; left unchanged" } }
+    let groups = at2(settings, "hooks", EVENT)
+    if groups is .Some(g) && !g.is_array() { fail BadSettings { why: "`hooks.$EVENT` is not a list; left unchanged" } }
+    let entry = pre_tool_entry(agent, command, timeout_s)
+    let current: Vec<std.json.Value> = []
+    for g in elements(groups ?? .Null) {
+        if g.get_view("hooks") is .Some(list) && elements(list).any({ h => ours(h, agent) }) { current.push(g.clone()) }
+    }
+    if current.len() == 1 && same_json(current[0], entry) { return .None }
+    let rest = remove_pre_tool(settings, agent) ?? settings.clone()
+    let all = elements(at2(rest, "hooks", EVENT) ?? .Null)
+    all.push(entry)
+    let hooks: std.json.Value = rest.get("hooks") ?? known("{}")
+    .Some(with_key(rest, "hooks", with_key(hooks, EVENT, listed(all))))
+}
+
+/// Removes ward's `agent` hooks from `PreToolUse`, and each group and list that leaves empty. `None`
+/// when there is none to remove.
+pub fn remove_pre_tool(settings: std.json.Value, agent: Agent) -> Option<std.json.Value> {
+    let groups = at2(settings, "hooks", EVENT)?
+    let kept: Vec<std.json.Value> = []
+    let removed = false
+    for g in elements(groups) {
+        if g.get_view("hooks") is .Some(list) {
+            let before = elements(list)
+            let after: Vec<std.json.Value> = [h.clone() for h in before if !ours(h, agent)]
+            if after.len() != before.len() {
+                removed = true
+                if !after.is_empty() { kept.push(with_key(g, "hooks", listed(after))) }
+                continue
+            }
+        }
+        kept.push(g.clone())
+    }
+    if !removed { return .None }
+    let hooks: std.json.Value = settings.get("hooks") ?? known("{}")
+    hooks = if kept.is_empty() { without_key(hooks, EVENT) } else { with_key(hooks, EVENT, listed(kept)) }
+    .Some(if hooks.len() == 0 { without_key(settings, "hooks") } else { with_key(settings, "hooks", hooks) })
+}
+
+/// The same JSON whatever the order of its keys.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(x) = a.at_view(i) else { return false }
+            let .Some(y) = b.at_view(i) else { return false }
+            if !same_json(x, y) { return false }
+        }
+        return true
+    }
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(y) = b.get_view(keys.get(i)) else { return false }
+            if !same_json(values.get(i), y) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+/// A whole settings file (Codex: `hooks.json`) that holds only ward's `PreToolUse` hook.
+pub fn ephemeral_hooks(agent: Agent, command: str, timeout_s: u64) -> str {
+    "{\"hooks\":{\"$EVENT\":[${pre_tool_entry(agent, command, timeout_s).encode()}]}}"
+}
+
+// ---- Summaries --------------------------------------------------------------------------------
+
+/// The input that names what each tool the rail shows whole works on.
+priv fn main_input(tool: str) -> Option<str> {
+    for row in [("Edit", "file_path"), ("MultiEdit", "file_path"), ("Write", "file_path"), ("Read", "file_path"), ("Glob", "pattern"), ("Grep", "pattern"), ("WebFetch", "url"), ("WebSearch", "query")] {
+        if row.0 == tool { return .Some(row.1.clone()) }
+    }
+    .None
+}
+
+/// The tool, then its whole input.
+priv fn whole(tool: str, input: std.json.Value) -> str {
+    if input.is_null() || (input.is_object() && input.len() == 0) { tool.clone() } else { "$tool: ${input.encode()}" }
+}
+
+/// The call in one line, `<tool>: <target>`, whole: nothing is cut, so the part that does harm
+/// always shows. The rail's risk checks read this shape (`shell: <command>`, `Edit: <file>`). A
+/// shell command keeps its newlines and spaces, and an argument list is quoted as a shell would need
+/// it. A patch names every file it touches; an MCP call and any tool ward does not know show their
+/// whole input. Control characters are kept.
+pub fn target_summary(tool: str, input: std.json.Value) -> str {
+    if tool == "Bash" {
+        if input.get_view("command") is .Some(list) && list.is_array() {
+            let args = elements(list)
+            if !(args.any { a => !a.is_str() }) { return "shell: ${std.text.join([shell_word(a.as_str() ?? "") for a in args], " ")}" }
+        }
+        return "shell: ${field(input, "command") ?? ""}"
+    }
+    if tool == "apply_patch" {
+        let files = patch_files(patch_of(input) ?? "")
+        return if files.is_empty() { whole(tool, input) } else { "apply_patch: ${std.text.join(files, ", ")}" }
+    }
+    if tool == "Grep" || tool == "Glob" {
+        let .Some(pattern) = filled(field(input, "pattern")) else { return whole(tool, input) }
+        return if filled(field(input, "path")) is .Some(path) { "$tool: $pattern in $path" } else { "$tool: $pattern" }
+    }
+    let key = if tool == "NotebookEdit" { "notebook_path" } else { main_input(tool) ?? "" }
+    if !key.is_empty() && filled(field(input, key)) is .Some(target) { "$tool: $target" } else { whole(tool, input) }
+}
+
+/// The patch in an edit's input.
+priv fn patch_of(input: std.json.Value) -> Option<str> {
+    for k in ["command", "input", "patch"] { if field(input, k) is .Some(p) { return .Some(p.clone()) } }
+    .None
+}
+
+/// Every file a Codex patch touches, in order: `a.rs`, `b.rs (new)`, `c.rs (deleted)`,
+/// `d.rs → e.rs`.
+priv fn patch_files(patch: str) -> Vec<str> {
+    let files: Vec<str> = []
+    for line in patch.split("\n") {
+        if header(line, "*** Update File: ") is .Some(path) {
+            files.push(path.clone())
+        } else if header(line, "*** Add File: ") is .Some(path) {
+            files.push("$path (new)")
+        } else if header(line, "*** Delete File: ") is .Some(path) {
+            files.push("$path (deleted)")
+        } else if header(line, "*** Move to: ") is .Some(to) && !files.is_empty() {
+            files[files.len() - 1].push(" → $to")
+        }
+    }
+    files
+}
+
+/// What follows `prefix` on `line`, when something does.
+priv fn header(line: str, prefix: str) -> Option<str> {
+    if line.starts_with(prefix) { filled(.Some(line[prefix.len()..].clone())) } else { .None }
+}
+
+/// `arg` as a POSIX shell reads it: as is when it holds nothing the shell would split or expand,
+/// else in single quotes.
+priv fn shell_word(arg: str) -> str {
+    let plain = !arg.is_empty()
+    for i in 0..arg.len() { if !std.text.is_ascii_alnum(arg.byte(i)) && !ward.core.one_of(arg.byte(i), "/-_.,:=@%+") { plain = false } }
+    if plain { arg.clone() } else { "'${arg.replace("'", "'\\''")}'" }
+}

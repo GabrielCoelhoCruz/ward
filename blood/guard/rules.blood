@@ -1,0 +1,106 @@
+/// What the guard needs from the policy engine. `Rules.Core` answers with `ward.core`; tests put a
+/// small table in its place.
+namespace ward.guard
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RiskLevel { Safe, Caution, RedZone }
+
+/// What a finding risks: its name in the code (`DestructiveFs`) and in words (`destructive fs`).
+@derive(Eq, Show, std.Json)
+pub struct Category { pub name: str, pub label: str }
+
+@derive(Eq, Show, std.Json)
+pub enum Verdict {
+    /// Run it without asking.
+    Allow { reason: str }
+    /// Ask the user. `rule`: a pattern that would cover this call safely, when there is one.
+    /// `checkpoint`: snapshot the work tree before it runs.
+    Escalate { level: RiskLevel, category: Category, reason: str, rule: Option<str>, checkpoint: bool }
+    /// Refuse without asking: a deny rule matched.
+    Deny { category: Category, reason: str }
+}
+
+/// What a tool does, by its name in Claude Code, Codex or OpenCode.
+@derive(Copy, Eq, Show)
+pub enum ToolKind { Read, Edit, Shell, Web, Todo, Other }
+
+/// The rules one user or repo sets (`PolicyConfig`).
+@derive(Eq)
+pub struct Policy {
+    pub strict: bool = false
+    pub checkpoint: bool = true
+    pub protected_branches: Vec<str> = []
+    pub sets_branches: bool = false
+    pub allow_commands: Vec<str> = []
+    pub repo_allow_commands: Vec<str> = []
+    pub deny_commands: Vec<str> = []
+    pub allow_paths: Vec<str> = []
+    pub deny_paths: Vec<str> = []
+    pub warnings: Vec<str> = []
+    /// Why the user's own policy file, which exists, could not be read.
+    pub broken: Option<str> = .None
+}
+
+/// One tool call: where it runs (`cwd`) and the folder it may write in (`root`).
+pub struct ToolCall { pub tool: str, pub input: std.json.Value, pub cwd: str, pub root: Option<str> }
+
+/// A policy file that does not read: `line 3: …`.
+pub struct BadPolicy { pub why: str }
+
+pub shareable service Rules {
+    /// `PolicyConfig::default()`.
+    fn defaults() -> Policy
+    /// `PolicyConfig::parse_toml`.
+    fn parse(toml: str) -> Policy fails { BadPolicy }
+    /// `PolicyConfig::merge`.
+    fn merge(base: Policy, repo: Policy, root: str) -> Policy
+    /// `PolicyConfig::evaluate`.
+    fn judge(policy: Policy, call: ToolCall) -> Verdict
+    /// `ToolKind::of`.
+    fn kind(tool: str) -> ToolKind
+    /// `policy::shell_command`.
+    fn shell_command(input: std.json.Value) -> Option<str>
+    /// `risk::read_only`.
+    fn read_only(command: str) -> bool
+    /// `risk::destructive`.
+    fn destructive(command: str) -> bool
+    /// `policy::only_wildcards`.
+    fn only_wildcards(rule: str) -> bool
+    /// `policy::repo_rule_problem`.
+    fn repo_rule_problem(rule: str) -> Option<str>
+    /// `policy::add_repo_allow_command`.
+    fn add_repo_allow(toml: str, rule: str) -> str
+}
+
+/// What a checkpoint taken before a call says about it: the tool, then the file paths an edit
+/// names, or a shell command's program name alone (`Bash: curl`), so no argument, token or file
+/// content lands in git. Just the tool when neither can be told safely.
+pub fn label(tool: str, input: std.json.Value) -> str needs { Rules } {
+    let what: Option<str> = match Rules.kind(tool) {
+        .Shell => if Rules.shell_command(input) is .Some(c) { program(c) } else { .None }
+        .Edit => edited(input)
+        .Read | .Web | .Todo | .Other => .None
+    }
+    if what is .Some(w) { "$tool: $w" } else { tool.clone() }
+}
+
+priv fn edited(input: std.json.Value) -> Option<str> {
+    for k in ["file_path", "notebook_path", "path"] {
+        if filled(field(input, k)) is .Some(path) { return .Some(path.clone()) }
+    }
+    if patch_of(input) is .Some(patch) { filled(.Some(std.text.join(patch_files(patch), ", "))) } else { .None }
+}
+
+/// The program a shell command runs first, past `VAR=value` prefixes and without its folder. `None`
+/// when that word is anything but a plain name.
+priv fn program(command: str) -> Option<str> {
+    for w in words(command) {
+        if w.contains("=") { continue }
+        let name = leaf(w)
+        for i in 0..name.len() {
+            if !std.text.is_ascii_alnum(name.byte(i)) && !ward.core.one_of(name.byte(i), "._+-") { return .None }
+        }
+        return if name.is_empty() { .None } else { .Some(name) }
+    }
+    .None
+}

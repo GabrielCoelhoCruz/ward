@@ -1,0 +1,157 @@
+/// Jumps and typed prompts, against fake `ps`, `osascript`, `open` and `rex` programs that log what
+/// they were asked: no window opens. Failure modes: a second copy of a live session starts; text lands
+/// in a busy session or a dialog; Enter goes after a session woke; ward guesses between two processes.
+namespace ward.live
+
+/// A home with fake programs in `bin`, first on `PATH`. Each logs its arguments to `log`, then runs
+/// its script.
+fn fakes(scripts: Vec<(str, str)>) -> Places needs { std.sys.Fs, std.sys.Process, Sock } fails { std.sys.IoError } {
+    let p = Places.under(short_dir()?)
+    let bin = std.path.join(p.home, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    p.path = bin.clone()
+    for s in scripts {
+        let at = std.path.join(bin, s.0)
+        std.sys.write_text(at, "#!/bin/sh\nLOG='${p.home}/log'\nHOME_DIR='${p.home}'\nprintf '%s' \"${s.0}\" >> \"$$LOG\"\nfor a in \"$$@\"; do printf ' <%s>' \"$$a\" >> \"$$LOG\"; done\necho >> \"$$LOG\"\n${s.1}\n")?
+        Sock.set_mode(at, 0o755)?
+    }
+    p
+}
+
+priv fn log_of(p: Places) -> str needs { std.sys.Fs } { text_of(std.path.join(p.home, "log")) ?? "" }
+
+/// Process 7 runs in tty s001 under Ghostty.
+priv const PS: str = """
+    case "$$*" in
+      *tty=\\ -p*|*tty=*-p*) echo ttys001 ;;
+      *ppid=,comm=*) echo "  1 /Applications/Ghostty.app/Contents/MacOS/ghostty" ;;
+      *ppid=*) echo 1 ;;
+      *pid=*) echo 7 ;;
+    esac
+    """
+
+priv fn how(r: Result<(), Failed>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.why.clone() } }
+
+priv fn claude_at(p: Places, status: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${p.home}/.claude/sessions")?
+    std.sys.write_text("${p.home}/.claude/sessions/7.json", "{\"pid\":7,\"sessionId\":\"s1\",\"kind\":\"interactive\",\"status\":\"$status\"}")?
+}
+
+priv fn to_s1() -> ward.feeds.PromptTo { .Claude { session: "s1", pid: .Some(7), config: .None } }
+
+test "a live Claude session's tab is focused, and one that ended resumes in a new window" {
+    provide { Machine } {
+        let p = fakes([("ps", PS), ("osascript", "echo ok"), ("open", "")])?
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        let jump = ward.feeds.Jump.ClaudeSession { session: "s1", cwd: "/w/it's", pid: .Some(7), config: .Some("/Users/me/.claude-t3") }
+        assert how(try open_session(p, jump, "Fix")) == "ok"
+        let log = log_of(p)
+        assert log.contains("tell application \"Ghostty\"") && log.contains("if tty of t is \"/dev/ttys001\"") && log.contains("focus t")
+        assert !log.contains("--resume")
+
+        let gone = fakes([("ps", "exit 1"), ("osascript", ""), ("open", "")])?
+        defer { let _ = try std.sys.Fs.remove_tree(gone.home) }
+        assert how(try open_session(gone, jump, "Fix")) == "ok"
+        assert log_of(gone).contains("tell application \"Terminal\"\n  do script \"cd '/w/it'\\\\''s' && env 'CLAUDE_CONFIG_DIR=/Users/me/.claude-t3' claude --resume s1\"")
+        assert how(try open_session(gone, .Codex(.Some(7)), "x")) == "Codex no longer runs this session"
+        assert how(try open_session(gone, .None, "x")) == "ok"
+    }
+}
+
+test "a session that Rex runs is focused in Rex, and a new one starts there" {
+    provide { Machine } {
+        let rex = """
+            case "$$*" in
+              *"server status") echo up ;;
+              *"block ls"*) echo '{"blocks":[{"block_id":"block:1"}]}' ;;
+              *" ls --json") echo '{"sessions":[{"session_id":"session:9","label":"x"}]}' ;;
+              *"block call process"*) echo '{"foreground":{"pid":7}}' ;;
+              *" new "*) echo session:new ;;
+            esac
+            """
+        let p = fakes([("ps", PS), ("osascript", "echo ok"), ("open", ""), ("rex", rex)])?
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        assert how(try open_session(p, .Rex { session: "session:9", block: "block:1" }, "x")) == "ok"
+        let log = log_of(p)
+        assert log.contains("rex <--autostart=false> <focus> <block:1> <-s> <session:9>")
+        assert log.contains("whose id ends with \"/session:9\"")
+        assert how(try open_session(p, .ClaudeAttach { id: "bg1", config: .None }, "Nightly")) == "ok"
+        assert log_of(p).contains("<--interactive> <--> <claude> <attach> <bg1>") && log_of(p).contains("ends with \"/session:new\"")
+    }
+}
+
+test "T3 Code and Capy open by link" {
+    provide { Machine } {
+        let p = fakes([("open", "")])?
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        assert how(try open_session(p, .T3 { thread: "t 1" }, "x")) == "T3 Code's environment id can't be read"
+        std.sys.Fs.make_dir_all("${p.t3_home}/userdata")?
+        std.sys.write_text("${p.t3_home}/userdata/environment-id", "env-1\n")?
+        assert how(try open_session(p, .T3 { thread: "t 1" }, "x")) == "ok"
+        assert how(try open_session(p, .Capy { thread: "c1" }, "x")) == "ok"
+        assert log_of(p) == "open <t3code://threads/env-1/t%201>\nopen <https://capy.ai/threads>\n"
+    }
+}
+
+test "a prompt goes to an idle session alone: a stash, one paste, then Enter" {
+    provide { Machine } {
+        let p = fakes([("ps", PS), ("osascript", "echo ok")])?
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        assert how(try type_prompt(p, to_s1(), "hi")) == "Claude Code no longer runs this session"
+        for status in ["busy", "waiting"] {
+            claude_at(p, status)?
+            assert how(try type_prompt(p, to_s1(), "run the tests")) == BUSY
+        }
+        claude_at(p, "idle")?
+        assert how(try type_prompt(p, to_s1(), " \n ")) == "nothing to send"
+        assert log_of(p) == ""
+        assert how(try type_prompt(p, to_s1(), "run \"the\"\n tests\u{1b}[201~ now")) == "ok"
+        let log = log_of(p)
+        let paste = log.find("send key \"s\" modifiers \"control\" to t\n      input text \"run \\\"the\\\" tests[201~ now\" to t")?
+        let enter = log.find("send key \"enter\" to t")?
+        assert paste < enter
+        assert log.split("input text").len() == 2
+        assert how(try type_prompt(p, .Claude { session: "other", pid: .Some(7), config: .None }, "x")) == "Claude Code no longer runs this session"
+    }
+}
+
+test "a session that wakes after the paste gets no Enter" {
+    provide { Machine } {
+        let p = fakes([("ps", PS), ("osascript", "sed -i '' 's/idle/waiting/' \"$$HOME_DIR/.claude/sessions/7.json\"; echo ok")])?
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        claude_at(p, "idle")?
+        assert how(try type_prompt(p, to_s1(), "2 more tests")).contains("before the rail pressed Enter")
+        assert log_of(p).contains("input text") && !log_of(p).contains("enter")
+    }
+}
+
+test "vim mode refuses a prompt before any key, and Terminal.app refuses to type" {
+    provide { Machine } {
+        let p = fakes([("ps", PS), ("osascript", "echo ok")])?
+        defer { let _ = try std.sys.Fs.remove_tree(p.home) }
+        claude_at(p, "idle")?
+        for file in [".claude.json", ".claude/settings.json"] {
+            std.sys.write_text("${p.home}/$file", "{ \"editorMode\": \"vim\", \"numStartups\": 3 }")?
+            assert how(try type_prompt(p, to_s1(), "run")).contains("vim")
+            std.sys.write_text("${p.home}/$file", "{ \"editorMode\": \"normal\" }")?
+        }
+        assert log_of(p) == ""
+        let t = Terminal.App { app: .Terminal, tty: "/dev/ttys999" }
+        assert how(try t.stash_and_paste(p, "x")).contains("Terminal.app") && how(try t.enter(p)).contains("Terminal.app")
+        assert log_of(p) == ""
+    }
+}
+
+test "words for the shell and for AppleScript, and which process is the session" {
+    assert shell_quote("ses_ab12-3") == "ses_ab12-3" && shell_quote("auth refactor") == "'auth refactor'" && shell_quote("it's") == "'it'\\''s'"
+    assert applescript("a\"b\\c") == "a\\\"b\\\\c"
+    assert iterm_input(rex_paste("say \"hi\"")) == "(character id 19) & (character id 27) & \"[200~say \\\"hi\\\"\" & (character id 27) & \"[201~\""
+    assert iterm_input("\r") == "(character id 13)"
+    assert claude_argv(.None, ["--resume", "s1"]) == ["claude", "--resume", "s1"]
+    assert pick_process([(41, "opencode")], "ses_a") == .Some(41)
+    let procs: Vec<(u32, str)> = [(41, "opencode"), (42, "/opt/homebrew/bin/opencode -s ses_ab"), (43, "opencode --session=ses_a")]
+    assert pick_process(procs, "ses_a") == .Some(43) && pick_process(procs, "ses_ab") == .Some(42) && pick_process(procs, "ses_x").is_none()
+    assert pick_process([(1, "opencode -s ses_a"), (2, "opencode -s ses_a")], "ses_a").is_none()
+    assert TermApp.of_bundle("/Applications/iTerm2.app") == .Some(.ITerm) && TermApp.of_bundle("/Applications/Visual Studio Code.app").is_none()
+    assert same_dir("/private/tmp/x/", "/tmp/x") && !same_dir("/tmp/x", "/tmp/y")
+}

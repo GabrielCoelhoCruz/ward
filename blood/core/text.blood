@@ -1,0 +1,182 @@
+/// Text helpers the firewall shares. White space is Unicode white space, as the Rust firewall reads
+/// it; every other mark it looks for is ASCII, so the rest walks bytes.
+namespace ward.core
+
+/// `word` is one of the words in `list`, which single spaces split.
+pub fn among(word: str, list: str) -> bool {
+    let n = word.len()
+    if n == 0 || word.contains(" ") { return false }
+    let i: u64 = 0
+    while i + n <= list.len() {
+        let starts = i == 0 || list.byte(i - 1) == ' '
+        if starts && (i + n == list.len() || list.byte(i + n) == ' ') && std.text.matches_at(list, i, word) { return true }
+        i += 1
+    }
+    false
+}
+
+/// One of `args` is among the words in `list`.
+pub fn any_among(args: Vec<str>, list: str) -> bool { args.any({ a => among(a, list) }) }
+
+/// One of `args` starts with `prefix`.
+pub fn any_starts(args: Vec<str>, prefix: str) -> bool { args.any({ a => a.starts_with(prefix) }) }
+
+pub fn starts_with_any(s: str, marks: str) -> bool { !s.is_empty() && one_of(s.byte(0), marks) }
+
+/// `s` holds one of the ASCII characters in `marks`.
+pub fn has_any(s: str, marks: str) -> bool {
+    for i in 0..s.len() { if one_of(s.byte(i), marks) { return true } }
+    false
+}
+
+/// `s` holds one of the texts in `marks`.
+pub fn mentions(s: str, marks: Vec<str>) -> bool { marks.any({ m => s.contains(m) }) }
+
+/// `s` without its leading `prefix`; `.None` when it does not start with it.
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+/// What stands before and after the first `mark`.
+pub fn split_once(s: str, mark: str) -> Option<(str, str)> {
+    let at = s.find(mark) catch { NotFound {} => return .None }
+    .Some((s[..at].clone(), s[at + mark.len()..].clone()))
+}
+
+/// `s` up to the first of the ASCII characters in `marks`, or all of it.
+pub fn until(s: str, marks: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && !one_of(s.byte(at), marks) { at += 1 }
+    s[..at].clone()
+}
+
+/// `s` without the characters of `marks` at its start.
+pub fn trim_start_of(s: str, marks: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && one_of(s.byte(at), marks) { at += 1 }
+    s[at..].clone()
+}
+
+/// `s` without the characters of `marks` at its end.
+pub fn trim_end_of(s: str, marks: str) -> str {
+    let to = s.len()
+    while to > 0 && one_of(s.byte(to - 1), marks) { to -= 1 }
+    s[..to].clone()
+}
+
+/// The place just past the character at `i`.
+pub fn step(s: str, i: u64) -> u64 {
+    let to = i + 1
+    while !s.is_char_boundary(to) { to += 1 }
+    to
+}
+
+/// How many bytes the white space character at `i` takes, 0 when it is another character.
+pub fn space_at(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    if std.text.is_whitespace(std.text.decode_char(s, i).c) { step(s, i) - i } else { 0 }
+}
+
+pub fn has_space(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if space_at(s, i) > 0 { return true }
+        i = step(s, i)
+    }
+    false
+}
+
+pub fn trim_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() {
+        let n = space_at(s, at)
+        if n == 0 { break }
+        at += n
+    }
+    s[at..].clone()
+}
+
+pub fn trim_end(s: str) -> str {
+    let to = s.len()
+    while to > 0 {
+        let from = std.text.char_start_before(s, to)
+        if space_at(s, from) == 0 { break }
+        to = from
+    }
+    s[..to].clone()
+}
+
+pub fn trim(s: str) -> str { trim_end(trim_start(s)) }
+
+/// The runs of `s` between white space and the ASCII characters in `marks`, never an empty one.
+pub fn words_of(s: str, marks: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let n = if one_of(s.byte(i), marks) { 1 } else { space_at(s, i) }
+        if n > 0 {
+            if i > from { out.push(s[from..i].clone()) }
+            i += n
+            from = i
+        } else {
+            i = step(s, i)
+        }
+    }
+    if i > from { out.push(s[from..].clone()) }
+    out
+}
+
+/// The lines of `s`. A carriage return ends a line only before its newline.
+pub fn lines_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            out.push(s[from..if i > from && s.byte(i - 1) == '\r' { i - 1 } else { i }].clone())
+            from = i + 1
+        }
+    }
+    if from < s.len() { out.push(s[from..].clone()) }
+    out
+}
+
+/// Where each `mark` in `s` starts, none overlapping the one before it.
+pub fn places_of(s: str, mark: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while (try s.find_from(mark, from)).ok() is .Some(at) {
+        out.push(at)
+        from = at + mark.len()
+    }
+    out
+}
+
+/// The characters of `s` as numbers.
+pub fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(if s.byte(i) < 128 { s.byte(i).to_u32() } else { std.text.scalar_at(s, i) })
+        i = step(s, i)
+    }
+    out
+}
+
+/// `items` from `at` on; none past the end.
+pub fn tail(items: Vec<str>, at: u64) -> Vec<str> { items.slice(std.num.min(at, items.len()), items.len()) }
+
+/// `items` up to `to`, at most.
+pub fn head(items: Vec<str>, to: u64) -> Vec<str> { items.slice(0, std.num.min(to, items.len())) }
+
+/// The item at `i`, empty past the end.
+pub fn nth(items: Vec<str>, i: u64) -> str { items.get_cloned(i) ?? "" }
+
+/// Where `item` first is.
+pub fn index_of(items: Vec<str>, item: str) -> Option<u64> { items.find_index({ x => x == item }) }
+
+/// Adds each of `more` that `into` does not hold.
+pub fn union(mut into: Vec<str>, more: Vec<str>) {
+    for m in more { if !into.contains(m) { into.push(m.clone()) } }
+}

@@ -1,0 +1,155 @@
+/// The pointer and the keyboard. Every window's list of pieces answers where a press lands, and a press
+/// does something only when the button went down and came up on the same piece with the same act.
+namespace ward.app
+
+/// Where the pointer is, in points from the window's top left.
+@derive(Copy, Eq, Show)
+pub struct Pointer { pub win: Win, pub x: f32, pub y: f32 }
+
+/// What `act` does in `pane`.
+pub fn Rail.act(mut r: Rail, pane: Pane, act: Act, clock: u64) {
+    match act {
+        .Session(key) => { r.open_session(key); if pane is .Card { r.answering = .None } }
+        .Allow { key, content } => r.press_allow(pane, key, content, clock)
+        .Always { key, content } => r.press_always(pane, key, content, clock)
+        .AllowRepo { key, content } => r.press_repo(pane, key, content, clock)
+        .Deny { key, content } => r.press_deny(pane, key, content, clock)
+        .Choose { key, content, value } => r.press_choice(pane, key, content, value, clock)
+        .Type(target) => if pane is .Card { r.type_on_card(target, clock) } else { r.press_draft(target, clock) }
+        .Message(to) => r.open_draft(.Prompt { to: to.clone(), delivery: .Queue })
+        .Steer(run) => r.choose(run)
+        .Clear(key) => r.dismiss(key)
+        .Thread(id) => r.orders.push(.Open { jump: .T3(id.clone()), title: if r.board.t3_threads.get_view(id) is .Some(t) { t.title.clone() } else { "" } })
+        .Answer(key) => r.answer_one(key)
+        .Seen { key, since } => { r.leave_job(); if key.tool is .T3 { r.seen_jobs.insert(key.id.clone(), since) } else { r.dismiss(key) } }
+        .Job(key) => r.view(key)
+        .Back => r.leave_job()
+        .SendTyped => r.enter(clock)
+        .Others => r.shows_others = !r.shows_others
+        .Undo { key, checkpoint } => r.press_undo(key, checkpoint, clock)
+        .Unfold { ask, key } => {
+            r.hold = .None
+            if r.unfolded.remove(ask) { return }
+            let _ = r.unfolded.insert(ask.clone())
+            r.reveal(pane, key)
+        }
+        .Demo => r.show_demo(clock)
+        .Grant(_) | .Command { .. } => {}
+    }
+    // An answer that went out from the card moves it on once the ask leaves.
+    if pane is .Card && r.answering.clone() is .Some(card) && card.request is .Some(request) && r.is_sending(request) { r.answering = .Some(Answering { is_answered: true, ..card }) }
+}
+
+/// Clears a finished or failed row.
+pub fn Rail.dismiss(mut r: Rail, key: ward.feeds.Key) { if r.session(key) is .Some(s) && s.state() is .Done | .Error { r.board.dismiss(key) } }
+
+/// The pointer moved to `at` over `p`, the plan its window shows.
+pub fn Rail.point(mut r: Rail, at: Pointer, p: Plan, clock: u64) {
+    let was_inside = r.is_inside()
+    r.pointer = .Some(at)
+    match at.win {
+        .Strip => { if r.enters_at.is_none() { r.enters_at = .Some(clock + ENTER_MS) }; return }
+        .Card => return
+        .Box => { r.leaves_at = .None; return }
+        .Panel => {}
+    }
+    r.leaves_at = .None
+    if !was_inside { r.hold = .None }
+    r.hold_row(at, p)
+}
+
+/// The row under the pointer becomes the held one. Only a move of the pointer itself, or its wheel, changes
+/// which row that is.
+priv fn Rail.hold_row(mut r: Rail, at: Pointer, p: Plan) {
+    let over: Option<u64> = if p.view.has(at.x, at.y) { p.rows.find_index({ a => at.y >= a.y && at.y < a.y + a.h }) } else { .None }
+    if r.hold.clone() is .Some(h) {
+        if over is .Some(i) && p.rows[i].key == h.key { return }
+        r.leave_row(h.key)
+        r.hold = .None
+    }
+    let .Some(i) = over else { return }
+    let row = p.rows[i].clone()
+    let next: Option<ward.feeds.Key> = if i + 1 < p.rows.len() && p.rows[i + 1].section == row.section { .Some(p.rows[i + 1].key.clone()) } else { .None }
+    r.hold = .Some(Hold { key: row.key.clone(), y: r.top + row.y, h: row.h, section: row.section, next })
+}
+
+/// The pointer left the row: an armed Allow is off, unless its reason is being typed.
+priv fn Rail.leave_row(mut r: Rail, key: ward.feeds.Key) {
+    let .Some(s) = r.session(key) else { return }
+    let .Some(ask) = s.top_ask() else { return }
+    if r.draft is .Some(.Reason(to)) && to.request() == ask.id { return }
+    if r.replies.get_view(ask.id) is .Some(.Confirm { .. }) { let _ = r.replies.remove(ask.id) }
+}
+
+/// The pointer left `win`.
+pub fn Rail.unpoint(mut r: Rail, win: Win, clock: u64) {
+    if r.pointer is .Some(at) { if at.win != win { return } }
+    r.pointer = .None
+    r.pressed = .None
+    match win {
+        .Strip => r.enters_at = .None
+        .Card => {}
+        .Panel | .Box => {
+            if r.hold.clone() is .Some(h) { r.leave_row(h.key) }
+            r.hold = .None
+            if r.is_open { r.leaves_at = .Some(clock + LEAVE_MS) }
+        }
+    }
+}
+
+/// The wheel turned by `dy` over the list or the card's view. It moves the text box away from its row, so
+/// an open one closes.
+pub fn Rail.wheel(mut r: Rail, win: Win, dy: f32, clock: u64) {
+    if win is .Card {
+        let most = r.card_scroll_most()
+        if r.answering.clone() is .Some(card) { r.answering = .Some(Answering { scroll: std.num.clamp(card.scroll - dy, 0.0, most), ..card }) }
+        return
+    }
+    if !(win is .Panel) || !r.is_open { return }
+    let p = r.panel(clock, Plan.new(PANEL_W))
+    let to = std.num.clamp(r.scroll - dy, 0.0, std.num.max(p.content_h - p.view.h, 0.0))
+    if to == r.scroll { return }
+    if r.viewing.is_some() { r.read_from(to, p); return }
+    r.close_draft()
+    r.scroll = to
+    let .Some(at) = r.pointer else { r.hold = .None; return }
+    let old = r.hold.clone()
+    let q = r.panel(clock, Plan.new(PANEL_W))
+    r.hold = .None
+    r.hold_row(at, q)
+    if old is .Some(h) && (if r.hold.clone() is .Some(now) { now.key != h.key } else { true }) { r.leave_row(h.key) }
+}
+
+pub fn Rail.press_down(mut r: Rail, p: Plan) {
+    let .Some(at) = r.pointer else { return }
+    r.pressed = if p.hit(at.x, at.y) is .Some(one) && one.act.clone() is .Some(act) { .Some((one.key.clone(), act)) } else { .None }
+}
+
+/// The button came up: the act of the piece it went down on, when that piece is still there, says the
+/// same and is under the pointer.
+pub fn Rail.press_up(mut r: Rail, p: Plan) -> Option<Act> {
+    let held = std.mem.replace(mut r.pressed, .None)
+    let at = r.pointer?
+    let down = held?
+    let one = p.hit(at.x, at.y)?
+    if one.key == down.0 && one.act == .Some(down.1.clone()) { .Some(down.1) } else { .None }
+}
+
+// ---------------------------------------------------------------- the card's keys
+
+/// Tab moves to the next thing on the card and stays in the card.
+pub fn Rail.tab(mut r: Rail, back: bool, clock: u64) {
+    let .Some(card) = r.answering.clone() else { return }
+    let stops = r.card(clock).stops()
+    if stops.is_empty() { return }
+    let at = stops.find_index({ k => k == card.focus }) ?? 0
+    let n = stops.len()
+    r.answering = .Some(Answering { focus: stops[if back { (at + n - 1) % n } else { (at + 1) % n }].clone(), is_typing: false, ..card })
+    if card.is_typing { r.typed = "" }
+}
+
+/// Return presses the button the keyboard is on, and nothing on the card's head.
+fn Rail.press_focused(mut r: Rail, clock: u64) {
+    let .Some(card) = r.answering.clone() else { return }
+    if r.card(clock).find(card.focus) is .Some(one) && one.act.clone() is .Some(act) { r.act(.Card, act, clock) }
+}

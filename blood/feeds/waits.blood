@@ -1,0 +1,50 @@
+/// How long the asks you cleared today waited for you. The app stamps each wait with the local day
+/// and keeps the log in a file.
+namespace ward.feeds
+
+/// Today's waits. `day` is `YYYYMMDD`; a wait from a new day starts the log over.
+@derive(Eq, Show)
+pub struct WaitLog { pub day: u32 = 0, pub waits: Vec<u64> = [] }
+
+pub fn WaitLog.record(mut l: WaitLog, day: u32, wait: u64) {
+    if l.day != day {
+        l.day = day
+        l.waits.clear()
+    }
+    l.waits.push(wait)
+}
+
+/// The asks cleared on `day`. A log from another day counts none.
+pub fn WaitLog.count(l: WaitLog, day: u32) -> u64 { if l.day == day { l.waits.len() } else { 0 } }
+
+/// The median wait on `day`; with an even count, the mean of the two middle waits.
+pub fn WaitLog.median(l: WaitLog, day: u32) -> Option<u64> {
+    if l.count(day) == 0 { return .None }
+    let sorted = l.waits.clone()
+    sorted.sort()
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 { return .Some(sorted[mid]) }
+    // Halved first, so two huge waits from a bad file cannot overflow.
+    let a = sorted[mid - 1]
+    let b = sorted[mid]
+    .Some(a / 2 + b / 2 + (a % 2 + b % 2) / 2)
+}
+
+pub fn WaitLog.to_json(l: WaitLog) -> str {
+    json_obj([("day", json_num(l.day.to_u64())), ("waits", json_list([json_num(w) for w in l.waits]))]).encode()
+}
+
+/// The log in `text`, or an empty one when the text is not a log.
+pub fn WaitLog.from_json(text: str) -> WaitLog { WaitLog.read(text) ?? WaitLog {} }
+
+priv fn WaitLog.read(text: str) -> Option<WaitLog> {
+    let v = json_of(text)?
+    let day = u64_at(v, "day")?
+    if day > 0xFFFF_FFFF || !(v.get_view("waits") is .Some(.List(_))) { return .None }
+    let waits: Vec<u64> = []
+    for i in 0..count_at(v, "waits") {
+        let .Some(w) = item_at(v, "waits", i) else { break }
+        waits.push(w.as_u64()?)
+    }
+    .Some(WaitLog { day: day.to_u32(), waits })
+}

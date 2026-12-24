@@ -1,0 +1,239 @@
+/// The firewall around the policy engine, ported from the parts of `crates/ward-cli/tests` that do
+/// not test the rules themselves. A small table stands in for the rules.
+namespace ward.guard
+
+priv fn cat(name: str) -> Category { Category { name: name.clone(), label: "label of $name" } }
+
+/// `rm …` is Red Zone and can be waived, `cat .env` is Red Zone and cannot, `docker …` asks, `ban …`
+/// is denied, `git status` only reads, everything else is allowed.
+layer Rules.Table: Rules {
+    fn defaults() -> Policy { Policy {} }
+    fn parse(toml: str) -> Policy fails { BadPolicy } {
+        if toml.contains("yolo") { fail BadPolicy { why: "line 2: unknown mode" } }
+        Policy { strict: toml.contains("strict"), checkpoint: !toml.contains("checkpoint = false"), warnings: if toml.contains("* *") { ["line 1: ignored"] } else { [] }, allow_commands: if toml.contains("docker up") { ["docker up"] } else { [] } }
+    }
+    fn merge(base: Policy, repo: Policy, _root: str) -> Policy { Policy { repo_allow_commands: if base.strict { [] } else { repo.allow_commands.clone() }, ..base.clone() } }
+    fn judge(p: Policy, call: ToolCall) -> Verdict {
+        let c = field(call.input, "command") ?? ""
+        let red = p.broken.is_some() || c.starts_with("rm") || c == "cat .env"
+        if c.starts_with("ban") { return .Deny { category: cat("Unclassified"), reason: "banned" } }
+        if red { return .Escalate { level: .RedZone, category: cat("DestructiveFs"), reason: p.broken.clone() ?? "deletes\u{1b}", rule: if c.starts_with("rm") { .Some(c) } else { .None }, checkpoint: true } }
+        if (c.starts_with("docker") && !p.repo_allow_commands.contains(c)) || (p.strict && call.tool == "Edit") {
+            return .Escalate { level: .Caution, category: cat("Unclassified"), reason: "unknown", rule: .None, checkpoint: false }
+        }
+        .Allow("fine")
+    }
+    fn kind(tool: str) -> ToolKind { if tool == "Bash" { .Shell } else if tool == "Edit" { .Edit } else { .Other } }
+    fn shell_command(input: std.json.Value) -> Option<str> { field(input, "command") }
+    fn read_only(command: str) -> bool { command == "git status" }
+    fn destructive(command: str) -> bool { command.starts_with("rm") }
+    fn only_wildcards(rule: str) -> bool { rule == "* *" }
+    fn repo_rule_problem(rule: str) -> Option<str> { if rule.starts_with("python") { .Some("python runs any code") } else { .None } }
+    fn add_repo_allow(toml: str, rule: str) -> str { "${toml}allow_commands = [\"$rule\"]\n" }
+}
+
+/// A rail that always gives one answer.
+layer Rail.Says(answer: str): Rail {
+    fn ask(_req: Request) -> Option<RailAnswer> {
+        if answer == "allow" { .Some(.Allow) } else if answer == "deny" { .Some(.Deny("not today")) } else { .Some(.Pass) }
+    }
+}
+
+priv fn call_in(repo: str, mode: str, tool: str, input: str) -> str {
+    "{\"session_id\":\"s1\",\"cwd\":${js(repo)},\"permission_mode\":${js(mode)},\"tool_name\":\"$tool\",\"tool_input\":$input}"
+}
+
+/// A Claude Code session in a terminal whose policy file is beside `repo`.
+priv fn terminal_env(repo: str) -> HookEnv { HookEnv { entrypoint: .Some("cli"), global_policy: "$repo/../policy.toml" } }
+
+/// The decision and its reason for a Bash `command`, e.g. `allow fine`; `(nothing)` when none is
+/// printed.
+priv fn decided(repo: str, mode: str, command: str, env: HookEnv) -> str needs { Firewall } {
+    shown(evaluate_pre_tool(.Claude, call_in(repo, mode, "Bash", "{\"command\":${js(command)}}"), env))
+}
+
+priv fn shown(out: Option<str>) -> str {
+    let .Some(text) = out else { return "(nothing)" }
+    let v = known(text)
+    let o = v.get("hookSpecificOutput") ?? v
+    "${field(o, "permissionDecision") ?? field(o, "decision") ?? "?"} ${field(o, "permissionDecisionReason") ?? field(o, "reason") ?? ""}"
+}
+
+priv fn saved(repo: str) -> str needs { Machine } fails { CheckpointError } { summaries(repo)? }
+
+test "a call that may write saves the tree first; a reader or a denied call does not" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            let env = terminal_env(r)
+            assert decided(r, "default", "git status", env) == "allow fine" && saved(r)? == ""
+            assert decided(r, "bypassPermissions", "rm -rf src", env).starts_with("deny ward blocked (deletes") && saved(r)? == ""
+            assert decided(r, "default", "ban x", env) == "deny ward blocked: banned" && saved(r)? == ""
+            assert decided(r, "default", "TOKEN=x /usr/bin/make 'Bearer y'", env) == "allow fine" && saved(r)? == "Bash: make"
+            put(r, "a.txt", "1\n")?
+            let edit = evaluate_pre_tool(.Claude, call_in(r, "default", "Edit", "{\"file_path\":\"src/a b.rs\"}"), env)
+            assert shown(edit) == "allow fine" && saved(r)? == "Edit: src/a b.rs Bash: make"
+            put(r, "../policy.toml", "checkpoint = false\n")?
+            put(r, "a.txt", "2\n")?
+            assert decided(r, "default", "make", env) == "allow fine" && list(r, 9)?.len() == 2
+        }?
+    }
+}
+
+test "a Red Zone call asks where the tool can ask and is denied where it would run unseen" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            let env = terminal_env(r)
+            for mode in ["default", "plan"] { assert decided(r, mode, "rm x", env).starts_with("ask deletes") }
+            for mode in ["bypassPermissions", "auto", "acceptEdits", "dontAsk", "yolo", ""] {
+                assert decided(r, mode, "rm x", env).contains("Open Ward, or allow the exact command in ")
+                assert decided(r, mode, "cat .env", env) == "deny ward blocked: deletes\u{1b}"
+                assert !decided(r, mode, "docker up", env).starts_with("deny")
+            }
+            let codex = evaluate_pre_tool(.Codex, call_in(r, "default", "Bash", "{\"command\":\"rm x\"}"), env)
+            assert shown(codex).starts_with("block ward blocked (")
+            assert evaluate_pre_tool(.Codex, call_in(r, "default", "Bash", "{\"command\":\"docker up\"}"), env).is_none()
+            // Input the hook cannot read is refused wherever the call could run unseen.
+            for text in ["", "not json", "[]", "{", "{\"session_id\":\"s\",\"tool_name\":\"Bash\",\"permission_mode\":7}", "{\"session_id\":\"\",\"tool_name\":\"Bash\",\"permission_mode\":\"auto\"}"] {
+                assert (evaluate_pre_tool(.Claude, text, env) ?? "").contains("\"deny\"")
+                assert (evaluate_pre_tool(.Codex, text, env) ?? "").contains("\"block\"")
+            }
+            for text in ["{\"cwd\":7,\"permission_mode\":\"default\"}", "{\"cwd\":7,\"permission_mode\":\"plan\"}", "{\"hook_event_name\":\"PostToolUse\"}"] {
+                assert evaluate_pre_tool(.Claude, text, env).is_none()
+            }
+            assert evaluate_pre_tool(.Codex, "{\"hook_event_name\":\"PostToolUse\"}", env).is_none()
+        }?
+    }
+}
+
+test "the rail answers escalations of a terminal session only" {
+    provide { std.sys.Host, Rules.Table } {
+        in_repo(true) { r =>
+            let env = terminal_env(r)
+            provide { Rail.Says("allow") } {
+                assert decided(r, "bypassPermissions", "rm x", env) == "allow allowed from ward"
+                assert decided(r, "bypassPermissions", "rm x", HookEnv { entrypoint: .Some("sdk-cli"), ..terminal_env(r) }).starts_with("deny")
+            }
+            provide { Rail.Says("deny") } { assert decided(r, "default", "rm x", env) == "deny not today" }
+            provide { Rail.Says("pass") } { assert decided(r, "bypassPermissions", "rm x", env).starts_with("deny ward blocked") }
+        }?
+    }
+}
+
+test "the terminal asks under ward run: only yes allows" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            let tty = std.sys.Fs.resolve("$r/../tty")?
+            let env = HookEnv { terminal: .Some(tty.clone()), ..terminal_env(r) }
+            for typed in ["y\n", " YES \r\n", "y\rn"] {
+                put(tty, "", typed)?
+                assert decided(r, "bypassPermissions", "rm x", env) == "allow allowed once at the terminal"
+            }
+            let text = std.sys.Fs.read_text(tty)?
+            assert text == "y\rn[ward] RedZone (label of DestructiveFs): rm x\n[ward] deletes\\u{1b}\n[ward] Allow once [y] or Deny [N]? \n[ward] Allowed once.\n"
+            for typed in ["\n", "", "n\n", "r\n", "yy\n"] {
+                put(tty, "", typed)?
+                assert decided(r, "bypassPermissions", "rm x", env).ends_with(": denied at the terminal.")
+            }
+            // No one is there to answer, so nothing is asked.
+            put(tty, "", "y\n")?
+            assert decided(r, "dontAsk", "rm x", env).starts_with("deny ward blocked (")
+            assert decided(r, "bypassPermissions", "rm x", HookEnv { terminal: .Some("$r/no/tty"), ..terminal_env(r) }).starts_with("deny ward blocked (")
+            assert std.sys.Fs.read_text(tty)? == "y\n"
+        }?
+    }
+}
+
+test "strict mode holds what a session would run unseen, and a guard override never loosens it" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            put(r, "../policy.toml", "mode = \"strict\"\n")?
+            let env = HookEnv { policy_mode: .Some("guard"), ..terminal_env(r) }
+            let edit = evaluate_pre_tool(.Claude, call_in(r, "bypassPermissions", "Edit", "{\"file_path\":\"a\"}"), env)
+            assert shown(edit).contains("strict mode never runs an unanswered call unseen")
+            assert decided(r, "default", "docker up", env) == "ask unknown"
+            put(r, "../policy.toml", "")?
+            put(r, ".ward.toml", "allow_commands = [\"docker up\"]\n")?
+            assert decided(r, "default", "docker up", env) == "allow fine"
+            assert decided(r, "default", "docker up", HookEnv { policy_mode: .Some("STRICT"), ..terminal_env(r) }) == "ask unknown"
+        }?
+    }
+}
+
+test "a broken global policy stops everything and names the file; a broken repo one is ignored" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            let env = terminal_env(r)
+            put(r, ".ward.toml", "yolo")?
+            assert decided(r, "bypassPermissions", "git status", env) == "allow fine"
+            put(r, "../policy.toml", "yolo")?
+            assert decided(r, "bypassPermissions", "git status", env) == "deny ward blocked: your policy file $r/../policy.toml is invalid: line 2: unknown mode. Fix it, or move it away to use the defaults; until then ward asks before every call"
+            cut(r, "../policy.toml")?
+            std.sys.Fs.make_dir_all("$r/../policy.toml")?
+            assert decided(r, "bypassPermissions", "git status", env).contains("policy.toml cannot be read: ")
+        }?
+    }
+}
+
+test "a call whose checkpoint fails is blocked in a repo and runs outside one" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            let env = terminal_env(r)
+            put(r, ".git/refs/ward", "not a folder\n")?
+            assert decided(r, "bypassPermissions", "make", env).starts_with("deny ward blocked: Undo unavailable: git failed: git update-ref ")
+            assert decided(r, "bypassPermissions", "git status", env) == "allow fine"
+            assert decided("$r/..", "bypassPermissions", "make", env) == "allow fine"
+            assert decided("", "bypassPermissions", "make", env) == "allow fine"
+        }?
+    }
+}
+
+test "a repo rule is saved once checked, into the repo's root" {
+    provide { std.sys.Host, Rules.Table, Rail.Absent } {
+        in_repo(true) { r =>
+            for bad in [("  ", "empty command"), ("Bash: * *", "`* *` is only wildcards"), ("rm x", "`rm x` is Red Zone"), ("python *", "python runs any code, and a repo's .ward.toml may not hold it"), ("make", "$r/.ward.toml: `allow_commands` must be")] {
+                let why = try { save_repo_allow_command(r, bad.0)? } catch { e => e.why.clone() }
+                assert why.starts_with(bad.1)
+            }
+            assert text_of(r, ".ward.toml") == "(none)"
+            assert save_repo_allow_command("$r/src", "Bash: docker up")? == "$r/.ward.toml"
+            assert text_of(r, ".ward.toml") == "${default_repo_policy_toml("repo")}allow_commands = [\"docker up\"]\n"
+        }?
+    }
+}
+
+test "the real policy engine decides through the hook" {
+    provide { std.sys.Host, Rules.Core, Rail.Absent } {
+        in_repo(true) { r =>
+            let env = terminal_env(r)
+            assert decided(r, "bypassPermissions", "git status", env).starts_with("allow")
+            assert decided(r, "default", "git reset --hard", env).starts_with("ask git reset --hard")
+            for c in ["git reset --hard", "git reset --hard; timeout", "cat .env", "echo x > '/etc/a b'", "ward claude-hook uninstall", "ward policy allow 'x *'"] {
+                assert decided(r, "bypassPermissions", c, env).starts_with("deny ward blocked")
+            }
+        }?
+    }
+}
+
+test "a Red Zone call no rail answers is never allowed or left to run unseen" {
+    provide { std.sys.Host, Rules.Table } {
+        in_repo(true) { r =>
+            // Every known mode, a missing one, and a name this version does not know.
+            for mode in ["\"default\"", "\"acceptEdits\"", "\"plan\"", "\"auto\"", "\"dontAsk\"", "\"bypassPermissions\"", "", "\"yolo\""] {
+                let field_text = if mode == "" { "" } else { "\"permission_mode\":$mode," }
+                let input = "{\"session_id\":\"s1\",\"cwd\":${js(r)},$field_text\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm x\"}}"
+                let asks = mode == "\"default\"" || mode == "\"plan\""
+                for entry in ["cli", "t3-code", "sdk-cli", ""] {
+                    for codex in [false, true] {
+                        let env = HookEnv { entrypoint: if entry == "" { .None } else { .Some(entry.clone()) }, ..terminal_env(r) }
+                        let agent: Agent = if codex { .Codex } else { .Claude }
+                        let absent = provide { Rail.Absent } { shown(evaluate_pre_tool(agent, input, env)) }
+                        let passed = provide { Rail.Says("pass") } { shown(evaluate_pre_tool(agent, input, env)) }
+                        for got in [absent, passed] {
+                            assert got.starts_with("deny") || got.starts_with("block") || (asks && !codex && got.starts_with("ask"))
+                        }
+                    }
+                }
+            }
+        }?
+    }
+}

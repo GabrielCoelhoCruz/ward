@@ -1,0 +1,317 @@
+/// Globs, path rules and brace words.
+namespace ward.core
+
+/// `text` matches `pattern`, where `*` is any run of characters and `?` one. It matches nothing once
+/// the budget is spent.
+pub fn glob(pattern: str, text: str, mut b: Budget) -> bool {
+    if !has_any(pattern, "*?") { return pattern == text }
+    if !b.spend(pattern.len() + text.len()) { return false }
+    let m = glob_steps(pattern, text, b.left())
+    b.spend(m.steps / 1024 * 1024) && m.hit
+}
+
+/// Whether a text matched, and the steps it took.
+@derive(Copy)
+priv struct Matched { hit: bool, steps: u64 }
+
+/// `glob`, which stops without a match after `most` steps.
+priv fn glob_steps(pattern: str, text: str, most: u64) -> Matched {
+    if !has_any(pattern, "*?") { return Matched { hit: pattern == text, steps: 0 } }
+    let p = scalars(pattern)
+    let t = scalars(text)
+    let steps: u64 = 0
+    let pi: u64 = 0
+    let ti: u64 = 0
+    // Just past the last `*`, 0 before one, and where the text it takes ends.
+    let star: u64 = 0
+    let mark: u64 = 0
+    while ti < t.len() {
+        steps += 1
+        if steps > most + 1024 { return Matched { hit: false, steps } }
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            pi += 1
+            star = pi
+            mark = ti
+        } else if star > 0 {
+            pi = star
+            mark += 1
+            ti = mark
+        } else {
+            return Matched { hit: false, steps }
+        }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1 }
+    Matched { hit: pi == p.len(), steps }
+}
+
+priv fn comps(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.split("/") { if !c.is_empty() && c != "." { out.push(c.clone()) } }
+    out
+}
+
+/// `path` matches a path rule. A rule with no `/` matches a file name anywhere (`.env`, `*.pem`;
+/// `.env*` never matches an example). `~/…` matches under any home folder; `/…` the absolute path;
+/// other rules match under `root` when `anchored`, else at any depth (`.git/hooks/*`). `**` spans
+/// folders; a trailing `/*` covers everything under the folder.
+pub fn path_rule(pattern: str, path: str, root: Option<str>, anchored: bool, mut b: Budget) -> bool {
+    let pat = trim_end_of(pattern, "/")
+    if !pat.contains("/") {
+        let name = base(path)
+        return !(pat.starts_with(".env") && env_example(name)) && glob(pat, name, mut b)
+    }
+    if after(pat, "~/") is .Some(rest) {
+        let .Some(under) = home_rest(path) else { return false }
+        return comps_match(comps(rest), comps(under), mut b)[0]
+    }
+    if pat.starts_with("/") { return path.starts_with("/") && comps_match(comps(pat), comps(path), mut b)[0] }
+    if anchored {
+        let .Some(r) = root else { return false }
+        let .Some(rel) = after(path, r) else { return false }
+        return (rel.is_empty() || rel.starts_with("/")) && comps_match(comps(pat), comps(rel), mut b)[0]
+    }
+    let parts = comps(path)
+    let from = comps_match(comps(pat), parts, mut b)
+    for k in 0..parts.len() { if from[k] { return true } }
+    false
+}
+
+/// For each `k`, whether `pat` matches `path` from `k` on: a table filled from the last component
+/// back, so a rule with many `**` costs its length times the path's.
+priv fn comps_match(pat: Vec<str>, path: Vec<str>, mut b: Budget) -> Vec<bool> {
+    let n = path.len()
+    if !b.spend(pat.len() * (n + 1)) { return Vec.filled(n + 1, false) }
+    let ends: Vec<bool> = [k == n for k in 0..n + 1]
+    for back in 0..pat.len() {
+        let i = pat.len() - 1 - back
+        for k in 0..n {
+            if pat[i] == "**" {
+                let j = n - 1 - k
+                ends[j] = ends[j] || ends[j + 1]
+            } else {
+                ends[k] = if pat[i] == "*" && back == 0 { true } else { ends[k + 1] && glob(pat[i], path[k], mut b) }
+            }
+        }
+        if pat[i] != "**" { ends[n] = false }
+    }
+    ends
+}
+
+/// The part holds a shell wildcard: `*`, `?` or `[`.
+pub fn wild(part: str) -> bool { has_any(part, "*?[") }
+
+/// `word` with each `*`, `?` and `[` as a class that matches only that character, so a quoted
+/// `'dist*'` names the one file `dist*`.
+pub fn literal_glob(word: str) -> str { word.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]") }
+
+/// A path part `part` (maybe a shell glob) could name a file that `name` (maybe a glob) matches.
+/// A glob reaches a dot name only when it starts with a literal `.`, as the shell expands it, and a
+/// glob with no letter or digit of its own (`*`, `*.*`) is not taken to aim at a secret unless it
+/// starts with `.` (`.*` and `.???` do reach `.env`).
+pub fn could_be(part: str, name: str) -> bool {
+    if !wild(part) { return if wild(name) { glob_steps(name, part, 1 << 40).hit } else { part == name } }
+    if !part.starts_with(".") && (name.starts_with(".") || !own_letters(part)) { return false }
+    overlap(toks(part), toks(name))
+}
+
+/// A letter or digit of `part` stands outside its `[…]` classes.
+priv fn own_letters(part: str) -> bool {
+    let first = true
+    for piece in part.split("[") {
+        let own = if first { piece.clone() } else if split_once(piece, "]") is .Some(p) { p.1.clone() } else { "" }
+        first = false
+        for i in 0..own.len() { if is_alpha(own.byte(i)) || is_digit(own.byte(i)) { return true } }
+    }
+    false
+}
+
+/// One piece of a glob: a character, `?`, `*`, or a `[…]` class (its ranges, and whether `!` or
+/// `^` negates it).
+priv enum Tok {
+    Lit(u32)
+    Any
+    Star
+    Class { from: Vec<u32>, to: Vec<u32>, negated: bool }
+}
+
+priv fn Tok.takes(t: Tok, c: u32) -> bool {
+    match t {
+        .Lit(l) => l == c
+        .Any | .Star => c != '/'
+        .Class { from, to, negated } => {
+            let hit = false
+            for i in 0..from.len() { if from[i] <= c && c <= to[i] { hit = true } }
+            hit != negated
+        }
+    }
+}
+
+priv fn toks(pattern: str) -> Vec<Tok> {
+    let c = scalars(pattern)
+    let out: Vec<Tok> = []
+    // No `]` stands at or past here, so an unclosed `[` is not looked for twice.
+    let open_end = c.len()
+    let i: u64 = 0
+    while i < c.len() {
+        if c[i] == '*' {
+            out.push(.Star)
+        } else if c[i] == '?' {
+            out.push(.Any)
+        } else if c[i] == '[' && i < open_end {
+            let negated = i + 1 < c.len() && (c[i + 1] == '!' || c[i + 1] == '^')
+            let start = i + 1 + if negated { 1 } else { 0 }
+            let end = start + 1
+            while end < c.len() && c[end] != ']' { end += 1 }
+            if end < c.len() {
+                let from: Vec<u32> = []
+                let to: Vec<u32> = []
+                let k = start
+                while k < end {
+                    let range = k + 2 < end && c[k + 1] == '-'
+                    from.push(c[k])
+                    to.push(if range { c[k + 2] } else { c[k] })
+                    k += if range { 3 } else { 1 }
+                }
+                out.push(.Class { from, to, negated })
+                i = end
+            } else {
+                open_end = i
+                out.push(.Lit(c[i]))
+            }
+        } else {
+            out.push(.Lit(c[i]))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Some text matches both globs `a` and `b`.
+priv fn overlap(a: Vec<Tok>, b: Vec<Tok>) -> bool {
+    let wide = b.len() + 1
+    let seen: Vec<bool> = Vec.filled((a.len() + 1) * wide, false)
+    let todo: Vec<(u64, u64)> = [(0, 0)]
+    while todo.try_pop() is .Some(at) {
+        let i = at.0
+        let j = at.1
+        if seen[i * wide + j] { continue }
+        seen[i * wide + j] = true
+        if i == a.len() && j == b.len() { return true }
+        let star_a = i < a.len() && a[i] is .Star
+        let star_b = j < b.len() && b[j] is .Star
+        if star_a { todo.push((i + 1, j)) }
+        if star_b { todo.push((i, j + 1)) }
+        if i < a.len() && j < b.len() && meet(a[i], b[j]) { todo.push((if star_a { i } else { i + 1 }, if star_b { j } else { j + 1 })) }
+    }
+    false
+}
+
+/// A printable character both `x` and `y` take.
+priv fn meet(x: Tok, y: Tok) -> bool {
+    if x is .Lit(c) { return c >= ' ' && c <= '~' && y.takes(c) }
+    if y is .Lit(c) { return c >= ' ' && c <= '~' && x.takes(c) }
+    let c: u32 = ' '
+    while c <= '~' {
+        if x.takes(c) && y.takes(c) { return true }
+        c += 1
+    }
+    false
+}
+
+/// The most words a brace word expands to.
+const BRACE_WORDS: u64 = 64
+
+/// The words `word`'s braces expand to (`.{env,x}` gives `.env` and `.x`; a `{a..z}` range reads
+/// as `*`), expanded without recursion. A word too long or with too many braces to expand, or one
+/// that expands past 64 words, also counts as `flat`.
+pub fn braces(word: str, mut b: Budget) -> Vec<str> {
+    if !word.contains("{") { return [word.clone()] }
+    if word.len() > 4096 || std.text.count(word, "{") > BRACE_WORDS { return [flat(word)] }
+    let out: Vec<str> = []
+    let todo: Vec<str> = [word.clone()]
+    while todo.try_pop() is .Some(w) {
+        // Each brace may look to the word's end for the one that closes it.
+        if !b.spend(w.len() * (1 + std.text.count(w, "{"))) { return out }
+        let alts = first_brace(w)
+        if alts.is_empty() { out.push(w.clone()) }
+        for back in 0..alts.len() { todo.push(alts[alts.len() - 1 - back].clone()) }
+        if out.len() + todo.len() > BRACE_WORDS {
+            out.push(flat(word))
+            return out
+        }
+    }
+    out
+}
+
+/// The words the first brace of `word` that expands gives (one more than the most, at most); none
+/// when no brace does.
+priv fn first_brace(word: str) -> Vec<str> {
+    for open in 0..word.len() {
+        if word.byte(open) != '{' { continue }
+        let depth: u64 = 0
+        let commas: Vec<u64> = []
+        let close: u64 = 0
+        for j in open..word.len() {
+            let c = word.byte(j)
+            if c == '{' {
+                depth += 1
+            } else if c == '}' {
+                depth -= 1
+                if depth == 0 {
+                    close = j
+                    break
+                }
+            } else if c == ',' && depth == 1 {
+                commas.push(j)
+            }
+        }
+        if close == 0 { continue }
+        let front = word[..open].clone()
+        let back = word[close + 1..].clone()
+        if commas.is_empty() {
+            if word[open + 1..close].contains("..") { return ["${front}*${back}"] }
+            continue
+        }
+        let out: Vec<str> = []
+        let start = open + 1
+        commas.push(close)
+        for end in commas {
+            if out.len() > BRACE_WORDS { break }
+            out.push("${front}${word[start..end]}${back}")
+            start = end + 1
+        }
+        return out
+    }
+    []
+}
+
+/// `word` with each outermost `{…}` as one `*` (an unclosed `{` stays as it is), in one pass: what
+/// a word too big to expand is read as.
+priv fn flat(word: str) -> str {
+    // Where the brace opened at each place closes; 0 when it does not.
+    let close: Vec<u64> = Vec.filled(word.len(), 0)
+    let open: Vec<u64> = []
+    for i in 0..word.len() {
+        if word.byte(i) == '{' {
+            open.push(i)
+        } else if word.byte(i) == '}' {
+            if open.try_pop() is .Some(o) { close[o] = i }
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < word.len() {
+        if close[i] > 0 {
+            if !out.ends_with("*") { out.push("*") }
+            i = close[i] + 1
+        } else {
+            let to = step(word, i)
+            out.push(word[i..to])
+            i = to
+        }
+    }
+    out
+}

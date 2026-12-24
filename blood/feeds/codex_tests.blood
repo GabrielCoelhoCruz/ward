@@ -1,0 +1,220 @@
+/// Codex CLI through the rail's `PermissionRequest` hook. Codex shows its own prompt only after the
+/// hook returns, so every ask the rail cannot answer must pass at once. How it fails: a Codex ask
+/// lands on a Claude row; a tool or patch the rail cannot show whole is held; a diff shows other
+/// lines than the patch changes; Always reaches Codex; a row stays after its last ask.
+namespace ward.feeds
+
+/// Codex's hook input as Codex 0.174 sends it, plus what `ward hook codex` adds.
+priv fn cx(session: str, tool: str, input: std.json.Value) -> HookRequest {
+    HookRequest { agent: .Codex, session_id: session.clone(), cwd: "/work/app", tool_name: tool.clone(), tool_input: input.clone(), pid: .Some(51), transcript_path: .Some("/tmp/codex/sessions/rollout-s.jsonl") }
+}
+
+priv fn cx_input(command: str) -> std.json.Value { json_obj([("command", json_str(command)), ("description", json_str("Allow it outside the sandbox?"))]) }
+priv fn cx_bash(session: str, command: str) -> HookRequest { cx(session, "Bash", cx_input(command)) }
+priv fn cx_patch(session: str, text: str) -> HookRequest { cx(session, "apply_patch", json_obj([("command", json_str(text))])) }
+
+priv fn cx_arrive(mut b: Board, req: HookRequest, id: str) -> Arrival { codex_arrive(mut b, req, id, 1000, { _ => true }) }
+
+/// A one-file update of `src/a.rs` with these hunks.
+priv fn update(hunks: str) -> str { "*** Begin Patch\n*** Update File: src/a.rs\n$hunks\n*** End Patch" }
+
+test "a hook line with no agent is Claude's and a Codex line round-trips" {
+    let old = HookRequest.from_json(r#"{"session_id":"s1","cwd":"/w","tool_name":"Bash","tool_input":{"command":"ls"},"config":null,"pid":4}"#)?
+    assert old.agent == .Claude
+    let req = cx_bash("s1", "ls")
+    assert HookRequest.from_json(req.to_json())? == req
+}
+
+test "a command shows on a Codex row with allow and deny and no always" {
+    let b = Board.new()
+    assert cx_arrive(mut b, cx_bash("s1", "touch b.txt"), "a1") == .Shown
+    assert !has_row(b, .Claude, "s1")
+    let s = row(b, .Codex, "s1")
+    assert s.key.tool.label() == "Codex"
+    assert s.state() == .NeedsApproval
+    assert s.title == "app"
+    assert s.jump == .Codex(.Some(51))
+    assert s.pid == .Some(51)
+    assert s.transcript == .Some("/tmp/codex/sessions/rollout-s.jsonl")
+    assert top(b, .Codex, "s1") == Ask { id: "a1", kind: .Approval, summary: "shell: touch b.txt", since: 1000, live: true, reply: .Some(Reply { route: .Codex { session: "s1", ask: "a1" }, shape: .Permission([]) }) }
+}
+
+test "a Codex command shows exactly as it will run or passes" {
+    let b = Board.new()
+    assert cx_arrive(mut b, cx_bash("s1", "printf 'a\n  b' > out.txt"), "a1") == .Shown
+    assert top(b, .Codex, "s1").summary == "shell: printf 'a\n  b' > out.txt"
+    assert cx_arrive(mut b, cx_bash("s2", "echo safe\rrm -rf target"), "a2") == .Pass
+    assert !has_row(b, .Codex, "s2")
+}
+
+test "a tool or patch the rail cannot show whole passes at once" {
+    let b = Board.new()
+    for c in [("mcp__github__create_issue", "{'title':'x'}"), ("Bash", "{}"), ("Bash", "{'command':'  '}"), ("apply_patch", "{}")] { assert cx_arrive(mut b, cx("s1", c.0, q(c.1)), "a1") == .Pass }
+    let patches = [
+        "*** Begin Patch\n*** Update File: a.rs\n@@\n-a\n+b\n*** Update File: b.rs\n@@\n-c\n+d\n*** End Patch", "*** Begin Patch\n*** Update File: a.rs\n*** Move to: c.rs\n@@\n-a\n+b\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: a.rs\n*** End Patch", "*** Begin Patch\n*** Update File: a.rs\n@@\n?what\n*** End Patch", "*** Begin Patch\n*** Update File: a.rs\n*** End Patch", "not a patch",
+    ]
+    for text in patches { assert cx_arrive(mut b, cx_patch("s1", text), "a1") == .Pass }
+    // A diff that is too long or too wide for the row, as the rail lays it out.
+    assert codex_arrive(mut b, cx_patch("s1", update("@@\n-a\n+b")), "a1", 1000, { _ => false }) == .Pass
+    b.forget(Key.new(.Codex, "gone"))
+    assert cx_arrive(mut b, cx_bash("gone", "ls"), "a1") == .Pass
+    assert b.sessions.is_empty()
+}
+
+test "a patch shows its own diff, its counts and its hunk headers" {
+    let b = Board.new()
+    assert cx_arrive(mut b, cx_patch("s1", update("@@ fn main\n fn main() {\n-    old();\n+    new();\n+    more();\n }\n@@\n-x\n+y")), "a1") == .Shown
+    assert top(b, .Codex, "s1").summary == "apply_patch: /work/app/src/a.rs"
+    assert top(b, .Codex, "s1").edits_file()
+    let lines: Vec<DiffLine> = [.Hunk("fn main"), .Same("fn main() {"), .Del("    old();"), .Add("    new();"), .Add("    more();"), .Same("}"), .Gap, .Del("x"), .Add("y")]
+    assert hook_change(b, "a1") == .Some(Change { path: "/work/app/src/a.rs", lines, added: 3, removed: 2 })
+    // `@@ fn alpha` and `@@ fn beta` edit different functions with the same lines.
+    let _ = cx_arrive(mut b, cx_patch("s2", update("@@ fn alpha\n-x\n+y")), "a2")
+    let _ = cx_arrive(mut b, cx_patch("s3", update("@@ fn beta\n-x\n+y")), "a3")
+    assert hook_change(b, "a2") != hook_change(b, "a3")
+}
+
+test "a patch names its file from its own request's folder" {
+    let b = Board.new()
+    let _ = cx_arrive(mut b, cx_patch("s1", update("@@\n-a\n+b")), "a1")
+    let other = cx_patch("s1", update("@@\n-a\n+b"))
+    other.cwd = "/work/other"
+    let _ = cx_arrive(mut b, other, "a2")
+    let summaries = [a.summary.clone() for a in row(b, .Codex, "s1").asks]
+    assert summaries == ["apply_patch: /work/app/src/a.rs", "apply_patch: /work/other/src/a.rs"]
+    let _ = cx_arrive(mut b, cx_patch("s4", "*** Begin Patch\n*** Add File: /etc/x.conf\n+y\n*** End Patch"), "a4")
+    assert top(b, .Codex, "s4").summary == "apply_patch: /etc/x.conf"
+}
+
+test "a new file shows every line added" {
+    let change = codex_patch_change("*** Begin Patch\n*** Add File: notes.md\n+# Notes\n+\n+done\n*** End Patch\n", "/work/app")
+    assert change == .Some(Change { path: "/work/app/notes.md", lines: [.Add("# Notes"), .Add(""), .Add("done")], added: 3, removed: 0 })
+}
+
+test "a Codex patch shows the lines it changes" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let patch = ""
+        let want: Vec<DiffLine> = [.Add("first")]
+        let added: u64 = 1
+        let removed: u64 = 0
+        patch.push("+first\n")
+        for _ in 0..t.pick(12) {
+            let text = odd_text(mut t).replace("\n", "")
+            let kind = t.pick(4)
+            if kind == 0 {
+                patch.push(" $text\n")
+                want.push(.Same(text))
+            } else if kind == 1 {
+                patch.push("+$text\n")
+                want.push(.Add(text))
+                added += 1
+            } else if kind == 2 {
+                patch.push("-$text\n")
+                want.push(.Del(text))
+                removed += 1
+            } else {
+                patch.push("@@ h$kind\n")
+                want.push(.Hunk("h$kind"))
+            }
+        }
+        want.truncate(DIFF_LINES)
+        assert codex_patch_change("*** Begin Patch\n*** Update File: a.rs\n$patch*** End Patch\n", "/w") == .Some(Change { path: "/w/a.rs", lines: want, added, removed })
+    }
+}
+
+test "answers map to Codex's decision and always is refused" {
+    let to = Reply { route: .Codex { session: "s1", ask: "a1" }, shape: .Permission([]) }
+    assert hook_reply(to, .Allow)? == .Allow
+    assert hook_reply(to, .Deny(.Some(" use cargo clean ")))? == .Deny("use cargo clean")
+    assert hook_reply(to, .Deny(.None))? != .Deny("")
+    let always = try hook_reply(to, .AllowAlways)
+    assert always is .Err(e) && e.why == "Codex takes no Always from the rail"
+}
+
+test "a row leaves once its last ask is answered or its hook ends" {
+    let b = Board.new()
+    let _ = cx_arrive(mut b, cx_bash("s1", "ls"), "a1")
+    let _ = cx_arrive(mut b, cx_bash("s1", "pwd"), "a2")
+    hook_answered(mut b, "a1", false, 2000)
+    assert row(b, .Codex, "s1").asks.len() == 1
+    assert b.take_answered() == [1000]
+    hook_closed(mut b, "a2")
+    assert !has_row(b, .Codex, "s1")
+    let _ = cx_arrive(mut b, cx_bash("s2", "ls"), "a3")
+    hook_answered(mut b, "a3", true, 2000)
+    assert !has_row(b, .Codex, "s2")
+}
+
+test "a row takes Codex's thread name and keeps its folder without one" {
+    let index = "{\"id\":\"s1\",\"thread_name\":\"Create b.txt\"}\n{\"id\":\"s2\",\"thread_name\":\"Other\"}\ntorn line\n{\"id\":\"s1\",\"thread_name\":\"Fix the API tests\"}\n{\"id\":\"s3\",\"thread_name\":\"  \"}"
+    assert codex_thread_name(index, "s1") == .Some("Fix the API tests")
+    assert codex_thread_name(index, "s3").is_none()
+    assert codex_thread_name(index, "s9").is_none()
+    let b = Board.new()
+    let named = cx_bash("s1", "ls")
+    named.title = .Some("Fix the API tests")
+    let _ = cx_arrive(mut b, named, "a1")
+    assert row(b, .Codex, "s1").title == "Fix the API tests"
+}
+
+test "only the terminal UI is answered from the rail" {
+    assert codex_terminal_session(r#"{"type":"session_meta","payload":{"id":"s","originator":"codex-tui"}}"#)
+    for other in ["codex_exec", "t3code", "codex_vscode", ""] { assert !codex_terminal_session("{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\",\"originator\":\"$other\"}}") }
+    assert !codex_terminal_session("{\"type\":\"response_item\"}")
+    assert !codex_terminal_session("garbage")
+}
+
+// ---------------------------------------------------------------- any hook input
+
+priv fn any_request(mut t: std.Tape) -> HookRequest {
+    let tools = ["Bash", "Bash", "AskUserQuestion", "Edit", "Write", "apply_patch", "mcp__x__y"]
+    let text = odd_text(mut t)
+    let input = if t.bool() { cx_input(text) } else { odd_json(mut t, 3) }
+    HookRequest { agent: if t.bool() { .Codex } else { .Claude }, session_id: odd_text(mut t), cwd: odd_text(mut t), tool_name: tools[t.pick(tools.len())].clone(), tool_input: input, pid: .Some(1) }
+}
+
+test "a hook ask shows its own request and its command as it will run" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        for _ in 0..80 {
+            let req = any_request(mut t)
+            let b = Board.new()
+            let codex = req.agent is .Codex
+            let arrival = if codex { cx_arrive(mut b, req, "ask-1") } else { hook_arrive(mut b, req, "ask-1", 1000) }
+            if arrival is .Pass { continue }
+            let ask = top(b, if codex { .Codex } else { .Claude }, req.session_id)
+            let route: Route = if codex { .Codex { session: req.session_id.clone(), ask: "ask-1" } } else { .Claude { session: req.session_id.clone(), ask: "ask-1" } }
+            assert ask.reply is .Some(r) && r.route == route
+            if req.tool_name == "Bash" {
+                let command = str_at(req.tool_input, "command") ?? ""
+                assert shows_as_is(command)
+                assert ask.summary == "shell: $command"
+            }
+        }
+    }
+}
+
+test "the hook prints a decision only for an answer that fits" (seed: u64, mut t: std.Tape) {
+    for _ in 0..80 {
+        let choices: Vec<Choice> = []
+        for _ in 0..t.pick(4) {
+            let label = odd_text(mut t)
+            choices.push(Choice { value: label.clone(), label })
+        }
+        let asks = t.bool()
+        let custom = t.bool()
+        let question = odd_text(mut t)
+        let shape: Shape = if asks { .Question { question: question.clone(), field: question.clone(), choices: choices.clone(), custom } } else { .Permission([]) }
+        let text = if t.bool() && !choices.is_empty() { choices[0].value.clone() } else { odd_text(mut t) }
+        let answers: Vec<Answer> = [.Allow, .AllowAlways, .Deny(.Some(text.clone())), .Choose(text.clone()), .Text(text.clone())]
+        let kind = t.pick(5)
+        let said = try hook_reply(Reply { route: .Claude { session: "s", ask: "a" }, shape }, answers[kind])
+        let fits = if asks { (kind == 3 && choices.find_index({ c => c.value == text }).is_some()) || (kind == 4 && custom && !is_blank(text)) } else { kind == 0 || kind == 2 }
+        assert said.is_ok() == fits
+        let .Ok(hook) = said else { continue }
+        let printed = json_of(hook_decision(odd_json(mut t, 2), hook) ?? "") ?? .Null
+        assert str_path(printed, "/hookSpecificOutput/decision/behavior") == .Some(if kind == 2 { "deny" } else { "allow" })
+        if kind == 3 { assert at_path(printed, "/hookSpecificOutput/decision/updatedInput/answers") is .Some(a) && str_at(a.to_owned(), question) == .Some(text) }
+    }
+}

@@ -1,0 +1,386 @@
+/// Which program a command's words run, past its wrappers, and how its options read.
+namespace ward.core
+
+pub fn is_shell(name: str) -> bool { among(name, "sh bash zsh dash ksh fish ash") }
+pub fn is_downloader(name: str) -> bool { among(name, "curl wget http https xh fetch") }
+pub fn is_network(name: str) -> bool { among(name, "curl wget http https xh nc netcat ncat socat telnet ssh scp sftp rsync") }
+pub fn is_sql(name: str) -> bool { among(name, "psql mysql mariadb sqlite3 sqlcmd duckdb pgcli mycli") }
+
+/// A short flag cluster (`-rf`) that holds `flag`.
+pub fn short(word: str, flag: u8) -> bool {
+    if !word.starts_with("-") || word.starts_with("--") { return false }
+    for i in 0..word.len() { if word.byte(i) == flag { return true } }
+    false
+}
+
+/// A short flag cluster in `args` holds one of `flags`.
+pub fn any_short(args: Vec<str>, flags: str) -> bool {
+    args.any({ a => a.starts_with("-") && !a.starts_with("--") && has_any(a, flags) })
+}
+
+/// One of `args` is the long option `full` or a prefix of it, as git and GNU tools read an
+/// abbreviated option (`git reset --h` is `--hard`). A prefix another option shares makes the
+/// tool refuse the line, so reading it as `full` never misses what runs.
+pub fn long(args: Vec<str>, full: str) -> bool { args.any({ a => a.len() >= 3 && a.starts_with("--") && full.starts_with(a) }) }
+
+/// The word is an option; a lone `-` is not.
+pub fn flagged(word: str) -> bool { word.starts_with("-") && word.len() > 1 }
+
+/// `NAME=value`, as a prefix of a command or an argument.
+pub fn assignment(word: str) -> bool {
+    let i: u64 = 0
+    while i < word.len() && word.byte(i) != '=' {
+        let c = word.byte(i)
+        if !(is_alpha(c) || is_digit(c) || one_of(c, "_.-")) { return false }
+        i += 1
+    }
+    i > 0 && i < word.len() && word.byte(0) != '-'
+}
+
+/// The words that are not flags; after `--`, every word.
+pub fn positionals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = false
+    for a in args {
+        if !all && a == "--" { all = true } else if all || !flagged(a) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// The program `word` runs, whatever folder it is in, a GNU tool that Homebrew and MacPorts install
+/// with a `g` before its name (`gtimeout`, `grm`) under its usual one.
+pub fn program_name(word: str) -> str {
+    let name = base(word)
+    if after(name, "g") is .Some(n) {
+        if among(n, "timeout env nice nohup stdbuf xargs time rm unlink shred mv cp ln install chmod chown chgrp dd touch mkdir rmdir truncate tee sort sed tar find patch cat printenv base64") { return n }
+    }
+    name
+}
+
+/// An option a word gives, and its value when that word holds it too.
+pub struct Opt { pub name: str, pub value: Option<str> }
+
+/// The first option among `valued`, options that take a value, that the word `arg` gives:
+/// `--output=x`, `-ox`, `-uox`; no value when it is the next word (`--output`, `-o`, `-uo`). A long
+/// option may be cut short, as GNU tools read it. `clusters`: the program reads `-uo` as `-u -o`; one
+/// that does not (`cc -fno-x`, `arch -arm64`) has a one-letter option only at the start of a word.
+/// Every option with a value is read here.
+pub fn option(arg: str, valued: str, clusters: bool) -> Option<Opt> {
+    if !arg.starts_with("-") || arg.len() < 2 { return .None }
+    if arg.starts_with("--") {
+        let name = arg.clone()
+        let value: Option<str> = .None
+        if split_once(arg, "=") is .Some(p) {
+            name = p.0.clone()
+            value = .Some(p.1.clone())
+        }
+        if among(name, valued) { return .Some(Opt { name, value }) }
+        if name.len() > 2 { for v in valued.split(" ") { if v.starts_with("--") && v.starts_with(name) { return .Some(Opt { name: v.clone(), value }) } } }
+        return .None
+    }
+    if among(arg, valued) { return .Some(Opt { name: arg.clone(), value: .None }) }
+    // An option is a letter or a digit; past anything else (`-f.env`) stands a value.
+    for i in 1..arg.len() {
+        if !(is_alpha(arg.byte(i)) || is_digit(arg.byte(i))) || (i > 1 && !clusters) { break }
+        let flag = "-${arg[i..i + 1]}"
+        if among(flag, valued) { return .Some(Opt { name: flag, value: if i + 1 < arg.len() { .Some(arg[i + 1..].clone()) } else { .None } }) }
+    }
+    .None
+}
+
+/// `arg` gives one of the options `valued`, whose value is the next word.
+pub fn takes_next(arg: str, valued: str, clusters: bool) -> bool { if option(arg, valued, clusters) is .Some(o) { o.value.is_none() } else { false } }
+
+/// The value each of `args` gives one of the options `names`, where `others` take a value too.
+pub fn values_of(args: Vec<str>, names: str, others: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let valued = "${names} ${others}"
+    for i in 0..args.len() {
+        if option(args[i], valued, true) is .Some(o) {
+            if !among(o.name, names) { continue }
+            if o.value is .Some(v) { out.push(v.clone()) } else if i + 1 < args.len() { out.push(args[i + 1].clone()) }
+        }
+    }
+    out
+}
+
+/// Where the program starts in a command's words, whether `sudo` runs it, and whether `xargs` runs
+/// it on many inputs.
+@derive(Copy)
+pub struct Start { pub at: u64, pub sudo: bool = false, pub many: bool = false }
+
+/// Reads past `NAME=value`, shell keywords and wrappers that run the rest (`sudo`, `env`,
+/// `timeout 5`, `xargs -n 1`), with their options. A `for`/`case` header runs nothing.
+pub fn program_start(words: Vec<str>) -> Start {
+    let s = Start { at: 0 }
+    while s.at < words.len() {
+        let w = words[s.at].clone()
+        if w.contains("=") && !w.starts_with("-") {
+            s.at += 1
+            continue
+        }
+        let name = program_name(w)
+        if is_keyword(name) {
+            s.at += 1
+        } else if name == "function" {
+            // `function f { …; }`: the body after the name runs.
+            s.at += 2
+        } else if among(name, "for case select in") || (name == "command" && among(nth(words, s.at + 1), "-v -V")) {
+            s.at = words.len()
+        } else if is_wrapper(name) {
+            if among(name, "sudo doas") { s.sudo = true }
+            if name == "xargs" { s.many = true }
+            s.at += 1
+            while s.at < words.len() && flagged(words[s.at]) { s.at += if takes_next(words[s.at], valued(name), clustered(name)) { 2 } else { 1 } }
+            // A word of its own before the command (`timeout 5 …`).
+            if among(name, "timeout chroot taskset chrt") { s.at += 1 }
+        } else {
+            break
+        }
+    }
+    // A wrapper cut short (`timeout`, `sudo -u`) skips a word that is not there.
+    s.at = std.num.min(s.at, words.len())
+    s
+}
+
+/// The wrappers ward has long read past, and the ones it once took for a program it did not know.
+const KNOWN_WRAPPERS: str = "sudo doas env nohup time nice exec command builtin coproc xargs timeout stdbuf caffeinate chronic unbuffer ionice setsid busybox"
+const NEW_WRAPPERS: str = "arch sandbox-exec taskpolicy xcrun chroot taskset chrt strace dtruss"
+
+priv fn is_wrapper(name: str) -> bool { among(name, KNOWN_WRAPPERS) || among(name, NEW_WRAPPERS) }
+
+/// The one-letter options of the wrapper `name` combine.
+priv fn clustered(name: str) -> bool { !among(name, "arch xcrun") }
+
+/// The wrappers `words` hold one, or a cluster of options (`sudo -nu root`), that ward once took for
+/// the program itself, so it asked about the command and read each of its words as a file. It still
+/// does: what it reads past the wrapper only adds to that.
+pub fn new_wrapper(words: Vec<str>) -> bool {
+    let last = ""
+    for word in words {
+        let name = program_name(word)
+        if among(base(word), NEW_WRAPPERS) || (base(word) != name && is_wrapper(name)) { return true }
+        if !last.is_empty() && word.len() > 2 && !word.starts_with("--") && !among(word, valued(last)) && takes_next(word, valued(last), clustered(last)) { return true }
+        if is_wrapper(name) { last = name }
+    }
+    false
+}
+
+/// The folders the wrappers `words` change to before the command, each from the one before (`env -C
+/// dir`, `sudo -D dir`).
+pub fn wrapped_in(words: Vec<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let now = ""
+    let dir: Option<str> = .None
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if option(word, valued(now), clustered(now)) is .Some(o) {
+            let value = o.value.clone()
+            if value.is_none() {
+                value = words.get_cloned(i)
+                i += 1
+            }
+            // Of two in one wrapper, the last counts.
+            if (now == "env" && among(o.name, "-C --chdir")) || (now == "sudo" && among(o.name, "-D --chdir")) { dir = value }
+        } else if is_wrapper(program_name(word)) {
+            if dir is .Some(d) { dirs.push(d.clone()) }
+            dir = .None
+            now = program_name(word)
+        }
+    }
+    if dir is .Some(d) { dirs.push(d.clone()) }
+    dirs
+}
+
+/// The options of the wrapper `name` that take a value, from its macOS, BSD and GNU (util-linux) man
+/// pages. One whose value may only stand in the same word (`xargs --eof[=x]`) is not among them.
+priv fn valued(name: str) -> str {
+    match name {
+        "sudo" => "-u -g -C -D -p -h -r -t -T -R -U --user --group --close-from --chdir --prompt --host --role --type --command-timeout --chroot --other-user"
+        "doas" => "-u -C -a"
+        "env" => "-u -C -S -P -a -L -U --unset --chdir --split-string --argv0"
+        "nice" => "-n --adjustment"
+        "ionice" => "-n -c -p --class --classdata --pid"
+        "xargs" => "-I -n -P -L -d -a -s -E -J -R -S --max-args --max-procs --delimiter --arg-file --max-chars --process-slot-var"
+        "timeout" => "-s -k --signal --kill-after"
+        "exec" => "-a"
+        "time" => "-o -f --output --format"
+        "caffeinate" => "-t -w"
+        "stdbuf" => "-i -o -e --input --output --error"
+        "arch" => "-arch -e -d"
+        "sandbox-exec" => "-f -n -p -D"
+        "taskpolicy" => "-c -d -g -t -l -m -p -j -S"
+        "xcrun" => "-sdk --sdk -toolchain --toolchain"
+        "chroot" => "-u -g -G --userspec --groups"
+        "taskset" => "-p"
+        "chrt" => "-T -P -D --sched-runtime --sched-period --sched-deadline"
+        "strace" => "-e -o -p -s -u -E -a -O -S -P -I -b -X -U --trace --abbrev --verbose --raw --signal --status --read --write --fault --inject --attach --env --user --output --string-limit --columns --trace-path --interruptible --detach-on --summary-sort-by --summary-columns --argv0"
+        "dtruss" => "-n -p -t -b"
+        _ => ""
+    }
+}
+
+/// An `env -S text` (`--split-string`) among the wrappers of a command: its words from `at` up to `next`
+/// stand for the options before the `-S` in the same word (`-iS`) and what `text` splits into.
+pub struct Split { pub at: u64, pub next: u64, pub options: str, pub text: str }
+
+pub fn split_string(words: Vec<str>) -> Option<Split> {
+    let now = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let at = i
+        let word = words[i].clone()
+        i += 1
+        if option(word, valued(now), clustered(now)) is .Some(o) {
+            let text = o.value.clone()
+            if text is .None {
+                text = words.get_cloned(i)
+                i += 1
+            }
+            if now == "env" && among(o.name, "-S --split-string") {
+                let .Some(t) = text else { return .None }
+                let held = if o.value is .Some(v) { v.len() } else { 0 }
+                let options = if word.starts_with("--") { "" } else { word[..word.len() - held - 1].clone() }
+                return .Some(Split { at, next: i, options: if options.len() > 1 { options } else { "" }, text: t.clone() })
+            }
+        } else if is_wrapper(program_name(word)) {
+            now = program_name(word)
+        }
+    }
+    .None
+}
+
+/// The words `env -S` splits `text` into: at spaces and `\_`, with quotes and backslashes, and no other
+/// character a shell would act on.
+priv fn env_words(text: str) -> Vec<Word> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quoted: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        let ends = quoted == 0 && one_of(c, " \t\n\r\u{c}")
+        if quoted == 0 && one_of(c, "'\"") {
+            quoted = c
+            open = true
+            continue
+        }
+        if quoted != 0 && c == quoted {
+            quoted = 0
+            continue
+        }
+        if c == '\\' && i < text.len() {
+            c = text.byte(i)
+            i += 1
+            if c == '_' && quoted != '\'' {
+                ends = quoted == 0
+                c = ' '
+            } else if quoted == '\'' && !one_of(c, "'\\") {
+                word.push_byte('\\')
+            } else if one_of(c, "tnrfv") {
+                c = '\t'
+            }
+        }
+        if ends {
+            if open { words.push(std.text.from_utf8_lossy(word)) }
+            word.clear()
+            open = false
+        } else {
+            word.push_byte(c)
+            open = true
+        }
+    }
+    if open { words.push(std.text.from_utf8_lossy(word)) }
+    [Word { text: w.clone(), vars: var_names(w) } for w in words]
+}
+
+/// `s` as `env -S` runs it, the text split in its place, so options of `env` that lead the text and the
+/// words after it are read like any others. `.None` when it has no `env -S`.
+pub fn split_form(s: Simple) -> Option<Simple> {
+    let texts = s.texts()
+    let .Some(split) = split_string(head(texts, program_start(texts).at)) else { return .None }
+    let inner = env_words(split.text)
+    // What the shell expands in the text, and what it runs to make it.
+    if !inner.is_empty() {
+        for i in split.at..split.next {
+            inner[0].vars.append_cloned(s.words[i].vars)
+            inner[0].subs.append_cloned(s.words[i].subs)
+        }
+    }
+    let out = s.clone()
+    out.words = s.words.slice(0, split.at)
+    if !split.options.is_empty() { out.words.push(Word { text: split.options.clone() }) }
+    out.words.append_cloned(inner)
+    out.words.append_cloned(s.words.slice(split.next, s.words.len()))
+    .Some(out)
+}
+
+/// `words` hold an `env -S`, and the command line it runs.
+pub fn split_line(words: Vec<str>) -> Option<str> {
+    let .Some(s) = split_form(Simple { words: [Word { text: w.clone() } for w in words] }) else { return .None }
+    .Some(std.text.join([quote(w) for w in s.texts()], " "))
+}
+
+/// `words` run `env` with nothing but its options and `NAME=value` after it, so it prints the
+/// environment (`env`, `sudo env -0`, `env FOO=1`). `env -S '…'` runs its string instead.
+pub fn bare_env(words: Vec<str>) -> bool {
+    let at = words.len()
+    while at > 0 && program_name(words[at - 1]) != "env" { at -= 1 }
+    if at == 0 { return false }
+    while at < words.len() {
+        let w = words[at].clone()
+        let o = option(w, valued("env"), true)
+        if o is .Some(given) { if among(given.name, "-S --split-string") { return false } }
+        if !w.starts_with("-") && !assignment(w) { return false }
+        at += if takes_next(w, valued("env"), true) { 2 } else { 1 }
+    }
+    true
+}
+
+/// The program `words` run, after wrappers, when it is one a pipe's risk depends on, else empty; a
+/// lone `env` prints the environment.
+pub fn program_of(words: Vec<str>) -> str {
+    let start = program_start(words).at
+    if words.is_empty() { return "" }
+    let name = program_name(words[std.num.min(start, words.len() - 1)])
+    if start == words.len() && name != "env" { return "" }
+    if is_shell(name) || is_network(name) || is_sql(name) || among(name, "fetch env printenv set export declare echo printf cat zcat gunzip bzcat xzcat") { name } else { "" }
+}
+
+/// A substitution in `subs` downloads something (`$(curl …)`, `<(wget …)`).
+pub fn fetches(subs: Vec<str>) -> bool { subs.any({ body => lex(body).any({ s => is_downloader(program_of(s.texts())) }) }) }
+
+/// A substitution in `subs` decodes data (`$(echo … | base64 -d)`).
+pub fn decodes(subs: Vec<str>) -> bool { subs.any({ body => lex(body).any({ s => decoder(s.texts()) }) }) }
+
+/// `words` decode data: `base64 -d`, `xxd -r`, `openssl enc -d`, `gpg -d`, `uudecode`.
+pub fn decoder(words: Vec<str>) -> bool {
+    let start = program_start(words).at
+    if start >= words.len() { return false }
+    let args = tail(words, start + 1)
+    match program_name(words[start]) {
+        "base64" | "basenc" | "base32" => any_short(args, "dD") || args.contains("--decode")
+        "xxd" => any_short(args, "r") || args.contains("-revert")
+        "openssl" => among(nth(args, 0), "enc base64") && args.contains("-d")
+        "gpg" => any_short(args, "d") || args.contains("--decrypt")
+        "uudecode" => true
+        _ => false
+    }
+}
+
+/// What reaches the command's standard input as text: a heredoc, a `<<<` string, or the words an
+/// `echo`/`printf` before it prints into the pipe.
+pub fn stdin_text(s: Simple, prev: Option<Simple>) -> Option<str> {
+    if s.stdin is .Some(text) { return .Some(text.clone()) }
+    let .Some(p) = prev else { return .None }
+    let words = p.texts()
+    let start = program_start(words).at
+    if start >= words.len() { return .None }
+    let name = program_name(words[start])
+    if among(name, "echo printf") { return .Some(std.text.join(tail(words, start + 1), " ")) }
+    if name == "cat" && words.len() == start + 1 { p.stdin.clone() } else { .None }
+}

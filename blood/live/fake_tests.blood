@@ -1,0 +1,259 @@
+/// Fake tools for the feed tests: one local server that speaks HTTP, event streams and WebSocket from
+/// a script, a fake `t3`, and a key store in a file. Nothing here reaches a real tool.
+namespace ward.live
+
+/// What the server answers on the newest route that fits: `path` whole, or its start before a `*`.
+struct Route { path: str, status: u64 = 200, body: str = "{}" }
+
+/// What a WebSocket client's message gets back: to the first one that holds `when`, `send` with `ID`
+/// as its request id. Each entry is used once. `CLOSE` hangs up.
+struct Script { when: str, send: Vec<str> }
+
+struct Fake {
+    port: u16
+    stop: std.sync.Atomic<bool>
+    /// Each request's head and body, and each WebSocket message.
+    seen: std.sync.Mutex<Vec<str>>
+    routes: std.sync.Mutex<Vec<Route>>
+    /// What the event stream (`/api/event*`) says, and keeps saying as it grows. `CLOSE` hangs up.
+    events: std.sync.Mutex<Vec<str>>
+    lines: std.sync.Mutex<Vec<Script>>
+    /// `Authorization` values the WebSocket refuses.
+    refused: std.sync.Mutex<Vec<str>>
+}
+
+fn Fake.saw(f: Fake) -> Vec<str> { f.seen.with { mut s => s.clone() } }
+/// The requests that hold `what`.
+fn Fake.count(f: Fake, what: str) -> u64 { f.saw().count({ s => s.contains(what) }) }
+fn Fake.log(f: Fake, s: str) { f.seen.with { mut v => v.push(s.clone()) } }
+fn Fake.say(f: Fake, event: str) { f.events.with { mut v => v.push(event.clone()) } }
+fn Fake.route(f: Fake, path: str, status: u64, body: str) { f.routes.with { mut v => v.push(Route { path: path.clone(), status, body: body.clone() }) } }
+fn Fake.reply(f: Fake, when: str, send: Vec<str>) { f.lines.with { mut v => v.push(Script { when: when.clone(), send: send.clone() }) } }
+
+/// JSON written with single quotes.
+fn j(s: str) -> str { s.replace("'", "\"") }
+
+/// Serves one connection at a time until the test stops it. Several run side by side.
+fn serve_fake(f: Fake, listener: view std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    while !f.stop.load(.Acquire) {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        match move got {
+            .Ok(fd) => {
+                let _ = try serve_one(f, fd)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+/// Reads more, waiting up to `ms` for it. False when none came or the client hung up.
+priv fn more(f: Fake, fd: std.os.Fd, mut rx: std.bytes.Bytes, ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end && !f.stop.load(.Acquire) {
+        let got = try std.sys.Net.recv_upto(fd, mut rx, 65_536)
+        match got {
+            .Ok(n) => return n > 0
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    false
+}
+
+priv fn header(head: str, name: str) -> str {
+    for l in head.split("\r\n") {
+        if ward.feeds.split_once(l, ":") is .Some(kv) && std.text.lower(kv.0) == name { return ward.feeds.trim(kv.1) }
+    }
+    ""
+}
+
+priv fn serve_one(f: Fake, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if ward.feeds.split_once(text, "\r\n\r\n") is .Some(hb) {
+            let want = std.num.parse_u64(header(hb.0, "content-length")) ?? 0
+            if hb.1.len() >= want {
+                f.log(text)
+                let path = hb.0.split(" ")[1].clone()
+                if !header(hb.0, "upgrade").is_empty() { return serve_ws(f, fd, hb.0)? }
+                if path.starts_with("/api/event?") { return serve_events(f, fd)? }
+                let r = f.routes.with { mut all => {
+                    let hit = Route { path: "", status: 404, body: "{\"_tag\":\"NotFound\"}" }
+                    for x in all {
+                        let fits = if x.path.ends_with("*") { path.starts_with(x.path[..x.path.len() - 1]) } else { path == x.path }
+                        if fits {
+                            hit = Route { path: "", status: x.status, body: x.body.clone() }
+                        }
+                    }
+                    hit
+                } }
+                return std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${r.status} X\r\nContent-Type: application/json\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}"))?
+            }
+        }
+        if !more(f, fd, mut rx, 2_000) { return }
+    }
+}
+
+priv fn serve_events(f: Fake, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"))?
+    let said: u64 = 0
+    while !f.stop.load(.Acquire) {
+        let next = f.events.with { mut v => v.get_cloned(said) }
+        if next is .Some(line) {
+            said += 1
+            if line == "CLOSE" { return }
+            std.sys.Net.send(fd, std.bytes.of_str("$line\n\n"))?
+        } else { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn serve_ws(f: Fake, fd: std.os.Fd, head: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let auth = header(head, "authorization")
+    if f.refused.with({ mut v => v.contains(auth) }) { return std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 401 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))? }
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(header(head, "sec-websocket-key"))}\r\n\r\n"))?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if take_text(mut rx) is .Some(text) {
+            f.log(text)
+            let id = if ward.feeds.json_of(text) is .Some(v) { ward.feeds.str_at(v, "id") ?? "" } else { "" }
+            let send = f.lines.with { mut all => {
+                let out: Vec<str> = []
+                for i in 0..all.len() {
+                    if text.contains(all[i].when) {
+                        out = all[i].send.clone()
+                        all[i].when = "\0 used"
+                        break
+                    }
+                }
+                out
+            } }
+            for s in send {
+                if s == "CLOSE" { return }
+                std.sys.Net.send(fd, http.ws_encode_frame(true, 1, std.bytes.of_str(s.replace("ID", id)), .None))?
+            }
+        } else if !more(f, fd, mut rx, 60_000) { return }
+    }
+}
+
+/// The next whole masked text frame of a client; a control frame gives an empty text.
+priv fn take_text(mut rx: std.bytes.Bytes) -> Option<str> {
+    let b = rx.view_of()
+    if b.len() < 6 { return .None }
+    let n = (b[1] & 0x7F).to_u64()
+    let at: u64 = 2
+    if n == 126 {
+        n = b[2].to_u64() << 8 | b[3].to_u64()
+        at = 4
+    }
+    if b.len() < at + 4 + n { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..n { out.push_byte(b[at + 4 + i] ^ b[at + i % 4]) }
+    let text = if b[0] & 0x0F == 1 { std.text.from_utf8_lossy(out.view_of()) } else { "" }
+    rx.consume(at + 4 + n)
+    .Some(text)
+}
+
+/// A key in a file, so a test can take it away; `locked` is a Keychain that can't be read.
+layer KeyStore.InFile(path: str): KeyStore needs { std.sys.Fs } {
+    fn load() -> Option<ward.feeds.ApiKey> fails { Failed } {
+        let t = text_of(path) ?? return .None
+        if t == "locked" { fail Failed { why: "Keychain error -25308" } }
+        (try ward.feeds.ApiKey.parse(t)).ok()
+    }
+    fn store(key: ward.feeds.ApiKey) fails { Failed } { if (try std.sys.write_text(path, key.expose())).is_err() { fail Failed { why: "cannot write" } } }
+    fn delete() fails { Failed } { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// `t3` that numbers the tokens it issues and logs how it was called.
+priv const FAKE_T3: str = """
+    #!/bin/sh
+    echo "$$*" >> "$$0.log"
+    case "$$*" in *issue*) N=$$(grep -c issue "$$0.log"); echo "{\\"sessionId\\":\\"s-$$N\\",\\"token\\":\\"tok-$$N\\"}" ;; esac
+    """
+
+/// `claude` that prints `agents.json`, and `rex` that is up while `rex.up` exists and follows
+/// `rex.events`. Each logs how it was called.
+priv const FAKE_CLAUDE: str = """
+    #!/bin/sh
+    TOP=$$(dirname "$$(dirname "$$0")")
+    echo "$${CLAUDE_CONFIG_DIR:-default} $$*" >> "$$TOP/claude.log"
+    cat "$$TOP/agents.json"
+    """
+priv const FAKE_REX: str = """
+    #!/bin/sh
+    TOP=$$(dirname "$$(dirname "$$0")")
+    case "$$*" in
+      *"server status") if [ -e "$$TOP/rex.up" ]; then echo up; else echo "Error: Rex server is not running" >&2; exit 1; fi ;;
+      *events*) exec tail -n +1 -f "$$TOP/rex.events" ;;
+      *"block ls"*) echo '{"blocks":[]}' ;;
+      *" ls --json") echo '{"sessions":[]}' ;;
+    esac
+    """
+
+fn t3_log(p: Places) -> str needs { std.sys.Fs } { text_of("${t3_cli(p)}.log") ?? "" }
+
+/// Runs `body` with a fake server, set up by `set`, and a live ward whose feeds are `tools` and whose
+/// tools' files name that server. Its log, and why ward or the server failed.
+fn with_fake(tools: Vec<ward.feeds.Tool>, set: Fake -> () from { set }, body: (mut App, Link, Places, Fake) -> Vec<str> from { body }) -> Vec<str> needs { Live } fails { std.sys.IoError } {
+    let top = short_dir()?
+    defer { let _ = try std.sys.Fs.remove_tree(top) }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let at = "http://127.0.0.1:${port.to_u64()}"
+    let places = Places.under(top)
+    places.capy = "$at/api/v1"
+    std.sys.Fs.make_dir_all("$top/.local/state/opencode")?
+    std.sys.write_text(opencode_file(top), "{\"url\":\"$at\",\"password\":\"pw-secret\"}")?
+    std.sys.Fs.make_dir_all("${places.t3_home}/bin")?
+    std.sys.Fs.make_dir_all("${places.t3_home}/userdata")?
+    std.sys.write_text("${places.t3_home}/userdata/server-runtime.json", "{\"origin\":\"$at\"}")?
+    std.sys.write_text(t3_cli(places), FAKE_T3)?
+    Sock.set_mode(t3_cli(places), 0o755)?
+    std.sys.Fs.make_dir_all("$top/bin")?
+    std.sys.Fs.make_dir_all("$top/.claude/sessions")?
+    places.path = "$top/bin:/usr/bin:/bin"
+    std.sys.write_text("$top/agents.json", "[]")?
+    std.sys.write_text("$top/rex.events", "")?
+    for s in [("claude", FAKE_CLAUDE), ("rex", FAKE_REX)] {
+        std.sys.write_text("$top/bin/${s.0}", s.1)?
+        Sock.set_mode("$top/bin/${s.0}", 0o755)?
+    }
+    let f = Fake {
+        port, stop: std.sync.Atomic.new(false), seen: std.sync.Mutex.new([]), routes: std.sync.Mutex.new([]), events: std.sync.Mutex.new([])
+        lines: std.sync.Mutex.new([]), refused: std.sync.Mutex.new([])
+    }
+    set(f)
+    let link = Link.new()
+    let app = App { board: ward.feeds.Board.new() }
+    let feeds = Feeds { tools: tools.clone() }
+    let log: Vec<str> = provide { KeyStore.InFile("$top/key") } { scope {
+        let a = fork { serve_fake(f, listener) }
+        let b = fork { serve_fake(f, listener) }
+        let c = fork { serve_fake(f, listener) }
+        let d = fork { serve_fake(f, listener) }
+        let live = fork { run(link, places, feeds)? }
+        let log: Vec<str> = if until_listening(places.socket) { body(mut app, link, places, f) } else { ["ward did not start"] }
+        let from = std.sys.Clock.now()
+        link.stop()
+        if live.join() is .Err(e) { log.push("ward: ${e.why}") }
+        if std.sys.Clock.now() - from > 3 * SECOND { log.push("ward took more than 3 s to end") }
+        f.stop.store(true, .Release)
+        let _ = a.join()
+        let _ = b.join()
+        let _ = c.join()
+        let _ = d.join()
+        log
+    } }
+    if tools.contains(.T3) { log.push("revoked: ${t3_log(places).contains("auth session revoke")}") }
+    link.close()
+    let Fake { seen, routes, events, lines, refused, .. } = move f
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move routes)
+    let _ = std.sync.Mutex.into_inner(move events)
+    let _ = std.sync.Mutex.into_inner(move lines)
+    let _ = std.sync.Mutex.into_inner(move refused)
+    log
+}

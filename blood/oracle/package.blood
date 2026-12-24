@@ -1,0 +1,7 @@
+/// Answers the same cases as `crates/ward-core/examples/oracle.rs`, so `scripts/blood-parity` can
+/// compare the two firewalls.
+Package {
+    name: "ward.oracle"
+    entry: "ward.oracle.main"
+    deps: [Dep { name: "ward.core" }]
+}

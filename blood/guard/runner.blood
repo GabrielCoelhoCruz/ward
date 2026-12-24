@@ -1,0 +1,287 @@
+/// `ward run claude|codex`: one agent session under ward, with no edit to the user's own settings.
+/// Ported from `crates/ward-core/src/runner.rs`.
+///
+/// Claude Code gets a temp settings file through `--settings`, which Claude layers over the user's
+/// own settings. Codex gets a temp `CODEX_HOME` that links every entry of the real one except
+/// `hooks.json`, which ward writes fresh. Both live in one scratch folder that `execute` removes
+/// when the run ends.
+namespace ward.guard
+
+/// Why a run did not start: the text to show.
+pub struct RunFailed { pub why: str }
+
+/// `ward run`'s arguments: the agent, ward's own `--strict`, and the agent's args as typed.
+@derive(Eq, Show)
+pub struct RunArgs { pub target: Agent, pub strict: bool, pub args: Vec<str> }
+
+/// The policy mode the hooks read from `WARD_POLICY_MODE`: `strict` with `--strict`, else none, so
+/// the mode in the policy files holds.
+pub fn RunArgs.mode(a: RunArgs) -> Option<str> { if a.strict { .Some("strict") } else { .None } }
+
+priv const RUN_USAGE: str = "usage: ward run [--strict] claude|codex [args...]"
+
+/// Parses the args after `ward run`. Flags before the target are ward's; everything after it is the
+/// agent's, verbatim, except one `--` right after the target, which only separates.
+pub fn parse_run_args(args: Vec<str>) -> RunArgs fails { RunFailed } {
+    let strict = false
+    let i: u64 = 0
+    while i < args.len() && args[i] == "--strict" {
+        strict = true
+        i += 1
+    }
+    if i + 1 < args.len() && args[i] == "--" {
+        i += 1
+    } else if i < args.len() && args[i].starts_with("-") {
+        fail RunFailed { why: "ward run: unknown option `${args[i]}`\n$RUN_USAGE" }
+    }
+    if i >= args.len() { fail RunFailed { why: "ward run: name the agent to run\n$RUN_USAGE" } }
+    let target: Agent = if args[i] == "claude" { .Claude } else if args[i] == "codex" { .Codex } else {
+        fail RunFailed { why: "ward run: unknown agent `${args[i]}`; ward runs claude or codex\n$RUN_USAGE" }
+    }
+    i += 1
+    if i < args.len() && args[i] == "--" { i += 1 }
+    RunArgs { target, strict, args: args.slice(i, args.len()) }
+}
+
+/// A file to write, or a link to make at `path` that points to `holds`.
+@derive(Eq, Show)
+pub struct Item { pub path: str, pub holds: str }
+
+/// Everything one `ward run` needs. Every path in `files` and `links` lies inside `scratch`.
+@derive(Eq, Show)
+pub struct RunPlan {
+    pub program: str
+    pub args: Vec<str>
+    pub vars: Vec<(str, str)> = []
+    pub files: Vec<Item> = []
+    pub links: Vec<Item> = []
+    /// The folder the run owns, removed when it ends.
+    pub scratch: str
+}
+
+/// The variable `ward hook` reads for the rail's socket.
+pub const SOCKET_ENV: str = "WARD_CLAUDE_SOCKET"
+
+/// How long Claude lets each ward hook run. Left unset, Claude's shorter default would kill a
+/// `PreToolUse` hook that waits on the rail, and the call would run.
+priv const CLAUDE_TIMEOUT_S: u64 = 3600
+priv const CODEX_TIMEOUT_S: u64 = 660
+/// The Codex tools the rail can show.
+priv const CODEX_MATCHER: str = "^(Bash|apply_patch)$"
+
+/// Plans `claude` with a temp settings file that adds ward's `PreToolUse` and `PermissionRequest`
+/// hooks. A `--settings` the user passed (a path or inline JSON) is merged into that file, its own
+/// hooks first, and dropped from the args, so Claude still reads one `--settings`. Settings ward
+/// cannot read or merge stop the run.
+pub fn plan_claude_run(bin: str, args: Vec<str>, scratch: str, socket: Option<str>, mode: Option<str>) -> RunPlan needs { std.sys.Fs } fails { RunFailed } {
+    let path = std.path.join(scratch, "claude-settings.json")
+    let all: Vec<str> = ["--settings", path.clone()]
+    let theirs: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a != "--settings" && !a.starts_with("--settings=") {
+            all.push(a)
+            continue
+        }
+        if a == "--settings" && i >= args.len() { fail RunFailed { why: "ward run: --settings needs a value" } }
+        if theirs.is_some() { fail RunFailed { why: "ward run: pass --settings once; ward merges it with its own hooks" } }
+        if a == "--settings" {
+            theirs = .Some(args[i].clone())
+            i += 1
+        } else {
+            theirs = .Some(a[11..].clone())
+        }
+    }
+    let settings = if theirs is .Some(value) { read_settings(value)? } else { known("{}") }
+    let command = hook_command(bin, "claude")
+    try {
+        settings = add_hook(settings, "PreToolUse", hook_group("*", "$command --pre-tool", CLAUDE_TIMEOUT_S, ""))?
+        settings = add_hook(settings, "PermissionRequest", hook_group("*", command, CLAUDE_TIMEOUT_S, ""))?
+    } catch {
+        BadSettings { why } => fail RunFailed { why: "ward run: --settings ${theirs ?? ""}: $why" }
+    }
+    RunPlan { program: "claude", args: all, vars: ward_vars(socket, mode), files: [Item { path, holds: pretty(settings) }], scratch: scratch.clone() }
+}
+
+/// Plans `codex` with `CODEX_HOME` set to `<scratch>/codex-home`: a link to each entry of
+/// `real_home` (sign-in, config, sessions) except `hooks.json`, and a `hooks.json` that holds only
+/// ward's hooks. The real `hooks.json` is never read or written.
+pub fn plan_codex_run(bin: str, args: Vec<str>, real_home: str, scratch: str, socket: Option<str>, mode: Option<str>) -> RunPlan needs { std.sys.Fs } fails { RunFailed } {
+    let home = std.path.join(scratch, "codex-home")
+    let names: Vec<str> = []
+    try {
+        for e in std.sys.Fs.list(real_home)? { if e.name != "hooks.json" { names.push(e.name.clone()) } }
+    } catch {
+        std.sys.IoError { kind, path } => if !(kind is .NotFound) {
+            fail RunFailed { why: "ward run: $real_home: ${io_text(std.sys.io(kind, path))}" }
+        }
+    }
+    names.sort()
+    let command = hook_command(bin, "codex")
+    let hooks = known("{}")
+    try {
+        hooks = add_hook(hooks, "PreToolUse", hook_group(CODEX_MATCHER, "$command --pre-tool", CODEX_TIMEOUT_S, ""))?
+        hooks = add_hook(hooks, "PermissionRequest", hook_group(CODEX_MATCHER, command, CODEX_TIMEOUT_S, "Waiting for your answer in ward"))?
+    } catch {
+        BadSettings { why } => fail RunFailed { why: "ward run: $why" }
+    }
+    let vars = ward_vars(socket, mode)
+    vars.push(("CODEX_HOME", home.clone()))
+    let links: Vec<Item> = [Item { path: std.path.join(home, n), holds: std.path.join(real_home, n) } for n in names]
+    RunPlan { program: "codex", args: args.clone(), vars, files: [Item { path: std.path.join(home, "hooks.json"), holds: pretty(hooks) }], links, scratch: scratch.clone() }
+}
+
+priv fn ward_vars(socket: Option<str>, mode: Option<str>) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    if mode is .Some(m) { vars.push(("WARD_POLICY_MODE", m.clone())) }
+    vars.push(("WARD_EPHEMERAL", "1"))
+    if socket is .Some(s) { vars.push((SOCKET_ENV, s.clone())) }
+    vars
+}
+
+/// `<bin> hook <agent>`, the binary single-quoted when it holds more than `[A-Za-z0-9/._-]`.
+priv fn hook_command(bin: str, agent: str) -> str {
+    let plain = true
+    for i in 0..bin.len() { if !std.text.is_ascii_alnum(bin.byte(i)) && !ward.core.one_of(bin.byte(i), "/-_.") { plain = false } }
+    if plain { "$bin hook $agent" } else { "'${bin.replace("'", "'\\''")}' hook $agent" }
+}
+
+priv fn hook_group(matcher: str, command: str, timeout_s: u64, status: str) -> std.json.Value {
+    let shown = if status.is_empty() { "" } else { ",\"statusMessage\":${js(status)}" }
+    known("{\"matcher\":${js(matcher)},\"hooks\":[{\"type\":\"command\",\"command\":${js(command)},\"timeout\":$timeout_s$shown}]}")
+}
+
+/// `settings` with `group` after the groups already in `hooks.<event>`.
+priv fn add_hook(settings: std.json.Value, event: str, group: std.json.Value) -> std.json.Value fails { BadSettings } {
+    let hooks = settings.get("hooks") ?? known("{}")
+    if !hooks.is_object() { fail BadSettings { why: "`hooks` is not an object" } }
+    let groups = hooks.get(event) ?? known("[]")
+    if !groups.is_array() { fail BadSettings { why: "`hooks.$event` is not a list" } }
+    let all = elements(groups)
+    all.push(group.clone())
+    with_key(settings, "hooks", with_key(hooks, event, listed(all)))
+}
+
+priv fn pretty(v: std.json.Value) -> str {
+    let text = v.encode()
+    "${std.json.format_pretty(text) ?? text}\n"
+}
+
+/// A `--settings` value as Claude reads it: inline JSON when it starts with `{`, else a file.
+priv fn read_settings(value: str) -> std.json.Value needs { std.sys.Fs } fails { RunFailed } {
+    let text = try { if trimmed(value).starts_with("{") { value.clone() } else { std.sys.Fs.read_text(value)? } } catch {
+        std.sys.IoError { kind, path } => fail RunFailed { why: "ward run: --settings $value: ${io_text(std.sys.io(kind, path))}" }
+        std.Malformed { .. } => fail RunFailed { why: "ward run: --settings $value: stream did not contain valid UTF-8" }
+    }
+    let v = try { std.json.Value.parse(text)? } catch { e => fail RunFailed { why: "ward run: --settings $value: not valid JSON (${e.format()})" } }
+    if !v.is_object() { fail RunFailed { why: "ward run: --settings $value: not a JSON object" } }
+    v
+}
+
+/// A fresh `<parent>/ward-run-…` path, not yet created.
+pub fn unique_scratch_dir(parent: str) -> str needs { std.sys.Process, std.sys.Clock } { std.path.join(parent, unique("ward-run")) }
+
+/// Creates `plan.scratch`, which must not exist yet, writes its files, and makes each link whose
+/// target exists. A path outside the folder, or any failure, removes what was made.
+pub fn materialize(plan: RunPlan) needs { std.sys.Fs } fails { RunFailed } {
+    let at = plan.scratch.clone()
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(at) ?? "/")?
+        std.sys.Fs.create_dir_mode(at, 0x1C0)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .Exists { fail RunFailed { why: "ward run: $at already exists; ward uses a fresh folder for each run" } }
+            fail RunFailed { why: "ward run: $at: ${io_text(std.sys.io(kind, path))}" }
+        }
+    }
+    errdefer remove_scratch(plan.scratch)
+    try {
+        for f in plan.files {
+            at = f.path.clone()
+            inside(plan.scratch, at)?
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? "/")?
+            std.sys.write_text(at, f.holds)?
+        }
+        for l in plan.links {
+            at = l.path.clone()
+            inside(plan.scratch, at)?
+            if look_through(l.holds).is_none() { continue }
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? "/")?
+            std.sys.Fs.symlink(l.holds, at)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail RunFailed { why: "ward run: $at: ${io_text(std.sys.io(kind, path))}" }
+        RunFailed { why } => fail RunFailed { why }
+    }
+}
+
+priv fn inside(scratch: str, path: str) fails { RunFailed } {
+    let ok = path.starts_with("$scratch/") && path.len() > scratch.len() + 1
+    for part in path.split("/") { if part == ".." { ok = false } }
+    if !ok { fail RunFailed { why: "ward run: $path is outside the run's folder $scratch" } }
+}
+
+/// Removes a run's folder. Links are removed, never followed, so their targets survive.
+pub fn remove_scratch(scratch: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(scratch) }
+
+/// Makes the plan's folder, runs its program with the terminal's stdin, stdout and stderr, and
+/// returns its exit code (128 + the signal when a signal ended it). The folder is removed when the
+/// program ends, also when it fails to start. While the program runs, ward ignores the terminal's
+/// Ctrl-C, Ctrl-\ and hangup, which the program gets too, so ward outlives it to clean up.
+pub fn execute(plan: RunPlan) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals } fails { RunFailed } {
+    materialize(plan)?
+    defer remove_scratch(plan.scratch)
+    let cmd = std.sys.command(plan.program)
+    cmd.args = plan.args.clone()
+    cmd.env = .Some(environment(plan.vars, []))
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let status = try {
+        let child = std.sys.spawn_io(cmd, options)?
+        // Only after the agent starts: it must still get its own Ctrl-C.
+        let quiet = (try std.sys.Signals.open([.Hup, .Int, .Quit])).ok()
+        let ended = try std.sys.IoChild.wait(move child)
+        if move quiet is .Some(watcher) { let _ = try std.sys.Signals.close(move watcher) }
+        ended?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { fail RunFailed { why: "ward run: `${plan.program}` is not on PATH" } }
+            fail RunFailed { why: "ward run: ${plan.program}: ${io_text(std.sys.io(kind, path))}" }
+        }
+    }
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128 + number
+        .Unknown => 1
+    }
+}
+
+/// The `.ward.toml` that `ward init` writes at a repo's root.
+pub fn default_repo_policy_toml(repo_name: str) -> str {
+    let name = ""
+    for c in repo_name.chars() { name.push(if is_control(c) { " " } else { std.text.from_scalar(c) }) }
+    """
+    # .ward.toml for $name: how ward guards coding agents in this repo.
+    # Commit it so everyone who runs an agent here gets the same rules.
+
+    # guard: agents work freely; risky commands wait for you on the rail.
+    # strict: every command and file edit waits for you.
+    mode = "guard"
+
+    # Save the work tree before an agent changes it, so any step can be undone.
+    checkpoint = true
+
+    # Commits, pushes and resets on these branches always wait for you.
+    protected_branches = ["main", "master"]
+
+    # Rules for commands and paths. `*` inside a word matches any text; a trailing `*` matches
+    # further words. Wildcard allow rules cover everyday commands, never red-zone commands.
+    #
+    # allow_commands = ["make dist", "docker compose *"]
+    # deny_commands = ["terraform destroy *"]
+    # allow_paths = ["generated/**"]   # a repo file cannot open paths outside the repo
+    # deny_paths = ["secrets/**"]
+
+    """
+}

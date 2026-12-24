@@ -1,0 +1,177 @@
+/// The `PreToolUse` hook as two processes. A hook that dies or runs past its time makes no decision,
+/// and in a session that asks nothing the call then runs. So the steps that read what an agent or a
+/// repo wrote (parsing the call, judging it, the checkpoint) run in a child, and this process, which
+/// only waits, answers for it when it traps, overflows its stack, stalls or says something else: as
+/// for input it cannot read (`unreadable_may_run_unseen`). The wait for a person's answer is in this
+/// process, under no such limit. Ported from `crates/ward-cli/src/supervise.rs`.
+///
+/// The child is this same program with `--judge` after the hook's own arguments. It reads the length
+/// of the hook's input on one line and then the input, and prints one line of JSON: the `Judged` call,
+/// or `null` for input that is no tool call. On a line that says `save` it takes the checkpoint and
+/// prints a second one: `{"failed":null}`, or why not. A length after `?` asks another question of the
+/// input the first child died of: whether the call could run unseen.
+namespace ward.guard
+
+/// How long judging a call may take. It takes a few hundredths of a second; its own limits on work end
+/// it within about one.
+const JUDGE_MS: u64 = 5000
+/// How long a checkpoint may take. The first one of a large repo reads every file in it.
+const SAVE_MS: u64 = 300000
+/// When the hook must have answered, after any wait on the rail and the terminal: Codex stops it at
+/// 660 s.
+const HOOK_MS: u64 = 655000
+
+/// Where the child may be made to crash or stall. The program ward ships provides `Fault.Never`;
+/// `ward.faulty`, a program for the tests alone, provides one that can.
+pub service Fault {
+    /// Called as `step` (`judge` or `save`) begins.
+    fn at(step: str)
+    /// The time a checkpoint may take, in place of `SAVE_MS`.
+    fn save_ms() -> Option<u64>
+}
+
+pub layer Fault.Never: Fault {
+    fn at(_step: str) {}
+    fn save_ms() -> Option<u64> { .None }
+}
+
+/// What the child says of a checkpoint.
+@derive(std.Json)
+struct Saved { failed: Option<str> }
+
+/// What the hook prints for its input `stdin`, `None` for nothing. `judge`: the command that starts the
+/// child.
+pub fn supervised(agent: Agent, stdin: str, env: HookEnv, judge: Vec<str>) -> Option<str> needs { Firewall, Fault } {
+    let started = std.sys.Clock.now()
+    let reply: Reply = try {
+        let child = start_child(judge)?
+        let heard = std.bytes.Bytes.new()
+        let judged = hear(mut child, "${stdin.len()}\n$stdin", mut heard, JUDGE_MS)
+        if judged.is_empty() {
+            std.sys.IoChild.abort(move child)
+            return output(agent, unfinished(agent, stdin, "judging this call", judge))
+        }
+        let saves = false
+        let reply: Reply = match read_judged(judged) {
+            .Judged(call) => {
+                saves = call.saves
+                answer(agent, stdin, env, call)
+            }
+            .Unread => unread(agent, stdin)
+            .Garbled => unfinished(agent, stdin, "judging this call", judge)
+        }
+        if saves && !(reply is .Deny(_)) {
+            let spent = (std.sys.Clock.now() - started) / 1_000_000
+            let left = std.num.max(if spent < HOOK_MS { HOOK_MS - spent } else { 0 }, JUDGE_MS)
+            let said = hear(mut child, "save\n", mut heard, std.num.min(Fault.save_ms() ?? SAVE_MS, left))
+            let saved = (try std.json.decode<Saved>(said)).ok()
+            reply = if saved is .Some(s) { after_save(reply, s.failed, env) } else { unfinished(agent, stdin, "saving the work tree", judge) }
+        }
+        std.sys.IoChild.abort(move child)
+        reply
+    } catch {
+        std.sys.IoError { .. } => unfinished(agent, stdin, "judging this call", judge)
+    }
+    output(agent, reply)
+}
+
+/// What the child's first line says.
+enum Heard { Judged { call: Judged }, Unread, Garbled }
+
+fn read_judged(line: str) -> Heard {
+    if line == "null" { return .Unread }
+    try { .Judged(std.json.decode<Judged>(line)?) } catch { std.json.Bad { .. } => .Garbled }
+}
+
+/// The reply when `step` did not come to its end. The child may have died of reading the same input, so
+/// another one reads it; with no answer from that, the call could run unseen.
+fn unfinished(agent: Agent, stdin: str, step: str, judge: Vec<str>) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    let blocked: Reply = .Deny("ward blocked: it could not finish $step, and the call could run unseen.")
+    try {
+        let child = start_child(judge)?
+        let heard = std.bytes.Bytes.new()
+        let told = hear(mut child, "?${stdin.len()}\n$stdin", mut heard, 1000)
+        std.sys.IoChild.abort(move child)
+        if told == "false" { .Pass } else { blocked }
+    } catch { std.sys.IoError { .. } => blocked }
+}
+
+/// The child, in a group of its own, so what it started (git) stops with it.
+fn start_child(judge: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(judge.get_cloned(0) ?? "")
+    cmd.args = judge.slice(std.num.min(1, judge.len()), judge.len())
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// Tells the child `text` and gives its next line, all within `limit_ms`; empty when it gives none. `heard`: what it has said
+/// past the lines already taken.
+fn hear(mut child: std.sys.IoChild, text: str, mut heard: std.bytes.Bytes, limit_ms: u64) -> str needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let bytes = std.bytes.of_str(text)
+    let sent: u64 = 0
+    // A child that reads nothing never holds this process: a full pipe is tried again until the time is up.
+    while sent < bytes.len() {
+        try { sent += child.write_some(bytes[sent..])? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) || std.sys.Clock.now() >= until { return "" }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    loop {
+        let said = std.text.from_utf8_lossy(heard)
+        if (try said.find("\n")).ok() is .Some(end) {
+            let line = said[..end].clone()
+            let rest = said[end + 1..].clone()
+            heard.clear()
+            heard.push_str(rest)
+            return line
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { return "" }
+        let n = try { child.read_stdout_within(mut heard, until - now)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return "" }
+    }
+}
+
+/// The child's side: `hook claude|codex --pre-tool --judge`.
+pub fn judge_hook(agent: Agent) needs { Firewall, Fault } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let head = take_line(mut got)?
+    let asks = head.starts_with("?")
+    let size = std.num.parse_u64(if asks { head[1..].clone() } else { head }) ?? 0
+    while got.len() < size { if std.sys.Stdio.read_in(mut got)? == 0 { return } }
+    let input = std.text.from_utf8_lossy(got.view_of()[..size])
+    if asks {
+        std.sys.Stdio.write_out("${unreadable_may_run_unseen(input, agent)}\n")?
+        return
+    }
+    let after = std.bytes.Bytes.new()
+    after.push_bytes(got.view_of()[size..])
+    Fault.at("judge")
+    let .Some(req) = parse_request(input, agent) else {
+        std.sys.Stdio.write_out("null\n")?
+        return
+    }
+    let e = judge(req, HookEnv.from_env())
+    std.sys.Stdio.write_out("${std.json.encode<Judged>(e.call)}\n")?
+    if take_line(mut after)? != "save" { return }
+    Fault.at("save")
+    std.sys.Stdio.write_out("${std.json.encode<Saved>(Saved { failed: save(req, e.root) })}\n")?
+}
+
+/// The next line on stdin, `got` holding what was read past it; empty at the end of the input.
+fn take_line(mut got: std.bytes.Bytes) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        for i in 0..got.len() {
+            if got.view_of()[i] == '\n' {
+                let line = std.text.from_utf8_lossy(got.view_of()[..i])
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(got.view_of()[i + 1..])
+                got = rest
+                return line
+            }
+        }
+        if std.sys.Stdio.read_in(mut got)? == 0 { return "" }
+    }
+}

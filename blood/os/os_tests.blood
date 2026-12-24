@@ -1,0 +1,17 @@
+/// Failure modes: a message kind nobody knows is taken for a click; a menu line's id is lost.
+namespace ward.os
+
+test "messages become events, and an unknown one or a bare wake is nothing" {
+    let sent: Vec<(u32, u32)> = [(1, 0), (2, 7), (3, 0), (4, 1), (4, 0), (0, 0), (99, 1)]
+    assert events_of(sent) == [Event.Icon, .Menu(7), .Hotkey, .Notices(true), .Notices(false)]
+}
+
+test "a click on a notification names the one it was, and on another program's nothing" {
+    assert notice_number(notice_id(4_294_967_295)) == .Some(4_294_967_295) && notice_number(notice_id(7)) == .Some(7)
+    for id in ["", "7", "ward-blood-", "ward-blood-x", "ward-blood-4294967296", "ward-done-7"] { assert notice_number(id).is_none() }
+    assert events_of([(NOTICE_CLICK, 7)]) == [Event.NoticeClick(7)]
+}
+
+test "each shortcut is its own event" {
+    assert events_of([(HOTKEY, SHOW_KEY), (HOTKEY, ANSWER_KEY)]) == [Event.Hotkey, .AnswerKey]
+}

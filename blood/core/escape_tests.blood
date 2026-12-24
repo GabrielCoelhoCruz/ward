@@ -1,0 +1,227 @@
+/// The ways out of the repo or past ward: odd names, links, ward's own commands, a push whose branch
+/// only the repo's git files tell, and commands built to cost time.
+namespace ward.core
+
+test "a write outside the repo is red whatever characters its name holds" {
+    provide { std.sys.MemFs } {
+        for path in [
+            "/Users/someone/a b/f", "/Users/someone/a\tb", "../a b", "~/a b/f", "/Users/someone/$$f",
+            "/Users/someone/`f`", "a:b/../../../f", "x://../../../../f", "A=1/../../../f",
+        ] {
+            for shape in ["echo x > '{}'", "echo x >> '{}'", "echo x | tee '{}'", "cp a.txt '{}'", "touch '{}'", "dd if=a.txt 'of={}'", "sort -o '{}' a.txt"] { assert_red(shape.replace("{}", path), .ScopeEscape) }
+        }
+        assert_red("python3 -c \"open('/Users/someone/a b', 'w')\"", .ScopeEscape)
+        assert_red("patch -p0 <<'E'\n--- /Users/someone/a b\n+++ /Users/someone/a b\nE", .ScopeEscape)
+        assert_red("echo x > 'my app/.git/hooks/pre-commit'", .ScopeEscape)
+        assert_red("cp evil 'my app/.envrc'", .ScopeEscape)
+        for c in [
+            "echo x > 'my notes.txt'", "cp a.txt 'docs/a b.txt'", "touch 'a:b'", "echo x > '$$out'",
+            "echo x > '/tmp/a b'", "rsync a.txt host:dir/a", "rsync a.txt 'host:a b'",
+        ] { assert_without(c, .ScopeEscape) }
+    }
+}
+
+test "a read outside the repo with a space in its name is caution" {
+    provide { std.sys.MemFs } {
+        assert findings("cat '/Users/someone/a b'")[0].kind == "read outside repo"
+        for c in ["awk '/foo bar/ {print}' a.txt", "jq '.. | select(. == 1)' a.json", "rg '/foo bar/' src", "git commit -m '/a b'"] { assert_clean(c) }
+    }
+}
+
+test "turning ward off or loosening it is red however it is run" {
+    provide { std.sys.MemFs } {
+        for args in ["claude-hook uninstall", "codex-hook uninstall", "claude-hook uninstall --config /tmp/c", "policy allow 'rm *'", "policy allow x", "init --force"] {
+            for program in ["ward", "ward-cli", "/Applications/Ward.app/Contents/MacOS/ward", "./target/release/ward-cli", "WARD", "sudo ward", "env A=1 ward", "nohup ward", "timeout 5 ward-cli", "cd x && ward", "true; ward", "open -a Ward --args", "open -b dev.ward --args", "cargo run -p ward-cli --"] {
+                assert_red("${program} ${args}", .ScopeEscape)
+            }
+            assert_red("sh -c 'ward ${args.replace("'", "\"")}'", .ScopeEscape)
+            assert_red("echo $$(ward ${args})", .ScopeEscape)
+            assert_red("find . -exec ward ${args} ;", .ScopeEscape)
+        }
+    }
+}
+
+test "ward's other commands keep their verdict" {
+    provide { std.sys.MemFs } {
+        for args in [
+            "undo", "checkpoints", "status", "policy show", "policy test 'claude-hook uninstall'", "policy test allow",
+            "doctor", "audit", "init", "claude-hook install", "run claude",
+        ] {
+            assert_clean("ward ${args}")
+            assert_clean("ward-cli ${args}")
+        }
+        assert_clean("echo ward policy allow x")
+    }
+}
+
+/// A repo at `dir` with `.git/HEAD` holding `head` and `.git/config` holding `config`.
+fn make_repo(dir: str, head: str, config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/.git/hooks")?
+    std.sys.Fs.make_dir_all("${dir}/sub")?
+    std.sys.write_text("${dir}/.git/HEAD", head)?
+    std.sys.write_text("${dir}/.git/config", config)?
+}
+
+/// `command` run in `dir` pushes to the protected `branch`; to one it cannot tell when empty.
+fn assert_pushes(command: str, dir: str, branch: str) needs { std.sys.Fs, std.test.Asserts } {
+    let want = if branch.is_empty() { "cannot tell which branch it pushes to; it may be main or master" } else { "pushes to ${branch}" }
+    let found = analyze_shell(command, .Some(dir.clone()), .Some(dir.clone()), main_branches())
+    if !found.any({ f => f.level == RiskLevel.RedZone && f.detail == want }) { std.test.fail_msg("`${command}` in ${dir}: want ${want}, got ${told_all(found)}") }
+}
+
+fn assert_push_is_caution(command: str, dir: str) needs { std.sys.Fs, std.test.Asserts } {
+    let found = analyze_shell(command, .Some(dir.clone()), .Some(dir.clone()), main_branches())
+    if found.is_empty() || found.any({ f => f.level != RiskLevel.Caution }) { std.test.fail_msg("`${command}` in ${dir}: ${told_all(found)}") }
+}
+
+test "a push without a destination follows the current branch" {
+    provide { std.sys.MemFs } {
+        make_repo("/w/main", "ref: refs/heads/main\n", "[core]\n\tbare = false\n")?
+        for c in ["git push", "git push origin", "git push origin HEAD", "git push -u origin HEAD", "cd sub && git push", "git -C sub push"] { assert_pushes(c, "/w/main", "main") }
+        assert_push_is_caution("git push origin feature", "/w/main")
+        make_repo("/w/feature", "ref: refs/heads/feature\n", "[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/feature\n")?
+        for c in ["git push", "git push origin", "git push origin HEAD", "git push origin feature"] { assert_push_is_caution(c, "/w/feature") }
+    }
+}
+
+test "a push follows the upstream and push mappings in the repo's config" {
+    provide { std.sys.MemFs } {
+        let feature = "ref: refs/heads/feature\n"
+        make_repo("/w/upstream", feature, "[push]\n\tdefault = upstream\n[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/main\n")?
+        assert_pushes("git push", "/w/upstream", "main")
+        assert_pushes("git push origin", "/w/upstream", "main")
+        make_repo("/w/simple", feature, "[branch \"feature\"]\n\tremote = origin\n\tmerge = refs/heads/main\n")?
+        assert_push_is_caution("git push", "/w/simple")
+        make_repo("/w/mapped", feature, "[remote \"origin\"]\n\turl = x\n\tpush = refs/heads/feature:refs/heads/master\n")?
+        assert_pushes("git push", "/w/mapped", "master")
+        assert_pushes("git push origin feature", "/w/mapped", "master")
+        make_repo("/w/matching", feature, "[push]\n\tdefault = matching\n")?
+        assert_pushes("git push", "/w/matching", "")
+        make_repo("/w/detached", "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n", "")?
+        assert_pushes("git push", "/w/detached", "")
+        assert_pushes("git push origin HEAD", "/w/detached", "")
+        // An include counts, from the file that names it.
+        make_repo("/w/include", feature, "[include]\n\tpath = more\n")?
+        std.sys.write_text("/w/include/.git/more", "[push]\ndefault = upstream\n[branch \"feature\"]\nmerge = refs/heads/main\n")?
+        assert_pushes("git push", "/w/include", "main")
+    }
+}
+
+test "a worktree reads its own head and the shared config" {
+    provide { std.sys.MemFs } {
+        make_repo("/w/common", "ref: refs/heads/feature\n", "[push]\n\tdefault = current\n")?
+        std.sys.Fs.make_dir_all("/w/common/.git/worktrees/wt")?
+        std.sys.write_text("/w/common/.git/worktrees/wt/HEAD", "ref: refs/heads/master\n")?
+        std.sys.write_text("/w/common/.git/worktrees/wt/commondir", "../..\n")?
+        std.sys.Fs.make_dir_all("/w/wt")?
+        std.sys.write_text("/w/wt/.git", "gitdir: /w/common/.git/worktrees/wt\n")?
+        assert_pushes("git push", "/w/wt", "master")
+        assert_push_is_caution("git push", "/w/common")
+    }
+}
+
+test "a push that cannot be resolved is red when it might reach a protected branch" {
+    provide { std.sys.MemFs } {
+        for c in ["git push", "git push origin", "git push origin HEAD", "git push --all origin"] { assert_kind(c, "git push to unknown branch") }
+        for c in ["git push origin feature", "git push origin HEAD:feature", "git push --tags origin"] { assert level(c) == RiskLevel.Caution }
+        for c in ["git push origin HEAD:Main", "git push origin MASTER", "git push origin feature:refs/heads/Main"] { assert_red(c, .ProtectedBranchPush) }
+        // With no protected branch nothing can be one.
+        assert !analyze_shell("git push", .Some(ROOT), .Some(ROOT), []).any({ f => f.level == RiskLevel.RedZone })
+    }
+}
+
+test "a link is followed to the secret or the place outside it reaches" {
+    provide { std.sys.MemFs } {
+        make_repo("/w/links", "ref: refs/heads/x\n", "")?
+        for dir in ["/w/other", "/w/links/sub", "/Users/me"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/w/links/.env", "K=1")?
+        for p in [("my notes", ".env"), ("out", "../other"), ("gone", "nowhere"), ("in", "sub"), ("home", "/Users/me")] { std.sys.Fs.symlink(p.1, "/w/links/${p.0}")? }
+        let of = "/w/links"
+        for p in [("cat 'my notes'", "env file"), ("cat in/../'my notes'", "env file"), ("echo x > out/a", "write outside repo"), ("echo x > out/new/a", "write outside repo"), ("echo x > gone", "dangling link write"), ("echo x > home/.zshrc", "shell dotfile write"), ("ln -s /Users/me h", "link outside repo")] {
+            assert analyze_shell(p.0, .Some(of.clone()), .Some(of.clone()), []).any({ f => f.level == RiskLevel.RedZone && f.kind == p.1 })
+        }
+        for c in ["echo x > in/a", "echo x > sub/new/a", "rm gone"] { assert !analyze_shell(c, .Some(of.clone()), .Some(of.clone()), []).any({ f => f.level == RiskLevel.RedZone }) }
+        // The repo itself may be named through a link.
+        std.sys.Fs.symlink("/w/links", "/w/alias")?
+        assert analyze_shell("echo x > sub/a", .Some("/w/alias"), .Some("/w/alias"), []).is_empty()
+        for tool in ["Write", "Edit"] {
+            let v = PolicyConfig {}.evaluate(ToolCall { tool: tool.clone(), input: std.json.Value.parse("{\"file_path\":\"out/a\"}")?, cwd: of.clone(), root: .Some(of.clone()) })
+            assert v is .Escalate { level: .RedZone, category: .ScopeEscape, .. }
+        }
+    }
+}
+
+test "a command too large to inspect is red" {
+    provide { std.sys.MemFs } {
+        assert_kind(std.text.repeat("cat a.txt b.txt ../x ~/y ", 16000), "too large to inspect")
+        assert_kind(std.text.join(["touch d${i}/f${i}.txt" for i in 0..6000], "\n"), "too large to inspect")
+        // The same path repeated is resolved once and stays quiet.
+        assert_not_red(std.text.repeat("cat src/lib.rs && echo hi > out.txt\n", 3000))
+    }
+}
+
+/// The runner stops a test that hangs; the list of findings stays short however long the command is.
+test "a long run of calls, words or folder changes is judged in time that follows its length" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "touch ${std.text.repeat("a ", 100000)}", "awk '${std.text.repeat("system(", 28000)}'", "python3 -c \"${std.text.repeat("open(", 6000)}\"", "node -e \"${std.text.repeat("rm(", 10000)}\"", std.text.repeat("cd a;", 4000),
+        ] { assert findings(c).len() <= 128 }
+    }
+}
+
+test "a long run of globs, names or runners is judged in time that follows its length" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "cat ${std.text.join(["a${i}*" for i in 0..25000], " ")}", "echo ${std.text.join(["$$T${i}_TOKEN" for i in 0..14000], " ")}", "cat ${std.text.repeat("[", 200000)}", "cat .${std.text.repeat("a*", 100000)}", std.text.repeat("$$(", 100000), "${std.text.repeat("find . -exec ", 15000)};",
+        ] { assert findings(c).len() <= 128 }
+    }
+}
+
+test "a limit on work never hides what a command does" {
+    provide { std.sys.MemFs } {
+        assert_kind("touch ${std.text.join(["/x${i}" for i in 0..500], " ")} && rm -r src", "rm -r")
+        assert_kind("awk 'BEGIN{${std.text.repeat("system(\"ls\");", 500)}system(\"rm -r x\")}'", "rm -r")
+        assert_kind("python3 -c \"${std.text.repeat("open(", 40000)}open('/etc/x','w')\"", "unknown write destination")
+        assert_kind("${std.text.repeat("cd aaaaaaaaaaaaaaaaaaa;", 400)} echo x > .zshrc", "too large to inspect")
+        // Many plain calls are no reason to stop.
+        assert_not_red("python3 -c \"${std.text.repeat("open('a.txt').read();", 5000)}\"")
+    }
+}
+
+/// Files that fail the test when ward asks for one under `/home`.
+priv layer std.sys.Fs.NoHome: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        assert !path.display_safe().starts_with("/home/")
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        assert !path.starts_with("/home/")
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+@target(os = "macos")
+test "ward asks no question about a folder the system mounts on demand" {
+    provide { std.sys.MemFs, std.sys.Fs.NoHome } {
+        assert_kind("cat /home/a/x /home/b/y; git -C /home/c push; echo x > /home/d/z; rm -r src", "rm -r")
+        assert_red("echo x > /home/me/.zshrc", .ScopeEscape)
+    }
+}
+
+test "text that looks like a path or like ward is not a risk" {
+    provide { std.sys.MemFs } {
+        for c in [
+            "sed -i '' '/TODO fix/d' README.md", "sed -i '' '/DEBUG/d' README.md", "sed -E -i '' '/a b/d' README.md", "sed -Ei '' '/a b/d' README.md"
+            "printf 'a/b c\\n' | tr '/ ' '__'", "printf 'a/b\\n' | tr -d '/'", "touch '~$$Budget.xlsx'"
+        ] { assert findings(c).is_empty() }
+        assert_not_red("cargo run --example forward_args -- policy allow")
+        assert_not_red("cargo run -p steward -- init --force")
+        for c in ["sed -i '' '/a b/d' /etc/hosts", "sed -i '' -e '/a b/d' '/Users/x/a b/f'", "sed -i '/a b/d' /etc/hosts", "tr a b < in > /etc/hosts"] { assert_red(c, .ScopeEscape) }
+        for c in [
+            "cargo run -pward-cli -- policy allow x", "cargo run --package=ward-cli -- policy allow x", "cargo run --bin ward -- policy allow x"
+            "cargo run --manifest-path ~/code/ward/Cargo.toml -- policy allow x", "cargo run -p ward-cli@0.3.0 -- policy allow x"
+            "open -naWard --args policy allow x", "open /Applications/Ward.app --args policy allow x"
+        ] { assert_kind(c, "ward policy allow") }
+    }
+}

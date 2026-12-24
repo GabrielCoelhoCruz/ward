@@ -1,0 +1,244 @@
+/// Draws a window's plan and hands the pointer back. It decides nothing: where things are, what they say
+/// and what a press does all come from the plan.
+namespace ward.app
+
+/// The pictures a window holds: the tools' marks and the fire of each burning row.
+pub struct Art {
+    pub marks: Map<(Win, Mark, bool), ui.ImageId>
+    pub fires: Map<(Win, str), ui.ImageId>
+    /// The Wet look's liquid, and its picture in the panel.
+    pub pour: Pour
+    pub poured: ui.ImageId
+}
+
+pub fn Art.new() -> Art { Art { marks: [], fires: [], pour: Pour.new(), poured: ui.ImageId.none() } }
+
+/// The window is gone, and its pictures with it.
+pub fn Art.forget(mut a: Art, win: Win) {
+    if win is .Panel { a.poured = ui.ImageId.none(); a.pour = Pour.new() }
+    for key in [k for k in a.marks.keys_view()] { if key.0 == win { let _ = a.marks.remove(key) } }
+    for key in [k.clone() for k in a.fires.keys_view()] { if key.0 == win { let _ = a.fires.remove(key) } }
+}
+
+/// The layer of flat marks being gathered: rectangles, then text over them. A rectangle that must lie over
+/// earlier text starts the next layer.
+priv struct Brush { layer: u64 = 0, rects: Vec<ui.PaintRect> = [], texts: Vec<(str, ui.PaintText)> = [] }
+
+priv fn whole() -> ui.Box { ui.Box { w: .Fill, h: .Fill } }
+
+priv fn Brush.close(mut b: Brush, mut v: ui.View<Msg>) {
+    if b.rects.is_empty() && b.texts.is_empty() { return }
+    let g = v.open_stack_ix(b.layer, whole())
+    for r in b.rects { let _ = v.paint_rect(r) }
+    for t in b.texts { let _ = v.paint_text(t.0, t.1) }
+    v.end(move g)
+    b.layer += 1
+    b.rects.clear()
+    b.texts.clear()
+}
+
+priv fn Brush.rect(mut b: Brush, mut v: ui.View<Msg>, at: ui.Rect, fill: ui.Color, radius: f32, line: ui.Color) {
+    if !b.texts.is_empty() { b.close(mut v) }
+    b.rects.push(ui.PaintRect { at, fill, radius, border_w: if line.a > 0.0 { 1.0 } else { 0.0 }, border_color: line })
+}
+
+priv fn Brush.text(mut b: Brush, words: str, font: Type, x: f32, y: f32, w: f32, color: ui.Color) {
+    b.texts.push((words.clone(), ui.PaintText { at: ui.Rect.new(x, y, w + 4.0, font.line()), color, font: font.font() }))
+}
+
+/// A box of its own at (`x`, `y`), for what flat marks can't draw.
+priv fn Brush.place(mut b: Brush, mut v: ui.View<Msg>, x: f32, y: f32) -> ui.Group {
+    b.close(mut v)
+    let g = v.open_stack_ix(b.layer, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } })
+    b.layer += 1
+    g
+}
+
+pub fn draw(s: State, art: Art, win: Win, mut v: ui.View<Msg>, clock: u64) {
+    let plan = s.plan(win, clock)
+    let p = s.with_tip(win, move plan, clock)
+    let ground: Ink = if win is .Strip { .Strip } else { .Surface }
+    let radius: f32 = match win { .Strip => 8.0, .Box => 4.0, _ => 10.0 }
+    let shell = v.style(ui.Style { bg: .Some(ground.color(s.dark, 1.0)), border: .Some(Ink.Edge.color(s.dark, 1.0)), border_w: 1.0, radius, clip_children: true })
+    let has_margin = p.margin.0 + p.margin.1 > 0.0
+    let root = v.open_stack("ward", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), style: if has_margin { ui.StyleId.none() } else { shell } })
+    if has_margin {
+        let place = v.open_stack("ground-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.margin.0, top: p.margin.1 } })
+        let ground = v.open_stack("ground", ui.Box { w: .Fixed(p.w - 2.0 * p.margin.0), h: .Fixed(p.h - 2.0 * p.margin.1), style: shell })
+        v.end(move ground)
+        v.end(move place)
+    }
+    let b = Brush {}
+    let at = p.pieces.find_index({ a => a.is_listed }) ?? p.pieces.len()
+    for i in 0..at { s.piece(art, win, p.pieces[i], mut b, mut v, 0.0, clock) }
+    // The list shows only inside its view.
+    let end = at
+    while end < p.pieces.len() && p.pieces[end].is_listed { end += 1 }
+    if end > at {
+        let place = b.place(mut v, 0.0, p.view.y)
+        let clip = v.style(ui.Style { clip_children: true })
+        let view = v.open_stack("list", ui.Box { w: .Fixed(p.w), h: .Fixed(p.view.h), style: clip })
+        let c = Brush {}
+        for i in at..end { if p.pieces[i].y + p.pieces[i].h >= p.view.y && p.pieces[i].y <= p.view.y + p.view.h { s.piece(art, win, p.pieces[i], mut c, mut v, p.view.y, clock) } }
+        c.close(mut v)
+        v.end(move view)
+        v.end(move place)
+    }
+    for i in end..p.pieces.len() { s.piece(art, win, p.pieces[i], mut b, mut v, 0.0, clock) }
+    s.focus_ring(win, p, mut b, mut v)
+    b.close(mut v)
+    let has_field = win is .Box || (win is .Card && p.find("card-draft").is_some()) || (s.is_picture && p.find("draft").is_some())
+    if !(win is .Box) { catch_input(win, mut v) }
+    // Over the pointer's layer, so a click in it puts the caret there.
+    if has_field { s.field(win, p, mut v) }
+    v.end(move root)
+    if win is .Card || win is .Box {
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Escape, ui.Mods {}, .Escape)
+    }
+    if win is .Card {
+        v.key(.Tab, ui.Mods {}, .Tab { back: false })
+        v.key(.Tab, ui.Mods { shift: true }, .Tab { back: true })
+    }
+}
+
+/// One layer over everything takes the pointer; what it is over comes from the plan.
+priv fn catch_input(win: Win, mut v: ui.View<Msg>) {
+    let g = v.open_stack("pointer", whole())
+    v.end(move g)
+    v.on_input { move e =>
+        let at = Pointer { win, x: e.x, y: e.y }
+        match e.kind {
+            .Move => .Send(.Point(at))
+            .Down { button, .. } => if button is .Left { .Send(.Down(at)) } else if button is .Right { .Send(.Second(at)) } else { .Pass }
+            .Up { button } => if button is .Left { .Send(.Up(at)) } else { .Take }
+            .Leave | .Cancel => .Send(.Unpoint(win))
+            .Wheel { dy, .. } => .Send(.Wheel { at, dy: 0.0 - dy })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn State.field(s: State, win: Win, p: Plan, mut v: ui.View<Msg>) {
+    let .Some(one) = p.find(if win is .Card { "card-draft" } else { "draft" }) else { return }
+    let g = v.open_stack("field-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: one.x, top: one.y } })
+    let look = v.style(ui.Style { font: Type.Field.font(), color: .Some((if s.rail.typed.is_empty() { Ink.Faint } else { Ink.Ink }).color(s.dark, 1.0)), bg: .Some(Ink.Surface.color(s.dark, 1.0)), border: .Some(Ink.AccentInk.color(s.dark, 1.0)), border_w: 1.0, radius: 4.0, pad: ui.Insets { left: 8.0, top: 5.0, right: 26.0, bottom: 5.0 } })
+    v.field(FIELD, one.label, s.rail.typed, ui.FieldSpec { w: .Fixed(one.w), h: .Fixed(one.h), font: .Some(Type.Field.font()), style: look }, { move text => .Typed(move text) })
+    v.end(move g)
+    // What sends it.
+    let hint = v.open_stack("field-hint", whole())
+    let _ = v.paint_text("↩", ui.PaintText { at: ui.Rect.new(one.x + one.w - 20.0, one.y + 6.0, 14.0, 16.0), color: Ink.Faint.color(s.dark, 1.0), font: Type.Mono.font() })
+    v.end(move hint)
+}
+
+/// The text box's name, for focus.
+pub const FIELD: str = "field"
+
+/// The pointer's words, in a bubble inside the window, once it has rested.
+fn State.with_tip(s: State, win: Win, move p: Plan, clock: u64) -> Plan {
+    let (.Some(tip), .Some(at)) = (s.tip.clone(), s.rail.pointer) else { return p }
+    if tip.win != win || clock < tip.at || win is .Strip { return p }
+    let .Some(one) = p.find(tip.key) else { return p }
+    let lines = Type.Small.fit_lines(one.help, p.w - 48.0, 6)
+    let w: f32 = 0.0
+    for l in lines { w = std.num.max(w, Type.Small.width(l)) }
+    let (bw, bh) = (w + 16.0, lines.len().to_f32() * 14.0 + 10.0)
+    let y = if at.y + 18.0 + bh < p.h - 6.0 { at.y + 18.0 } else { std.num.max(at.y - bh - 8.0, 6.0) }
+    let x = std.num.clamp(at.x - bw / 2.0, 6.0, std.num.max(p.w - bw - 6.0, 6.0))
+    p.pieces.push(Piece { key: "tip", x, y, w: bw, h: bh, look: .Fill { ink: .Raised, strength: 1.0, radius: 6.0, border: .Edge, border_strength: 2.0 } })
+    let _ = p.lines("tip-line", x + 8.0, y + 5.0, lines, .Small, .Ink, w)
+    p
+}
+
+/// The keyboard's place on the card.
+priv fn State.focus_ring(s: State, win: Win, p: Plan, mut b: Brush, mut v: ui.View<Msg>) {
+    let .Some(card) = s.rail.answering else { return }
+    if !(win is .Card) || card.is_typing { return }
+    let key = if p.find(card.focus).is_some() { card.focus.clone() } else { CARD_HEAD.clone() }
+    let .Some(one) = p.find(key) else { return }
+    let out: f32 = if key == CARD_HEAD { 0.0 } else { 2.0 }
+    let ring = if s.dark { rgb(0x0b5394) } else { rgb(0x79b8ff) }
+    for w in [out, out + 1.0] { b.rect(mut v, ui.Rect.new(one.x - w, one.y - w, one.w + 2.0 * w, one.h + 2.0 * w), ui.Color.clear(), 6.0 + w - out, ring) }
+}
+
+priv fn State.is_hot(s: State, win: Win, a: Piece, dy: f32) -> bool {
+    let .Some(at) = s.rail.pointer else { return false }
+    at.win == win && a.act.is_some() && at.x >= a.x && at.x < a.x + a.w && at.y >= a.y && at.y < a.y + a.h
+}
+
+/// Draws `a`, `dy` points up: a listed piece is placed inside its view.
+priv fn State.piece(s: State, art: Art, win: Win, a: Piece, mut b: Brush, mut v: ui.View<Msg>, dy: f32, clock: u64) {
+    let y = a.y - dy
+    let at = ui.Rect.new(a.x, y, a.w, a.h)
+    match a.look {
+        .Text { text, font, ink } => b.text(text, font, a.x, y, a.w, ink.color(s.dark, a.strength))
+        .Fill { ink, strength, radius, border, border_strength } => {
+            let edge = if border_strength > 0.0 { border.color(s.dark, border_strength * a.strength) } else { ui.Color.clear() }
+            // A changed line's tint lies on the diff's own ground.
+            let fill = if strength * a.strength <= 0.0 { ui.Color.clear() } else { ink.color_on(if ink is .Success | .Danger { .Raised } else { .Surface }, s.dark, strength * a.strength) }
+            if fill.a > 0.0 || edge.a > 0.0 { b.rect(mut v, at, fill, radius, edge) }
+        }
+        .Button { text, face } => {
+            let paint = face.paint(s.dark, s.is_hot(win, a, dy), a.strength)
+            b.rect(mut v, ui.Rect.new(a.x - 0.5, y - 0.5, a.w + 1.0, a.h + 1.0), paint.fill, 5.0, paint.line)
+            let w = Type.Button.width(text)
+            b.text(text, .Button, a.x + (a.w - w) / 2.0, y + 2.0, w, paint.ink)
+        }
+        .Icon { mark, ink } => {
+            if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Hover.color(s.dark, a.strength), 4.0, ui.Color.clear()) }
+            let side: f32 = if mark is .Bubble | .Close { 16.0 } else { std.num.min(a.w, a.h) }
+            if art.marks.lookup((win, mark, ink is .Faint)) is .Some(id) {
+                let g = b.place(mut v, a.x + (a.w - side) / 2.0, y + (a.h - side) / 2.0)
+                let fade = v.style(ui.Style { opacity: a.strength })
+                v.image_styled("mark", ui.Size { w: side, h: side }, id, fade)
+                v.end(move g)
+            }
+        }
+        .Glyph { dots, ink, pitch, cell } => for gy in 0..5u64 { for gx in 0..dots[gy].len() { if dots[gy].byte(gx) == '#' { b.rect(mut v, ui.Rect.new(a.x + gx.to_f32() * pitch, y + gy.to_f32() * pitch, cell, cell), ink.color(s.dark, a.strength), 0.0, ui.Color.clear()) } } }
+        .Row => if s.is_hot(win, a, dy) { b.rect(mut v, at, Ink.Hover.color(s.dark, 1.0), 8.0, ui.Color.clear()) }
+        .Spinner => {
+            let unit = a.w / 16.0
+            for gy in 0..5u64 { for gx in 0..5u64 { b.rect(mut v, ui.Rect.new(a.x + (1.0 + gx.to_f32() * 3.0) * unit, y + (1.0 + gy.to_f32() * 3.0) * unit, 2.0 * unit, 2.0 * unit), Ink.Muted.color(s.dark, radar(gx, gy, clock) * a.strength), 0.0, ui.Color.clear()) } }
+        }
+        .Crumbs { is_question, start, pitch, cell } => for c in crumbs(if is_question { QUESTION } else { APPROVAL }, ward.feeds.since(clock, start), pitch, cell) {
+            b.rect(mut v, ui.Rect.new(a.x + c.x - c.half, y + c.y - c.half, 2.0 * c.half, 2.0 * c.half), (if c.greyed > 0.5 { Ink.Faint } else { Ink.Accent }).color(s.dark, c.alpha), c.half * c.round, ui.Color.clear())
+        }
+        .Fire { .. } => if art.fires.lookup((win, a.key.clone())) is .Some(id) {
+            let g = b.place(mut v, a.x + 1.0, y)
+            v.image("fire", ui.Size { w: a.w - 2.0, h: a.h - 1.0 }, id)
+            v.end(move g)
+        }
+        .Pour => {
+            let g = b.place(mut v, a.x, y)
+            v.image("pour", ui.Size { w: a.w, h: a.h }, art.poured)
+            v.end(move g)
+        }
+        .Dots => {
+            let gy: f32 = 3.0
+            while gy < a.h {
+                let gx: f32 = 3.0
+                while gx < a.w {
+                    let edge = smooth(0.0, 8.0, std.num.min(std.num.min(gx, a.w - gx), std.num.min(gy, a.h - gy)))
+                    b.rect(mut v, ui.Rect.new(a.x + gx - 0.6, y + gy - 0.6, 1.2, 1.2), Ink.Faint.color(s.dark, 0.5 * edge), 0.6, ui.Color.clear())
+                    gx += 6.0
+                }
+                gy += 6.0
+            }
+        }
+        .Fade { is_top } => for i in 0..14u64 {
+            let k = (if is_top { 13 - i } else { i }).to_f32() / 14.0
+            let ground = Ink.Surface.color(s.dark, 1.0)
+            b.rect(mut v, ui.Rect.new(a.x, y + i.to_f32(), a.w, 1.0), ui.Color { a: k, ..ground }, 0.0, ui.Color.clear())
+        }
+        .Field => {}
+    }
+    // What a press does, for VoiceOver, which reaches nodes and not flat marks.
+    if a.act is .Some(act) {
+        b.close(mut v)
+        // Named by its piece: a place numbered by drawing order moves when flames come up, and VoiceOver
+        // would lose the button it is on.
+        let g = v.open_stack("act-${a.key}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: a.x, top: y } })
+        v.button_box("press", if a.label.is_empty() { a.text() } else { a.label.clone() }, .Fixed(a.w), .Fixed(a.h), v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()) }), .Press { win, act: act.clone() })
+        v.end(move g)
+    }
+}

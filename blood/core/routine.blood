@@ -1,0 +1,144 @@
+/// Which commands are routine, so one-click Allow may send them on the first press, and which only
+/// read, so the hooks take no checkpoint before them.
+namespace ward.core
+
+/// The words that may start a routine command. Each only reads, or builds and tests.
+priv fn listed(program: str, args: Vec<str>) -> bool {
+    let first = nth(args, 0)
+    let second = nth(args, 1)
+    // `git branch` lists and `git branch x` takes two presses: only flags may follow.
+    let bare = args.len() > 0 && !tail(args, 1).any({ a => !a.starts_with("-") })
+    match program {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "rg" | "fd" | "find" | "grep" | "tree" | "which" | "echo" | "pytest" | "mypy" => true
+        "git" => among(first, "status diff log show rev-parse") || (among(first, "branch remote") && bare) || (first == "stash" && second == "list")
+        "cargo" => among(first, "test check build clippy") || (first == "fmt" && args.contains("--check"))
+        "npm" => first == "test" || (first == "run" && among(second, "test lint typecheck check"))
+        "pnpm" | "yarn" => among(first, "test lint typecheck check") || (first == "run" && among(second, "test lint typecheck check"))
+        "bun" => first == "test" || (first == "run" && among(second, "test lint typecheck check"))
+        "go" => among(first, "test vet build")
+        "ruff" => first == "check"
+        "tsc" => args.contains("--noEmit")
+        "make" | "just" => among(first, "test check") && bare
+        _ => false
+    }
+}
+
+/// The only flags each routine program may carry, with or without `=value`. Any other flag takes
+/// two presses: some write files (`cargo clippy --fix`, `tree -o`), some run another program
+/// (`go test -exec`, `go vet -vettool`, `cargo --config`, `pytest -p`, `rg --pre`, `fd -x`,
+/// `find -exec`), some delete (`find -delete`). For cargo, the words after `--` follow `cargo_passes`.
+priv fn flags_of(program: str) -> str {
+    match program {
+        "ls" => "-l -a -la -al -lh -lah -h -1 -R -t -r -S -A -F -d"
+        "cat" | "head" | "tail" => "-n"
+        "wc" => "-l -w -c"
+        "rg" => "-n -i -S -s -w -l -c -v -F -e -g -t -T -A -B -C -o -U -N -H -m -L -u -uu --hidden --no-ignore --glob --type --type-not --files --json --multiline --no-heading --heading --max-count --context --before-context --after-context --sort --count --line-number --ignore-case --smart-case --fixed-strings --word-regexp --files-with-matches --color --follow --max-depth --column --vimgrep --stats --only-matching"
+        "fd" => "-e -t -H -I -g -d -a -l -p -E -s -i -F -L -0 -1 --type --extension --hidden --no-ignore --glob --max-depth --exclude --absolute-path --full-path --follow --color --max-results --size --changed-within --changed-before"
+        "find" => "-name -iname -type -path -ipath -maxdepth -mindepth -print -print0 -newer -mtime -mmin -size -not -o -a -and -or -empty -regex -iregex -perm -user -group -L -H -P -follow -prune -depth -ls -wholename -iwholename -links -readable -writable -executable -true -false -atime -ctime -amin -cmin"
+        "grep" => "-r -R -n -i -l -L -c -v -w -x -E -F -P -e -o -h -H -s -q -A -B -C -m -z -a -I --include --exclude --exclude-dir --color --recursive --line-number --ignore-case --files-with-matches --count --invert-match --word-regexp --extended-regexp --fixed-strings --only-matching --max-count --null --no-messages --binary-files"
+        "tree" => "-L -a -d -f -I -P -C -h -s -D -F -i -J --gitignore --dirsfirst --noreport --charset"
+        "which" => "-a -s"
+        "echo" => "-n -e -E"
+        "git" => "--stat --oneline --name-only --name-status -p --patch --short -s -b --porcelain --cached --staged --graph --decorate --all -n -a -r -v -vv -l --list --show-current --show-toplevel --abbrev-ref --git-dir --verify --is-inside-work-tree --merged --no-merged --format --pretty --max-count --since --until --author --reverse"
+        "cargo" => "-p --package --workspace --all --all-targets --all-features --no-default-features -F --features --lib --bins --tests --release -q --quiet -v --verbose --check --no-fail-fast --locked --frozen --offline"
+        "go" => "-v -race -count -run -short -cover"
+        "pytest" => "-q -x -v -k -s --maxfail"
+        "mypy" => "--strict --pretty --no-error-summary --ignore-missing-imports --show-error-codes --no-incremental --check-untyped-defs --python-version --no-color-output -p --package -m --module"
+        "ruff" => "--select --ignore --extend-select -q --quiet --statistics --output-format --show-fixes --diff --no-cache --exit-zero --line-length --target-version -n"
+        "tsc" => "--noEmit -p --project --pretty --strict --skipLibCheck --listFiles --extendedDiagnostics --noErrorTruncation"
+        _ => ""
+    }
+}
+
+/// `arg` is a flag `program` may carry on a routine command. `-5` style counts pass, and so does a
+/// cluster (`grep -rn`, `rg -iw`) when each of its letters is an allowed flag on its own.
+priv fn allowed_flag(program: str, arg: str) -> bool {
+    let name = until(arg, "=")
+    let flags = flags_of(program)
+    if among(name, flags) { return true }
+    let count = arg.len() > 1
+    for i in 1..arg.len() { if !is_digit(arg.byte(i)) { count = false } }
+    if count { return true }
+    if !among(program, "ls grep rg fd tree") || name.starts_with("--") || name.len() < 3 { return false }
+    for i in 1..name.len() { if name.byte(i) >= 128 || !among("-${char_text(name.byte(i).to_u64())}", flags) { return false } }
+    true
+}
+
+/// The words after cargo's `--` that a routine command may pass on: anything to the test
+/// harness, only `--check` to rustfmt, only lint levels (`-D warnings`) to clippy, none elsewhere.
+priv fn cargo_passes(sub: str, passed: Vec<str>) -> bool {
+    match sub {
+        "test" => true
+        "fmt" => passed.all({ a => a == "--check" })
+        "clippy" => passed.all({ a => among(a, "-D -W -A") || !a.starts_with("-") })
+        _ => passed.is_empty()
+    }
+}
+
+/// True when every command in `command` is listed, with no redirection (`>`, `<`), no expansion or
+/// substitution (`$`, backticks), no comment (`#`) or line continuation (`\`), no `sudo`,
+/// `NAME=value` or path to the program, no flag outside its list, and nothing `destructive`
+/// (`cat .env`). Anything else takes two presses.
+pub fn routine(command: str) -> bool needs { std.sys.Fs } {
+    let b = Budget.new(FS_BUDGET, .None)
+    routine_within(command, mut b)
+}
+
+/// `routine`, its work counted in `b`.
+pub fn routine_within(command: str, mut b: Budget) -> bool needs { std.sys.Fs } {
+    if has_any(command, "><$$`#\\") { return false }
+    let any = false
+    for s in lex(command) {
+        let words = s.texts()
+        if words.is_empty() { continue }
+        any = true
+        let program = words[0].clone()
+        let args = tail(words, 1)
+        let end = args.len()
+        if program == "cargo" { end = index_of(args, "--") ?? end }
+        for a in head(args, end) { if a.starts_with("+") || (a.starts_with("-") && !allowed_flag(program, a)) { return false } }
+        if !listed(program, args) || !cargo_passes(nth(args, 0), tail(args, end + 1)) { return false }
+    }
+    any && !stops(assess_within(command, .None, .None, [], [], mut b))
+}
+
+/// One of `pipes` holds a Red Zone finding.
+priv fn stops(pipes: Vec<Pipeline>) -> bool {
+    pipes.any({ p => p.findings.any({ f => f.level == RiskLevel.RedZone }) || p.commands.any({ c => c.findings.any({ f => f.level == RiskLevel.RedZone }) }) })
+}
+
+/// True when every command in `command` only reads: a reader with no flag that writes or runs
+/// another program, no command substitution (`$(…)`, backticks, `<(…)`), and no redirection that
+/// writes a file (`2>&1` and `> /dev/null` pass).
+pub fn read_only(command: str) -> bool {
+    let simples = lex(command)
+    for s in simples {
+        if !s.subs().is_empty() || !reader(s.texts()) { return false }
+        for r in s.redirects { if r.op.contains(">") && r.target.text != "/dev/null" && !(r.op.ends_with("&") && descriptor(r.target.text)) { return false } }
+    }
+    !simples.is_empty()
+}
+
+/// `words` run a program that only reads: listing, printing, searching, and git's read-only
+/// subcommands, with each program's writing flags ruled out. A git option before the subcommand
+/// (`-C`, `-c core.pager=…`) is not read.
+priv fn reader(words: Vec<str>) -> bool {
+    let args = tail(words, 1)
+    let named: Vec<str> = [until(a, "=") for a in args]
+    match nth(words, 0) {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "which" | "stat" | "echo" | "printf" | "cd" | "true" => true
+        "rg" => !named.contains("--pre")
+        "tree" => !named.contains("-o")
+        "file" => !any_among(named, "-C --compile")
+        "fd" | "fdfind" => !any_among(named, "-x --exec -X --exec-batch")
+        "find" => !(any_among(args, "-delete -fls") || any_starts(args, "-exec") || any_starts(args, "-ok") || any_starts(args, "-fprint"))
+        "git" => match nth(args, 0) {
+            "status" | "rev-parse" | "ls-files" | "blame" => true
+            "diff" | "log" | "show" => !named.contains("--output")
+            "stash" => nth(args, 1) == "list"
+            "branch" => !tail(args, 1).any({ a => !a.starts_with("-") }) && !any_among(named, "-d -D -m -M -c -C -f --delete --move --copy --force -u --set-upstream-to --unset-upstream --edit-description")
+            _ => false
+        }
+        _ => false
+    }
+}

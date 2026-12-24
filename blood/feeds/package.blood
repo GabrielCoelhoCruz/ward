@@ -1,0 +1,8 @@
+/// `ward.feeds`: the board and the parsers that fill it, ported from `crates/ward-core`. It turns
+/// what each tool sends into rows and builds the answers that go back. It has no network, no
+/// process and no clock: the caller passes the time in. It reads files only to show what an edit
+/// replaces.
+Package {
+    name: "ward.feeds"
+    caps: [Fs]
+}

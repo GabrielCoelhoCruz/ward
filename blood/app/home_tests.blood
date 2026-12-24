@@ -1,0 +1,127 @@
+/// Failure modes: a finished job comes back after Got it, or stays gone after its next run; a helper gets a
+/// line of its own; a press answers a request instead of opening it; a quiet job looks busy; a long title
+/// runs into the age; a list longer than the screen can't be scrolled.
+namespace ward.app
+
+test "the dock names what needs the user, and folds helpers into their job" {
+    let g = rig(jobs_rail())
+    assert g.text("dock-title") == "3 need you" && g.text("work-title") == "4 working"
+    assert g.text("helpers-big") == "5" && !g.has("job-h-Fast paths")
+    assert g.text("card-words-ask-0").starts_with("The demo build works.")
+    assert g.text("card-words-bad-0").starts_with("The disk is full") && g.text("job-line-review") == "ward · 2 PRs · Working"
+}
+
+test "a job without a change for a while says it is quiet" {
+    assert rig(jobs_rail()).text("job-line-quiet") == "photos · Quiet for 11m"
+}
+
+test "Got it clears a finished job until it runs again" {
+    let g = rig(jobs_rail())
+    g.click("card-act-done")
+    assert !g.has("card-title-done") && g.text("dock-title") == "2 need you" && g.s.rail.orders.is_empty()
+    let again = ward.feeds.Thread { id: "done", project_id: "p1", title: "Split the history by project", status: "completed", latest_run_started_at: .Some(stamp(50)), latest_run_completed_at: .Some(stamp(5)), updated_at: .Some(stamp(5)) }
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 2, thread: again }], SCENE_NOW)
+    assert g.has("card-title-done")
+}
+
+
+test "jobs that wait on other people are one line until it is pressed" {
+    let g = rig(jobs_rail())
+    assert g.text("others-title") == "2 waiting on other people" && !g.has("job-w-Link previews")
+    g.click("others")
+    assert g.has("job-w-Link previews")
+}
+
+test "no text leaves the dock or lies on the age" {
+    let r = jobs_rail()
+    let long = ward.feeds.Thread { id: "long", project_id: "p1", title: "A very long title that goes on and on until it is far wider than the dock could ever show on one line", status: "running", latest_run_started_at: .Some(stamp(70)), updated_at: .Some(stamp(5)) }
+    ward.feeds.t3_apply(mut r.board, [.Thread { sequence: 2, thread: long }], SCENE_NOW)
+    let g = rig(move r)
+    for p in g.plan().pieces { assert p.x >= 0.0 && p.x + p.w <= DOCK_W + 0.5 }
+    let (title, old) = (g.piece("job-title-long"), g.piece("age-long"))
+    assert title.x + title.w <= old.x
+}
+
+test "with nothing going on the dock says so" {
+    let r = first_run()
+    r.shows_jobs = true
+    let g = rig(move r)
+    assert g.text("dock-title") == "Nothing needs you" && g.text("work-title") == "Nothing is working"
+}
+
+test "Answer opens the answer card on that job's request and sends nothing by itself" {
+    let g = rig(jobs_rail())
+    assert g.text("card-act-ask") == "Answer"
+    g.click("card-act-ask")
+    assert g.s.rail.answering is .Some(card) && card.request == .Some("r-ask") && g.s.rail.replies.is_empty()
+}
+
+test "the closed dock counts what needs the user, and is only a drop when nothing does" {
+    assert closed_rig(jobs_rail()).text("tab-count", .Strip) == "3"
+    let r = first_run()
+    r.shows_jobs = true
+    let g = closed_rig(move r)
+    assert !g.has("tab-count", .Strip) && g.has("tab-drop", .Strip)
+}
+
+test "Got it is kept between runs, and a broken settings file still starts" {
+    let g = rig(jobs_rail())
+    g.click("card-act-done")
+    let kept = Saved.read(g.s.saved().text())
+    assert kept.seen.contains("done") && kept.panel == "jobs"
+    assert Saved.read("{\"seen\":3,\"panel\":7}").panel == "jobs"
+}
+
+test "until T3 Code has sent its threads the dock says it loads, and a feed that is down is named" {
+    let r = first_run()
+    r.shows_jobs = true
+    r.board.set_health(.T3, .Unknown)
+    let g = rig(move r)
+    assert g.text("dock-title") == "Loading your jobs"
+    g.s.rail.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
+    assert g.text("dock-title") == "Nothing needs you" && g.plan().pieces.any({ p => p.text() == "T3 Code is offline" && p.help == "connection refused" })
+    let down = jobs_rail()
+    down.board.set_health(.T3, .Down { since: SCENE_NOW, reason: ward.feeds.Problem.plain("connection refused") })
+    assert rig(move down).text("job-line-port") == "T3 Code is offline"
+}
+
+test "Wet shows the same jobs and buttons, and rests when nothing works or under Reduce Motion" {
+    let r = jobs_rail()
+    r.skin = .Wet
+    let g = rig(move r)
+    assert g.text("dock-title") == "3 NEED YOU" && g.has("pour") && g.text("work-title") == "4 working"
+    assert g.s.rail.frame_ms(g.clock).is_none()
+    g.s.rail.is_pouring = true
+    assert g.s.rail.frame_ms(g.clock) == .Some(33)
+    g.s.rail.is_reduced = true
+    assert g.s.rail.frame_ms(g.clock).is_none()
+    assert rig(jobs_rail()).s.rail.frame_ms(g.clock).is_none()
+    let calm = first_run()
+    calm.shows_jobs = true
+    calm.skin = .Wet
+    let h = rig(move calm)
+    assert h.text("dock-title") == "ALL QUIET" && h.s.rail.frame_ms(h.clock).is_none()
+}
+
+test "a drip per working job, thicker with helpers, and a drop when its job ends" {
+    let r = jobs_rail()
+    let work = r.jobs().filter({ j => j.state is .Working })
+    let p = Pour.new()
+    for _ in 0..160u64 { p.step(work, "", SCENE_NOW, DOCK_W, false) }
+    assert p.drips.len() == 4 && p.drops.is_empty() && !p.moves()
+    // At rest one picture is enough.
+    assert p.is_new(0.1) && !p.is_new(0.1)
+    p.step(work, "", SCENE_NOW + 1_000, DOCK_W, false)
+    assert !p.is_new(0.1) && p.is_new(1.0)
+    let big = p.drips.find_index({ d => d.key == "big" }) ?? 9
+    assert p.drips.all({ d => d.key == "big" || d.half < p.drips[big].half })
+    let before = p.drips[0].len
+    for _ in 0..160u64 { p.step(work, p.drips[0].key.clone(), SCENE_NOW, DOCK_W, false) }
+    assert p.drips[0].len > before + 15.0
+    p.step(work.slice(1, work.len()), "", SCENE_NOW, DOCK_W, false)
+    assert p.drops.len() == 1
+    for _ in 0..60u64 { p.step(work.slice(1, work.len()), "", SCENE_NOW, DOCK_W, false) }
+    assert p.drops.is_empty()
+    let px = p.pixels(DOCK_W, [0.0863, 0.0863, 0.0863])
+    assert px.len() == 570 * 285 * 4 && px[0] > 60 && px[px.len() - 4] < 40
+}

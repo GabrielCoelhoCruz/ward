@@ -1,0 +1,161 @@
+/// Text helpers with the exact Unicode rules the Rust version gets from its standard library:
+/// `std.text.trim` and `lines` know ASCII blanks and drop a bare final `\r`, so a title that ends in
+/// a no-break space would read differently.
+namespace ward.feeds
+
+/// Unicode's `White_Space`.
+pub fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Unicode's control characters (`Cc`).
+pub fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c <= 0x9F) }
+
+pub fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+pub fn is_ascii_alpha(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+pub fn is_ascii_alnum(c: u32) -> bool { is_ascii_digit(c) || is_ascii_alpha(c) }
+
+/// `c` is one of the characters of `set`.
+pub fn char_in(c: u32, set: str) -> bool {
+    for x in set.chars() { if x == c { return true } }
+    false
+}
+
+/// The byte where the first character that `skip` refuses starts, from `from`.
+pub fn skip_chars(s: str, from: u64, skip: u32 -> bool) -> u64 {
+    let i = from
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !skip(d.c) { return i }
+        i += d.len
+    }
+    i
+}
+
+/// The byte just past the last character that `skip` refuses, never before `from`.
+pub fn skip_chars_back(s: str, from: u64, skip: u32 -> bool) -> u64 {
+    let end = s.len()
+    while end > from {
+        let i = end - 1
+        while !s.is_char_boundary(i) { i -= 1 }
+        if !skip(std.text.decode_char(s, i).c) { return end }
+        end = i
+    }
+    end
+}
+
+pub fn trim_start(s: str) -> str {
+    s[skip_chars(s, 0, { c => is_space(c) })..].clone()
+}
+
+pub fn trim_end(s: str) -> str {
+    s[..skip_chars_back(s, 0, { c => is_space(c) })].clone()
+}
+
+pub fn trim(s: str) -> str {
+    let from = skip_chars(s, 0, { c => is_space(c) })
+    s[from..skip_chars_back(s, from, { c => is_space(c) })].clone()
+}
+
+pub fn is_blank(s: str) -> bool { skip_chars(s, 0, { c => is_space(c) }) == s.len() }
+
+/// `s` without any leading, then trailing, character of `set`.
+pub fn trim_set(s: str, set: str) -> str {
+    let from = skip_chars(s, 0, { c => char_in(c, set) })
+    s[from..skip_chars_back(s, from, { c => char_in(c, set) })].clone()
+}
+
+pub fn trim_start_set(s: str, set: str) -> str { s[skip_chars(s, 0, { c => char_in(c, set) })..].clone() }
+pub fn trim_end_set(s: str, set: str) -> str { s[..skip_chars_back(s, 0, { c => char_in(c, set) })].clone() }
+
+/// The words of `s`, split at any run of white space.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = skip_chars(s, 0, { c => is_space(c) })
+    while i < s.len() {
+        let end = skip_chars(s, i, { c => !is_space(c) })
+        out.push(s[i..end].clone())
+        i = skip_chars(s, end, { c => is_space(c) })
+    }
+    out
+}
+
+/// The lines of `s`. A `\r` goes only with the `\n` after it; a final newline opens no line.
+pub fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let nl = s.find_from("\n", at) ?? s.len()
+        let end = if nl < s.len() && nl > at && s.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        out.push(s[at..end].clone())
+        at = nl + 1
+    }
+    out
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The byte where character `n` starts; the end when there are fewer.
+pub fn char_at(s: str, n: u64) -> u64 {
+    let left = n
+    for i in 0..s.len() {
+        if s.byte(i) & 0xC0 != 0x80 {
+            if left == 0 { return i }
+            left -= 1
+        }
+    }
+    s.len()
+}
+
+/// The first `n` characters of `s`.
+pub fn take_chars(s: str, n: u64) -> str { s[..char_at(s, n)].clone() }
+
+/// `s` past `prefix`; `.None` when it does not start with it.
+pub fn past(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+/// `s` split at the first `sep`.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let i = s.find(sep) ?? s.len()
+    if i == s.len() { return .None }
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+/// `s` split at the last `sep`.
+pub fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let i = std.text.rfind(s, sep) ?? s.len()
+    if i == s.len() { return .None }
+    .Some((s[..i].clone(), s[i + sep.len()..].clone()))
+}
+
+/// `s`, or `.None` when it is empty.
+pub fn filled(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+/// Only letters, digits, `_` and `-`, and not empty: an id that cannot change a URL's path.
+pub fn is_plain_id(id: str) -> bool {
+    !id.is_empty() && skip_chars(id, 0, { c => is_ascii_alnum(c) || c == '_' || c == '-' }) == id.len()
+}
+
+/// A decimal `i64` with an optional sign, nothing else around it.
+pub fn parse_int(s: str) -> Option<i64> {
+    let at: u64 = if !s.is_empty() && (s.byte(0) == '-' || s.byte(0) == '+') { 1 } else { 0 }
+    if at == s.len() || s.len() - at > 18 { return .None }
+    let n: i64 = 0
+    for i in at..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(if s.byte(0) == '-' { 0 - n } else { n })
+}
+
+/// `a`, or `b` when there is no `a`.
+pub fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+/// `a`'s text, or `b` when there is none.
+pub fn text_or(a: Option<str>, b: str) -> str { if a is .Some(s) { s.clone() } else { b.clone() } }

@@ -1,0 +1,24 @@
+namespace ward.plugins
+
+/// Whether `c` draws nothing, or changes how the text around it draws: control characters, joiners,
+/// direction marks, variation selectors and tags.
+pub fn is_hidden(c: u32) -> bool {
+    c < 0x20 || c >= 0x7F && c < 0xA0 || c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c >= 0x17B4 && c <= 0x17B5
+        || c >= 0x180B && c <= 0x180F || c >= 0x200B && c <= 0x200F || c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x206F
+        || c == 0x3164 || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF || c == 0xFFA0 || c >= 0xFFF0 && c <= 0xFFFB || c >= 0xE0000 && c <= 0xE0FFF
+}
+
+/// `text` on one line of at most `most` characters, each hidden one a space.
+pub fn tidy(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if n == most { out.push("…"); break }
+        out.push(if is_hidden(d.c) { " " } else { text[at..at + d.len] })
+        at += d.len
+        n += 1
+    }
+    out.trim().clone()
+}

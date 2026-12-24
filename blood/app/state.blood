@@ -1,0 +1,269 @@
+/// Everything the app holds, and what each message does to it. It touches nothing outside: what has to
+/// be done is left in `jobs`, `rail.orders`, `alerts` and the `unsaved` marks for `main`.
+namespace ward.app
+
+/// The time: `clock` is monotonic, `now` is since 1970, both in milliseconds; `day` is `YYYYMMDD` here.
+@derive(Copy, Eq, Show)
+pub struct At { pub clock: u64, pub now: u64, pub day: u32 = 0 }
+
+pub struct State {
+    pub rail: Rail
+    pub plugins: Plugins
+    /// The closed rail sits on this edge while the HUD shows.
+    pub anchor: Option<ward.os.Anchor> = .None
+    pub dark: bool = true
+    /// Where plugins are: ward's own, then the user's.
+    pub folders: Vec<str>
+    pub jobs: Vec<ward.plugins.Job>
+    /// The plugins haven't answered the last render yet, and whether the board changed since.
+    priv rendering: bool = false
+    priv stale: bool = false
+    pub alerts: Vec<Alert>
+    pub is_unsaved: bool = false
+    /// Something was heard or ran out since the windows were last drawn.
+    pub is_changed: bool = true
+    pub quits: bool = false
+    /// The edge came from `--edge`, for this run only: saving keeps the user's own choice.
+    pub kept: Option<(Layout, bool)> = .None
+    /// The help that shows, and the one that will once the pointer has rested.
+    pub tip: Option<Tip> = .None
+    /// The window with the keyboard.
+    priv has_keys: Option<Win> = .None
+    /// What plugins last heard of the board.
+    priv told: Vec<str> = []
+    /// Drawn for a picture: the text box shows in the panel, as its window would lie.
+    pub is_picture: bool = false
+}
+
+/// Words under the pointer.
+@derive(Eq, Show)
+pub struct Tip { pub win: Win, pub key: str, pub at: u64 }
+
+pub const TIP_MS: u64 = 600
+
+/// A notification: from ward, or a plugin's with its name in front. A click on one with a session opens it.
+@derive(Eq, Show)
+pub struct Alert { pub title: str, pub body: str, pub session: Option<ward.feeds.Key> = .None }
+
+pub enum Msg {
+    Point(Pointer)
+    Unpoint(Win)
+    Down(Pointer)
+    Up(Pointer)
+    /// A right click.
+    Second(Pointer)
+    Wheel { at: Pointer, dy: f32 }
+    /// VoiceOver pressed a button.
+    Press { win: Win, act: Act }
+    Typed(str)
+    Enter
+    Escape
+    Tab { back: bool }
+    /// A window got the keyboard, or lost it to another app.
+    Focused(Win)
+    Blur(Win)
+    /// The icon was clicked, or the menu's first line was picked.
+    Toggle
+    /// Option-Shift-Space.
+    Space
+    /// Option-Shift-Return, or the menu's line for it.
+    Answer
+    OpenNext
+    OpenSession(ward.feeds.Key)
+    Demo
+    ToggleAlert
+    /// The panel lists jobs, or every session.
+    ShowJobs(bool)
+    Wear(Skin)
+    /// The panel under the menu bar.
+    UseHud
+    UseEdge { left: bool }
+    Reload
+    ForgetGrants
+    Quit
+    News(ward.plugins.News)
+    /// The plugins are done with the last job.
+    Idle
+    Heard(Heard)
+    /// Time passed, or the board changed.
+    Tick
+}
+
+pub fn State.new(saved: Saved, judge: Judge, move folders: Vec<str>) -> State {
+    let s = State { rail: Rail.new(judge), plugins: Plugins.new(grants_of(saved.grants)), folders: move folders, jobs: [], alerts: [] }
+    s.rail.alert = saved.alert
+    s.rail.shows_jobs = saved.panel == "jobs"
+    s.rail.seen_jobs = saved.seen.clone()
+    s.rail.skin = if saved.look == "wet" { .Wet } else { .Clean }
+    s.rail.layout = if saved.layout == "edge" { .Edge } else { .Hud }
+    s.rail.is_left = saved.edge == "left"
+    s.jobs.push(.Load { folders: s.folders.clone() })
+    s
+}
+
+/// The edge rail for this run only.
+pub fn State.use_edge_once(mut s: State, left: bool) {
+    s.kept = .Some((s.rail.layout, s.rail.is_left))
+    s.rail.layout = .Edge
+    s.rail.is_left = left
+}
+
+pub fn State.saved(s: State) -> Saved {
+    let (layout, left) = s.kept ?? (s.rail.layout, s.rail.is_left)
+    Saved { layout: if layout is .Edge { "edge" } else { "hud" }, edge: if left { "left" } else { "right" }, alert: s.rail.alert, panel: if s.rail.shows_jobs { "jobs" } else { "sessions" }, look: if s.rail.skin is .Wet { "wet" } else { "clean" }, seen: s.rail.seen_jobs.clone(), grants: names_of(s.plugins.grants) }
+}
+
+/// How many need the user, as the panel in use counts them.
+pub fn State.needs(s: State) -> u64 { if s.rail.shows_jobs { s.rail.jobs().filter({ j => j.state.needs_you() }).len() } else { s.rail.board.attention() } }
+
+/// What `win` shows now.
+pub fn State.plan(s: State, win: Win, clock: u64) -> Plan {
+    match win {
+        .Panel => s.rail.panel(clock, s.plugins.sections())
+        .Strip => s.rail.strip(clock)
+        .Card => s.rail.card(clock)
+        .Box => {
+            let w = if s.rail.viewing.is_some() { WRITE_W } else { DETAIL_W }
+            let p = Plan.new(w)
+            p.h = LEAST_WINDOW
+            p.margin = (0.0, (LEAST_WINDOW - FIELD_H) / 2.0)
+            let label = if s.rail.draft is .Some(t) { t.placeholder(s.rail.offers_choice(t)) } else { "" }
+            p.pieces.push(Piece { key: "draft", x: 0.0, y: p.margin.1, w, h: FIELD_H, look: .Field, label })
+            p
+        }
+    }
+}
+
+/// Which windows are up.
+pub fn State.shows(s: State, win: Win) -> bool {
+    match win {
+        .Panel => s.rail.is_open
+        .Strip => s.rail.layout is .Edge && !s.rail.is_open
+        .Card => s.rail.answering.is_some()
+        .Box => s.rail.is_open && s.rail.draft.is_some() && s.rail.answering.is_none()
+    }
+}
+
+/// Whether `win` exists now. The toolkit wakes 60 times a second while two windows do, hidden or not, so
+/// only the one that rests stays: the HUD's hidden panel, or the strip.
+pub fn State.keeps(s: State, win: Win) -> bool { s.shows(win) || win is .Panel && s.rail.layout is .Hud }
+
+/// Runs the clockwork at `at`: what ran out ends, what rested counts, and the plugins hear of a change.
+pub fn State.settle(mut s: State, at: At) {
+    s.rail.now = at.now
+    s.rail.day = at.day
+    s.rail.tail = s.plugins.sections().h
+    let was_open = s.rail.is_open
+    s.rail.poll(at.clock)
+    if s.rail.is_open {
+        let p = s.plan(.Panel, at.clock)
+        let first = p.pieces.find_index({ a => a.key.starts_with("plugin-") })
+        s.plugins.settle(s.rail.top + (if first is .Some(i) { p.pieces[i].y } else { 0.0 }), at.clock, !was_open)
+    }
+    let asks = s.rail.take_alerts()
+    if !asks.is_empty() { s.alerts.push(Alert { title: "Needs you", body: if asks.len() == 1 { asks[0].clone() } else { "${asks[0]} (+${asks.len() - 1} more)" } }) }
+    for f in s.rail.take_finished() {
+        s.rail.orders.push(.Changes { key: f.session.key.clone(), dir: f.session.dir.clone(), started: f.started })
+        if f.rings { s.rail.orders.push(.LastWords { session: f.session.clone() }) }
+    }
+}
+
+/// The feeds may have changed the board: plugins hear of it when an ask did.
+pub fn State.board_changed(mut s: State, at: At) {
+    s.settle(at)
+    let asks = ["${a.tool} ${a.title} ${a.command} ${a.destructive}" for a in s.rail.facts().asks]
+    if asks == s.told { return }
+    s.told = asks
+    s.changed()
+}
+
+/// What plugins should show changed.
+priv fn State.changed(mut s: State) { if s.rail.is_open { s.render() } }
+
+/// One render at a time, so a slow plugin can't queue up work.
+priv fn State.render(mut s: State) {
+    if s.rendering { s.stale = true; return }
+    s.rendering = true
+    s.stale = false
+    s.jobs.push(.Render { grants: s.plugins.grants.clone(), facts: s.rail.facts() })
+}
+
+pub fn update(mut s: State, move msg: Msg, at: At) {
+    // First what time already did, so a press meets the rail as it is now.
+    s.is_changed = true
+    s.settle(at)
+    let clock = at.clock
+    let was_open = s.rail.is_open
+    match move msg {
+        .Point(p) => { s.rail.point(p, s.plan(p.win, clock), clock); s.help(p, clock) }
+        .Unpoint(win) => { s.rail.unpoint(win, clock); s.tip = .None }
+        .Down(p) => { s.rail.point(p, s.plan(p.win, clock), clock); s.tip = .None; s.rail.press_down(s.plan(p.win, clock)) }
+        .Up(p) => { s.rail.point(p, s.plan(p.win, clock), clock); if s.rail.press_up(s.plan(p.win, clock)) is .Some(act) { s.act(p.win, act, clock) } }
+        .Second(p) => for a in s.plan(p.win, clock).pieces { if a.act is .Some(.Session(key)) && p.win is .Panel && (Area { x: a.x, y: a.y, w: a.w, h: a.h }).has(p.x, p.y) { s.rail.dismiss(key) } }
+        .Wheel { at: p, dy } => { s.rail.wheel(p.win, dy, clock); s.tip = .None }
+        .Press { win, act } => s.act(win, act, clock)
+        .Typed(text) => s.rail.typed = text
+        .Enter => s.rail.enter(clock)
+        .Escape => s.rail.escape()
+        .Tab { back } => s.rail.tab(back, clock)
+        .Focused(win) => s.has_keys = .Some(win)
+        // A window that never had the keyboard has not lost it.
+        .Blur(win) => if s.has_keys == .Some(win) { s.has_keys = .None; if (win is .Card && s.rail.answering.is_some()) || (win is .Box && s.rail.draft.is_some() && s.rail.answering.is_none()) { s.rail.escape() } }
+        .Toggle => s.rail.toggle(clock)
+        .Space => s.rail.space(clock)
+        .Answer => s.rail.answer_oldest()
+        .OpenNext => s.rail.open_next()
+        .OpenSession(key) => s.rail.open_session(key)
+        .Demo => s.rail.show_demo(clock)
+        .ToggleAlert => { s.rail.alert = !s.rail.alert; s.is_unsaved = true }
+        .Wear(skin) => { s.rail.skin = skin; s.is_unsaved = true }
+        .ShowJobs(yes) => { if s.rail.is_open { s.rail.close() }; s.rail.leave_job(); s.rail.shows_jobs = yes; s.is_unsaved = true }
+        .UseHud => s.move_to(.Hud, s.rail.is_left)
+        .UseEdge { left } => s.move_to(.Edge, left)
+        .Reload => { s.plugins.all = []; s.jobs.push(.Load { folders: s.folders.clone() }); s.changed() }
+        .ForgetGrants => { s.plugins.grants = []; s.is_unsaved = true; s.changed() }
+        .Quit => s.quits = true
+        .News(news) => {
+            let from = match news { .Said { plugin, .. } => plugin.clone(), _ => "" }
+            if s.plugins.news(news) is .Some(words) { s.alerts.push(Alert { title: "Plugin ${s.plugins.name(from)}", body: words }) }
+        }
+        .Idle => { s.rendering = false; if s.stale && s.rail.is_open { s.render() } }
+        .Heard(.LastWords { session, said }) => s.alerts.push(Alert { title: "${ward.plugins.tidy(session.title, 60)} finished", body: finished_body(ward.feeds.either(said, session.summary), session.dir), session: .Some(session.key.clone()) })
+        .Heard(h) => s.rail.hear(h, clock)
+        .Tick => {}
+    }
+    s.settle(at)
+    if s.rail.is_open && !was_open { s.changed() }
+}
+
+/// The help of what the pointer is on, once it has rested there.
+priv fn State.help(mut s: State, p: Pointer, clock: u64) {
+    let over = s.plan(p.win, clock).helped(p.x, p.y)
+    let .Some(one) = over else { s.tip = .None; return }
+    if s.tip is .Some(t) && t.key == one.key && t.win == p.win { return }
+    s.tip = .Some(Tip { win: p.win, key: one.key.clone(), at: clock + TIP_MS })
+}
+
+priv fn State.move_to(mut s: State, layout: Layout, left: bool) {
+    if s.rail.is_open { s.rail.close() }
+    s.kept = .None
+    s.rail.layout = layout
+    s.rail.is_left = left
+    s.is_unsaved = true
+}
+
+priv fn State.act(mut s: State, win: Win, act: Act, clock: u64) {
+    match act {
+        .Grant(g) => if s.plugins.grant(g, clock) { s.is_unsaved = true; s.changed() }
+        .Command { plugin, command } => if s.rail.is_open && s.plugins.rested(plugin, clock) { s.jobs.push(.Run { plugin: plugin.clone(), command: command.clone(), grants: s.plugins.grants.clone(), facts: s.rail.facts() }) }
+        .Seen { .. } => { s.rail.act(.Row, act, clock); s.is_unsaved = true }
+        _ => s.rail.act(if win is .Card { .Card } else { .Row }, act, clock)
+    }
+}
+
+/// When to look again by itself.
+pub fn State.next_wake(s: State, clock: u64) -> Option<u64> {
+    let next = s.rail.next_wake(clock)
+    if s.tip is .Some(t) && t.at > clock { if next.is_none() || (next ?? 0) > t.at { return .Some(t.at) } }
+    next
+}

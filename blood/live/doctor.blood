@@ -1,0 +1,219 @@
+/// `ward doctor`: what ward can see on this Mac, tool by tool, and one fix line for each gap. It
+/// reads files and opens connections to this Mac only (Capy's, once a key is stored); it never prints
+/// a token, a password or what OpenCode's `service.json` holds.
+namespace ward.live
+
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    Works
+    /// ward misses something; the fix says what to run.
+    Gap
+    /// Optional, or nothing to fix.
+    Note
+}
+
+/// One line of the report.
+@derive(Eq, Show)
+pub struct Check { pub tool: str, pub mark: Mark, pub what: str, pub fix: Option<str> = .None }
+
+priv fn works(tool: str, what: str) -> Check { Check { tool: tool.clone(), mark: .Works, what: what.clone() } }
+priv fn gap(tool: str, what: str, fix: str) -> Check { Check { tool: tool.clone(), mark: .Gap, what: what.clone(), fix: .Some(fix.clone()) } }
+priv fn note(tool: str, what: str) -> Check { Check { tool: tool.clone(), mark: .Note, what: what.clone() } }
+priv fn note_fix(tool: str, what: str, fix: str) -> Check { Check { tool: tool.clone(), mark: .Note, what: what.clone(), fix: .Some(fix.clone()) } }
+
+/// The report as a terminal shows it: a line per check, its fix under it.
+pub fn doctor_report(checks: Vec<Check>) -> str {
+    let out = ""
+    for c in checks {
+        let mark = match c.mark { .Works => "ok  ", .Gap => "FIX ", .Note => "--  " }
+        out.push("$mark ${wide(c.tool)} ${c.what}\n")
+        if c.fix is .Some(f) { out.push("     ${wide("")} -> $f\n") }
+    }
+    let gaps = checks.count({ c => c.mark is .Gap })
+    out.push(if gaps == 0 { "\nNothing to fix.\n" } else if gaps == 1 { "\n1 thing to fix.\n" } else { "\n$gaps things to fix.\n" })
+    out
+}
+
+priv fn wide(s: str) -> str { if s.len() < 13 { "$s${" ".repeat(13 - s.len())}" } else { s.clone() } }
+
+/// What macOS says about ward's notifications. The app asks it; a program outside an app can't.
+@derive(Copy, Eq, Show)
+pub enum Alerts { NoApp, Allowed, NotAsked, Denied, Unknown }
+
+pub bundle Doctor = { Web, Sock, std.sys.Fs, std.sys.Process, KeyStore }
+
+/// Runs every check. `binary`: this program, with links resolved, as a hook install writes it.
+pub fn doctor(p: Places, version: str, binary: str, alerts: Alerts) -> Vec<Check> needs { Doctor } {
+    let me = command_name(p, binary)
+    let opencode = p.find("opencode")
+    let claude = p.find("claude")
+    let claude_dir = std.path.join(p.home, ".claude")
+    let checks: Vec<Check> = [
+        if app_bundle(binary) is .Some(app) { works("ward", "$version, from $app") } else { note("ward", "$version, from $binary (not an .app: alerts play a sound instead of a notification)") }
+        if listening(p.socket) { works("rail", "running; it listens on ${p.socket}") } else { note_fix("rail", "not running", "open Ward Blood") }
+        if opencode is .Some(at) { works("OpenCode", "CLI at $at") } else { note_fix("OpenCode", "no opencode CLI on PATH (optional)", "install OpenCode 2.4+ to see its sessions") }
+        opencode_check(p, opencode.is_some())
+        if claude is .Some(at) { works("Claude Code", "CLI at $at") } else { note_fix("Claude Code", "no claude CLI on PATH (optional)", "install Claude Code to see its sessions") }
+        hook_check(claude_dir, true, .Claude, text_of(std.path.join(claude_dir, "settings.json")), binary, me, claude.is_some() || is_dir(claude_dir))
+    ]
+    // Another account's folder, or a host app's: a line, but nothing to fix.
+    if p.claude_config is .Some(dir) && dir != claude_dir {
+        let c = hook_check(dir, false, .Claude, text_of(std.path.join(dir, "settings.json")), binary, me, true)
+        if c.mark is .Gap {
+            c.mark = .Note
+            c.what = "this shell's CLAUDE_CONFIG_DIR: ${c.what}"
+        }
+        checks.push(c)
+    }
+    checks.push(hook_check(p.codex_home, true, .Codex, text_of(std.path.join(p.codex_home, "hooks.json")), binary, me, p.find("codex").is_some() || is_dir(p.codex_home)))
+    checks.push(t3_check(p))
+    checks.push(capy_check(p, me))
+    checks.push(terminals_check(ghostty_version(p), rex_bin(p).is_some(), rex_status(p) is .Up, has_app(p, "iTerm.app"), is_dir("/System/Applications/Utilities/Terminal.app")))
+    checks.push(alerts_check(alerts))
+    let plist = login_plist_path(p.home)
+    checks.push(if is_file(plist) { works("login", "opens at login ($plist)") } else { note_fix("login", "does not open at login", "$me login-item on") })
+    checks
+}
+
+/// How the user runs this program in a fix line: its name when that name on `PATH` is this program,
+/// else its path.
+fn command_name(p: Places, binary: str) -> str needs { std.sys.Fs } {
+    if p.find("ward-blood") is .Some(at) && (try std.sys.Fs.resolve(at)).ok() == .Some(binary.clone()) { return "ward-blood" }
+    if binary.contains(" ") { "'$binary'" } else { binary.clone() }
+}
+
+/// Only the host and port of the service's URL reach the report.
+fn opencode_check(p: Places, installed: bool) -> Check needs { Web, std.sys.Fs } {
+    let file = opencode_file(p.home)
+    let .Some(text) = text_of(file) else {
+        if !installed && !is_dir(std.path.parent(file) ?? "/") { return note("OpenCode", "not set up on this Mac (optional)") }
+        return gap("OpenCode", "background service not running (no service.json)", "opencode service start")
+    }
+    let url: Option<str> = if ward.feeds.json_of(text) is .Some(v) { ward.feeds.str_at(v, "url") } else { .None }
+    let .Some(at) = url else { return gap("OpenCode", "service.json cannot be read", "opencode service restart") }
+    let host = host_of(at)
+    let trouble: str = try {
+        let _ = opencode_service(p)?.ping()?
+        return works("OpenCode", "service at $host answers")
+    } catch {
+        Stuck { .. } => " is not on this Mac"
+        CallFailed.Refused => " refused the connection"
+        CallFailed.TimedOut => " did not answer in 3 s"
+        CallFailed.Status(code) => if code == 401 || code == 403 { " rejected the password in service.json" } else { ": answered HTTP $code" }
+        CallFailed.Broken(_) => ": the request failed"
+    }
+    gap("OpenCode", "service at $host$trouble", "opencode service restart")
+}
+
+/// `host:port` of a URL, without a user and password.
+fn host_of(url: str) -> str {
+    let rest = if ward.feeds.split_once(url, "://") is .Some(x) { x.1.clone() } else { url.clone() }
+    let host = rest.split("/")[0].clone()
+    if ward.feeds.rsplit_once(host, "@") is .Some(x) { x.1.clone() } else { host }
+}
+
+/// Whether `text`, the settings in `dir`, holds ward's two hooks, and whether both run `binary`.
+/// `in_use`: the tool is there; without it, missing hooks are a note.
+fn hook_check(dir: str, default: bool, agent: ward.feeds.Agent, text: Option<str>, binary: str, me: str, in_use: bool) -> Check {
+    let word = agent_word(agent)
+    let codex = agent is .Codex
+    let label = if codex { "Codex hook" } else { "Claude hook" }
+    let missing = if codex { "asks stay in Codex's own prompt" } else { "rows show; answers stay in the terminal" }
+    let file = std.path.join(dir, if codex { "hooks.json" } else { "settings.json" })
+    let flag = if default { "" } else { " --config $dir" }
+    let install = "$me $word-hook install$flag"
+    let want = hook_command(binary, agent)
+    let settings = ward.feeds.json_of(text ?? "") ?? .Null
+    let permission = ward_hooks(settings, "PermissionRequest", " hook $word")
+    let firewall = ward_hooks(settings, "PreToolUse", " hook $word --pre-tool")
+    let wanted = [("$want --pre-tool", firewall.clone()), (want, permission.clone())]
+    if firewall.is_empty() && permission.is_empty() {
+        return if in_use { gap(label, "not installed in $file ($missing)", install) } else { note(label, "${if codex { "Codex" } else { "Claude Code" }} is not set up on this Mac (optional)") }
+    }
+    for w in wanted { if w.1.len() > 1 { return gap(label, "${w.1.len()} ward hooks for one event in $file", "$me $word-hook uninstall$flag, then $install") } }
+    for w in wanted { if w.1.len() == 1 && w.1[0] != w.0 { return gap(label, "runs another binary: ${w.1[0]}", "$install  (points it here)") } }
+    if firewall.is_empty() { return gap(label, "PermissionRequest installed, PreToolUse firewall missing", install) }
+    if permission.is_empty() { return gap(label, "PreToolUse installed, PermissionRequest missing ($missing)", install) }
+    works(label, "PreToolUse + PermissionRequest installed in $file, runs this binary${if codex { "; trust it once in Codex (/hooks)" } else { "" }}")
+}
+
+/// This ward's commands on `event`. The shipped app's hook isn't one: its program has another name.
+priv fn ward_hooks(settings: std.json.Value, event: str, suffix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(all) = settings.get_view("hooks") else { return out }
+    for i in 0..ward.feeds.count_at(all, event) {
+        let group = ward.feeds.item_at(all, event, i) ?? break
+        for k in 0..ward.feeds.count_at(group, "hooks") {
+            let c = ward.feeds.str_at(ward.feeds.item_at(group, "hooks", k) ?? break, "command") ?? continue
+            if hook_program(c, suffix) == .Some("ward-blood") { out.push(c) }
+        }
+    }
+    out
+}
+
+/// T3 Code is installed and its server takes a connection. It issues no token.
+fn t3_check(p: Places) -> Check needs { Web, std.sys.Fs } {
+    let there = is_file(t3_runtime(p))
+    if !is_file(t3_cli(p)) && !there { return note_fix("T3 Code", "not installed (optional)", "install T3 Code to see its threads") }
+    if !there { return gap("T3 Code", "installed, server not running", "open T3 Code") }
+    let server = try { t3_server(p)? } catch { Stuck { problem } => return gap("T3 Code", problem.what, problem.fix ?? "reopen T3 Code") }
+    if t3_listens(server) { works("T3 Code", "server at $server answers") } else { gap("T3 Code", "server at $server does not answer", "open T3 Code") }
+}
+
+fn capy_check(p: Places, me: str) -> Check needs { std.sys.Process, std.sys.Clock, KeyStore } {
+    let key = try { KeyStore.load()? } catch { Failed { why } => return gap("Capy", "cannot read the Keychain: $why", "run $me capy login again") }
+    let .Some(k) = key else { return note_fix("Capy", "off (optional)", "run $me capy login to see Capy threads") }
+    try {
+        let now = wall_ms()
+        let read = CapyRead {}
+        let threads = read.threads(Capy { base: p.capy.clone(), key: k }, now)?
+        works("Capy", "live, ${threads.len()} threads seen, ${threads.count({ t => ward.feeds.capy_needs_you(t, now) })} need you")
+    } catch {
+        CapyFailed.Unauthorized => gap("Capy", "key rejected", "run $me capy login with a new key from capy.ai/settings/api")
+        e => gap("Capy", e.text(), "check your connection; the rail retries on its own")
+    }
+}
+
+priv fn has_app(p: Places, name: str) -> bool needs { std.sys.Fs } { is_dir(std.path.join(p.apps, name)) || is_dir(std.path.join(p.home, "Applications/$name")) }
+
+fn ghostty_version(p: Places) -> Option<str> needs { std.sys.Fs } {
+    for dir in [p.apps.clone(), std.path.join(p.home, "Applications")] {
+        let text = text_of(std.path.join(dir, "Ghostty.app/Contents/Info.plist")) ?? continue
+        let after = ward.feeds.split_once(text, "<key>CFBundleShortVersionString</key>") ?? continue
+        let value = ward.feeds.split_once(after.1, "<string>") ?? continue
+        return .Some(ward.feeds.trim(value.1.split("</string>")[0]))
+    }
+    .None
+}
+
+/// A click on a row and a message to Claude Code need a terminal ward can drive: Ghostty 1.4+, a Rex
+/// block or iTerm2 for both, Terminal.app for clicks only.
+fn terminals_check(ghostty: Option<str>, rex_there: bool, rex_up: bool, iterm: bool, terminal: bool) -> Check {
+    let seen: Vec<str> = []
+    if ghostty is .Some(v) { seen.push("Ghostty $v") }
+    if rex_there { seen.push(if rex_up { "Rex server running" } else { "Rex installed, server off" }) }
+    let what = if seen.is_empty() { "no Ghostty and no Rex" } else { std.text.join(seen, ", ") }
+    if rex_up || (ghostty is .Some(v) && at_least_1_4(v)) { return works("terminals", "$what: clicks jump, Claude Code prompts can be typed") }
+    if iterm { return works("terminals", "$what, iTerm2: clicks jump, Claude Code prompts can be typed") }
+    if terminal { return works("terminals", "$what, Terminal.app: clicks jump; typing a Claude Code prompt needs Ghostty 1.4+, iTerm2 or Rex") }
+    if ghostty.is_some() { return gap("terminals", "$what: Ghostty is older than 1.4", "update Ghostty (ghostty.org)") }
+    if rex_there { return gap("terminals", what, "start Rex, or install Ghostty 1.4+ (ghostty.org)") }
+    gap("terminals", "$what: a click on a row opens nothing", "install Ghostty 1.4+ (ghostty.org) or Rex (superlogical.com/rex)")
+}
+
+priv fn at_least_1_4(v: str) -> bool {
+    let parts = v.split(".")
+    let major = std.num.parse_u64(parts[0]) ?? 0
+    let minor = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    major > 1 || (major == 1 && minor >= 4)
+}
+
+fn alerts_check(a: Alerts) -> Check {
+    match a {
+        .NoApp => note("alerts", "this binary is not inside the app, so a new ask plays the Glass sound; the .app posts a notification")
+        .Allowed => works("alerts", "notifications allowed")
+        .NotAsked => note_fix("alerts", "not answered yet: macOS asks when Ward opens", "click Allow on the notification prompt")
+        .Denied => gap("alerts", "notifications are off for Ward", "System Settings > Notifications > Ward > Allow Notifications")
+        .Unknown => note("alerts", "macOS did not report the notification permission")
+    }
+}

@@ -456,7 +456,7 @@ pub(crate) fn quote(word: &str) -> String {
 
 /// `line` written back as [`Simple::text`]s: ` | ` inside a pipeline, ` ; ` between pipelines.
 /// Two lines that split into the same words read the same.
-pub(crate) fn canonical(line: &str) -> String {
+pub fn canonical(line: &str) -> String {
     let simples = lex(line);
     let mut out = String::new();
     for (i, s) in simples.iter().enumerate() {

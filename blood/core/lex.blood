@@ -1,0 +1,547 @@
+/// Splits a command line into words as a shell would, so quoted text stays an argument and is never
+/// read as a command. Ported from the lexer in `crates/ward-core/src/risk.rs`. Every character the
+/// shell gives a meaning is ASCII, so the lexer walks bytes and copies the rest through.
+namespace ward.core
+
+/// One word as the shell sees it.
+pub struct Word {
+    /// Its text with quotes removed.
+    pub text: str = ""
+    /// The commands substituted into it (`$(…)`, backticks, `<(…)`).
+    pub subs: Vec<str> = []
+    /// An unquoted `*`, `?` or `[` makes it a glob.
+    pub glob: bool = false
+    /// The variables the shell expands in it, never one in single quotes.
+    pub vars: Vec<str> = []
+    /// Any of it was quoted or escaped.
+    pub quoted: bool = false
+    /// Its literal characters, with each expansion marked by how it is quoted. Two words with the
+    /// same shape expand the same way.
+    pub shape: str = ""
+}
+
+// Shape markers. A literal control character gets a NUL before it, so none can pass for a marker.
+priv const BARE_VAR: str = "\u{1}"
+priv const QUOTED_VAR: str = "\u{2}"
+priv const GLOB: str = "\u{3}"
+priv const TILDE_BRACE: str = "\u{4}"
+priv const BARE_SUB: str = "\u{5}"
+priv const QUOTED_SUB: str = "\u{6}"
+priv const LOCALE: str = "\u{7}"
+
+/// Text the shell takes as it is.
+priv fn Word.lit(mut w: Word, c: str) {
+    w.text.push(c)
+    if c.byte(0) <= 8 { w.shape.push("\u{0}") }
+    w.shape.push(c)
+}
+
+/// Text the shell expands, marked in the shape.
+priv fn Word.special(mut w: Word, marker: str, text: str) {
+    w.text.push(text)
+    w.shape.push(marker)
+    w.shape.push(text)
+}
+
+pub struct Redirect { pub op: str, pub target: Word }
+
+/// One simple command.
+pub struct Simple {
+    pub words: Vec<Word> = []
+    pub redirects: Vec<Redirect> = []
+    /// What a heredoc or `<<<` feeds it.
+    pub stdin: Option<str> = .None
+    /// The variables a heredoc with an unquoted delimiter expands.
+    pub stdin_vars: Vec<str> = []
+    /// A `|` feeds it the previous command's output.
+    pub piped: bool = false
+    /// The operators and block keywords before it (`&&`, `;`, `(`, `then`).
+    pub sep: str = ""
+}
+
+pub fn Simple.is_empty(s: Simple) -> bool { s.words.is_empty() && s.redirects.is_empty() }
+
+pub fn Simple.texts(s: Simple) -> Vec<str> { [w.text.clone() for w in s.words] }
+
+/// The command written back as one line, quoted so it splits into the same words.
+pub fn Simple.line(s: Simple) -> str {
+    let parts: Vec<str> = []
+    for w in s.words { parts.push(if w.glob { w.text.clone() } else { quote(w.text) }) }
+    for r in s.redirects { parts.push("${r.op}${quote(r.target.text)}") }
+    std.text.join(parts, " ")
+}
+
+/// Every command substituted into its words and redirections.
+pub fn Simple.subs(s: Simple) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.words { for b in w.subs { out.push(b.clone()) } }
+    for r in s.redirects { for b in r.target.subs { out.push(b.clone()) } }
+    out
+}
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_name(c: u8) -> bool { is_alpha(c) || is_digit(c) || c == '_' }
+
+/// `c` is one of the ASCII characters in `set`.
+pub fn one_of(c: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+
+/// `word` as a shell word: bare when it has only plain characters, else in single quotes.
+pub fn quote(word: str) -> str {
+    let plain = !word.is_empty()
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(is_alpha(c) || is_digit(c) || one_of(c, "-_./:=@%+,~^")) { plain = false }
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+/// `line` written back: ` | ` inside a pipeline, ` ; ` between pipelines. Two lines that split into
+/// the same words read the same.
+pub fn canonical(line: str) -> str {
+    let out = ""
+    let first = true
+    for s in lex(line) {
+        if !first { out.push(if s.piped { " | " } else { " ; " }) }
+        first = false
+        out.push(s.line())
+    }
+    out
+}
+
+/// A line split into commands, with the operators after the last one and whether a quote,
+/// substitution or heredoc ran to the end unclosed.
+pub struct Lexed { pub simples: Vec<Simple>, pub tail: str, pub broken: bool }
+
+/// A heredoc waiting for its line to end.
+priv struct Heredoc { at: u64, delim: str, tabs: bool, expands: bool }
+
+priv struct Lexer { src: str, i: u64 = 0, broken: bool = false }
+
+/// The byte `n` after the cursor; NUL past the end. A NUL in the line is told apart by `ended`.
+priv fn Lexer.at(lx: Lexer, n: u64) -> u8 { if lx.i + n < lx.src.len() { lx.src.byte(lx.i + n) } else { 0 } }
+priv fn Lexer.ended(lx: Lexer) -> bool { lx.i >= lx.src.len() }
+
+/// The next whole character, past the cursor; empty at the end.
+priv fn Lexer.bump(mut lx: Lexer) -> str {
+    if lx.ended() { return "" }
+    let from = lx.i
+    lx.i += 1
+    while !lx.src.is_char_boundary(lx.i) { lx.i += 1 }
+    lx.src[from..lx.i].clone()
+}
+
+priv fn Lexer.slice(lx: Lexer, from: u64, to: u64) -> str {
+    let end = std.num.min(to, lx.src.len())
+    if from >= end { return "" }
+    lx.src[from..end].clone()
+}
+
+/// Splits `line` into simple commands. An unclosed quote or substitution runs to the end.
+pub fn lex(line: str) -> Vec<Simple> {
+    let all = lex_full(line)
+    all.simples
+}
+
+pub fn lex_full(line: str) -> Lexed {
+    let lx = Lexer { src: line.clone() }
+    let out: Vec<Simple> = [Simple {}]
+    let heredocs: Vec<Heredoc> = []
+    while !lx.ended() {
+        let c = lx.at(0)
+        let next = lx.at(1)
+        if c == ' ' || c == '\t' || c == '\r' {
+            lx.i += 1
+        } else if c == '\\' && next == '\n' {
+            lx.i += 2
+        } else if c == '\n' {
+            lx.i += 1
+            for h in std.mem.take(mut heredocs) {
+                let body = lx.heredoc(h.delim, h.tabs)
+                if h.expands { for v in var_names(body) { out[h.at].stdin_vars.push(v.clone()) } }
+                out[h.at].stdin = .Some(body)
+            }
+            cut(mut out, false, ";")
+        } else if c == '#' {
+            while !lx.ended() && lx.at(0) != '\n' { lx.i += 1 }
+        } else if c == ';' || c == '(' || c == ')' {
+            let op = lx.bump()
+            cut(mut out, false, op)
+        } else if c == '&' && next != '>' {
+            let both = next == '&'
+            lx.i += if both { 2 } else { 1 }
+            cut(mut out, false, if both { "&&" } else { "&" })
+        } else if c == '|' {
+            if next == '|' {
+                lx.i += 2
+                cut(mut out, false, "||")
+            } else if next == '&' {
+                lx.i += 2
+                cut(mut out, true, "|&")
+            } else {
+                lx.i += 1
+                cut(mut out, true, "|")
+            }
+        } else if c == '&' || ((c == '<' || c == '>') && next != '(') || (is_digit(c) && lx.fd_redirect()) {
+            lx.redirect(mut out, mut heredocs)
+        } else {
+            let w = lx.word()
+            let last = out.len() - 1
+            out[last].words.push(move w)
+        }
+    }
+    if !heredocs.is_empty() { lx.broken = true }
+    let simples: Vec<Simple> = []
+    let carry = ""
+    for s in move out {
+        let sep = s.sep.clone()
+        let words: Vec<Word> = []
+        for w in s.words {
+            if words.is_empty() && is_keyword(w.text) {
+                sep.push(" ")
+                sep.push(w.shape)
+            } else {
+                words.push(w.clone())
+            }
+        }
+        carry.push(sep)
+        if !(words.is_empty() && s.redirects.is_empty()) {
+            simples.push(Simple { words, sep: std.mem.take(mut carry), ..s })
+        }
+    }
+    Lexed { simples, tail: carry, broken: lx.broken }
+}
+
+/// Lines `a` and `b` run the same commands with the same words, expanded the same way. Spacing,
+/// quotes around plain text and comments do not count. An unclosed line is the same as no other.
+pub fn same_command(a: str, b: str) -> bool {
+    let x = lex_full(a)
+    let y = lex_full(b)
+    if x.broken || y.broken || x.tail != y.tail || x.simples.len() != y.simples.len() { return false }
+    for i in 0..x.simples.len() {
+        let p = x.simples[i].clone()
+        let q = y.simples[i].clone()
+        if p.sep != q.sep || p.piped != q.piped || p.stdin != q.stdin { return false }
+        if p.words.len() != q.words.len() || p.redirects.len() != q.redirects.len() { return false }
+        for k in 0..p.words.len() { if p.words[k].shape != q.words[k].shape { return false } }
+        for k in 0..p.redirects.len() {
+            let r = p.redirects[k].clone()
+            let t = q.redirects[k].clone()
+            if r.op != t.op || r.target.shape != t.target.shape { return false }
+            let heredoc = r.op.ends_with("<<") || r.op.ends_with("<<-")
+            if heredoc && r.target.quoted != t.target.quoted { return false }
+        }
+    }
+    true
+}
+
+/// The variable a `$` at `at` expands: `$NAME`, `${NAME}`, `${#NAME}`, `${NAME:-x}`, `$1`, `$@`, `$*`.
+/// `.None` for `$$`, `$?`, `$#` and `$!`: a number, which never moves a path.
+priv fn var_at(s: str, at: u64) -> Option<str> {
+    let j = at + 1
+    let braced = j < s.len() && s.byte(j) == '{'
+    let first = if braced { j + 1 } else { j }
+    if first < s.len() && (is_digit(s.byte(first)) || one_of(s.byte(first), "@*")) { return .Some(s[first..first + 1].clone()) }
+    if braced {
+        j += 1
+        if j < s.len() && one_of(s.byte(j), "#!") { j += 1 }
+    } else if !(j < s.len() && (is_alpha(s.byte(j)) || s.byte(j) == '_')) {
+        return .None
+    }
+    let end = j
+    while end < s.len() && is_name(s.byte(end)) { end += 1 }
+    if end > j { .Some(s[j..end].clone()) } else { .None }
+}
+
+/// The variables an expanding heredoc body names (`$X`, `${X}`, not `\$X`).
+pub fn var_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..text.len() {
+        if text.byte(i) == '$' && (i == 0 || text.byte(i - 1) != '\\') {
+            if var_at(text, i) is .Some(v) { out.push(v.clone()) }
+        }
+    }
+    out
+}
+
+/// Shell words that open or close a block and run nothing.
+pub fn is_keyword(w: str) -> bool {
+    match w {
+        "{" | "}" | "!" | "then" | "else" | "elif" | "do" | "if" | "while" | "until" | "fi" | "done" | "esac" => true
+        _ => false
+    }
+}
+
+/// Ends the current command at the operator `op`; the next one reads the pipe when `piped`.
+priv fn cut(mut out: Vec<Simple>, piped: bool, op: str) {
+    let last = out.len() - 1
+    if out[last].is_empty() {
+        out[last].piped = piped && last > 0
+        out[last].sep.push(op)
+    } else {
+        out.push(Simple { piped, sep: op.clone() })
+    }
+}
+
+/// Digits followed by `<` or `>`: a redirection of that file descriptor (`2>&1`).
+priv fn Lexer.fd_redirect(lx: Lexer) -> bool {
+    let n: u64 = 0
+    while is_digit(lx.at(n)) { n += 1 }
+    one_of(lx.at(n), "<>") && lx.at(n + 1) != '('
+}
+
+priv fn Lexer.word(mut lx: Lexer) -> Word {
+    let w = Word {}
+    while !lx.ended() {
+        let c = lx.at(0)
+        let next = lx.at(1)
+        if one_of(c, " \t\r\n;&|()") { break }
+        if c == '<' || c == '>' {
+            if next != '(' || !w.text.is_empty() { break }
+            let sign = lx.bump()
+            lx.i += 1
+            let body = lx.balanced()
+            w.special(BARE_SUB, "${sign}(${body})")
+            w.subs.push(body)
+        } else if c == '\'' {
+            lx.i += 1
+            w.quoted = true
+            loop {
+                let q = lx.bump()
+                if q == "'" { break }
+                if q.is_empty() {
+                    lx.broken = true
+                    break
+                }
+                w.lit(q)
+            }
+        } else if c == '"' {
+            lx.i += 1
+            w.quoted = true
+            lx.dquote(mut w)
+        } else if c == '\\' {
+            lx.i += 1
+            w.quoted = true
+            let q = lx.bump()
+            if !q.is_empty() && q != "\n" { w.lit(q) }
+        } else if c == '$' && next == '(' {
+            lx.i += 2
+            let body = lx.balanced()
+            w.special(BARE_SUB, "$$(${body})")
+            w.subs.push(body)
+        } else if c == '$' && next == '\'' {
+            lx.i += 2
+            w.quoted = true
+            lx.ansi_c(mut w)
+        } else if c == '$' && next == '"' {
+            // bash's locale string reads as `"…"`; its shape says it may be translated.
+            lx.i += 2
+            w.quoted = true
+            w.shape.push(LOCALE)
+            lx.dquote(mut w)
+            w.shape.push(LOCALE)
+        } else if c == '$' {
+            if var_at(lx.src, lx.i) is .Some(v) { w.vars.push(v.clone()) }
+            w.special(BARE_VAR, "$$")
+            lx.i += 1
+        } else if c == '`' {
+            lx.i += 1
+            let body = lx.backtick()
+            w.special(BARE_SUB, "`${body}`")
+            w.subs.push(body)
+        } else if one_of(c, "*?[") {
+            w.glob = true
+            let q = lx.bump()
+            w.special(GLOB, q)
+        } else if one_of(c, "~{}") {
+            let q = lx.bump()
+            w.special(TILDE_BRACE, q)
+        } else {
+            let q = lx.bump()
+            w.lit(q)
+        }
+    }
+    w
+}
+
+/// The rest of a double-quoted string: `\` escapes `"`, `\`, `$` and backticks and joins lines;
+/// `$(…)` and backticks still run.
+priv fn Lexer.dquote(mut lx: Lexer, mut w: Word) {
+    while !lx.ended() {
+        let c = lx.bump()
+        if c == "\"" { return }
+        if c == "\\" {
+            if lx.at(0) == '\n' {
+                lx.i += 1
+            } else if one_of(lx.at(0), "\"\\$$`") {
+                let q = lx.bump()
+                w.lit(q)
+            } else {
+                w.lit("\\")
+            }
+        } else if c == "$$" && lx.at(0) == '(' {
+            lx.i += 1
+            let body = lx.balanced()
+            w.special(QUOTED_SUB, "$$(${body})")
+            w.subs.push(body)
+        } else if c == "$$" {
+            if var_at(lx.src, lx.i - 1) is .Some(v) { w.vars.push(v.clone()) }
+            w.special(QUOTED_VAR, "$$")
+        } else if c == "`" {
+            let body = lx.backtick()
+            w.special(QUOTED_SUB, "`${body}`")
+            w.subs.push(body)
+        } else {
+            w.lit(c)
+        }
+    }
+    lx.broken = true
+}
+
+pub fn digit_of(c: u8, radix: u32) -> Option<u32> {
+    let d: u32 = if is_digit(c) { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 99 }
+    if d < radix { .Some(d) } else { .None }
+}
+
+/// Up to `max` digits at the cursor as a character; empty when no character has that number.
+priv fn Lexer.code(mut lx: Lexer, radix: u32, max: u64, first: u32) -> str {
+    let n: u64 = first.to_u64()
+    for _ in 0..max {
+        let .Some(d) = digit_of(lx.at(0), radix) else { break }
+        n = n * radix.to_u64() + d.to_u64()
+        lx.i += 1
+    }
+    char_text(n)
+}
+
+/// The character numbered `n` as text; empty when there is none.
+pub fn char_text(n: u64) -> str {
+    if n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { return "" }
+    std.text.from_scalar(n.to_u32())
+}
+
+/// The rest of a `$'…'` string, its escapes applied as bash applies them, so `$'\x2eenv'` reads
+/// `.env`.
+priv fn Lexer.ansi_c(mut lx: Lexer, mut w: Word) {
+    while !lx.ended() {
+        let c = lx.bump()
+        if c == "'" { return }
+        if c != "\\" {
+            w.lit(c)
+            continue
+        }
+        let e = lx.bump()
+        let out = match e {
+            "n" => "\n"
+            "t" => "\t"
+            "r" => "\r"
+            "a" => "\u{7}"
+            "b" => "\u{8}"
+            "e" | "E" => "\u{1b}"
+            "f" => "\u{c}"
+            "v" => "\u{b}"
+            "x" => lx.code(16, 2, 0)
+            "u" => lx.code(16, 4, 0)
+            "U" => lx.code(16, 8, 0)
+            _ => if !e.is_empty() && e.byte(0) >= '0' && e.byte(0) <= '7' { lx.code(8, 2, (e.byte(0) - '0').to_u32()) } else { e.clone() }
+        }
+        if !out.is_empty() { w.lit(out) }
+    }
+    lx.broken = true
+}
+
+/// The body of a `(…)` whose `(` was just read, up to its matching `)`.
+priv fn Lexer.balanced(mut lx: Lexer) -> str {
+    let start = lx.i
+    let depth: u64 = 1
+    let open: u8 = 0
+    while !lx.ended() {
+        let c = lx.at(0)
+        lx.i += 1
+        if open != 0 && c == open {
+            open = 0
+        } else if open == '\'' {
+        } else if c == '\\' {
+            lx.i += 1
+        } else if open != 0 {
+        } else if one_of(c, "'\"`") {
+            open = c
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return lx.slice(start, lx.i - 1) }
+        }
+    }
+    lx.broken = true
+    lx.slice(start, lx.src.len())
+}
+
+/// The body of a backtick substitution whose opening backtick was just read.
+priv fn Lexer.backtick(mut lx: Lexer) -> str {
+    let body = ""
+    loop {
+        let c = lx.bump()
+        if c == "`" { break }
+        if c.is_empty() {
+            lx.broken = true
+            break
+        }
+        if c == "\\" {
+            let n = lx.bump()
+            if !n.is_empty() && n != "`" && n != "\\" && n != "$$" { body.push("\\") }
+            body.push(n)
+        } else {
+            body.push(c)
+        }
+    }
+    body
+}
+
+/// A redirection at the cursor: its operator with any file descriptor, then its target.
+priv fn Lexer.redirect(mut lx: Lexer, mut out: Vec<Simple>, mut heredocs: Vec<Heredoc>) {
+    let op = ""
+    while is_digit(lx.at(0)) { op.push(lx.bump()) }
+    if lx.at(0) == '&' { op.push(lx.bump()) }
+    let first = lx.bump()
+    if first.is_empty() { return }
+    op.push(first)
+    if first == ">" {
+        if one_of(lx.at(0), ">|&") { op.push(lx.bump()) }
+    } else if lx.at(0) == '<' {
+        op.push(lx.bump())
+        if one_of(lx.at(0), "<-") { op.push(lx.bump()) }
+    } else if one_of(lx.at(0), ">&") {
+        op.push(lx.bump())
+    }
+    while !lx.ended() && one_of(lx.at(0), " \t") { lx.i += 1 }
+    let target = if !lx.ended() && !one_of(lx.at(0), "\n;&|()<>") { lx.word() } else { Word {} }
+    let at = out.len() - 1
+    if op.ends_with("<<<") {
+        out[at].stdin = .Some(target.text.clone())
+    } else if op.ends_with("<<") || op.ends_with("<<-") {
+        heredocs.push(Heredoc { at, delim: target.text.clone(), tabs: op.ends_with("-"), expands: !target.quoted })
+    }
+    out[at].redirects.push(Redirect { op, target })
+}
+
+/// The lines of a heredoc up to its delimiter, read from the cursor.
+priv fn Lexer.heredoc(mut lx: Lexer, delim: str, tabs: bool) -> str {
+    let body = ""
+    while !lx.ended() {
+        let start = lx.i
+        while !lx.ended() && lx.at(0) != '\n' { lx.i += 1 }
+        let line = lx.slice(start, lx.i)
+        lx.i += 1
+        let skip: u64 = 0
+        while tabs && skip < line.len() && line.byte(skip) == '\t' { skip += 1 }
+        if line[skip..] == delim { return body }
+        body.push(line)
+        body.push("\n")
+    }
+    lx.broken = true
+    body
+}

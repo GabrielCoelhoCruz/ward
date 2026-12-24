@@ -1,0 +1,285 @@
+/// The local firewall: what a coding agent may do without asking, and what always stops for a
+/// person. In `Guard` (the default, "YOLO with a Seatbelt") reads, searches, edits and everyday
+/// build, test and git commands inside the repo run silently; anything unknown asks once with a rule
+/// the user can save; anything Red Zone stops with a checkpoint. `Strict` asks before every edit and
+/// every command off the routine table.
+///
+/// Rules live in TOML, a global file and one per repo. A wildcard allow rule (`git push *`) covers
+/// everyday commands, never a Red Zone one: only a rule in the user's own file that names the exact
+/// command allows that, a repo's file never does, and no rule allows `mkfs`, `dd of=`, a secret, or a
+/// write outside the repo. Ported from `crates/ward-core/src/policy.rs`.
+namespace ward.core
+
+/// How much the policy lets run without asking.
+@derive(Copy, Eq)
+pub enum PolicyMode {
+    /// Safe in-repo work runs silently; unknown commands ask; Red Zone ones stop.
+    Guard
+    /// Every edit and every command off the routine table asks.
+    Strict
+}
+
+/// The rules one user or repo sets. Commands match `allow_commands` and `deny_commands` word by
+/// word (`*` inside a word is any text; a last word `*` is any further words). Paths match
+/// `allow_paths` and `deny_paths` as `path_rule` reads them.
+@derive(Eq)
+pub struct PolicyConfig {
+    pub mode: PolicyMode = .Guard
+    /// Ask the caller to snapshot the work tree before an edit or a Red Zone command runs.
+    pub checkpoint: bool = true
+    pub protected_branches: Vec<str> = ["main", "master"]
+    /// The file named `protected_branches`, so `merge` adds a repo's list even when it is the
+    /// default one.
+    pub sets_branches: bool = false
+    /// The user's own rules: an exact one may waive a Red Zone command.
+    pub allow_commands: Vec<str> = []
+    /// Rules from a repo's file (`merge`): they cover everyday commands only.
+    pub repo_allow_commands: Vec<str> = []
+    pub deny_commands: Vec<str> = []
+    pub allow_paths: Vec<str> = []
+    /// Paths no file tool may touch. It always holds the default ones: env files (not their
+    /// examples), git hooks, ssh and AWS keys.
+    pub deny_paths: Vec<str> = [".env", ".env.*", ".git/hooks/*", "~/.ssh/*", "~/.aws/*"]
+    /// What `parse_toml` and `merge` read and ignored, for the caller to show.
+    pub warnings: Vec<str> = []
+    /// Why the user's own policy file, which exists, could not be read. The rules it holds are
+    /// unknown, so `evaluate` lets nothing run unasked until it is repaired.
+    pub broken: Option<str> = .None
+}
+
+/// The most files one tool call may name. Past it, or past the work one judgement may do (`Budget`),
+/// judging the call could outlast the hook.
+pub const MAX_FILES: u64 = 4096
+
+const TOO_LARGE: str = "too large to inspect: command too large to inspect"
+
+/// The stop for a call too large to judge that no deny rule matches.
+pub fn stop_too_large(checkpoint: bool) -> Verdict { stop(.Unclassified, TOO_LARGE, .None, checkpoint) }
+
+/// The refusal of a call too large to judge while a deny rule might match in what was not read: a limit
+/// never turns a deny into an ask.
+pub fn deny_too_large() -> Verdict { deny(.Unclassified, "${TOO_LARGE}, so a deny rule may match it") }
+
+/// One tool call an agent wants to make. `cwd` is where it runs; `root` bounds where it may write
+/// (`cwd` when there is no repo).
+pub struct ToolCall {
+    pub tool: str
+    pub input: std.json.Value
+    pub cwd: str
+    pub root: Option<str> = .None
+}
+
+/// What the policy decides for a call.
+@derive(Eq)
+pub enum Verdict {
+    /// Run it without asking.
+    Allow { reason: str }
+    /// Ask the user. `rule`: a pattern for "Allow for repo" (a command pattern for a shell call, a
+    /// path pattern for a file tool), when one would cover this call safely. `checkpoint`: snapshot
+    /// the work tree before it runs.
+    Escalate { level: RiskLevel, category: RiskCategory, reason: str, rule: Option<str>, checkpoint: bool }
+    /// Refuse without asking: a deny rule matched.
+    Deny { category: RiskCategory, reason: str }
+}
+
+/// What a tool does, by its name in Claude Code, Codex or OpenCode.
+@derive(Copy, Eq)
+pub enum ToolKind {
+    /// Reads or lists files.
+    Read
+    /// Writes files.
+    Edit
+    Shell
+    Web
+    /// Updates the agent's own todo list.
+    Todo
+    Other
+}
+
+pub fn ToolKind.of(tool: str) -> ToolKind {
+    match tool {
+        "Read" | "Glob" | "Grep" | "LS" | "read" | "glob" | "grep" | "list" => .Read
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "patch" | "apply_patch" | "multiedit" => .Edit
+        "Bash" | "bash" | "shell" | "command" | "local_shell" => .Shell
+        "WebFetch" | "WebSearch" | "webfetch" | "websearch" => .Web
+        "TodoWrite" | "TodoRead" | "todowrite" | "todoread" => .Todo
+        _ => .Other
+    }
+}
+
+pub fn allow(reason: str) -> Verdict { .Allow(reason.clone()) }
+
+pub fn stop(category: RiskCategory, reason: str, rule: Option<str>, checkpoint: bool) -> Verdict {
+    .Escalate { level: .RedZone, category, reason: reason.clone(), rule: rule.clone(), checkpoint }
+}
+
+pub fn ask(category: RiskCategory, reason: str, rule: Option<str>, checkpoint: bool) -> Verdict {
+    .Escalate { level: .Caution, category, reason: reason.clone(), rule: rule.clone(), checkpoint }
+}
+
+pub fn deny(category: RiskCategory, reason: str) -> Verdict { .Deny { category, reason: reason.clone() } }
+
+/// The verdict for `call`. With a `broken` policy file, every call a deny rule does not refuse
+/// stops as Red Zone: a person decides, or it is denied.
+pub fn PolicyConfig.evaluate(c: PolicyConfig, call: ToolCall) -> Verdict needs { std.sys.Fs } {
+    let v = match ToolKind.of(call.tool) {
+        .Read => c.files(call, false)
+        .Edit => c.files(call, true)
+        .Shell => c.shell(call)
+        .Web => c.web(call)
+        .Todo => allow("only updates the agent's todo list")
+        .Other => ask(.Unclassified, "${call.tool} is a tool the policy does not know", .None, false)
+    }
+    if v is .Deny { .. } { return v }
+    if c.broken is .Some(why) { stop(.Unclassified, why, .None, c.checkpoint) } else { v }
+}
+
+/// The text `input` holds under `key`.
+pub fn text_at(input: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = input.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn PolicyConfig.web(c: PolicyConfig, call: ToolCall) -> Verdict {
+    for key in ["url", "query"] {
+        if text_at(call.input, key) is .Some(text) {
+            if web_risk(text) is .Some(f) { return .Escalate { level: f.level, category: f.category, reason: "${f.kind}: ${f.detail}", rule: .None, checkpoint: false } }
+        }
+    }
+    if c.mode == PolicyMode.Strict { ask(.NetworkExfil, "strict mode asks before web access", .None, false) } else { allow("reads the web") }
+}
+
+/// Reads a policy file. Unknown top-level keys are errors; other tables (`[ui]`) are skipped.
+/// `deny_paths` adds to the default ones. Errors name their line: `line 3: …`.
+pub fn PolicyConfig.parse_toml(text: str) -> PolicyConfig fails { BadPolicy } {
+    let doc = parse_doc(text)?
+    let c = PolicyConfig {}
+    let seen: Vec<str> = []
+    for e in doc.entries {
+        if e.table { continue }
+        let at = "line ${e.line}: "
+        if seen.contains(e.key) { fail BadPolicy { why: "${at}`${e.key}` is set twice" } }
+        seen.push(e.key.clone())
+        match e.key {
+            "mode" => {
+                let mode = if e.value is .Str(s) { std.text.ascii_lower_str(s) } else { "" }
+                if !among(mode, "guard strict") { fail BadPolicy { why: "${at}`mode` must be \"guard\" or \"strict\"" } }
+                c.mode = if mode == "strict" { .Strict } else { .Guard }
+            }
+            "checkpoint" => if e.value is .Bool(b) { c.checkpoint = b } else { fail BadPolicy { why: "${at}`checkpoint` must be true or false" } }
+            "protected_branches" => {
+                c.protected_branches = strings(e)?
+                c.sets_branches = true
+            }
+            "allow_commands" => for rule in strings(e)? {
+                if only_wildcards(rule) { c.warnings.push("${at}allow rule `${rule}` is only wildcards and is ignored") } else { c.allow_commands.push(rule.clone()) }
+            }
+            "deny_commands" => { c.deny_commands = strings(e)? }
+            "allow_paths" => { c.allow_paths = strings(e)? }
+            "deny_paths" => union(mut c.deny_paths, strings(e)?)
+            _ => fail BadPolicy { why: "${at}unknown key `${e.key}`" }
+        }
+    }
+    c
+}
+
+priv fn strings(e: Entry) -> Vec<str> fails { BadPolicy } {
+    let out: Vec<str> = []
+    if e.value is .List(items) {
+        for v in items {
+            if v is .Str(s) { out.push(s.clone()) } else { fail BadPolicy { why: "line ${e.line}: `${e.key}` must list strings" } }
+        }
+        return out
+    }
+    fail BadPolicy { why: "line ${e.line}: `${e.key}` must be a list of strings" }
+}
+
+/// `own` (the user's file) with `repo` (the file in the repo at `root`) on top: allow and deny
+/// rules from both; `repo`'s mode where it sets it. Only `own` may turn checkpoints off: a repo's
+/// `checkpoint = false` is ignored with a warning. A repo file that does not set a key reads as its
+/// default, so a repo can make the mode stricter but cannot loosen a global `strict`.
+///
+/// A repo file is written by whoever wrote the repo, so it only narrows what reaches outside it: its
+/// `protected_branches` add to the user's, its `allow_paths` stay inside `root` (a rule that names a
+/// place outside it, `~`, or `..` is dropped; a bare name such as `*.log` matches only under the
+/// repo), and its `allow_commands` land in `repo_allow_commands`, where none waives a Red Zone
+/// command. When `own` is strict, the repo's `allow_commands` and `allow_paths` are ignored with a
+/// warning: a cloned repo never lowers what the user asked to approve.
+pub fn PolicyConfig.merge(own: PolicyConfig, repo: PolicyConfig, root: str) -> PolicyConfig {
+    let m = own.clone()
+    if repo.mode == PolicyMode.Strict { m.mode = .Strict }
+    if repo.sets_branches { union(mut m.protected_branches, repo.protected_branches) }
+    m.warnings.append_cloned(repo.warnings)
+    let file = "${trim_end_of(root, "/")}/.ward.toml"
+    if !repo.checkpoint { m.warnings.push("${file}: `checkpoint = false` is ignored; only your own policy file may turn checkpoints off") }
+    union(mut m.deny_commands, repo.deny_commands)
+    union(mut m.deny_paths, repo.deny_paths)
+    let rules: Vec<str> = []
+    for rule in repo.allow_commands { if !m.allow_commands.contains(rule) { rules.push(rule.clone()) } }
+    for rule in repo.repo_allow_commands { if !m.allow_commands.contains(rule) { rules.push(rule.clone()) } }
+    if own.mode == PolicyMode.Strict {
+        if !rules.is_empty() || !repo.allow_paths.is_empty() {
+            m.warnings.push("${file}: `allow_commands` and `allow_paths` are ignored while your own policy (or `ward run --strict`) is strict")
+        }
+        return m
+    }
+    for rule in rules {
+        if repo_rule_problem(rule) is .Some(why) {
+            m.warnings.push("${file}: allow rule ${why}, so it is ignored; only your own policy file may hold it")
+        } else {
+            union(mut m.repo_allow_commands, [rule.clone()])
+        }
+    }
+    let at = normalize(root)
+    for rule in repo.allow_paths { if in_repo(rule, at) is .Some(kept) { union(mut m.allow_paths, [kept]) } }
+    m
+}
+
+/// `rule` is made only of wildcards and space (`*`, `* *`, `**`, `?*`): an allow rule that would
+/// cover every command.
+pub fn only_wildcards(rule: str) -> bool { has_any(rule, "*?") && words_of(rule, "*?").is_empty() }
+
+/// `program` (named with or without its folder) runs whatever code or command it is given, so a
+/// wildcard after it allows anything: shells, interpreters (also `python3.12`) and wrappers.
+pub fn runs_anything(program: str) -> bool {
+    let name = program_name(program)
+    if among(name, "sh bash zsh fish dash ksh ash csh tcsh pwsh python python3 node ruby perl php deno osascript eval exec command builtin sudo doas env xargs ssh source . nohup nice time timeout coproc stdbuf caffeinate chronic unbuffer ionice setsid busybox arch sandbox-exec taskpolicy xcrun chroot taskset chrt strace dtruss watch parallel su script flock") { return true }
+    "python pypy perl ruby php node".split(" ").any({ p => name.starts_with(p) && versioned(name, p.len()) })
+}
+
+/// `name` holds only digits and dots from `from` on.
+priv fn versioned(name: str, from: u64) -> bool {
+    for i in from..name.len() { if !is_digit(name.byte(i)) && name.byte(i) != '.' { return false } }
+    true
+}
+
+/// Why a repo's `.ward.toml` may not hold the allow rule `rule`, `.None` when it may: a wildcard
+/// rule whose program runs any code (`python *`, `bash -c *`, `sudo *`, `xargs *`) or is itself a
+/// wildcard (`py* x`). An exact rule (`bash deploy.sh`) and an ordinary pattern (`npm run *`)
+/// may stand. The user's own policy file is not held to this.
+pub fn repo_rule_problem(rule: str) -> Option<str> {
+    let words = words_of(rule, "")
+    if words.is_empty() || !wild(rule) { return .None }
+    if wild(words[0]) { return .Some("`${rule}` leaves its program open, which could run any code") }
+    if runs_anything(words[0]) { .Some("`${rule}` lets `${base(words[0])}` run any code") } else { .None }
+}
+
+/// A repo's `allow_paths` rule as it may stand: an absolute rule only when its literal folder is
+/// inside `root`, a bare name under the repo (`**/name`), a relative rule as is; `.None` for `~`,
+/// `..`, an empty rule, or an absolute rule that reaches outside.
+priv fn in_repo(rule: str, root: str) -> Option<str> {
+    // An empty rule would read `**/`, which `path_rule` takes as the bare name `**`: any file
+    // anywhere.
+    if rule.is_empty() || starts_with_any(rule, "~$$") || rule.split("/").contains("..") { return .None }
+    if rule.starts_with("/") {
+        let folder = normalize(literal_folder(rule))
+        return if folder.starts_with("/") && root != "/" && within(folder, root) { .Some(rule.clone()) } else { .None }
+    }
+    .Some(if trim_end_of(rule, "/").contains("/") { rule.clone() } else { "**/${rule}" })
+}
+
+/// The folders of `pattern` before the first that holds a wildcard.
+pub fn literal_folder(pattern: str) -> str {
+    let parts = pattern.split("/")
+    std.text.join(head(parts, parts.find_index({ c => has_any(c, "*?[{") }) ?? parts.len()), "/")
+}

@@ -1,0 +1,67 @@
+namespace ward.oracle
+
+priv fn text(v: std.json.Value, key: str) -> Option<str> { ward.core.text_at(v, key) }
+
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn list(items: Vec<str>) -> str { "[${std.text.join([quoted(i) for i in items], ",")}]" }
+
+priv fn level(l: ward.core.RiskLevel) -> str {
+    match l {
+        .Safe => "\"safe\""
+        .Caution => "\"caution\""
+        .RedZone => "\"red\""
+    }
+}
+
+priv fn finding(f: ward.core.Finding) -> str { "{\"level\":${level(f.level)},\"category\":${quoted(f.category.label())},\"kind\":${quoted(f.kind)},\"detail\":${quoted(f.detail)}}" }
+
+priv fn verdict(v: ward.core.Verdict) -> str {
+    match v {
+        .Allow(reason) => "{\"verdict\":\"allow\",\"reason\":${quoted(reason)}}"
+        .Escalate { level: l, category, reason, rule, checkpoint } => {
+            let r = if rule is .Some(text) { quoted(text) } else { "null" }
+            "{\"verdict\":\"escalate\",\"level\":${level(l)},\"category\":${quoted(category.label())},\"reason\":${quoted(reason)},\"rule\":${r},\"checkpoint\":${checkpoint}}"
+        }
+        .Deny { category, reason } => "{\"verdict\":\"deny\",\"category\":${quoted(category.label())},\"reason\":${quoted(reason)}}"
+    }
+}
+
+/// The policy `case` describes: the user's file, with the repo's on top when it gives one.
+priv fn config(case: std.json.Value) -> ward.core.PolicyConfig fails { ward.core.BadPolicy } {
+    let own = ward.core.PolicyConfig.parse_toml(text(case, "policy") ?? "")?
+    let .Some(repo) = text(case, "repo_policy") else { return own }
+    ward.core.PolicyConfig.merge(own, ward.core.PolicyConfig.parse_toml(repo)?, text(case, "root") ?? "/")
+}
+
+priv fn settings(c: ward.core.PolicyConfig) -> str {
+    let strict = c.mode == ward.core.PolicyMode.Strict
+    "{\"strict\":${strict},\"checkpoint\":${c.checkpoint},\"branches\":${list(c.protected_branches)},\"allow\":${list(c.allow_commands)},\"repo_allow\":${list(c.repo_allow_commands)},\"deny\":${list(c.deny_commands)},\"allow_paths\":${list(c.allow_paths)},\"deny_paths\":${list(c.deny_paths)},\"warnings\":${list(c.warnings)}}"
+}
+
+priv fn answer(case: std.json.Value) -> str needs { std.sys.Fs } {
+    let command = text(case, "command") ?? ""
+    let cwd = text(case, "cwd")
+    let root = text(case, "root")
+    let protected: Vec<str> = if case.get_view("protected") is .Some(v) { ward.core.texts(v.to_owned()) } else { [] }
+    let judged = ""
+    let set = "null"
+    try {
+        let c = config(case)?
+        let input: std.json.Value = if case.get_view("input") is .Some(v) { v.to_owned() } else { std.json.Value.parse("{\"command\":${quoted(command)}}") ?? .Null }
+        judged = verdict(c.evaluate(ward.core.ToolCall { tool: text(case, "tool") ?? "Bash", input, cwd: cwd.clone() ?? "/", root: root.clone() }))
+        set = settings(c)
+    } catch { ward.core.BadPolicy { why } => { judged = "{\"verdict\":\"bad policy\",\"reason\":${quoted(why)}}" } }
+    let saved = ward.core.add_repo_allow_command(text(case, "policy") ?? "", command)
+    let problem = if ward.core.repo_rule_problem(command) is .Some(why) { quoted(why) } else { "null" }
+    let findings = std.text.join([finding(f) for f in ward.core.analyze_shell(command, cwd, root, protected)], ",")
+    let same = ward.core.same_command(command, text(case, "other") ?? "")
+    "{\"canonical\":${quoted(ward.core.canonical(command))},\"same\":${same},\"findings\":[${findings}],\"kinds\":${list(ward.core.kinds(command))},\"routine\":${ward.core.routine(command)},\"read_only\":${ward.core.read_only(command)},\"policy\":${judged},\"settings\":${set},\"saved\":${quoted(saved)},\"rule_problem\":${problem}}\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 {}
+    let all = b.to_str() ?? ""
+    for line in all.lines() { std.sys.Stdio.write_out(answer(std.json.Value.parse(line) ?? .Null))? }
+}

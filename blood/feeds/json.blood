@@ -1,0 +1,558 @@
+/// JSON as the Rust version reads it. `std.json` takes what serde_json refuses (a lone surrogate,
+/// `1e999`, 128 levels), so a feed would accept a line here that the Rust rail skips, or the other
+/// way round. This reader accepts exactly the same text and gives the same errors. Values are
+/// `std.json.Value`; an object keeps one entry per key, the last one written, in the first one's
+/// place.
+namespace ward.feeds
+
+/// Why text is not JSON, as `expected value at line 1 column 1`.
+pub struct JsonError { pub why: str }
+
+/// Containers may nest this deep, less one.
+priv const JSON_DEPTH: u64 = 128
+
+/// A cursor over JSON text, for a reader that keeps some fields and steps over the rest.
+pub struct JsonReader { src: str, i: u64 = 0, depth: u64 = 0 }
+
+pub fn JsonReader.new(text: str) -> JsonReader { JsonReader { src: text.clone() } }
+
+/// One whole JSON value.
+pub fn parse_json(text: str) -> std.json.Value fails { JsonError } {
+    let r = JsonReader.new(text)
+    let v = r.value()?
+    r.end()?
+    v
+}
+
+/// The value in `text`, or `.None` when it is not JSON.
+pub fn json_of(text: str) -> Option<std.json.Value> { (try parse_json(text)).ok() }
+
+pub fn JsonReader.fault(r: JsonReader, why: str, at: u64) -> JsonError {
+    let line: u64 = 1
+    let start: u64 = 0
+    for k in 0..at {
+        if r.src.byte(k) == '\n' {
+            line += 1
+            start = k + 1
+        }
+    }
+    JsonError { why: "$why at line $line column ${at - start}" }
+}
+
+/// An error at the bytes read so far.
+priv fn JsonReader.here(r: JsonReader, why: str) -> JsonError { r.fault(why, r.i) }
+
+/// An error at the byte about to be read.
+pub fn JsonReader.ahead(r: JsonReader, why: str) -> JsonError { r.fault(why, std.num.min(r.i + 1, r.src.len())) }
+
+/// The byte at the cursor; NUL past the end.
+priv fn JsonReader.at(r: JsonReader) -> u8 { if r.i < r.src.len() { r.src.byte(r.i) } else { 0 } }
+pub fn JsonReader.ended(r: JsonReader) -> bool { r.i >= r.src.len() }
+
+/// Steps over white space; the next byte, or NUL at the end.
+pub fn JsonReader.peek(mut r: JsonReader) -> u8 {
+    while !r.ended() && (r.at() == ' ' || r.at() == '\n' || r.at() == '\t' || r.at() == '\r') { r.i += 1 }
+    r.at()
+}
+
+/// Only white space is left.
+pub fn JsonReader.end(mut r: JsonReader) fails { JsonError } {
+    r.peek()
+    if !r.ended() { fail r.ahead("trailing characters") }
+}
+
+priv fn JsonReader.ident(mut r: JsonReader, word: str) fails { JsonError } {
+    r.i += 1
+    for k in 1..word.len() {
+        if r.ended() { fail r.here("EOF while parsing a value") }
+        r.i += 1
+        if r.src.byte(r.i - 1) != word.byte(k) { fail r.here("expected ident") }
+    }
+}
+
+priv fn JsonReader.digits(mut r: JsonReader) -> u64 {
+    let from = r.i
+    while r.at() >= '0' && r.at() <= '9' { r.i += 1 }
+    r.i - from
+}
+
+/// A number's text. `skip`: nobody reads it, so its size does not matter.
+priv fn JsonReader.number(mut r: JsonReader, skip: bool) -> str fails { JsonError } {
+    let from = r.i
+    if r.at() == '-' { r.i += 1 }
+    if r.ended() && !skip { fail r.here("EOF while parsing a value") }
+    let lead = r.at()
+    if lead < '0' || lead > '9' {
+        if !r.ended() { r.i += 1 }
+        fail r.here("invalid number")
+    }
+    r.i += 1
+    if lead == '0' {
+        if r.at() >= '0' && r.at() <= '9' { fail r.ahead("invalid number") }
+    } else {
+        r.digits()
+    }
+    let float = false
+    if r.at() == '.' {
+        float = true
+        r.i += 1
+        if r.digits() == 0 { fail r.ahead(if r.ended() && !skip { "EOF while parsing a value" } else { "invalid number" }) }
+    }
+    if r.at() == 'e' || r.at() == 'E' {
+        float = true
+        r.i += 1
+        if r.at() == '+' || r.at() == '-' { r.i += 1 }
+        if r.ended() { fail r.here(if skip { "invalid number" } else { "EOF while parsing a value" }) }
+        r.i += 1
+        let c = r.src.byte(r.i - 1)
+        if c < '0' || c > '9' { fail r.here("invalid number") }
+        r.digits()
+    }
+    let text = r.src[from..r.i].clone()
+    if skip || (!float && fits_integer(text)) { return text }
+    // Any other number is a float, written back the way a float is.
+    let x = try std.json.decode<f64>(text)
+    let .Ok(f) = x else { fail r.here("number out of range") }
+    std.json.encode<f64>(f)
+}
+
+/// An integer that an `i64` or a `u64` holds; `-0` is a float.
+priv fn fits_integer(text: str) -> bool {
+    let n: std.json.Value = .Number(std.json.Number { text: text.clone() })
+    text != "-0" && (n.as_u64().is_some() || n.as_i64().is_some())
+}
+
+priv fn JsonReader.hex4(mut r: JsonReader) -> u32 fails { JsonError } {
+    if r.src.len() - r.i < 4 {
+        r.i = r.src.len()
+        fail r.here("EOF while parsing a string")
+    }
+    let n = std.json.decode_hex4(r.src, r.i)
+    r.i += 4
+    let .Some(c) = n else { fail r.here("invalid escape") }
+    c
+}
+
+/// The string whose opening quote is at the cursor. `skip`: nobody reads it, so a lone surrogate
+/// passes.
+priv fn JsonReader.string(mut r: JsonReader, skip: bool) -> str fails { JsonError } {
+    r.i += 1
+    let out = ""
+    let from = r.i
+    loop {
+        while !r.ended() && r.at() != '"' && r.at() != '\\' && r.at() >= 32 { r.i += 1 }
+        if r.ended() { fail r.here("EOF while parsing a string") }
+        if !skip && r.i > from { out.push(r.src[from..r.i]) }
+        let c = r.at()
+        if c == '"' {
+            r.i += 1
+            return out
+        }
+        if c != '\\' {
+            if !skip { r.i += 1 }
+            fail r.here("control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        r.i += 1
+        if r.ended() { fail r.here("EOF while parsing a string") }
+        let e = r.at()
+        r.i += 1
+        if e == 'u' {
+            let n = r.hex4()?
+            if !skip { r.unicode(n, mut out)? }
+        } else {
+            let text = match e {
+                '"' => "\""
+                '\\' => "\\"
+                '/' => "/"
+                'b' => "\u{8}"
+                'f' => "\u{c}"
+                'n' => "\n"
+                'r' => "\r"
+                't' => "\t"
+                _ => ""
+            }
+            if text.is_empty() { fail r.here("invalid escape") }
+            out.push(text)
+        }
+        from = r.i
+    }
+}
+
+/// Adds the character `\uXXXX` names, with its second half when it is a surrogate.
+priv fn JsonReader.unicode(mut r: JsonReader, n: u32, mut out: str) fails { JsonError } {
+    if n >= 0xDC00 && n <= 0xDFFF { fail r.here("lone leading surrogate in hex escape") }
+    if n < 0xD800 || n > 0xDFFF {
+        std.text.push_scalar(mut out, n)
+        return
+    }
+    for want in "\\u".chars() {
+        if r.ended() { fail r.here("EOF while parsing a string") }
+        r.i += 1
+        if r.src.byte(r.i - 1) != want.to_u8() { fail r.here("unexpected end of hex escape") }
+    }
+    let low = r.hex4()?
+    if low < 0xDC00 || low > 0xDFFF { fail r.here("lone leading surrogate in hex escape") }
+    std.text.push_scalar(mut out, ((n - 0xD800) << 10) + (low - 0xDC00) + 0x10000)
+}
+
+/// Enters the `[` or `{` at the cursor.
+pub fn JsonReader.enter(mut r: JsonReader) fails { JsonError } {
+    r.depth += 1
+    if r.depth == JSON_DEPTH { fail r.ahead("recursion limit exceeded") }
+    r.i += 1
+}
+
+/// Steps to the next item of the list entered, past the comma. False at its `]`, which it takes.
+pub fn JsonReader.item(mut r: JsonReader, first: bool) -> bool fails { JsonError } {
+    let c = r.peek()
+    if r.ended() { fail r.ahead("EOF while parsing a list") }
+    if c == ']' {
+        r.i += 1
+        r.depth -= 1
+        return false
+    }
+    if first { return true }
+    if c != ',' { fail r.ahead("expected `,` or `]`") }
+    r.i += 1
+    let n = r.peek()
+    if r.ended() { fail r.ahead("EOF while parsing a value") }
+    if n == ']' { fail r.ahead("trailing comma") }
+    true
+}
+
+/// The next key of the object entered, with the cursor after its colon; `.None` at the `}`.
+pub fn JsonReader.key(mut r: JsonReader, first: bool) -> Option<str> fails { JsonError } {
+    let c = r.peek()
+    if r.ended() { fail r.ahead("EOF while parsing an object") }
+    if c == '}' {
+        r.i += 1
+        r.depth -= 1
+        return .None
+    }
+    if !first {
+        if c != ',' { fail r.ahead("expected `,` or `}`") }
+        r.i += 1
+        c = r.peek()
+        if r.ended() { fail r.ahead("EOF while parsing a value") }
+        if c == '}' { fail r.ahead("trailing comma") }
+    }
+    if c != '"' { fail r.ahead("key must be a string") }
+    let key = r.string(false)?
+    let colon = r.peek()
+    if r.ended() { fail r.ahead("EOF while parsing an object") }
+    if colon != ':' { fail r.ahead("expected `:`") }
+    r.i += 1
+    .Some(key)
+}
+
+/// The value at the cursor.
+pub fn JsonReader.value(mut r: JsonReader) -> std.json.Value fails { JsonError } {
+    let c = r.peek()
+    if r.ended() { fail r.ahead("EOF while parsing a value") }
+    if c == '"' { return .Str(r.string(false)?) }
+    if c == '-' || (c >= '0' && c <= '9') { return .Number(std.json.Number { text: r.number(false)? }) }
+    if c == '[' {
+        r.enter()?
+        let items: Vec<std.json.Value> = []
+        while r.item(items.is_empty())? { items.push(r.value()?) }
+        return json_list(move items)
+    }
+    if c == '{' {
+        r.enter()?
+        let o = JsonObject.new()
+        let first = true
+        while r.key(first)? is .Some(k) {
+            first = false
+            let v = r.value()?
+            o.set(k, move v)
+        }
+        return o.done()
+    }
+    if c == 'n' {
+        r.ident("null")?
+        return .Null
+    }
+    if c == 't' {
+        r.ident("true")?
+        return .Bool(true)
+    }
+    if c == 'f' {
+        r.ident("false")?
+        return .Bool(false)
+    }
+    fail r.ahead("expected value")
+}
+
+/// Steps over the value at the cursor. It checks the grammar only, at any depth.
+pub fn JsonReader.skip(mut r: JsonReader) fails { JsonError } {
+    let open: Vec<u8> = []
+    loop {
+        let c = r.peek()
+        if r.ended() { fail r.ahead("EOF while parsing a value") }
+        let opened = false
+        if c == '"' {
+            r.string(true)?
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            r.number(true)?
+        } else if c == 'n' {
+            r.ident("null")?
+        } else if c == 't' {
+            r.ident("true")?
+        } else if c == 'f' {
+            r.ident("false")?
+        } else if c == '[' || c == '{' {
+            r.i += 1
+            open.push(c)
+            opened = true
+        } else {
+            fail r.ahead("expected value")
+        }
+        // Close what ends here, then step past the comma.
+        loop {
+            if open.is_empty() { return }
+            let list = open[open.len() - 1] == '['
+            let n = r.peek()
+            if r.ended() { fail r.ahead(if list { "EOF while parsing a list" } else { "EOF while parsing an object" }) }
+            if (list && n == ']') || (!list && n == '}') {
+                r.i += 1
+                open.truncate(open.len() - 1)
+                opened = false
+                continue
+            }
+            if opened { break }
+            if n != ',' { fail r.ahead(if list { "expected `,` or `]`" } else { "expected `,` or `}`" }) }
+            r.i += 1
+            break
+        }
+        if open[open.len() - 1] == '{' {
+            let q = r.peek()
+            if r.ended() { fail r.ahead("EOF while parsing an object") }
+            if q != '"' { fail r.ahead("key must be a string") }
+            r.string(true)?
+            let colon = r.peek()
+            if r.ended() { fail r.ahead("EOF while parsing an object") }
+            if colon != ':' { fail r.ahead("expected `:`") }
+            r.i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- building a value
+
+/// An object being built: one entry per key.
+pub struct JsonObject { keys: buf<str>, values: buf<std.json.Value>, at: Map<str, u64> }
+
+pub fn JsonObject.new() -> JsonObject { JsonObject { keys: std.buf.new(), values: std.buf.new(), at: Map.new() } }
+
+pub fn JsonObject.set(mut o: JsonObject, key: str, move value: std.json.Value) {
+    if o.at.lookup(key) is .Some(i) {
+        o.values.set(i, move value)
+        return
+    }
+    o.at.insert(key.clone(), o.keys.len())
+    o.keys.push(key.clone())
+    o.values.push(move value)
+}
+
+pub fn JsonObject.done(move o: JsonObject) -> std.json.Value { .Object { keys: o.keys, values: o.values } }
+
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new()
+    for v in move items { b.push(move v) }
+    .List(b)
+}
+
+pub fn json_str(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn json_num(n: u64) -> std.json.Value { .Number(std.json.Number { text: "$n" }) }
+pub fn json_strs(items: Vec<str>) -> std.json.Value { json_list([json_str(s) for s in items]) }
+
+/// An object of `fields`, in order.
+pub fn json_obj(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = JsonObject.new()
+    for f in move fields { o.set(f.0, f.1.clone()) }
+    o.done()
+}
+
+// ---------------------------------------------------------------- reading a value
+
+/// The value at `path` (`/payload/item/type`), through objects only.
+pub fn at_path(v: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let i = path.find_from("/", 1) ?? path.len()
+    let next = v.get_view(path[1..i])
+    if i == path.len() { return next }
+    let .Some(inner) = next else { return .None }
+    at_path(inner, path[i..])
+}
+
+/// The text at field `key`.
+pub fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+pub fn str_path(v: std.json.Value, path: str) -> Option<str> {
+    if at_path(v, path) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+/// The text at field `key` when it has any.
+pub fn filled_at(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(.Str(s)) && !s.is_empty() { .Some(s.clone()) } else { .None }
+}
+
+/// The text at field `key`, trimmed, when any is left.
+pub fn trimmed_at(v: std.json.Value, key: str) -> Option<str> { filled(trim(str_at(v, key)?)) }
+
+pub fn is_type(v: std.json.Value, kind: str) -> bool { v.get_view("type") is .Some(.Str(s)) && s == kind }
+
+pub fn u64_at(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(n) { n.as_u64() } else { .None }
+}
+
+/// The number at `path` when a process id can hold it.
+pub fn pid_path(v: std.json.Value, path: str) -> Option<u32> {
+    let .Some(n) = at_path(v, path) else { return .None }
+    let pid = n.as_u64()?
+    if pid > 0xFFFF_FFFF { .None } else { .Some(pid.to_u32()) }
+}
+
+/// Field `key` is `true`.
+pub fn is_true(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(.Bool(b)) && b }
+
+/// How many items `v` has; none when it is no list.
+pub fn size_of_list(v: std.json.Value) -> u64 { if v.is_array() { v.len() } else { 0 } }
+
+/// How many items the list at field `key` has; none when it is no list.
+pub fn count_at(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(l) { size_of_list(l) } else { 0 } }
+
+/// Item `i` of the list at field `key`.
+pub fn item_at(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> {
+    let .Some(l) = v.get_view(key) else { return .None }
+    l.at_view(i)
+}
+
+/// The texts in the list at field `key`; other items are left out.
+pub fn strs_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count_at(v, key) { if item_at(v, key, i) is .Some(.Str(s)) { out.push(s.clone()) } }
+    out
+}
+
+// ---------------------------------------------------------------- a record with known fields
+//
+// The Rust version reads some messages into typed structs. These follow its rules: a known field
+// given twice or of another type refuses the whole record, an unknown one is stepped over, and a
+// list gives the fields in order.
+
+pub fn wrong(field: str) -> JsonError { JsonError { why: "field `$field` is missing or has another type" } }
+
+/// Where a reader stands in a record.
+pub struct FieldCursor { list: bool, n: u64 = 0, seen: Vec<str> = [] }
+
+/// Enters the record at the cursor. Read it with `next_field`.
+pub fn JsonReader.open_record(mut r: JsonReader) -> FieldCursor fails { JsonError } {
+    let c = r.peek()
+    if r.ended() { fail r.ahead("EOF while parsing a value") }
+    if c != '{' && c != '[' { fail r.ahead("expected a record") }
+    r.enter()?
+    FieldCursor { list: c == '[' }
+}
+
+/// The next field in `names`, with the cursor at its value; `.None` at the record's end.
+pub fn JsonReader.next_field(mut r: JsonReader, mut f: FieldCursor, names: Vec<str>) -> Option<str> fails { JsonError } {
+    if f.list {
+        if !r.item(f.n == 0)? { return .None }
+        if f.n == names.len() { fail r.ahead("trailing characters") }
+        f.n += 1
+        return .Some(names[f.n - 1].clone())
+    }
+    while r.key(f.n == 0)? is .Some(k) {
+        f.n += 1
+        if !names.contains(k) {
+            r.skip()?
+            continue
+        }
+        if f.seen.contains(k) { fail r.here("duplicate field `$k`") }
+        f.seen.push(k.clone())
+        return .Some(k.clone())
+    }
+    .None
+}
+
+/// The record at the cursor, with only the fields in `names`.
+pub fn JsonReader.record(mut r: JsonReader, names: Vec<str>) -> std.json.Value fails { JsonError } {
+    let o = JsonObject.new()
+    let f = r.open_record()?
+    while r.next_field(mut f, names)? is .Some(k) {
+        let v = r.value()?
+        o.set(k, move v)
+    }
+    o.done()
+}
+
+/// Takes a `null` at the cursor.
+pub fn JsonReader.null(mut r: JsonReader) -> bool fails { JsonError } {
+    if r.peek() != 'n' { return false }
+    r.ident("null")?
+    true
+}
+
+pub fn JsonReader.need_text(mut r: JsonReader, field: str) -> str fails { JsonError } {
+    let .Str(s) = r.value()? else { fail wrong(field) }
+    s
+}
+
+pub fn JsonReader.maybe_text(mut r: JsonReader, field: str) -> Option<str> fails { JsonError } {
+    if r.null()? { .None } else { .Some(r.need_text(field)?) }
+}
+
+pub fn JsonReader.need_u64(mut r: JsonReader, field: str) -> u64 fails { JsonError } {
+    let v = r.value()?
+    let .Some(n) = v.as_u64() else { fail wrong(field) }
+    n
+}
+
+/// Enters the list at the cursor. Read it with `item`.
+pub fn JsonReader.need_list(mut r: JsonReader, field: str) fails { JsonError } {
+    if r.peek() != '[' { fail wrong(field) }
+    r.enter()?
+}
+
+/// `v` as a record: itself, or a list's items under `names`.
+pub fn record_of(v: std.json.Value, names: Vec<str>) -> std.json.Value fails { JsonError } {
+    if v.is_object() { return v.clone() }
+    if !v.is_array() || v.len() > names.len() { fail JsonError { why: "expected a record" } }
+    let o = JsonObject.new()
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { o.set(names[i], x.to_owned()) } }
+    o.done()
+}
+
+pub fn need_str(v: std.json.Value, field: str) -> str fails { JsonError } {
+    if str_at(v, field) is .Some(s) { s.clone() } else { fail wrong(field) }
+}
+
+/// The text at `field`; empty when it is not there.
+pub fn text_or_empty(v: std.json.Value, field: str) -> str fails { JsonError } {
+    if v.get_view(field).is_none() { "" } else { need_str(v, field)? }
+}
+
+/// `field` is not there, or is null.
+pub fn absent(v: std.json.Value, field: str) -> bool {
+    if v.get_view(field) is .Some(x) { x.is_null() } else { true }
+}
+
+pub fn opt_str(v: std.json.Value, field: str) -> Option<str> fails { JsonError } {
+    if absent(v, field) { .None } else { .Some(need_str(v, field)?) }
+}
+
+pub fn opt_u64(v: std.json.Value, field: str) -> Option<u64> fails { JsonError } {
+    if absent(v, field) { return .None }
+    if u64_at(v, field) is .Some(n) { .Some(n) } else { fail wrong(field) }
+}
+
+/// The flag at `field`; false when it is not there.
+pub fn bool_or_false(v: std.json.Value, field: str) -> bool fails { JsonError } {
+    match v.get_view(field) {
+        .None => false
+        .Some(.Bool(b)) => b
+        .Some(_) => fail wrong(field)
+    }
+}

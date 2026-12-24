@@ -1,0 +1,329 @@
+/// What time and layout do to the rail between presses. `poll` runs after every change and at every
+/// `next_wake`, so nothing here depends on a frame being drawn.
+namespace ward.app
+
+/// A row fades in over this long, and nothing of it counts as seen before.
+pub const FADE_MS: u64 = 150
+pub const DISSOLVE_MS: u64 = 560
+/// The fire takes this long to catch, and this long to die once disarmed.
+pub const WARM_MS: u64 = 220
+pub const COOL_MS: u64 = 450
+/// The pointer that leaves the panel closes it after this long, and one on the strip opens it.
+pub const LEAVE_MS: u64 = 220
+pub const ENTER_MS: u64 = 80
+/// How much of what already showed Review keeps above what has not, as Page Down does.
+const REVIEW_OVERLAP: f32 = 38.0
+
+pub fn Rail.poll(mut r: Rail, clock: u64) {
+    if r.is_open { r.open_at = clock }
+    if r.enters_at is .Some(at) && clock >= at { r.enters_at = .None; if !r.is_open { r.open(clock) } }
+    // An open text box keeps the panel open; once it closes, a pointer that left closes the panel.
+    if r.leaves_at is .Some(at) && clock >= at && r.draft.is_none() { r.close() }
+    r.expire(clock)
+    for wait in r.board.take_answered() { r.waits.record(r.day, wait); r.is_waits_new = true }
+    r.want_contexts()
+    r.tend_job(clock)
+    r.sync_card()
+    r.tend_fires(clock)
+    r.lay_out(clock)
+    if r.count_seen(clock) { r.lay_out(clock) }
+}
+
+/// Ends what ran out of time and forgets what the board no longer has.
+priv fn Rail.expire(mut r: Rail, clock: u64) {
+    let rows = r.rows()
+    let asks: Map<str, str> = []
+    let takes: Set<ward.feeds.Key> = Set.new()
+    let keys: Set<ward.feeds.Key> = Set.new()
+    for s in rows {
+        let _ = keys.insert(s.key.clone())
+        if r.messageable(s).is_some() { let _ = takes.insert(s.key.clone()) }
+        if s.top_ask() is .Some(a) { asks.insert(a.id.clone(), r.content(s)) }
+    }
+    // An answer from the rail went through: its glyph dissolves on its row, and a deny is noted there with
+    // the reason that was sent.
+    for one in r.replies.clone().into_entries() {
+        let .Sending(answer) = one.1 else { continue }
+        if asks.contains(one.0) { continue }
+        let .Some((key, ask)) = r.sent.lookup(one.0) else { continue }
+        r.dissolves.push(Dissolve { key: key.clone(), is_question: ask.kind is .Input, start: clock })
+        if answer is .Deny(reason) && r.board.find(key) is .Some(i) && !(key.tool is .Demo) { r.board.sessions[i].denied = .Some(ward.feeds.Denied { command: ask.command(), reason: reason.clone() }) }
+    }
+    // An armed Allow waits past its time while its reason is being typed: the fire burns on.
+    let typing: Option<str> = if r.draft is .Some(.Reason(to)) { .Some(to.request()) } else { .None }
+    for one in r.replies.clone().into_entries() {
+        let is_over = match one.1 {
+            // Armed for this content only.
+            .Confirm { until, content } => asks.lookup(one.0) != .Some(content.clone()) || (clock >= until && typing != .Some(one.0.clone()))
+            _ => !asks.contains(one.0)
+        }
+        if is_over { let _ = r.replies.remove(one.0) }
+    }
+    for one in r.prompts.clone().into_entries() {
+        let is_over = if one.1 is .Sent(until) { clock >= until } else { false }
+        if is_over || !(takes.contains(one.0) || r.prompt_to(one.0).is_some()) { let _ = r.prompts.remove(one.0) }
+    }
+    for one in r.undo_armed.clone().into_entries() { if clock >= one.1 { let _ = r.undo_armed.remove(one.0) } }
+    for one in r.jump_errors.clone().into_entries() { if clock >= one.1.1 { let _ = r.jump_errors.remove(one.0) } }
+    for one in r.sent.clone().into_entries() { if !r.replies.contains(one.0) { let _ = r.sent.remove(one.0) } }
+    for id in [k.clone() for k in r.held.items_view()] { if !r.replies.contains(id) { let _ = r.held.remove(id) } }
+    for id in [k.clone() for k in r.reviewed.items_view()] { if !asks.contains(id) { let _ = r.reviewed.remove(id) } }
+    for id in [k.clone() for k in r.unfolded.items_view()] { if !asks.contains(id) { let _ = r.unfolded.remove(id) } }
+    for id in [k.clone() for k in r.contexts.keys_view()] { if !asks.contains(id) { let _ = r.contexts.remove(id) } }
+    for key in [k.clone() for k in r.drawn.keys_view()] { if !keys.contains(key) { let _ = r.drawn.remove(key) } }
+    for key in [k.clone() for k in r.rests.keys_view()] { if !asks.contains(key.1) { let _ = r.rests.remove(key) } }
+    for one in r.seen.clone().into_entries() { if asks.lookup(one.0.1) != .Some(one.1.content.clone()) { let _ = r.seen.remove(one.0) } }
+    for key in [k.clone() for k in r.changes.keys_view()] { if !keys.contains(key) { let _ = r.changes.remove(key) } }
+    for key in [k.clone() for k in r.undone.keys_view()] { if !keys.contains(key) { let _ = r.undone.remove(key) } }
+    for key in [k.clone() for k in r.repo_lines.keys_view()] { if !keys.contains(key) { let _ = r.repo_lines.remove(key) } }
+    r.dissolves.retain({ d => clock < d.start + DISSOLVE_MS })
+    r.coolings.retain({ c => clock < c.at + COOL_MS })
+    if r.draft.clone() is .Some(open) {
+        let is_gone = match open {
+            .Prompt { to, .. } => !takes.contains(to.key()) && r.prompt_to(to.key()).is_none()
+            .Reason(to) | .Text(to) => !asks.contains(to.request()) || (if r.asking(to.request()) is .Some(s) { r.answerable(s).is_none() } else { true })
+        }
+        if is_gone { r.close_draft() }
+    }
+}
+
+/// Asks once for the context of each live ask that can be seen.
+priv fn Rail.want_contexts(mut r: Rail) {
+    if !r.is_open && r.answering.is_none() { return }
+    for s in r.rows() {
+        if s.stale || s.key.tool is .Rex | .Capy { continue }
+        let .Some(ask) = s.top_ask() else { continue }
+        if r.contexts.contains(ask.id) { continue }
+        if s.key.tool is .Demo { r.contexts.insert(ask.id.clone(), .Ready(ward.feeds.demo_context())); continue }
+        r.contexts.insert(ask.id.clone(), .Loading)
+        r.orders.push(.Context { session: s.clone(), ask: ask.id.clone() })
+    }
+}
+
+/// Notes which armed asks burn, and lets the fire of one that no longer does die down.
+priv fn Rail.tend_fires(mut r: Rail, clock: u64) {
+    let now: Map<str, (ward.feeds.Key, u64)> = []
+    for s in r.rows() {
+        let .Some(ask) = s.top_ask() else { continue }
+        if !r.is_dangerous(ask) { continue }
+        if r.replies.lookup(ask.id) is .Some(.Confirm { until, .. }) { now.insert(ask.id.clone(), (s.key.clone(), until - CONFIRM_MS)) }
+    }
+    for one in r.burning.clone().into_entries() { if !now.contains(one.0) { r.coolings.push(Cooling { key: one.1.0.clone(), armed: one.1.1, at: clock }) } }
+    r.burning = now
+}
+
+// ---------------------------------------------------------------- layout
+
+/// Puts the panel, its list and the card where they go, and notes since when each button and each part
+/// of an ask rests there.
+priv fn Rail.lay_out(mut r: Rail, clock: u64) {
+    if r.is_open {
+        let is_up = !r.coming.contains(.Row)
+        if !is_up { r.unrest(.Row) }
+        for s in r.rows() { if is_up && !r.drawn.contains(s.key) { r.drawn.insert(s.key.clone(), clock + FADE_MS) } }
+        let p = r.panel(clock, Plan.new(PANEL_W))
+        if r.place_panel(p) { p = r.panel(clock, Plan.new(PANEL_W)) }
+        if is_up {
+            for a in p.answers { r.rest(.Row, a.request, r.top + a.y, clock) }
+            r.watch(.Row, p, clock)
+        }
+        if r.draft.is_some() && p.pieces.find_index({ a => a.key == "draft" }) is .Some(i) && p.pieces[i].is_listed && (p.pieces[i].y < p.view.y - 0.5 || p.pieces[i].y + FIELD_H > p.view.y + p.view.h + 0.5) { r.close_draft() }
+    } else { r.unrest(.Row) }
+    let has_card = r.answering.is_some() && !r.coming.contains(.Card)
+    let request: Option<str> = if has_card && r.answering.clone() is .Some(card) { card.request } else { .None }
+    for key in [k.clone() for k in r.rests.keys_view()] { if key.0 is .Card && request != .Some(key.1.clone()) { let _ = r.rests.remove(key) } }
+    for key in [k.clone() for k in r.seen.keys_view()] { if key.0 is .Card && request != .Some(key.1.clone()) { r.unsee(key) } }
+    if has_card {
+        let p = r.card(clock)
+        for a in p.answers { r.rest(.Card, a.request, a.y, clock) }
+        r.watch(.Card, p, clock)
+    }
+}
+
+/// Moves the list so the held row stays under the pointer, and the panel on its edge. True when the list
+/// moved.
+priv fn Rail.place_panel(mut r: Rail, p: Plan) -> bool {
+    let before = r.scroll
+    let room = std.num.max(r.room - p.h, 0.0)
+    // The dock stays where it opened: one that jumps when the pointer leaves is lost while a message is typed.
+    let stays = r.is_inside() || r.shows_jobs && r.is_placed
+    if r.layout is .Edge { r.top = if stays { std.num.clamp(r.top, 0.0, room) } else { room / 2.0 } } else { r.top = 0.0 }
+    r.is_placed = true
+    let at: Option<f32> = .None
+    if r.hold.clone() is .Some(h) { for a in p.rows { if a.key == h.key && a.section == h.section { at = .Some(r.top + a.y - h.y) } } }
+    if at is .Some(off) { r.scroll += off } else {
+        r.hold = .None
+        let most = std.num.max(p.content_h - p.view.h, 0.0)
+        let ends = if r.viewing is .Some(v) { v.sticks } else { false }
+        r.scroll = if ends { most } else { std.num.clamp(r.scroll, 0.0, most) }
+    }
+    if r.scroll - before < 0.01 && before - r.scroll < 0.01 { r.scroll = before; return false }
+    true
+}
+
+fn Rail.is_inside(r: Rail) -> bool { if r.pointer is .Some(at) { at.win is .Panel | .Box } else { false } }
+
+priv fn Rail.rest(mut r: Rail, pane: Pane, request: str, y: f32, clock: u64) {
+    if r.rests.lookup((pane, request.clone())) is .Some(rest) && rest.y - y < 0.5 && y - rest.y < 0.5 { return }
+    r.rests.insert((pane, request.clone()), Rest { y, since: clock })
+}
+
+priv fn Rail.unrest(mut r: Rail, pane: Pane) {
+    r.drawn = []
+    for key in [k.clone() for k in r.rests.keys_view()] { if key.0 == pane { let _ = r.rests.remove(key) } }
+    for key in [k.clone() for k in r.seen.keys_view()] { if key.0 == pane { r.unsee(key) } }
+}
+
+/// The pane shows none of the ask now.
+priv fn Rail.unsee(mut r: Rail, key: (Pane, str)) { if r.seen.lookup(key) is .Some(s) { s.hide(); r.seen.insert(key.clone(), s) } }
+
+/// Notes what the pane's view shows of each ask that must be read before Allow.
+priv fn Rail.watch(mut r: Rail, pane: Pane, p: Plan, clock: u64) {
+    for b in p.bodies {
+        let .Some(s) = r.asking(b.request) else { continue }
+        if !r.is_watched(s) || r.has_seen(b.request, b.content) { continue }
+        let seen = r.seen_in(pane, b.request, b.content)
+        let top = std.num.max(p.view.y - b.y, 0.0).ceil().to_u32()
+        let bottom = std.num.max(std.num.min(p.view.y + p.view.h - b.y, b.h), 0.0).floor().to_u32()
+        let (y, drawn): (f32, u64) = if pane is .Row { (r.top + b.y, r.drawn.lookup(s.key) ?? clock) } else { (b.y, clock) }
+        seen.show(Span { top, bottom }, b.h.round().to_u32(), y, clock, if pane is .Row { drawn } else { 0 })
+        // Live, the card's window lies over the panel.
+        if pane is .Row { if r.answering.is_some() { seen.cover() } else { seen.uncover(clock) } }
+        r.seen.insert((pane, b.request.clone()), seen)
+    }
+}
+
+/// Counts what has shown for long enough to read. When a Review just ended, its buttons come into view:
+/// true, and the list moved.
+priv fn Rail.count_seen(mut r: Rail, clock: u64) -> bool {
+    let moved = false
+    for one in r.seen.clone().into_entries() {
+        let seen = one.1.clone()
+        if !seen.count(clock) { continue }
+        let is_whole = seen.whole()
+        r.seen.insert(one.0.clone(), seen.clone())
+        if one.0.0 is .Row && is_whole && r.reviewed.remove(one.0.1) {
+            r.hold = .None
+            for a in r.list(clock).answers { if a.request == one.0.1 { r.scroll_to_show(a.y, a.h); moved = true } }
+        }
+    }
+    moved
+}
+
+/// Moves the list just enough to show `h` points from `y` in it.
+fn Rail.scroll_to_show(mut r: Rail, y: f32, h: f32) {
+    let view = r.view_most()
+    if y + h > r.scroll + view { r.scroll = y + h - view }
+    if y < r.scroll { r.scroll = y }
+    r.hold = .None
+}
+
+/// Where the open text box is in the list.
+fn Rail.slot(r: Rail) -> Option<Area> {
+    let p = r.list(0)
+    let i = p.pieces.find_index({ a => a.key == "draft" })?
+    .Some(Area { x: p.pieces[i].x, y: p.pieces[i].y, w: p.pieces[i].w, h: p.pieces[i].h })
+}
+
+/// A press unfolded the ask: its buttons come into view.
+fn Rail.reveal(mut r: Rail, pane: Pane, key: ward.feeds.Key) {
+    if pane is .Card { return }
+    let .Some(s) = r.session(key) else { return }
+    let .Some(ask) = s.top_ask() else { return }
+    r.hold = .None
+    for a in r.list(0).answers { if a.request == ask.id { r.scroll_to_show(a.y, a.h) } }
+}
+
+/// Moves the view to the first part of the ask that has not shown.
+fn Rail.review(mut r: Rail, pane: Pane, s: ward.feeds.Session) {
+    let .Some(ask) = s.top_ask() else { return }
+    let from = std.num.max(r.seen_in(pane, ask.id, r.content(s)).unseen_from().to_f32() - REVIEW_OVERLAP, 0.0)
+    if pane is .Card {
+        let most = r.card_scroll_most()
+        if r.answering.clone() is .Some(card) { r.answering = .Some(Answering { scroll: std.num.min(from, most), ..card }) }
+        return
+    }
+    let _ = r.reviewed.insert(ask.id.clone())
+    r.hold = .None
+    let p = r.list(0)
+    for b in p.bodies { if b.request == ask.id { r.scroll = std.num.clamp(b.y + from, 0.0, std.num.max(p.content_h - r.view_most(), 0.0)) } }
+}
+
+// ---------------------------------------------------------------- open and closed
+
+pub fn Rail.open(mut r: Rail, clock: u64) {
+    r.is_open = true
+    r.is_placed = false
+    if clock > r.open_at + KEEP_MS { r.viewing = .None }
+    r.scroll = 0.0
+    r.hold = .None
+    r.leaves_at = .None
+    r.enters_at = .None
+    r.unrest(.Row)
+    r.lay_out(clock)
+}
+
+pub fn Rail.close(mut r: Rail) {
+    r.close_draft()
+    r.is_open = false
+    r.hold = .None
+    r.pointer = .None
+    r.pressed = .None
+    r.leaves_at = .None
+    r.unrest(.Row)
+}
+
+pub fn Rail.toggle(mut r: Rail, clock: u64) { if r.is_open { r.close() } else { r.open(clock) } }
+
+/// Option-Shift-Space: under the menu bar it shows or hides the panel; on the edge, which opens on hover,
+/// it opens the next decision's session.
+pub fn Rail.space(mut r: Rail, clock: u64) { if r.layout is .Hud { r.toggle(clock) } else { r.open_next() } }
+
+// ---------------------------------------------------------------- when to look again
+
+/// When something changes by itself next, on the monotonic clock.
+pub fn Rail.next_wake(r: Rail, clock: u64) -> Option<u64> {
+    let all: Vec<u64> = []
+    if r.enters_at is .Some(at) { all.push(at) }
+    if r.leaves_at is .Some(at) && r.draft.is_none() { all.push(at) }
+    r.replies.for_each({ _, step => if step is .Confirm { until, .. } { all.push(until) } })
+    r.prompts.for_each({ _, step => if step is .Sent(until) { all.push(until) } })
+    r.undo_armed.for_each({ _, until => all.push(until) })
+    r.jump_errors.for_each({ _, e => all.push(e.1) })
+    r.seen.for_each({ _, s => if s.counts_at() is .Some(at) { all.push(at) } })
+    if r.is_open { r.drawn.for_each({ _, at => all.push(at) }) }
+    if r.is_open && r.viewing is .Some(v) { all.push(v.next_read()) }
+    for d in r.dissolves { all.push(d.start + DISSOLVE_MS) }
+    for c in r.coolings { all.push(c.at + COOL_MS) }
+    let next: Option<u64> = .None
+    for at in all { if at > clock && (next is .Some(n) && at < n || next.is_none()) { next = .Some(at) } }
+    next
+}
+
+/// How often a frame is due while something moves; nothing at rest, in a closed panel, or under Reduce
+/// Motion.
+pub fn Rail.frame_ms(r: Rail, clock: u64) -> Option<u64> {
+    if r.is_reduced || (!r.is_open && r.layout is .Hud) { return .None }
+    if r.dissolves.any({ d => clock < d.start + DISSOLVE_MS }) { return .Some(16) }
+    if !r.is_open { return .None }
+    if r.shows_jobs {
+        return if r.is_pouring { .Some(33) } else { .None }
+    }
+    if r.burning.len() > 0 || !r.coolings.is_empty() { return .Some(33) }
+    let fades = false
+    r.drawn.for_each({ _, at => if clock < at { fades = true } })
+    if fades { return .Some(16) }
+    if r.rows().any({ s => s.state() is .Running && !s.stale }) { .Some(72) } else { .None }
+}
+
+/// How long until an age on screen reads differently: each second in the open panel, and on the closed
+/// strip only when the oldest wait's own words change.
+pub fn Rail.next_age(r: Rail) -> Option<u64> {
+    if r.is_open || r.answering.is_some() { return .Some(1_000) }
+    // The closed dock shows a count and no age.
+    if r.layout is .Hud || r.shows_jobs { return .None }
+    let since = r.next_live()?.waiting_since()?
+    let wait = ward.feeds.since(r.now, since)
+    let step: u64 = if wait < 60_000 { 1_000 } else if wait < 3_600_000 { 60_000 } else { 3_600_000 }
+    .Some(step - wait % step)
+}

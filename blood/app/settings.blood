@@ -1,0 +1,34 @@
+/// What the user chose from the menu, kept between runs.
+namespace ward.app
+
+/// `settings.json`. A missing, broken or unknown value keeps its default.
+@derive(std.Json)
+pub struct Saved {
+    /// `hud`, or `edge` for the rail on a screen edge.
+    pub layout: str = "hud"
+    /// The edge the rail sits on, kept while the HUD shows.
+    pub edge: str = "right"
+    pub alert: bool = true
+    /// `jobs`, or `sessions` for a row per session.
+    pub panel: str = "jobs"
+    /// The dock's look: `clean`, or `wet`.
+    pub look: str = "clean"
+    /// The T3 Code runs whose end the user has seen here, by thread.
+    pub seen: Map<str, u64> = Map.new()
+    pub grants: Map<str, Vec<str>>
+}
+
+pub fn Saved.text(s: Saved) -> str { std.json.encode(s) }
+
+pub fn Saved.read(text: str) -> Saved {
+    let out = Saved { grants: [] }
+    let .Some(v) = ward.feeds.json_of(text) else { return out }
+    if ward.feeds.str_at(v, "layout") == .Some("edge") { out.layout = "edge" }
+    if ward.feeds.str_at(v, "edge") == .Some("left") { out.edge = "left" }
+    if v.get_view("alert") is .Some(.Bool(on)) { out.alert = on }
+    if ward.feeds.str_at(v, "panel") == .Some("sessions") { out.panel = "sessions" }
+    if ward.feeds.str_at(v, "look") == .Some("wet") { out.look = "wet" }
+    if v.get_view("seen") is .Some(seen) && seen is .Object { keys, .. } { for i in 0..seen.len() { if ward.feeds.u64_at(seen, keys[i]) is .Some(at) { out.seen.insert(keys[i].clone(), at) } } }
+    if v.get_view("grants") is .Some(grants) && grants is .Object { keys, .. } { for i in 0..grants.len() { out.grants.insert(keys[i].clone(), ward.feeds.strs_at(grants, keys[i])) } }
+    out
+}

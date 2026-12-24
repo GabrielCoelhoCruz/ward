@@ -1,0 +1,201 @@
+/// The display list: what a window shows, each piece where it draws. One list is drawn, pressed,
+/// measured for what has shown, and read by the tests, so none of them can disagree.
+namespace ward.app
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Win {
+    Panel
+    /// The closed rail on a screen edge.
+    Strip
+    /// The answer card, which takes the keyboard.
+    Card
+    /// The text box under a row, which takes the keyboard.
+    Box
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Surface, Strip, Raised, Hover, Ink, Muted, Faint, Line, Edge, Accent, AccentInk, Danger, Warning, Success, Foreign }
+
+@derive(Copy, Eq, Show)
+pub enum Face { Neutral, Submit, Contrast, Ghost }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Mark { OpenCode, Claude, Rex, T3, Codex, Capy, Terminal, Bubble, Close, Drop }
+
+@derive(Eq, Show)
+pub enum Look {
+    Text { text: str, font: Type, ink: Ink }
+    /// A box: its fill and its border, each at a strength.
+    Fill { ink: Ink, strength: f32, radius: f32 = 0.0, border: Ink = Ink.Edge, border_strength: f32 = 0.0 }
+    Button { text: str, face: Face }
+    Icon { mark: Mark, ink: Ink }
+    /// A 5 by 5 pixel glyph.
+    Glyph { dots: [str; 5], ink: Ink, pitch: f32, cell: f32 }
+    /// Nothing but a wash under the pointer.
+    Row
+    Spinner
+    /// The answered ask's glyph, breaking into dots.
+    Crumbs { is_question: bool, start: u64, pitch: f32, cell: f32 }
+    Fire { armed: u64, cooled: Option<u64> }
+    /// The Wet look's drips (`wet.blood`).
+    Pour
+    /// The empty panel's dot grid.
+    Dots
+    /// The list fades out at the edge where it goes on.
+    Fade { is_top: bool }
+    Field
+}
+
+/// What a press on a piece does. An answer carries the content its button was drawn for.
+@derive(Eq, Show)
+pub enum Act {
+    Session { key: ward.feeds.Key }
+    Allow { key: ward.feeds.Key, content: str }
+    Always { key: ward.feeds.Key, content: str }
+    AllowRepo { key: ward.feeds.Key, content: str }
+    Deny { key: ward.feeds.Key, content: str }
+    Choose { key: ward.feeds.Key, content: str, value: str }
+    /// Opens the text box for a reason or a typed answer.
+    Type { target: Target }
+    Message { to: ward.feeds.PromptTo }
+    /// Steer now into `run`, or queue for later.
+    Steer { run: Option<str> }
+    Clear { key: ward.feeds.Key }
+    /// Opens a job in the dock.
+    Job { key: ward.feeds.Key }
+    /// From a job back to the list.
+    Back
+    /// Sends what is typed, as Return does.
+    SendTyped
+    /// Opens a job's thread in T3 Code.
+    Thread { id: str }
+    /// Opens the answer card on the request of this session.
+    Answer { key: ward.feeds.Key }
+    /// The user has seen how this job ended.
+    Seen { key: ward.feeds.Key, since: u64 }
+    /// Shows or folds the jobs that wait on other people.
+    Others
+    Undo { key: ward.feeds.Key, checkpoint: str }
+    Unfold { ask: str, key: ward.feeds.Key }
+    Demo
+    Grant { grant: Grant }
+    Command { plugin: str, command: str }
+}
+
+@derive(Eq, Show)
+pub struct Piece {
+    pub key: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub look: Look
+    pub act: Option<Act> = .None
+    /// What VoiceOver reads, when it isn't the text itself.
+    pub label: str = ""
+    /// The words that show while the pointer rests on it.
+    pub help: str = ""
+    pub strength: f32 = 1.0
+    /// Moves with the list and shows only inside its view.
+    pub is_listed: bool = false
+}
+
+pub fn Piece.text(p: Piece) -> str {
+    match p.look {
+        .Text { text, .. } | .Button { text, .. } => text.clone()
+        _ => ""
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn Area.has(a: Area, x: f32, y: f32) -> bool { x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h }
+
+/// Where a row is in the list.
+@derive(Eq, Show)
+pub struct RowAt { pub key: ward.feeds.Key, pub section: Section, pub y: f32, pub h: f32 }
+
+/// Where an ask's body (its request and its change) or its buttons are.
+@derive(Eq, Show)
+pub struct AskAt { pub request: str, pub content: str, pub y: f32, pub h: f32 }
+
+/// The toolkit leaves a window where macOS put it when less than this of it, either way, would be on
+/// screen, and says it moved it. A smaller one gets a clear margin.
+pub const LEAST_WINDOW: f32 = 32.0
+
+pub struct Plan {
+    pub w: f32
+    pub h: f32
+    /// The clear room left and right, and above and below, of what the window shows.
+    pub margin: (f32, f32)
+    pub pieces: Vec<Piece>
+    /// The scroll view, in window points.
+    pub view: Area
+    /// The list's height, for how far it scrolls.
+    pub content_h: f32
+    pub rows: Vec<RowAt>
+    pub bodies: Vec<AskAt>
+    pub answers: Vec<AskAt>
+}
+
+fn Plan.new(w: f32) -> Plan { Plan { w, h: 0.0, margin: (0.0, 0.0), pieces: [], view: Area { x: 0.0, y: 0.0, w, h: 0.0 }, content_h: 0.0, rows: [], bodies: [], answers: [] } }
+
+pub fn Plan.find(p: Plan, key: str) -> Option<Piece> { if p.pieces.find_index({ a => a.key == key }) is .Some(i) { .Some(p.pieces[i].clone()) } else { .None } }
+
+/// The top piece at a point that a press does something on.
+pub fn Plan.hit(p: Plan, x: f32, y: f32) -> Option<Piece> {
+    let i = p.pieces.len()
+    while i > 0 {
+        i -= 1
+        let one = p.pieces[i].clone()
+        if one.act.is_none() || !(Area { x: one.x, y: one.y, w: one.w, h: one.h }).has(x, y) { continue }
+        if one.is_listed && !p.view.has(x, y) { continue }
+        return .Some(one)
+    }
+    .None
+}
+
+/// The top piece at a point with something to say.
+fn Plan.helped(p: Plan, x: f32, y: f32) -> Option<Piece> {
+    let i = p.pieces.len()
+    while i > 0 {
+        i -= 1
+        if p.pieces[i].help.is_empty() || !(Area { x: p.pieces[i].x, y: p.pieces[i].y, w: p.pieces[i].w, h: p.pieces[i].h }).has(x, y) { continue }
+        if !p.pieces[i].is_listed || p.view.has(x, y) { return .Some(p.pieces[i].clone()) }
+    }
+    .None
+}
+
+/// `text` on one line at (`x`, `y`), in `room` points at most. What was cut is its help.
+fn Plan.line(mut p: Plan, key: str, x: f32, y: f32, text: str, font: Type, ink: Ink, room: f32) -> f32 {
+    let fits = font.fit(text, room)
+    let w = std.num.min(font.width(fits), room)
+    let help: str = if fits == text { "" } else { text.clone() }
+    p.pieces.push(Piece { key: key.clone(), x, y, w, h: font.line(), look: .Text { text: fits, font, ink }, help })
+    w
+}
+
+/// Lines already broken, one piece each: `key-0`, `key-1`.
+fn Plan.lines(mut p: Plan, key: str, x: f32, y: f32, lines: Vec<str>, font: Type, ink: Ink, w: f32) -> f32 {
+    for i in 0..lines.len() { p.pieces.push(Piece { key: "$key-$i", x, y: y + i.to_f32() * font.line(), w, h: font.line(), look: .Text { text: lines[i].clone(), font, ink } }) }
+    lines.len().to_f32() * font.line()
+}
+
+fn Plan.fill(mut p: Plan, key: str, at: Area, ink: Ink, strength: f32, radius: f32) { p.pieces.push(Piece { key: key.clone(), x: at.x, y: at.y, w: at.w, h: at.h, look: .Fill { ink, strength, radius } }) }
+
+/// A 5 by 5 glyph whose cells sit `pitch` apart, in the middle of `at`.
+fn Plan.glyph(mut p: Plan, key: str, at: Area, dots: [str; 5], ink: Ink, pitch: f32, cell: f32, strength: f32 = 1.0) {
+    let side = 4.0 * pitch + cell
+    p.pieces.push(Piece { key: key.clone(), x: at.x + (at.w - side) / 2.0, y: at.y + (at.h - side) / 2.0, w: side, h: side, look: .Glyph { dots: dots.clone(), ink, pitch, cell }, strength })
+}
+
+pub const BUTTON_H: f32 = 20.0
+const BUTTON_PAD: f32 = 10.5
+
+fn button_w(text: str, least: f32) -> f32 { std.num.max(Type.Button.width(text) + 2.0 * BUTTON_PAD, least) }
+
+/// Moves everything `more` adds into `p`, `dx` and `dy` further.
+fn Plan.take(mut p: Plan, move more: Plan, dx: f32, dy: f32, is_listed: bool) {
+    for one in move more.pieces { p.pieces.push(Piece { x: one.x + dx, y: one.y + dy, is_listed, ..one }) }
+}

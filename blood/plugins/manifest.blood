@@ -1,0 +1,85 @@
+namespace ward.plugins
+
+/// The plugin contract this ward has. A plugin written for another one doesn't start.
+pub const CONTRACT: str = "0.1"
+
+/// Why a plugin can't run, worded for its author.
+@derive(Eq, Show)
+pub struct BadPlugin { pub why: str }
+
+/// All a plugin can ever be allowed. None of them answers an ask, changes policy or touches hooks,
+/// and there is no way to write one that does.
+@derive(Copy, Eq, Show)
+pub enum Permission {
+    /// How many asks wait, how many are destructive, and the longest wait.
+    Counts
+    /// Each waiting ask's tool, title, place and command.
+    Asks
+    /// A notification, when the user runs one of its commands.
+    Notify
+}
+
+priv const NAMES: [(str, Permission); 3] = [("board.counts", .Counts), ("asks.read", .Asks), ("notify", .Notify)]
+
+pub fn Permission.parse(name: str) -> Option<Permission> {
+    for n in NAMES { if n.0 == name { return .Some(n.1) } }
+    .None
+}
+
+pub fn Permission.name(p: Permission) -> str {
+    for n in NAMES { if n.1 == p { return n.0.clone() } }
+    ""
+}
+
+/// What the user is asked to grant: "Wants to …".
+pub fn Permission.says(p: Permission) -> str {
+    match p { .Counts => "count waiting asks", .Asks => "read waiting asks", .Notify => "send notifications" }
+}
+
+/// A plugin's `plugin.toml`.
+@derive(Eq, Show)
+pub struct Manifest {
+    /// Its folder's name: lowercase letters, digits and `-`.
+    pub id: str
+    pub name: str
+    pub permissions: Vec<Permission> = []
+}
+
+pub fn Manifest.read(text: str) -> Manifest fails { BadPlugin } {
+    let doc = try { toml.parse(text)? } catch { toml.Error { line, msg, .. } => fail BadPlugin { why: "plugin.toml line ${line}: ${msg}" } }
+    let contract = field(doc, "contract")?
+    if contract != CONTRACT { fail BadPlugin { why: "written for contract ${contract}; this ward has ${CONTRACT}" } }
+    let id = field(doc, "id")?
+    if !is_id(id) { fail BadPlugin { why: "`id` must be lowercase letters, digits and `-`" } }
+    let permissions: Vec<Permission> = []
+    for p in doc.get_array("permissions") ?? [] {
+        let .Str(name) = p else { fail BadPlugin { why: "`permissions` must be a list of names" } }
+        let .Some(known) = Permission.parse(name) else { fail BadPlugin { why: "unknown permission `${name}`" } }
+        if !permissions.contains(known) { permissions.push(known) }
+    }
+    Manifest { id, name: tidy(field(doc, "name")?, 32), permissions }
+}
+
+priv fn field(doc: toml.Value, key: str) -> str fails { BadPlugin } {
+    let .Some(v) = doc.get_str(key) else { fail BadPlugin { why: "plugin.toml has no `${key}`" } }
+    v
+}
+
+priv fn is_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' && i > 0) { return false }
+    }
+    !id.is_empty() && id.len() <= 40
+}
+
+/// What the plugin may do: what it declared and the user granted.
+pub fn Manifest.may(m: Manifest, granted: [Permission]) -> Vec<Permission> { [p for p in m.permissions if has(granted, p)] }
+
+/// What it declared and the user hasn't granted.
+pub fn Manifest.wants(m: Manifest, granted: [Permission]) -> Vec<Permission> { [p for p in m.permissions if !has(granted, p)] }
+
+priv fn has(all: [Permission], p: Permission) -> bool {
+    for one in all { if one == p { return true } }
+    false
+}

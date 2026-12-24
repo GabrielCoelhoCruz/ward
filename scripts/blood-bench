@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Times what the user waits for: one `hook claude --pre-tool` process per call, and `audit`, for two or
+more builds of ward's command line. Sides alternate, so a busy Mac slows them alike. Every answer is
+compared with the first build's, so a build that is fast because it failed shows up.
+
+Everything runs in a throwaway home and repository.
+
+usage: scripts/blood-bench NAME=BINARY NAME=BINARY… [--runs N] [--only WORD]
+"""
+import argparse, json, os, pathlib, statistics, subprocess, sys, tempfile, time
+
+LONG = "; ".join(f"echo part {i} > out/{i}.txt && cargo test -p crate{i} -- --nocapture" for i in range(120))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("builds", nargs="+")
+    p.add_argument("--runs", type=int, default=40)
+    p.add_argument("--only", default="")
+    o = p.parse_args()
+    builds = [(b.split("=", 1)[0], os.path.abspath(b.split("=", 1)[1])) for b in o.builds]
+    with tempfile.TemporaryDirectory(prefix="ward-bench-") as d:
+        top = pathlib.Path(d).resolve()
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin", "HOME": str(top), "TMPDIR": str(top), "GIT_CONFIG_NOSYSTEM": "1"}
+        repo = top / "repo"
+        repo.mkdir()
+        git = lambda *a: subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e", *a], cwd=repo, env=env, check=True, capture_output=True)
+        git("init", "-q")
+        for i in range(400):
+            f = repo / f"src/d{i % 20}/f{i}.rs"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(f"fn f{i}() {{}}\n" * 40)
+        git("add", "-A")
+        git("commit", "-qm", "c")
+        history = top / ".claude/projects/p"
+        history.mkdir(parents=True)
+        at = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 3600))
+        for f in range(8):
+            with open(history / f"s{f}.jsonl", "w") as out:
+                for i in range(3000):
+                    out.write(json.dumps({"type": "assistant", "sessionId": f"s{f}", "cwd": "/w", "timestamp": at, "message": {"content": [{"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": ["git status", "rm -rf build", "cargo test"][i % 3]}}]}}) + "\n")
+                    out.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{i}", "content": "x" * 1500}]}}) + "\n")
+
+        def call(command, tool="Bash", given=None):
+            return json.dumps({"session_id": "b", "transcript_path": "/t", "cwd": str(repo), "permission_mode": "default", "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": given or {"command": command}}).encode()
+
+        hook = ["hook", "claude", "--pre-tool"]
+        cases = [
+            ("start only (--version)", ["--version"], b"", o.runs),
+            ("safe command", hook, call("git status"), o.runs),
+            ("destructive command", hook, call("git reset --hard"), o.runs),
+            ("120-part command", hook, call(LONG), o.runs),
+            ("edit, with checkpoint", hook, call("", "Edit", {"file_path": str(repo / "src/d0/f0.rs"), "old_string": "f0", "new_string": "g0"}), o.runs),
+            ("audit, 39 MB history", ["audit"], b"", max(o.runs // 4, 5)),
+        ]
+        bad = 0
+        print(f"load {os.getloadavg()[0]:.0f}; milliseconds, median (fastest to slowest tenth)")
+        for name, args, given, runs in cases:
+            if o.only not in name:
+                continue
+            took, said = {b[0]: [] for b in builds}, {}
+            for turn in range(runs + 2):
+                for label, path in builds:
+                    if "checkpoint" in name:
+                        (repo / "src/d0/f0.rs").write_text(f"fn f0() {{}} // {turn} {label}\n")
+                    t = time.perf_counter()
+                    r = subprocess.run([path, *args], input=given, capture_output=True, env=env, cwd=repo)
+                    if turn >= 2:
+                        took[label].append((time.perf_counter() - t) * 1000)
+                    try:
+                        got = (r.returncode, json.dumps(json.loads(r.stdout), sort_keys=True), r.stderr)
+                    except ValueError:
+                        got = (r.returncode, r.stdout, r.stderr)
+                    if said.setdefault("first", got) != got:
+                        bad += 1
+                        said.setdefault("other", (label, got))
+            row = []
+            for label, _ in builds:
+                s = sorted(took[label])
+                row.append(f"{label} {statistics.median(s):7.1f} ({s[len(s) // 10]:.1f} to {s[-1 - len(s) // 10]:.1f})")
+            print(f"{name:26} " + "   ".join(row))
+            if "other" in said:
+                print(f"  answers differ: {str(said['first'])[:300]}\n              vs {str(said['other'])[:300]}")
+        print(f"{bad} answers differ")
+        return 1 if bad else 0
+
+
+sys.exit(main())
