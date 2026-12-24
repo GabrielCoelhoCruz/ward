@@ -19,6 +19,7 @@ Package {
             "setTarget:", "setAction:", "sendActionOn:", "setTag:", "tag", "setMenu:", "performClick:", "window", "frame", "screen"
             "visibleFrame", "setAccessibilityLabel:", "addItem:", "removeAllItems", "separatorItem", "setState:", "effectiveAppearance", "name"
             "setAutoenablesItems:", "initWithContentsOfFile:", "setSize:", "setTemplate:", "soundNamed:", "play"
+            "windows", "count", "objectAtIndex:", "title", "setHasShadow:"
             "mainBundle", "bundlePath", "currentNotificationCenter", "requestAuthorizationWithOptions:completionHandler:"
             "addNotificationRequest:withCompletionHandler:", "setBody:", "setSound:", "defaultSound"
             "requestWithIdentifier:content:trigger:", "setDelegate:", "notification", "request", "identifier"
