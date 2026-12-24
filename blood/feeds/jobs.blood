@@ -8,6 +8,8 @@ namespace ward.feeds
 pub enum JobState {
     /// The job or one of its helpers waits for an answer.
     Asks
+    /// Nothing runs, and its last words say it waits for work of its own (`stalls.blood`).
+    Stalled
     /// The last run failed and the user has not opened the thread since.
     Failed
     /// The last run ended well and the user has not opened the thread since.
@@ -17,7 +19,7 @@ pub enum JobState {
     OnOthers
 }
 
-pub fn JobState.needs_you(s: JobState) -> bool { s is .Asks | .Failed | .Finished }
+pub fn JobState.needs_you(s: JobState) -> bool { s is .Asks | .Stalled | .Failed | .Finished }
 
 /// Sorted by title.
 @derive(Eq, Ord, Show)
@@ -42,6 +44,8 @@ pub struct Job {
     pub error: Option<str>
     /// What it said last, when its feed sends that.
     pub said: Option<str> = .None
+    /// The words of a stalled one that say it waits.
+    pub waited: Option<str> = .None
     /// Its feed is down, so it may have moved on.
     pub is_stale: bool = false
 }
@@ -51,8 +55,11 @@ priv fn t3_runs(t: Thread) -> bool { t.status == "preparing" || t.status == "que
 /// It runs, or waits for a helper or a command of its own.
 fn t3_busy(t: Thread) -> bool { t3_runs(t) || t.tasks.find_index({ k => k != "monitor" }).is_some() }
 
+/// The user settled or snoozed it.
+fn put_away(t: Thread, now: u64) -> bool { t.settled_at.is_some() || (time_of(t.snoozed_until) ?? 0) > now }
+
 /// The thread the user started. A parent that is gone ends the walk, and so does a loop.
-priv fn t3_root(threads: Map<str, Thread>, id: str) -> str {
+fn t3_root(threads: Map<str, Thread>, id: str) -> str {
     let at = id.clone()
     let steps: u64 = 0
     while steps < 64 {
@@ -117,11 +124,10 @@ priv fn job_of(board: Board, t: Thread, under: Vec<str>, now: u64) -> Option<Job
         helpers.push(Helper { thread: id.clone(), title: filled(trim(h.title)) ?? "Helper", model: h.model.clone(), moved: at })
     }
     helpers.sort()
-    let put_away = t.settled_at.is_some() || (time_of(t.snoozed_until) ?? 0) > now
     let unseen = if ended is .Some(e) { e > (time_of(t.visited_at) ?? 0) } else { false }
     let state: JobState = if !asks.is_empty() { .Asks }
         else if t3_busy(t) || !helpers.is_empty() { .Working }
-        else if put_away { return .None }
+        else if put_away(t, now) { return .None }
         else if !t.tasks.is_empty() { .OnOthers }
         else if t.status == "failed" && unseen { .Failed }
         else if t.status == "completed" && unseen { .Finished }

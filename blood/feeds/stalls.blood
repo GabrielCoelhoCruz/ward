@@ -1,0 +1,120 @@
+/// A job that stopped while it waited: its agent ended the turn with "waiting for the tests", and what it
+/// waited for ended or died without waking it. T3 Code calls that run completed, like any other, so only
+/// the agent's own last words tell the two apart.
+namespace ward.feeds
+
+/// Nothing of the job ran for this long after those words. An agent is often woken within minutes.
+pub const STALL_MS: u64 = 1_800_000
+/// Older ends are history.
+priv const STALL_DAY_MS: u64 = 86_400_000
+
+/// A thread whose last words may say that it waits.
+@derive(Eq, Show)
+pub struct Suspect {
+    /// The thread the user started.
+    pub job: str
+    /// Whose words: the job's own thread, or its helper that ended last.
+    pub thread: str
+    pub ended: u64
+}
+
+/// When it counts as stopped.
+pub fn Suspect.due(s: Suspect) -> u64 { s.ended + STALL_MS }
+
+priv fn ends_with_nothing_on(t: Thread) -> bool { t.status == "completed" && !t3_busy(t) && t.tasks.is_empty() && t.pending.is_none() }
+
+/// The threads to read, the job's own before its helper's: nothing of their job runs, asks or watches a pull
+/// request, and they ended in the last day. Also those that are not due yet.
+pub fn Board.suspects(b: Board, now: u64) -> Vec<Suspect> {
+    let threads = b.t3_threads
+    let awake: Set<str> = Set.new()
+    let own: Vec<Suspect> = []
+    let helper: Map<str, Suspect> = Map.new()
+    for t in threads.values_view() {
+        if !ends_with_nothing_on(t) {
+            if t3_busy(t) || t.pending.is_some() || !t.tasks.is_empty() { let _ = awake.insert(t3_root(threads, t.id)) }
+            continue
+        }
+        let ended = time_of(t.latest_run_completed_at) ?? 0
+        if since(now, ended) >= STALL_DAY_MS { continue }
+        let job = t3_root(threads, t.id)
+        let one = Suspect { job: job.clone(), thread: t.id.clone(), ended }
+        if job == t.id { own.push(one) } else if (if helper.lookup(job) is .Some(h) { h.ended < ended } else { true }) { helper.insert(job, one) }
+    }
+    let out: Vec<Suspect> = []
+    for s in own { out.push(s.clone()) }
+    helper.for_each({ _, s => out.push(s.clone()) })
+    out.filter({ s => !awake.contains(s.job) && (if threads.get_view(s.job) is .Some(t) { ends_with_nothing_on(t) && !put_away(t, now) } else { false }) })
+}
+
+/// The job of `s`, stopped. Its state began when it was due; opening it in T3 Code since then settles it.
+pub fn Board.stalled_job(b: Board, s: Suspect, words: str, now: u64) -> Option<Job> {
+    let t = b.t3_threads.get_view(s.job)?
+    if now < s.due() || (time_of(t.visited_at) ?? 0) >= s.due() { return .None }
+    let j = Job {
+        key: Key.new(.T3, t.id), title: filled(trim(t.title)) ?? "T3 Code thread", project: b.t3_names.lookup(t.project_id) ?? "", model: t.model.clone()
+        state: .Stalled, asks: [], since: s.due(), moved: time_of(t.updated_at) ?? now, helpers: [], pulls: t.pulls.clone(), error: .None
+        waited: .Some(words.clone()), is_stale: b.health(.T3) is .Down { .. }
+    }
+    .Some(j)
+}
+
+// ---------------------------------------------------------------- the words
+
+/// Words that make it a wait for people, CI or a pull request.
+priv const FOR_OTHERS: [str; 11] = ["maintainer", "review", "approv", "check", "person", "upstream", "your", "seu", "sua", "authoriz", "revis"]
+priv const WORKERS: [str; 18] = ["agent", "agents", "helper", "helpers", "worker", "workers", "run", "round", "orchestrator", "suite", "suites", "test", "tests", "agente", "agentes", "rodada", "orquestrador", "teste"]
+priv const WORKERS_TOO: [str; 2] = ["testes", "pesquisa"]
+priv const GOES_ON: [str; 7] = [" still running ", " still working ", " ainda está rodando ", " ainda está trabalhando ", " ainda estão rodando ", " continua rodando ", " continuam rodando "]
+priv const I_WAIT: [str; 6] = [" i'm waiting ", " i am waiting ", " i'm still waiting ", " i wait ", " i will wait ", " i'll wait "]
+
+/// The first sentence in which an agent says that it waits for its own work, as it wrote it. English and
+/// Portuguese. Headings, tables and quotes are left out.
+pub fn waits_for_work(text: str) -> Option<str> {
+    for line in lines(text) {
+        let l = trim(line)
+        if l.is_empty() || l.starts_with("#") || l.starts_with("|") || l.starts_with(">") { continue }
+        for s in sentences(l) { if says_it_waits(s) { return .Some(trim(trim_start_set(s.replace("**", ""), "-• "))) } }
+    }
+    .None
+}
+
+/// `line` cut after each `.`, `!`, `?` or `:` that a space follows.
+priv fn sentences(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 1..line.len() {
+        if line.byte(i) != ' ' { continue }
+        let c = line.byte(i - 1)
+        if c == '.' || c == '!' || c == '?' || c == ':' { out.push(line[from..i].clone()); from = i + 1 }
+    }
+    out.push(line[from..].clone())
+    out
+}
+
+/// Its words in lower case, each with a space on both sides, without the marks around them.
+priv fn spoken(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words(s.replace("’", "'")) {
+        let one = std.text.ascii_lower_str(trim_set(w, "*_`\"'.,;:!?()[]…-•"))
+        if !one.is_empty() { out.push(one) }
+    }
+    out
+}
+
+priv fn says_it_waits(s: str) -> bool {
+    let w = spoken(s)
+    if w.any({ one => one == "ci" || one == "ok" || FOR_OTHERS.any({ o => one.starts_with(o) }) }) { return false }
+    let all = " ${std.text.join(w, " ")} "
+    if all.contains(" touch id ") { return false }
+    if all.starts_with(" waiting for ") || all.starts_with(" still waiting for ") || I_WAIT.any({ k => all.contains(k) }) { return true }
+    let at = w.find_index({ one => WORKERS.any({ k => k == one }) || WORKERS_TOO.any({ k => k == one }) })
+    let .Some(i) = at else { return false }
+    let rest = w.slice(i + 1, w.len())
+    let after = " ${std.text.join(rest, " ")} "
+    if GOES_ON.any({ k => after.contains(k) }) { return true }
+    // "Its agent is fixing the hang."
+    if i == 0 || !(w[i - 1] is "its" | "the" | "that") || rest.is_empty() || !(rest[0] is "is" | "are") { return false }
+    let verb: u64 = if rest.len() > 1 && (rest[1] is "still" | "now") { 2 } else { 1 }
+    rest.len() > verb && rest[verb].len() > 4 && rest[verb].ends_with("ing")
+}

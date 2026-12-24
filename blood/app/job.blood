@@ -12,7 +12,7 @@ priv const WRITE_H: f32 = 80.0
 priv const READ_MS: u64 = 3_000
 priv const REST_READ_MS: u64 = 15_000
 /// A read without an answer for this long counts as lost.
-priv const LOST_MS: u64 = 60_000
+const LOST_MS: u64 = 60_000
 /// A job opened from a short list gets this much, to read and write in.
 priv const LEAST_VIEW: f32 = 480.0
 /// The dock comes back to the job that was open when it closed less than this ago.
@@ -169,7 +169,7 @@ priv fn Rail.write_box(r: Rail, v: Viewing) -> Plan {
     // What it waits for, or that its end was seen.
     let act: Option<Act> = match j.state {
         _ if v.is_over => .None
-        .Finished | .Failed => .Some(.Seen { key: j.key.clone(), since: j.since })
+        .Finished | .Failed | .Stalled => .Some(.Seen { key: j.key.clone(), since: j.since })
         .Asks => if r.can_answer(j) { .Some(.Answer(j.asks[0].clone())) } else if j.asks[0] != j.key { .Some(.Thread(j.asks[0].id.clone())) } else { .Some(open_act(j)) }
         _ => .None
     }
@@ -177,7 +177,7 @@ priv fn Rail.write_box(r: Rail, v: Viewing) -> Plan {
         let is_ask = j.state is .Asks
         let button = match a { .Answer(_) => "Answer", .Seen { .. } => "Got it", .Thread(id) if id != j.key.id => "Open helper", _ => "Open" }
         let bw = if is_ask { Type.Title.width(button) + 26.0 } else { Type.Meta.width(button) + 16.0 }
-        let lines = Type.Field.fit_lines(if is_ask { r.reason(j).0 } else { "Ended ${age(r.now, j.since)} ago" }, room - bw - 12.0, 3)
+        let lines = Type.Field.fit_lines(if is_ask { r.reason(j).0 } else { if j.state is .Stalled { r.reason(j).0 } else { "Ended ${age(r.now, j.since)} ago" } }, room - bw - 12.0, 3)
         let h = p.lines("view-ask", PAD, y + 1.0, lines, .Field, if is_ask { .Ink } else { .Muted }, room - bw - 12.0)
         p.pieces.push(Piece { key: "view-act", x: DOCK_W - PAD - bw + (if is_ask { 0.0 } else { 8.0 }), y: y - 2.0, w: bw, h: 26.0, look: .Button { text: button, face: if is_ask { .Blood } else { .Plain } }, act: .Some(a) })
         y += std.num.max(h, 26.0) + 10.0
@@ -236,7 +236,7 @@ fn Rail.job_plan(r: Rail, v: Viewing) -> Plan {
     let y: f32 = 43.0
     y += p.lines("view-title", PAD, y, Type.Headline.balance(caps(j.title), room), .Headline, .Ink, room) + 5.0
     let (line, is_quiet) = job_line(j, r.now)
-    let _ = p.line("view-line", PAD, y, "${match j.state { _ if v.is_over => "Not running", .Asks => "Waits for you", .Failed => "Stopped", .Finished => "Finished", _ => line }} · ${age(r.now, j.since)}", .Code, if is_quiet && !v.is_over { .Warning } else { .Muted }, room)
+    let _ = p.line("view-line", PAD, y, "${match j.state { _ if v.is_over => "Not running", .Asks => "Waits for you", .Failed => "Stopped", .Stalled => "Stopped while it waited", .Finished => "Finished", _ => line }} · ${if j.state is .Stalled { idle_for(j, r.now) } else { age(r.now, j.since) }}", .Code, if is_quiet && !v.is_over { .Warning } else { .Muted }, room)
     y += 20.0
     if !j.helpers.is_empty() && !v.is_over { let _ = p.line("view-helpers", PAD, y, helped_by(j), .Code, .Muted, room); y += 20.0 }
     if j.state is .Failed { y += p.lines("view-error", PAD, y + 2.0, Type.Field.fit_lines(r.reason(j).0, room, 3), .Field, .Danger, room) + 6.0 }
