@@ -541,6 +541,7 @@ pub fn Rail.enter(mut r: Rail, clock: u64) {
             if r.prompts.get_view(to.key()) is .Some(.Sending) || r.prompt_to(to.key()).is_none() { return }
             if !r.may_steer(to, delivery) { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()); return }
             r.prompts.insert(to.key(), .Sending)
+            r.sent_from_card(to.key())
             r.orders.push(.Send(.Prompt { to, text, delivery }))
             r.typed = ""
         }

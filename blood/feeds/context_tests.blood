@@ -141,3 +141,11 @@ test "an OpenCode ask reads the newest turn, and nothing reads as none" {
         assert context_from_opencode(q("{'error':'x'}"), .None, "/w").is_none()
     }
 }
+
+test "the last message is all of its parts, and not what came before a tool ran" {
+    let lines: Vec<str> = [
+        "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Looking.\"},{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}"
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"What changes.\"}]}}", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"1. Yes\"}]}}"
+    ]
+    assert context_from_claude(std.text.join(lines, "\n"), READ_CHARS) is .Some(c) && c.last == .Some("What changes.\n\n1. Yes")
+}

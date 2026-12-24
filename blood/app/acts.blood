@@ -27,6 +27,7 @@ pub fn Rail.act(mut r: Rail, pane: Pane, act: Act, clock: u64) {
         .SendTyped => if r.has_settled(.Row, SEND_REST, clock) { r.enter(clock) }
         .Pass { on, how } => r.press_pass(on, how, clock)
         .Pick { on, say } => r.press_pick(on, say, clock)
+        .ReadOn(on) => r.press_read_on(on, clock)
         .Whole => { r.round.is_whole = true; r.scroll = 0.0 }
         .List(yes) => { r.close_draft(); r.lists = yes; r.scroll = 0.0 }
         .Others => r.shows_others = !r.shows_others

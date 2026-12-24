@@ -33,6 +33,8 @@ pub fn Gist.wants_answer(g: Gist) -> bool { !g.picks.is_empty() || !g.asks.is_em
 priv const FAR: [str; 30] = [
     "publi", "merg", "delet", "remov", "apag", "exclu", "deploy", "releas", "ship", "send", "envi", "post", "drop", "force", "reset", "pay", "paga", "buy", "compr", "instal", "overwrit", "sobrescrev", "push", "mescl", "lanç", "rollback", "revert", "cancel", "wipe", "destro",
 ]
+/// A choice that only agrees: what it agrees to stands somewhere in the message.
+priv const AGREES: [str; 14] = ["yes", "sim", "ok", "okay", "go", "do", "pode", "faz", "faça", "now", "agora", "both", "all", "the"]
 /// What the line over a list says when the list is a choice.
 priv const CHOOSES: [str; 14] = ["choose", "choice", "pick", "prefer", "which", "your call", "answer 1", "reply 1", "reply with", "escolh", "responda", "qual ", "decida", "1 or 2"]
 
@@ -46,7 +48,7 @@ pub fn Gist.of(text: str) -> Gist {
     if ward.feeds.is_blank(g.rest) {
         for l in lines.slice(first + 1, lines.len()) { if !ward.feeds.is_blank(l) && !l.starts_with("|") { g.rest = ward.feeds.trim(plain(l)); break } }
     }
-    g.choose(lines)
+    g.choose(lines, text)
     if g.picks.is_empty() { g.asks = questions(lines, g.head) }
     g
 }
@@ -123,27 +125,27 @@ priv fn numbered(line: str) -> Option<(u64, str)> {
 }
 
 /// The last numbered list that is a choice becomes the picks.
-priv fn Gist.choose(mut g: Gist, lines: Vec<str>) {
+priv fn Gist.choose(mut g: Gist, lines: Vec<str>, all: str) {
     let (items, lead, over): (Vec<str>, str, str) = ([], "", "")
     for l in lines {
         if ward.feeds.is_blank(l) { continue }
         if numbered(l) is .Some(one) {
             if one.0 == items.len() + 1 && one.0 > 1 { items.push(one.1); continue }
-            g.offer(items, over)
+            g.offer(items, over, all)
             items = if one.0 == 1 { [one.1] } else { [] }
             over = lead.clone()
             continue
         }
         // An indented line goes on with its item.
         if !items.is_empty() && (l.starts_with("  ") || l.starts_with("\t")) { let last = items.len() - 1; items[last] = "${items[last]} ${ward.feeds.trim(l)}"; continue }
-        g.offer(items, over)
+        g.offer(items, over, all)
         items = []
         lead = l.clone()
     }
-    g.offer(items, over)
+    g.offer(items, over, all)
 }
 
-priv fn Gist.offer(mut g: Gist, items: Vec<str>, lead: str) {
+priv fn Gist.offer(mut g: Gist, items: Vec<str>, lead: str, all: str) {
     if items.len() < 2 || items.len() > MOST_PICKS { return }
     let over = std.text.ascii_lower_str(plain(lead))
     let best = items.find_index({ i => is_recommended(i) })
@@ -156,13 +158,19 @@ priv fn Gist.offer(mut g: Gist, items: Vec<str>, lead: str) {
         picks.push(Choice { label: label.clone(), say: "${i + 1}. $label" })
     }
     let question = ward.feeds.trim_end_set(if words.starts_with("• ") { words["• ".len()..].clone() } else { words }, ": ")
-    g.question = if question == g.head || ward.feeds.is_blank(question) { "" } else { question }
+    g.question = if ward.feeds.is_blank(question) { "" } else { question }
     g.picks = picks
     g.best = best
-    g.is_guarded = items.any({ i => reaches_far(i) })
+    let agrees = picks_agree(picks_of(items))
+    g.is_guarded = items.any({ i => reaches_far(i) }) || reaches_far(lead) || reaches_far(g.head) || (agrees && reaches_far(all))
 }
 
-priv fn is_recommended(item: str) -> bool { std.text.ascii_lower_str(item).contains("recom") }
+priv fn is_recommended(item: str) -> bool { let s = std.text.ascii_lower_str(item); s.contains("recommend") || s.contains("recomend") }
+
+priv fn picks_of(items: Vec<str>) -> Vec<str> { [std.text.ascii_lower_str(label_of(i)) for i in items] }
+
+/// One of the choices begins with a bare yes.
+priv fn picks_agree(labels: Vec<str>) -> bool { labels.any({ l => AGREES.any({ w => l == w || (l.starts_with(w) && l.len() > w.len() && !is_letter(l.byte(w.len()))) }) }) }
 
 /// Its bold words, else its first sentence, without what says that it is the recommended one.
 priv fn label_of(item: str) -> str {
@@ -178,16 +186,26 @@ priv fn label_of(item: str) -> str {
     tidy_end(sentence(s).0)
 }
 
-priv fn reaches_far(item: str) -> bool {
+/// `item` has a word that begins as one of `FAR`.
+fn reaches_far(item: str) -> bool {
     let s = std.text.ascii_lower_str(plain(item))
     for w in FAR {
         let at: u64 = 0
         while where_is(s, w, at) is .Some(i) {
-            if i == 0 || !is_letter(s.byte(i - 1)) { return true }
+            if !follows_letter(s, i) { return true }
             at = i + 1
         }
     }
     false
+}
+
+/// The character before `i` is a letter, an accented one too.
+priv fn follows_letter(s: str, i: u64) -> bool {
+    if i == 0 { return false }
+    let at = i - 1
+    while at > 0 && s.byte(at) >= 0x80 && s.byte(at) < 0xC0 { at -= 1 }
+    let c = std.text.decode_char(s, at).c
+    (c >= 'a' && c <= 'z') || (c >= 0xC0 && c < 0x250)
 }
 
 /// A byte of an accented letter counts too.
@@ -207,7 +225,9 @@ priv fn questions(lines: Vec<str>, head: str) -> Vec<str> {
         }
     }
     if out.is_empty() && last.len() > 1 && last.ends_with("?") {
-        let rest = last
+        // A paragraph can be long; its last question is near its end.
+        let n = ward.feeds.char_count(last)
+        let rest = if n > 300 { last[ward.feeds.char_at(last, n - 300)..].clone() } else { last }
         loop { let (_, more) = sentence(rest); if more.is_empty() { break }; rest = more }
         if rest != head { out.push(rest) }
     }

@@ -20,7 +20,7 @@ test "numbered choices become picks, with the question that stands over them" {
     let g = Gist.of("**Ready.** Your OK is missing.\n\n**What do you prefer?**\n1. **Publish now** (recommended): I merge and publish it.\n2. **Change the text first:** tell me what.\n\n**Open:** your pick.")
     assert [p.say.clone() for p in g.picks] == ["1. Publish now", "2. Change the text first"] && g.best == .Some(0)
     assert g.question == "What do you prefer?" && g.is_guarded && g.wants_answer()
-    let nested = Gist.of("**The post went out.**\n\n- Pin it.\n- Pick who fills Monday. **Answer 1 or 2:**\n  1. Me, from here (I recommend it, for one queue).\n  2. The thread [Split the history](t3-thread://v2/x).")
+    let nested = Gist.of("**The video is out.**\n\n- Pin it.\n- Pick who fills Monday. **Answer 1 or 2:**\n  1. Me, from here (I recommend it, for one queue).\n  2. The thread [Split the history](t3-thread://v2/x).")
     assert nested.question == "Pick who fills Monday. Answer 1 or 2" && [p.say.clone() for p in nested.picks] == ["1. Me, from here", "2. The thread Split the history"]
     assert !nested.is_guarded
 }
@@ -45,4 +45,17 @@ test "a choice that merges, deletes or sends is guarded in English and Portugues
 
 test "odd text never breaks the rule" {
     for t in ["", "\n\n", "**", "1.", "1. \n2. ", "```\ncode\n```", "| a | b |\n|---|---|", "**?**", "Which?\n1. a\n1. b", "é", "**é", "[", "#", "中文输入法在终端里会重复。"] { let g = Gist.of(t); assert g.picks.len() <= MOST_PICKS }
+}
+
+test "a plain Yes is guarded by what it says yes to" {
+    for t in ["Ready.\n\nShould I delete the production database?\n1. Yes\n2. No", "Ready.\n\nWhich one?\n1. Yes—delete it\n2. No", "I can publish it.\n\nEvery check passed.\n\nGo on?\n1. Yes\n2. No", "Posso apagar a pasta?\n\n1. Sim\n2. Não"] { assert Gist.of(t).is_guarded }
+}
+
+test "steps that only begin like a recommendation are no choice, and nothing is marked as recommended" {
+    assert Gist.of("**Next.** This is the plan.\n\nPlan\n1. Recompile the app.\n2. Run the tests.").picks.is_empty()
+}
+
+test "a question that is the headline is still what its choices answer" {
+    let g = Gist.of("Which colour is it?\n\n1. Blue\n2. Green")
+    assert g.picks.len() == 2 && g.question == "Which colour is it?"
 }

@@ -69,6 +69,7 @@ test "a choice that failed stays on its card with the reason" {
 
 test "the second half of a double-click does nothing to the next card" {
     let g = catch_rig()
+    g.says("done", "**All done.** Nothing is open.")
     g.deal("done")
     let at = g.over("deal-next")
     g.press_at(at)
@@ -114,6 +115,7 @@ test "Next keeps a job that waits, and Got it clears one that ended" {
     let g = catch_rig()
     g.click("deal-next")
     assert g.text("deal-title") != "Local music player" && g.s.rail.jobs().any({ j => j.key.id == "ask" }) && g.s.rail.round.done == 1
+    g.says("done", "**All done.** Nothing is open.")
     g.deal("done")
     assert g.label("deal-next") == "Got it ›"
     g.click("deal-next")
@@ -122,6 +124,8 @@ test "Next keeps a job that waits, and Got it clears one that ended" {
 
 test "after the last card it says so, names what still waits and what works" {
     let g = catch_rig()
+    g.says("bad", "It stopped.")
+    g.says("done", "**All done.** Nothing is open.")
     for _ in 0..3u64 { g.click("deal-next") }
     assert g.all("deal-head") == "ALL CAUGHT UP" && g.text("deal-left") == "1 still waits for you" && g.has("job-title-port") && !g.has("deal-next")
     g.click("deal-all")
@@ -176,4 +180,107 @@ test "one read at a time, the open card's first, and each end once" {
     g.says("done", READY)
     g.wait(5_000)
     assert reads(g) <= 3
+}
+
+test "the question stays over the choices when it is also the headline of a long message" {
+    let g = catch_rig()
+    g.says("done", "Which release should I publish?\n\n1. **The new one.** ${"One more line about it. ".repeat(120)}\n2. **The old one.** It works.")
+    g.deal("done")
+    for _ in 0..40u64 { if g.has("deal-unread") { g.click("deal-pick-0") } }
+    assert g.all("deal-question") == "Which release should I publish?"
+}
+
+test "a headline too long to show whole stays in the message" {
+    let head = "发布前请先阅读全部说明".repeat(9)
+    let g = catch_rig()
+    g.says("done", "$head\n\nWhich one?\n1. Publish now\n2. Wait")
+    g.deal("done")
+    let seen = ""
+    for _ in 0..30u64 { for p in g.plan().pieces { if p.is_listed { seen.push(p.text()) } }; if g.has("deal-unread") { g.click("deal-pick-0") } }
+    assert seen.replace("\n", "").contains(head)
+}
+
+test "a tool's question that publishes waits for what it said before, and then takes the choice" {
+    let g = catch_rig()
+    ward.feeds.t3_apply_detail(mut g.s.rail.board, "ask", "r-ask", ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":\"Go live?\",\"multiSelect\":false,\"allowCustomAnswer\":true,\"options\":[{\"label\":\"Publish now\"},{\"label\":\"Wait\"}]}]}}") ?? .Null)
+    g.wait(1_000)
+    assert g.has("deal-unread")
+    g.click("deal-pick-0")
+    assert g.sent() == ""
+    g.says("ask", "${"One more line of what changes. ".repeat(100)}\n\nThe very end.")
+    for _ in 0..40u64 { if g.has("deal-unread") { g.click("deal-pick-0") } }
+    assert g.sent() == "" && g.plan().pieces.any({ p => p.text().contains("The very end.") })
+    g.wait(400)
+    g.click("deal-pick-0")
+    assert g.sent() == "r-ask:choose(Publish now)"
+}
+
+test "a question with no choices is answered in the card's box" {
+    let g = catch_rig()
+    ward.feeds.t3_apply_detail(mut g.s.rail.board, "ask", "r-ask", ward.feeds.json_of("{\"item\":{\"type\":\"user_input_request\",\"questions\":[{\"id\":\"q\",\"question\":\"What is it called?\",\"multiSelect\":false,\"allowCustomAnswer\":true,\"options\":[]}]}}") ?? .Null)
+    g.wait(1_000)
+    g.click("reply")
+    g.type_text("Ward")
+    g.click("reply-send")
+    assert g.sent() == "r-ask:text(Ward)"
+}
+
+test "Got it comes only once the message is there" {
+    let g = catch_rig()
+    g.deal("done")
+    if g.s.rail.told.lookup(t3("done")) is .Some(t) { assert !(t.words is .Ready(_)) }
+    assert g.label("deal-next") == "Next ›"
+    g.says("done", "**All done.** Nothing is open.")
+    assert g.label("deal-next") == "Got it ›"
+}
+
+test "a press that began on a locked choice never sends it" {
+    let g = catch_rig()
+    g.says("done", "**It is ready.**\n\nWhich one?\n1. Publish now\n2. Wait")
+    g.deal("done")
+    let g2 = catch_rig()
+    g2.says("done", "**It is ready.**\n\n${"One more line. ".repeat(60)}\n\nWhich one?\n1. Publish now\n2. Wait")
+    g2.deal("done")
+    for _ in 0..40u64 {
+        if !g2.has("deal-unread") { break }
+        let at = g2.over("deal-pick-0")
+        g2.tell(.Wheel { at, dy: 0.0 - 4_000.0 })
+        g2.tell(.Down(at))
+        g2.wait(2_000)
+        g2.tell(.Up(at))
+        g2.wait(400)
+    }
+    assert g2.sent() == ""
+}
+
+test "a late word that a message went does not pass the question that came since" {
+    let g = catch_rig()
+    g.says("done", READY)
+    g.deal("done")
+    g.click("deal-pick-0")
+    let t = asks_now("done", "Split the history by project", "r-new", 1, "")
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 5, thread: t }], SCENE_NOW)
+    ward.feeds.t3_apply_detail(mut g.s.rail.board, "done", "r-new", card_of("Which format?"))
+    g.wait(500)
+    g.deal("done")
+    g.tell(.Heard(.Sent { out: .Prompt { to: .T3("done"), text: "1. Blue", delivery: .Queue }, failed: .None }))
+    g.wait(400)
+    assert g.text("deal-title") == "Split the history by project" && g.all("deal-head") == "WHICH FORMAT?"
+}
+
+test "Later goes round all the cards before one comes again" {
+    let g = catch_rig()
+    let order: Vec<str> = []
+    for _ in 0..6u64 { order.push(g.text("deal-title")); g.click("deal-later") }
+    assert order[0] != order[1] && order[1] != order[2] && order[0] != order[2] && order[0] == order[3] && order[1] == order[4] && order[2] == order[5]
+}
+
+test "choices too tall for the screen are read and answered in words" {
+    let long = "A long choice with a great many words in it so that it takes several lines of the card and then some more of them"
+    let g = catch_rig()
+    g.s.rail.room = 560.0
+    g.says("done", "Ready.\n\nWhich one?\n1. A $long\n2. B $long\n3. C $long\n4. D $long\n5. E $long\n6. F $long")
+    g.deal("done")
+    let p = g.plan()
+    assert p.h <= 560.5 && !g.has("deal-pick-0") && g.has("reply") && g.has("deal-whole") && g.piece("deal-next").y + 28.0 <= p.h
 }

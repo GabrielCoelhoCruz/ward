@@ -53,6 +53,8 @@ pub const BEFORE_BYTES: u64 = 262_144
 pub fn context_from_claude(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context> {
     let asked: Option<str> = .None
     let said: Vec<str> = []
+    // What it wrote since a tool last ran.
+    let parts: u64 = 0
     for line in lines(jsonl) {
         let .Some(v) = json_of(line) else { continue }
         if is_true(v, "isMeta") || is_true(v, "isSidechain") || is_true(v, "isCompactSummary") { continue }
@@ -63,16 +65,18 @@ pub fn context_from_claude(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context
             if !t.is_empty() && !t.starts_with("<") {
                 asked = .Some(t)
                 said.clear()
+                parts = 0
             }
         } else if is_type(v, "assistant") {
             for i in 0..size_of_list(content) {
                 let .Some(part) = content.at_view(i) else { break }
+                if is_type(part, "tool_use") { parts = 0 }
                 if !is_type(part, "text") { continue }
-                if trimmed_at(part, "text") is .Some(t) { said.push(t.clone()) }
+                if trimmed_at(part, "text") is .Some(t) { said.push(t.clone()); parts += 1 }
             }
         }
     }
-    context_of(asked, said, .None, most)
+    context_of(asked, said, .None, most, parts)
 }
 
 /// A user line's text: the content itself, or its first text part.
@@ -90,6 +94,7 @@ priv fn prompt_text(content: std.json.Value) -> str {
 pub fn context_from_codex(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context> {
     let asked: Option<str> = .None
     let said: Vec<str> = []
+    let parts: u64 = 0
     for line in lines(jsonl) {
         let .Some(v) = json_of(line) else { continue }
         if str_path(v, "/payload/type") != .Some("item_completed") { continue }
@@ -104,10 +109,11 @@ pub fn context_from_codex(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context>
             asked = .Some(std.text.join(text, " "))
             said.clear()
         } else if is_type(item, "AgentMessage") {
+            if !text.is_empty() { parts = text.len() }
             for t in text { said.push(t.clone()) }
         }
     }
-    context_of(asked, said, .None, most)
+    context_of(asked, said, .None, most, parts)
 }
 
 /// The change of Claude Code's `Edit`, `MultiEdit` or `Write` call in the session at `cwd`. An
@@ -149,6 +155,9 @@ priv fn opencode_context(list: std.json.Value, source: Option<std.json.Value>, d
     // Newest first, so each message's parts are collected last to first and turned round at the end.
     let said: Vec<str> = []
     let asked: Option<str> = .None
+    // What it wrote after its last tool ran.
+    let parts: u64 = 0
+    let is_last = true
     for i in 0..size_of_list(list) {
         let .Some(m) = list.at_view(i) else { break }
         if is_type(m, "user") {
@@ -159,13 +168,14 @@ priv fn opencode_context(list: std.json.Value, source: Option<std.json.Value>, d
         let n = count_at(m, "content")
         for k in 0..n {
             let .Some(p) = item_at(m, "content", n - 1 - k) else { break }
+            if is_type(p, "tool") && !said.is_empty() { is_last = false }
             if !is_type(p, "text") { continue }
-            if trimmed_at(p, "text") is .Some(t) { said.push(t.clone()) }
+            if trimmed_at(p, "text") is .Some(t) { said.push(t.clone()); if is_last { parts += 1 } }
         }
     }
     said.reverse()
     let change: Option<Change> = if source is .Some(src) { sourced_change(list, src, dir) } else { .None }
-    context_of(asked, said, change, most)
+    context_of(asked, said, change, most, parts)
 }
 
 /// The change of the tool call `source` names.
@@ -233,13 +243,13 @@ priv fn file_before(path: str, dir: str) -> Before needs { std.sys.Fs } {
 }
 
 /// The context from a turn's prompt, the agent's paragraphs (oldest first) and its change, cut to
-/// size; `.None` when all are empty.
-pub fn context_of(asked: Option<str>, said: Vec<str>, change: Option<Change>, most: u64 = SAID_CHARS) -> Option<Context> {
+/// size. The newest `parts` paragraphs are one message; `.None` when all are empty.
+pub fn context_of(asked: Option<str>, said: Vec<str>, change: Option<Change>, most: u64 = SAID_CHARS, parts: u64 = 1) -> Option<Context> {
     let joined = std.text.join(said, "\n\n")
     let words_said: Option<str> = if joined.is_empty() { .None } else { .Some(tail_chars(joined, most)) }
     let prompt: Option<str> = if asked is .Some(a) { .Some(head_chars(std.text.join(words(a), " "), ASKED_CHARS)) } else { .None }
     if prompt.is_none() && words_said.is_none() && change.is_none() { return .None }
-    let last: Option<str> = if most > SAID_CHARS && !said.is_empty() { .Some(head_chars(said[said.len() - 1], LAST_CHARS)) } else { .None }
+    let last: Option<str> = if most > SAID_CHARS && !said.is_empty() { .Some(head_chars(std.text.join(said.slice(since(said.len(), std.num.max(parts, 1)), said.len()), "\n\n"), LAST_CHARS)) } else { .None }
     .Some(Context { asked: prompt, said: words_said, change: change.clone(), last })
 }
 
