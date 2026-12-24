@@ -149,6 +149,10 @@ pub struct Rail {
     /// The runs whose end the user has seen here, by thread: the time the run ended.
     pub seen_jobs: Map<str, u64> = Map.new()
     shows_others: bool = false
+    /// The dock shows the list of all jobs, and not one at a time (`catch.blood`).
+    pub lists: bool = false
+    pub round: Round
+    told: Map<ward.feeds.Key, Told>
     /// The job that is open in the dock (`job.blood`).
     viewing: Option<Viewing> = .None
     /// What was typed for a session and did not go, by session.
@@ -228,7 +232,7 @@ pub struct Rail {
 
 pub fn Rail.new(judge: Judge) -> Rail {
     Rail {
-        board: ward.feeds.Board.new(), judge: judge.clone(), orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
+        board: ward.feeds.Board.new(), round: Round.new(), told: [], judge: judge.clone(), orders: [], replies: [], prompts: [], notes: [], sent: [], held: Set.new()
         contexts: [], unfolded: Set.new(), jump_errors: [], changes: [], kept: [], kept_answers: [], beats: [], reading: [], undo_armed: [], undone: [], repo_lines: [], seen: [], reviewed: Set.new()
         rests: [], coming: [], drawn: [], dissolves: [], burning: [], coolings: [], running: [], asks_known: Set.new(), feeds_known: Set.new(), feeds_down: Set.new()
     }
@@ -537,6 +541,7 @@ pub fn Rail.enter(mut r: Rail, clock: u64) {
             if r.prompts.get_view(to.key()) is .Some(.Sending) || r.prompt_to(to.key()).is_none() { return }
             if !r.may_steer(to, delivery) { r.notes.insert(to.key(), NOTE_STEER_STALE.clone()); return }
             r.prompts.insert(to.key(), .Sending)
+            r.sent_from_card(to.key())
             r.orders.push(.Send(.Prompt { to, text, delivery }))
             r.typed = ""
         }
@@ -604,12 +609,12 @@ pub fn Rail.hear(mut r: Rail, heard: Heard, clock: u64) {
             }
             .Prompt { to, text, .. } => {
                 r.prompts.insert(to.key(), if failed is .Some(why) { .Failed(why.clone()) } else { .Sent(clock + SENT_MS) })
-                if failed.is_some() { r.keep_failed(to, text) }
+                if failed.is_some() { r.keep_failed(to, text) } else { r.went_to(to.key()) }
             }
         }
         .JumpFailed { jump, why } => for s in r.rows() { if r.board.jump(s) == jump { r.jump_errors.insert(s.key.clone(), (why.clone(), clock + JUMP_ERROR_MS)) } }
         .Context { ask, context } => if r.contexts.contains(ask) { r.contexts.insert(ask.clone(), if context is .Some(c) { .Ready(c.clone()) } else { .Nothing }) }
-        .Read { key, context } => r.heard_job(key, context)
+        .Read { key, context } => { r.heard_words(key, context); r.heard_job(key, context) }
         .Changed { key, changes } => {
             let _ = r.undone.remove(key)
             let _ = r.repo_lines.remove(key)

@@ -49,7 +49,7 @@ fn Rail.reason(r: Rail, j: ward.feeds.Job) -> (str, Ink) {
 fn Rail.awaits_t3(r: Rail) -> bool { r.board.health(.T3) is .Unknown }
 
 /// Every feed that is down, since its jobs may be out of date, and those off for a reason the user can fix.
-priv fn Rail.dock_troubles(r: Rail) -> Vec<(ward.feeds.Tool, ward.feeds.Problem)> {
+fn Rail.dock_troubles(r: Rail) -> Vec<(ward.feeds.Tool, ward.feeds.Problem)> {
     let out = r.board.problems()
     for tool in ward.feeds.feed_tools() { if r.board.health(tool) is .Down { reason, .. } && !out.any({ f => f.0 == tool }) { out.push((tool, reason.clone())) } }
     out
@@ -94,7 +94,7 @@ priv fn shape_of(j: ward.feeds.Job, is_quiet: bool) -> Mark {
 }
 
 /// One job on one row, `h` high: a low one leaves its second line to the pointer.
-priv fn Rail.dock_row(r: Rail, mut p: Plan, j: ward.feeds.Job, y: f32, h: f32) {
+fn Rail.dock_row(r: Rail, mut p: Plan, j: ward.feeds.Job, y: f32, h: f32) {
     let id = j.key.id.clone()
     let is_low = h < ROW_H
     let needs = j.state.needs_you()
@@ -125,7 +125,7 @@ priv fn Rail.dock_row(r: Rail, mut p: Plan, j: ward.feeds.Job, y: f32, h: f32) {
 
 /// What the box in the list would send for `j`: a typed answer to its question, or the next message to a
 /// job that ended. Nothing for a permission, or for a question that needs the card.
-priv fn Rail.reply_to(r: Rail, j: ward.feeds.Job) -> Option<Target> {
+fn Rail.reply_to(r: Rail, j: ward.feeds.Job) -> Option<Target> {
     match j.state {
         .Asks => {
             let s = r.session(j.asks[0])?
@@ -168,6 +168,22 @@ priv fn Rail.lead_block(r: Rail, mut p: Plan, j: ward.feeds.Job, top: f32) -> f3
     y += 23.0
     y += p.lines("card-words-$id", PAD, y, Type.Big.fit_lines(words, room, MOST_WORDS), .Big, if j.state is .Failed { ink } else { .Ink }, room) + 11.0
 
+    if to.is_some() { y += r.reply_box(mut p, j, to, y, "Reply") } else {
+        let act: Act = if can_answer { .Answer(j.asks[0].clone()) } else { .Job(j.key.clone()) }
+        let text = if can_answer { "Answer" } else { "Open" }
+        p.pieces.push(Piece { key: if j.state is .Asks { "card-act-$id" } else { "card-open-$id" }, x: PAD, y, w: Type.Title.width(text) + 30.0, h: 30.0, look: .Button { text, face: .Blood }, act: .Some(act) })
+        y += 30.0
+    }
+    y += 16.0
+    p.pieces[first].h = y - top
+    y - top
+}
+
+/// The box that answers `j`, from `y` down, with why the last one did not go. `to` is `.None` while a choice
+/// goes out. Its height.
+fn Rail.reply_box(r: Rail, mut p: Plan, j: ward.feeds.Job, to: Option<Target>, top: f32, hint: str) -> f32 {
+    let room = DOCK_W - 2.0 * PAD
+    let y = top
     let request = if to is .Some(.Text(reply)) { reply.request() } else { "" }
     let is_sending = !request.is_empty() && r.is_sending(request)
     if r.replies.lookup(request) is .Some(.Failed(why)) { y += failure(mut p, "reply-failure", PAD, y, ANSWER_NOT_SENT, why, room, 1) + 8.0 }
@@ -178,7 +194,7 @@ priv fn Rail.lead_block(r: Rail, mut p: Plan, j: ward.feeds.Job, top: f32) -> f3
             _ => {}
         }
     }
-    if is_sending { let _ = p.line("reply-status", PAD, y + 5.0, SENDING, .Meta, .Muted, room); y += FIELD_H + 10.0 }
+    if is_sending || to.is_none() { let _ = p.line("reply-status", PAD, y + 5.0, SENDING, .Meta, .Muted, room); y += FIELD_H + 10.0 }
     else if to is .Some(target) {
         let h = FIELD_H + 10.0
         let is_open = if r.draft.clone() is .Some(d) { d.same_box(target) } else { false }
@@ -188,20 +204,13 @@ priv fn Rail.lead_block(r: Rail, mut p: Plan, j: ward.feeds.Job, top: f32) -> f3
             let _ = r.draft_slot(mut p, target, PAD + 4.0, y + 5.0, 0.0, w)
         } else {
             let kept = match target { .Text(reply) => r.kept_answers.lookup(reply.request()) ?? "", .Prompt { to: key, .. } => r.kept.lookup(key.key()) ?? "", _ => "" }
-            let act: Act = if target is .Prompt { to: key, .. } { .Message(key.clone()) } else { .Type(target) }
+            let act: Act = if target is .Prompt { to: key, .. } { .Message(key.clone()) } else { .Type(target.clone()) }
             p.pieces.push(Piece { key: "reply", x: PAD, y, w: room, h, look: .Fill { ink: .Surface, strength: 1.0, radius: 11.0, border: .Edge, border_strength: 1.0 }, act: .Some(act), label: "Reply to ${j.title}" })
-            let _ = p.line("reply-text", PAD + 12.0, y + (h - Type.Field.line()) / 2.0, if kept.is_empty() { "Reply" } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, w - 18.0)
+            let _ = p.line("reply-text", PAD + 12.0, y + (h - Type.Field.line()) / 2.0, if kept.is_empty() { hint.clone() } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, w - 18.0)
         }
         p.send_button("reply-send", Area { x: DOCK_W - PAD - 5.0 - FIELD_H, y: y + 5.0, w: FIELD_H, h: FIELD_H }, is_open && !ward.feeds.is_blank(r.typed))
         y += h
-    } else {
-        let act: Act = if can_answer { .Answer(j.asks[0].clone()) } else { .Job(j.key.clone()) }
-        let text = if can_answer { "Answer" } else { "Open" }
-        p.pieces.push(Piece { key: if j.state is .Asks { "card-act-$id" } else { "card-open-$id" }, x: PAD, y, w: Type.Title.width(text) + 30.0, h: 30.0, look: .Button { text, face: .Blood }, act: .Some(act) })
-        y += 30.0
     }
-    y += 16.0
-    p.pieces[first].h = y - top
     y - top
 }
 
@@ -305,6 +314,9 @@ priv fn Rail.head(r: Rail, mut p: Plan, all: Vec<ward.feeds.Job>, y: f32) {
     if n > 0 && !is_loading { x += p.line("dock-count", PAD, y, if n > 99 { "99+" } else { "$n" }, .Huge, .Ink, 120.0) + 11.0 }
     let _ = p.line("dock-title-0", x, y + 6.0, words.0, .Cap, .Ink, 200.0)
     let _ = p.line("dock-title-1", x, y + 31.0, words.1, .Cap, .Ink, 200.0)
+    let text = "Catch up ›"
+    let w = Type.Meta.width(text) + 16.0
+    p.pieces.push(Piece { key: "catch-up", x: DOCK_W - PAD - w + 8.0, y: y - 6.0, w, h: 24.0, look: .Button { text, face: .Plain }, act: .Some(.List(false)) })
     let (work, others) = (all.filter({ j => j.state is .Working }).len(), all.filter({ j => j.state is .OnOthers }).len())
     let side: Vec<str> = []
     if work > 0 { side.push("$work working") }
@@ -315,6 +327,7 @@ priv fn Rail.head(r: Rail, mut p: Plan, all: Vec<ward.feeds.Job>, y: f32) {
 /// The open dock.
 pub fn Rail.dock(r: Rail) -> Plan {
     if r.viewing is .Some(v) { return r.job_plan(v) }
+    if r.catches() { return r.round_plan() }
     let query = r.query()
     let all = r.jobs()
     let list = r.dock_list(all, query)

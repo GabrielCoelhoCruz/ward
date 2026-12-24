@@ -107,7 +107,13 @@ priv fn unlinked(line: str) -> str {
                     if line.byte(end) == '(' { depth += 1 } else if line.byte(end) == ')' { depth -= 1 }
                     end += 1
                 }
-                if depth == 0 { out.push(line[at + 1..shut]); at = end; continue }
+                if depth == 0 {
+                    // A picture has a mark in front.
+                    if out.ends_with("!") { out = out[..out.len() - 1].clone() }
+                    out.push(line[at + 1..shut])
+                    at = end
+                    continue
+                }
             }
         }
         let d = std.text.decode_char(line, at)
@@ -117,7 +123,7 @@ priv fn unlinked(line: str) -> str {
     out
 }
 
-/// Markdown without its marks: headings, bold, code, links and list dashes. The dock draws one face, and the words
+/// Markdown without its marks: headings, bold, code, links, pictures and list dashes. The dock draws one face, and the words
 /// decide nothing here, so what an answer agrees to is never read from this.
 fn plain(text: str) -> str {
     let out: Vec<str> = []
@@ -222,8 +228,9 @@ fn Rail.job_plan(r: Rail, v: Viewing) -> Plan {
     let j = v.job.clone()
     let p = Plan.new(DOCK_W)
     let room = DOCK_W - 2.0 * PAD
-    p.pieces.push(Piece { key: "view-back", x: PAD - 8.0, y: 9.0, w: Type.Code.width("‹ all jobs") + 16.0, h: 28.0, look: .Row, act: .Some(.Back), label: "Back to all jobs" })
-    let _ = p.line("view-back-text", PAD, 14.0, "‹ all jobs", .Code, .Muted, 100.0)
+    let back = if r.lists { "‹ all jobs" } else { "‹ back" }
+    p.pieces.push(Piece { key: "view-back", x: PAD - 8.0, y: 9.0, w: Type.Code.width(back) + 16.0, h: 28.0, look: .Row, act: .Some(.Back), label: if r.lists { "Back to all jobs" } else { "Back" } })
+    let _ = p.line("view-back-text", PAD, 14.0, back, .Code, .Muted, 100.0)
     let open = "Open in ${j.key.tool.label()}"
     let ow = Type.Meta.width(open) + 16.0
     p.pieces.push(Piece { key: "view-open", x: DOCK_W - PAD - ow + 8.0, y: 9.0, w: ow, h: 28.0, look: .Button { text: open, face: .Plain }, act: .Some(open_act(j)) })

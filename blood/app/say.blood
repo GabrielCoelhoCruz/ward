@@ -22,6 +22,8 @@ const SHOW_DEMO: str = "Show a demo ask"
 
 const STEER_NOW: str = "Steer now"
 const QUEUE_LATER: str = "Queue for later"
+/// On the choice the agent recommends.
+const BEST: str = "Recommended"
 const FIND: str = "Find a job"
 const NOTE_STEER_STALE: str = "That run ended or changed. Nothing was sent. Pick Steer now or Queue for later."
 

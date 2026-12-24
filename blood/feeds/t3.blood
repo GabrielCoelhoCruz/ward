@@ -621,6 +621,8 @@ pub fn t3_context(projection: std.json.Value, request: str, most: u64 = SAID_CHA
         let .Some(x) = item_at(projection, "turnItems", o.1) else { break }
         if str_at(x, "requestId") == .Some(request.clone()) { break }
         let text = trimmed_at(x, "text")
+        // T3 Code compacts an idle thread by itself, and that asks nothing.
+        if is_type(x, "user_message") && text == .Some("/compact") { continue }
         if is_type(x, "user_message") && text.is_some() {
             asked = text
             said.clear()

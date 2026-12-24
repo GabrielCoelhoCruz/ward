@@ -78,6 +78,7 @@ test "the first job that needs the user is open, with its question and a box tha
 test "a permission is never answered from the list" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.upsert(asking(sess(.OpenCode, "rm", "Clean the build", "~/code/ward", .Running, 60), .Approval, "shell: rm -rf target", 30))
     let g = rig(move r)
     assert !g.has("reply") && g.text("card-act-rm") == "Answer"
@@ -88,6 +89,7 @@ test "a permission is never answered from the list" {
 test "a question too long for the list is read on the card" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.upsert(questioning(sess(.OpenCode, "q", "Name it", "~/code/ward", .Running, 60), "Which of these names do you want? ".repeat(30), [], true, 30))
     let g = rig(move r)
     assert !g.has("reply") && g.text("card-act-q") == "Answer"
@@ -129,6 +131,7 @@ fn card_of(question: str) -> std.json.Value { ward.feeds.json_of("{\"item\":{\"t
 test "Return never answers a question the dock no longer shows" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.set_health(.T3, .Live(0))
     let up = asks_now("up", "Port it", "", 0, "")
     up.pending = .None
@@ -147,6 +150,7 @@ test "Return never answers a question the dock no longer shows" {
 test "an answer half typed outlives a permission that comes first" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     let one = questioning(sess(.OpenCode, "q", "Name it", "~/code/ward", .Running, 60), "Which name?", [], true, 30)
     r.board.upsert(one.clone())
     let g = rig(move r)
@@ -168,6 +172,7 @@ test "an answer half typed outlives a permission that comes first" {
 test "Got it on the job being written to closes its box" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.set_health(.T3, .Live(0))
     ward.feeds.t3_apply(mut r.board, [.Snapshot { sequence: 1, projects: [ward.feeds.Project { id: "p1", title: "ward" }], threads: [thread_at("done", "p1", "Split the history", "completed", 960)], authoritative: true }], SCENE_NOW)
     let g = rig(move r)
@@ -257,6 +262,7 @@ test "a job's line has a spike for each change ward saw, and lies flat while it 
 test "a tool that does not say when it moved gets no line" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.upsert(sess(.Codex, "cx", "Port the parser", "~/code/ward", .Running, 60))
     let g = rig(move r)
     assert g.has("job-title-cx") && !g.has("trace-cx")

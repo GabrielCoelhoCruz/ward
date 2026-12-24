@@ -125,6 +125,7 @@ test "words that did not go are kept, and so are those of a closed box" {
 test "a tool that takes no message says so and offers its session" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.upsert(sess(.Codex, "cx", "Port the parser", "~/code/ward", .Running, 60))
     let g = rig(move r)
     g.click("job-title-cx")
@@ -213,6 +214,7 @@ test "opening a job neither moves nor resizes the dock, however long its words a
 test "a short list still opens a job in a dock tall enough to read and write in, and no taller" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.upsert(sess(.OpenCode, "o1", "Port the parser", "~/code/ward", .Running, 60))
     let g = rig(move r)
     g.s.rail.room = 1_000.0
@@ -246,6 +248,7 @@ test "a message that fails is kept, whatever was typed since, and a second one w
 test "a session that is not T3 Code's takes a message only while it is idle" {
     let r = first_run()
     r.shows_jobs = true
+    r.lists = true
     r.board.set_health(.OpenCode, .Live(0))
     let one = sess(.OpenCode, "o1", "Port the parser", "~/code/ward", .Running, 60)
     one.prompt = .Some(.OpenCode("o1"))

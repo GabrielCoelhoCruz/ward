@@ -85,6 +85,16 @@ pub enum Act {
     Answer { key: ward.feeds.Key }
     /// The user has seen how this job ended.
     Seen { key: ward.feeds.Key, since: u64 }
+    /// The card of Catch up is left: its end is seen, or it is passed or put off (`catch.blood`).
+    Pass { on: Dealt, how: Pass }
+    /// Sends a choice the job's last message gave.
+    Pick { on: Dealt, say: str }
+    /// A choice that waits for its message to be read: shows the next part.
+    ReadOn { on: Dealt }
+    /// All of the card's message.
+    Whole
+    /// The list of all jobs, or back to one at a time.
+    List { yes: bool }
     /// Shows or folds the jobs that wait on other people.
     Others
     Undo { key: ward.feeds.Key, checkpoint: str }

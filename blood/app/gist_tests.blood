@@ -1,0 +1,62 @@
+/// Failure modes: a headline is cut or made up; a plan's steps turn into buttons; the question over the
+/// buttons is lost; a press that publishes comes before its message was read.
+namespace ward.app
+
+test "the headline is the message's own opening sentence" {
+    for c in [
+        ("**It is ready, but not live yet.** The link now lasts a day.", "It is ready, but not live yet", "The link now lasts a day."),
+        ("Too bad. **What was lost is small: the folder had 0 files.**\n\n**We may have caused it.** I ran it twice.", "What was lost is small: the folder had 0 files", "We may have caused it. I ran it twice."),
+        ("The gap is fixed and the leftovers are gone. The fix is in [PR #23](https://x.y/23).", "The gap is fixed and the leftovers are gone", "The fix is in PR #23."),
+        ("**PR #5** is merged. It took 2 runs.", "PR #5 is merged", "It took 2 runs."),
+        ("**Você tinha razão: o `gpt` já funciona.**\n\n## Por quê\nFoi erro meu.", "Você tinha razão: o gpt já funciona", "Por quê"),
+        ("**It opens.**\n\n![The first screen](/tmp/a.png)", "It opens", "The first screen"),
+        ("## Done\n\nAll 9 files moved.", "Done", "All 9 files moved."),
+    ] {
+        let g = Gist.of(c.0)
+        assert g.head == c.1 && g.rest == c.2
+    }
+}
+
+test "numbered choices become picks, with the question that stands over them" {
+    let g = Gist.of("**Ready.** Your OK is missing.\n\n**What do you prefer?**\n1. **Publish now** (recommended): I merge and publish it.\n2. **Change the text first:** tell me what.\n\n**Open:** your pick.")
+    assert [p.say.clone() for p in g.picks] == ["1. Publish now", "2. Change the text first"] && g.best == .Some(0)
+    assert g.question == "What do you prefer?" && g.is_guarded && g.wants_answer()
+    let nested = Gist.of("**The video is out.**\n\n- Pin it.\n- Pick who fills Monday. **Answer 1 or 2:**\n  1. Me, from here (I recommend it, for one queue).\n  2. The thread [Split the history](t3-thread://v2/x).")
+    assert nested.question == "Pick who fills Monday. Answer 1 or 2" && [p.say.clone() for p in nested.picks] == ["1. Me, from here", "2. The thread Split the history"]
+    assert !nested.is_guarded
+}
+
+test "steps of a plan and questions of their own are no buttons" {
+    let plan = Gist.of("**We stopped using it.** It ran until noon.\n\n## What I would do\n1. **Close #11**, and stop there.\n2. **Update the docs.**\n\n**Can I go on with 2 once #11 is in?** The approvals stay yours.")
+    assert plan.picks.is_empty() && plan.asks == ["Can I go on with 2 once #11 is in?"] && plan.wants_answer()
+    let two = Gist.of("**No, it lacks some.**\n\n## Your decisions\n1. **Start with the first page?** I recommend yes.\n2. **Install it now?** I recommend yes.")
+    assert two.picks.is_empty() && two.asks == ["Start with the first page?", "Install it now?"]
+    let done = Gist.of("**All merged.** Nothing is open.")
+    assert !done.wants_answer()
+}
+
+test "a choice that draws other than it reads is no button" {
+    assert Gist.of("Ready.\n\nWhich one?\n1. Keep\u{202E} it (recommended)\n2. Drop it").picks.is_empty()
+}
+
+test "a choice that merges, deletes or sends is guarded in English and Portuguese" {
+    for w in ["Merge it", "Delete the branch", "Publicar agora", "Apagar a pasta", "Send the mail", "Enviar o e-mail", "Deploy it", "Force-push"] { assert Gist.of("Ready.\n\nWhich one?\n1. $w\n2. Wait").is_guarded }
+    assert !Gist.of("Ready.\n\nWhich one?\n1. Blue\n2. Green").is_guarded
+}
+
+test "odd text never breaks the rule" {
+    for t in ["", "\n\n", "**", "1.", "1. \n2. ", "```\ncode\n```", "| a | b |\n|---|---|", "**?**", "Which?\n1. a\n1. b", "é", "**é", "[", "#", "中文输入法在终端里会重复。"] { let g = Gist.of(t); assert g.picks.len() <= MOST_PICKS }
+}
+
+test "a plain Yes is guarded by what it says yes to" {
+    for t in ["Ready.\n\nShould I delete the production database?\n1. Yes\n2. No", "Ready.\n\nWhich one?\n1. Yes—delete it\n2. No", "I can publish it.\n\nEvery check passed.\n\nGo on?\n1. Yes\n2. No", "Posso apagar a pasta?\n\n1. Sim\n2. Não"] { assert Gist.of(t).is_guarded }
+}
+
+test "steps that only begin like a recommendation are no choice, and nothing is marked as recommended" {
+    assert Gist.of("**Next.** This is the plan.\n\nPlan\n1. Recompile the app.\n2. Run the tests.").picks.is_empty()
+}
+
+test "a question that is the headline is still what its choices answer" {
+    let g = Gist.of("Which colour is it?\n\n1. Blue\n2. Green")
+    assert g.picks.len() == 2 && g.question == "Which colour is it?"
+}

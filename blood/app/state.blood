@@ -257,7 +257,7 @@ priv fn State.act(mut s: State, win: Win, act: Act, clock: u64) {
     match act {
         .Grant(g) => if s.plugins.grant(g, clock) { s.is_unsaved = true; s.changed() }
         .Command { plugin, command } => if s.rail.is_open && s.plugins.rested(plugin, clock) { s.jobs.push(.Run { plugin: plugin.clone(), command: command.clone(), grants: s.plugins.grants.clone(), facts: s.rail.facts() }) }
-        .Seen { .. } => { s.rail.act(.Row, act, clock); s.is_unsaved = true }
+        .Seen { .. } | .Pass { .. } => { s.rail.act(.Row, act, clock); s.is_unsaved = true }
         _ => s.rail.act(if win is .Card { .Card } else { .Row }, act, clock)
     }
 }

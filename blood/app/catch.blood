@@ -1,0 +1,507 @@
+/// Catch up: the dock as it opens, one job at a time. A card has the agent's own first sentence, what
+/// follows it, its choices and a box to reply in (`gist.blood`). The jobs come round once: each is answered,
+/// passed or put off, a drop fills, and after the last one the dock says so. The list (`home.blood`) is
+/// behind See all.
+namespace ward.app
+
+/// The card's height: the same for each, so its buttons stay where they are.
+priv const DEAL_H: f32 = 540.0
+/// The words get at least this much, whatever stands under them.
+priv const LEAST_WORDS: f32 = 60.0
+/// How many lines follow the headline before Read it all.
+priv const REST_LINES: u64 = 4
+priv const LEAD_LINES: u64 = 5
+/// More jobs than this are counted in words.
+priv const MOST_DROPS: u64 = 10
+/// A headline up to this long is set as a poster, and one longer than the next is no headline.
+priv const POSTER_CHARS: u64 = 60
+priv const HEAD_CHARS: u64 = 160
+/// The working jobs under All caught up.
+priv const WORK_ROWS: u64 = 5
+/// What Read on keeps of what already showed.
+priv const READ_OVERLAP: f32 = 44.0
+/// The rest of a card: its top, five lines of words, a question, the box and how to go on.
+priv const FOOT_H: f32 = 340.0
+/// Under this name `rests` has the card's buttons.
+const DEAL_REST: str = "deal "
+
+/// A job whose state began at `since`.
+@derive(Eq, Show)
+pub struct Dealt { pub key: ward.feeds.Key, pub since: u64 }
+
+/// How a card is left without an answer.
+@derive(Copy, Eq, Show)
+pub enum Pass {
+    /// The end is seen: the job leaves the dock.
+    Got
+    /// It still waits, and comes round the next time.
+    Next
+    /// To the end of this round.
+    Later
+}
+
+/// One time through the jobs that need the user.
+pub struct Round {
+    pub card: Option<Dealt> = .None
+    pub done: u64 = 0
+    passed: Map<ward.feeds.Key, u64>
+    /// In the order they were put off.
+    later: Vec<ward.feeds.Key>
+    /// The card a message on its way was sent from.
+    sent: Option<Dealt> = .None
+    /// Read it all was pressed on this card.
+    is_whole: bool = false
+    /// How much of a guarded message has shown.
+    read: Option<Seen> = .None
+}
+
+fn Round.new() -> Round { Round { passed: [], later: [] } }
+
+/// A job's last message, for the state it was read in, and what it comes to: worked out once, since the
+/// dock is laid out again at each move of the pointer.
+@derive(Eq, Show)
+struct Told { since: u64, words: Loaded, gist: Gist, whole: str }
+
+fn told(since: u64, words: Loaded) -> Told {
+    let text = if words is .Ready(c) { ward.feeds.either(c.last, c.said) ?? "" } else { "" }
+    Told { since, words: words.clone(), gist: Gist.of(text), whole: plain(text) }
+}
+
+/// Whose words the card of `j` shows: the session's that asks, else the job's own.
+priv fn speaker(j: ward.feeds.Job) -> ward.feeds.Key { if j.state is .Asks && !j.asks.is_empty() { j.asks[0].clone() } else { j.key.clone() } }
+
+/// What a card shows of its job.
+struct Deal {
+    job: ward.feeds.Job
+    head: str
+    rest: str
+    /// All of the message, for Read it all.
+    whole: str = ""
+    gist: Gist
+    /// The tool's own question, which takes one of these.
+    options: Vec<ward.feeds.Choice>
+    /// The choices wait until all of `whole` has shown.
+    is_guarded: bool = false
+    /// Its message is on its way.
+    is_coming: bool = false
+}
+
+/// The dock shows one job at a time.
+pub fn Rail.catches(r: Rail) -> bool { r.shows_jobs && !r.lists }
+
+// ---------------------------------------------------------------- the round
+
+/// The jobs of this round that are left, the ones that wait for an answer first.
+fn Rail.deck(r: Rail) -> Vec<ward.feeds.Job> {
+    let left = r.jobs().filter({ j => j.state.needs_you() && r.round.passed.lookup(j.key) != .Some(j.since) })
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..left.len() {
+        let j = left[i].clone()
+        if r.round.later.find_index({ k => k == j.key }) is .Some(n) { order.push((3, n, i)); continue }
+        let rank: u64 = if j.state is .Asks { 0 } else if j.state is .Failed || r.gist(j).wants_answer() { 1 } else { 2 }
+        order.push((rank, i, i))
+    }
+    order.sort()
+    [left[o.2].clone() for o in order]
+}
+
+/// The card's job, while it is as it was dealt.
+fn Rail.dealt(r: Rail) -> Option<ward.feeds.Job> {
+    let c = r.round.card.clone()?
+    let all = r.jobs()
+    let i = all.find_index({ j => j.key == c.key && j.since == c.since && j.state.needs_you() })?
+    .Some(all[i].clone())
+}
+
+/// Deals the next card when this one is over, and reads what the jobs said, one at a time.
+fn Rail.tend_round(mut r: Rail, clock: u64) {
+    if !r.is_open || !r.catches() { return }
+    let deck = r.deck()
+    if r.round.card.clone() is .Some(c) && !deck.any({ j => j.key == c.key && j.since == c.since }) {
+        // One that only changed is dealt again.
+        if !deck.any({ j => j.key == c.key }) { r.round.done += 1 }
+        r.round.card = .None
+    }
+    if r.round.card.is_none() && !deck.is_empty() { r.turn_to(.Some(Dealt { key: deck[0].key.clone(), since: deck[0].since })) }
+    let all = r.jobs()
+    for key in [k.clone() for k in r.told.keys_view()] { if !all.any({ j => j.key == key || speaker(j) == key }) { let _ = r.told.remove(key) } }
+    // One read at a time. The open card's comes first.
+    for one in r.reading.clone().into_entries() { if clock >= one.1 + LOST_MS { let _ = r.reading.remove(one.0) } }
+    if r.reading.len() > 0 { return }
+    let next: Option<ward.feeds.Job> = .None
+    if r.dealt() is .Some(j) && r.wants_words(j) { next = .Some(j) } else if deck.find_index({ j => r.wants_words(j) }) is .Some(i) { next = .Some(deck[i].clone()) }
+    let .Some(j) = next else { return }
+    let who = speaker(j)
+    r.told.insert(who.clone(), told(j.since, .Loading))
+    r.reading.insert(who.clone(), clock)
+    r.orders.push(.Read(r.board.reading(who)))
+}
+
+/// Its last message is not here yet, and its tool can be asked for it. A read that got lost is made again.
+priv fn Rail.wants_words(r: Rail, j: ward.feeds.Job) -> bool {
+    let who = speaker(j)
+    if who.tool is .Rex | .Capy | .Demo || r.board.health(who.tool) is .Down { .. } | .Off(_) { return false }
+    if r.told.lookup(who) is .Some(t) { t.since != j.since || (t.words is .Loading && !r.reading.contains(who)) } else { true }
+}
+
+fn Rail.turn_to(mut r: Rail, card: Option<Dealt>) {
+    r.round.card = card.clone()
+    r.round.is_whole = false
+    r.round.read = .None
+    if r.viewing.is_none() { r.scroll = 0.0 }
+}
+
+/// A read of `key` came back.
+fn Rail.heard_words(mut r: Rail, key: ward.feeds.Key, context: Option<ward.feeds.Context>) {
+    if r.told.lookup(key) is .Some(t) { r.told.insert(key.clone(), told(t.since, if context is .Some(c) { .Ready(c.clone()) } else { .Nothing })) }
+}
+
+/// A message to `key` goes out. When it is from the open card, that card is done once it went.
+fn Rail.sent_from_card(mut r: Rail, key: ward.feeds.Key) { if r.round.card.clone() is .Some(c) && c.key == key { r.round.sent = .Some(c) } }
+
+/// A message to `key` went. The job may have a new question by now, and that card stays.
+fn Rail.went_to(mut r: Rail, key: ward.feeds.Key) {
+    let .Some(from) = r.round.sent.clone() else { return }
+    if from.key != key { return }
+    r.round.sent = .None
+    if r.round.card == .Some(from.clone()) { r.pass(from) }
+}
+
+priv fn Rail.pass(mut r: Rail, c: Dealt) {
+    r.round.passed.insert(c.key.clone(), c.since)
+    r.round.done += 1
+    r.turn_to(.None)
+}
+
+/// A new time through, when the dock was closed for a while.
+fn Rail.new_round(mut r: Rail) {
+    r.round = Round.new()
+    r.lists = false
+    for one in r.told.clone().into_entries() { if !(one.1.words is .Ready(_)) { let _ = r.told.remove(one.0) } }
+}
+
+/// Deals `id`'s card with `last` as its message, for a picture.
+fn Rail.scene_card(mut r: Rail, id: str, last: str) {
+    let all = r.jobs()
+    let .Some(i) = all.find_index({ j => j.key.id == id }) else { return }
+    r.round.done = 1
+    r.told.insert(all[i].key.clone(), told(all[i].since, .Ready(ward.feeds.Context { asked: .None, said: .Some(last.clone()), change: .None, last: .Some(last.clone()) })))
+    r.turn_to(.Some(Dealt { key: all[i].key.clone(), since: all[i].since }))
+}
+
+// ---------------------------------------------------------------- presses
+
+/// What the card's buttons were drawn for: with other words under them a press waits again.
+priv fn Rail.deal_name(r: Rail, d: Deal) -> str { "$DEAL_REST${d.job.key.id} ${d.job.since} ${d.head} ${std.text.join([p.say.clone() for p in d.gist.picks], " ")} ${d.options.len()} ${d.is_coming} ${r.is_unread(d)}" }
+
+fn Rail.deal_rest(r: Rail) -> Option<str> { if r.catches() && r.viewing.is_none() && r.dealt() is .Some(j) { .Some(r.deal_name(r.deal(j))) } else { .None } }
+
+/// The card is still the one the press was aimed at, and its buttons have rested.
+priv fn Rail.holds(r: Rail, on: Dealt, clock: u64) -> bool { r.round.card == .Some(on.clone()) && r.deal_rest() is .Some(name) && r.has_settled(.Row, name, clock) }
+
+fn Rail.press_pass(mut r: Rail, on: Dealt, how: Pass, clock: u64) {
+    if !r.holds(on, clock) { return }
+    r.close_draft()
+    match how {
+        .Got => if on.key.tool is .T3 { r.seen_jobs.insert(on.key.id.clone(), on.since) } else { r.dismiss(on.key) }
+        .Next => r.pass(on)
+        .Later => { r.round.later.retain({ k => k != on.key }); r.round.later.push(on.key.clone()); r.turn_to(.None) }
+    }
+}
+
+/// A press on a choice that waits: the next part of the message.
+fn Rail.press_read_on(mut r: Rail, on: Dealt, clock: u64) { if r.holds(on, clock) { r.scroll += std.num.max(r.dock().view.h - READ_OVERLAP, READ_OVERLAP) } }
+
+/// Sends the choice as a message, when the job still says what its button said.
+fn Rail.press_pick(mut r: Rail, on: Dealt, say: str, clock: u64) {
+    if !r.holds(on, clock) { return }
+    let .Some(j) = r.dealt() else { return }
+    let d = r.deal(j)
+    if !d.gist.picks.any({ p => p.say == say }) || r.is_unread(d) { return }
+    let .Some(to) = r.prompt_to(on.key) else { return }
+    if r.prompts.get_view(on.key) is .Some(.Sending) { return }
+    r.close_draft()
+    r.prompts.insert(on.key.clone(), .Sending)
+    r.sent_from_card(on.key)
+    r.orders.push(.Send(.Prompt { to, text: say.clone(), delivery: .Queue }))
+}
+
+/// A guarded message has parts that have not shown.
+priv fn Rail.is_unread(r: Rail, d: Deal) -> bool { d.is_guarded && (d.is_coming || !(if r.round.read is .Some(s) { s.content == d.whole && s.whole() } else { false })) }
+
+/// Notes what the card shows of a guarded message.
+fn Rail.watch_deal(mut r: Rail, p: Plan, clock: u64) {
+    if !r.catches() || r.viewing.is_some() { return }
+    let .Some(j) = r.dealt() else { return }
+    let d = r.deal(j)
+    if !d.is_guarded || d.is_coming { return }
+    let seen = if r.round.read.clone() is .Some(s) && s.content == d.whole { s } else { Seen.new(d.whole) }
+    let top = std.num.clamp(r.scroll, 0.0, std.num.max(p.content_h - p.view.h, 0.0))
+    seen.show(Span { top: top.ceil().to_u32(), bottom: (top + p.view.h).floor().to_u32() }, p.content_h.round().to_u32(), r.top + p.view.y - top, clock, 0)
+    if r.answering.is_some() { seen.cover() } else { seen.uncover(clock) }
+    r.round.read = .Some(seen)
+}
+
+/// Counts what of it has shown for long enough. True when the choices opened.
+fn Rail.count_deal(mut r: Rail, clock: u64) -> bool {
+    let .Some(seen) = r.round.read.clone() else { return false }
+    if !seen.count(clock) { return false }
+    let is_whole = seen.whole()
+    r.round.read = .Some(seen)
+    is_whole
+}
+
+// ---------------------------------------------------------------- what a card says
+
+/// What was read of the job, for the state it is in.
+priv fn Rail.heard(r: Rail, j: ward.feeds.Job) -> Option<Told> { if r.told.lookup(speaker(j)) is .Some(t) && t.since == j.since { .Some(t) } else { .None } }
+
+priv fn no_gist() -> Gist { Gist { picks: [], asks: [] } }
+
+/// What the job's last message comes to, and the message itself; empty until it is here.
+priv fn Rail.said_last(r: Rail, j: ward.feeds.Job) -> (Gist, str) {
+    if r.heard(j) is .Some(t) && !t.whole.is_empty() { return (t.gist, t.whole) }
+    if j.said is .Some(words) && !(j.state is .Asks) { (Gist.of(words), plain(words)) } else { (no_gist(), "") }
+}
+
+priv fn Rail.gist(r: Rail, j: ward.feeds.Job) -> Gist { if j.state is .Asks { no_gist() } else { r.said_last(j).0 } }
+
+/// Its message has not come, and may still.
+priv fn Rail.is_coming(r: Rail, j: ward.feeds.Job) -> bool { (if r.heard(j) is .Some(t) { t.words is .Loading } else { false }) || r.wants_words(j) }
+
+priv fn Rail.deal(r: Rail, j: ward.feeds.Job) -> Deal {
+    let (gist, whole) = r.said_last(j)
+    let is_coming = r.is_coming(j)
+    if j.state is .Asks { return r.deal_ask(j, whole, is_coming) }
+    // A message cut at its end can't show whole, and a job that takes none has no use for a button. Choices
+    // that leave no room for the message are read and answered in words.
+    if (gist.is_guarded && whole.ends_with("…")) || r.prompt_to(j.key).is_none() || !r.has_room([p.label.clone() for p in gist.picks]) { gist.picks = [] }
+    let is_guarded = gist.is_guarded && !gist.picks.is_empty()
+    let (head, rest): (str, str) = if ward.feeds.is_blank(whole) { ("It is done", if is_coming { "Reading what it said…" } else { "" }) } else if gist.head.is_empty() || ward.feeds.char_count(gist.head) > HEAD_CHARS { ("It is done", whole.clone()) } else { (gist.head.clone(), gist.rest.clone()) }
+    if j.state is .Failed {
+        let error = Gist.of(r.reason(j).0)
+        let all = filled_join(error.rest, whole)
+        return Deal { job: j.clone(), head: if error.head.is_empty() { "It stopped with an error" } else { error.head }, rest: all.clone(), whole: all, gist, options: [], is_guarded, is_coming }
+    }
+    Deal { job: j.clone(), head, rest, whole, gist, options: [], is_guarded, is_coming }
+}
+
+/// The card of a question or a permission. `why` is what it said before that.
+priv fn Rail.deal_ask(r: Rail, j: ward.feeds.Job, why: str, is_coming: bool) -> Deal {
+    let words = r.reason(j).0
+    let s = r.session(j.asks[0])
+    let ask: Option<ward.feeds.Ask> = if s is .Some(one) { one.top_ask() } else { .None }
+    if ask is .Some(a) && a.kind is .Approval { return Deal { job: j.clone(), head: "It needs your OK", rest: words, gist: no_gist(), options: [] } }
+    let options: Vec<ward.feeds.Choice> = []
+    if s is .Some(one) && r.answerable(one) is .Some(reply) && reply.shape is .Question { choices, .. } && ward.feeds.shows_as_is(words) && choices.all({ c => ward.feeds.shows_as_is(c.label) && Type.Title.wrap(c.label, PICK_W).len() <= PICK_LINES }) && r.has_room([c.label.clone() for c in choices]) { options = choices }
+    let is_long = ward.feeds.char_count(words) > HEAD_CHARS
+    let whole = if is_long { filled_join(words, why) } else { why.clone() }
+    let is_guarded = !options.is_empty() && (is_long || reaches_far(words) || options.any({ c => reaches_far(c.label) }))
+    // With nothing to read first, what publishes is answered on the card that shows why it asks.
+    if is_guarded && !is_coming && (ward.feeds.is_blank(why) || why.ends_with("…")) { options = []; is_guarded = false }
+    Deal { job: j.clone(), head: if is_long { "It has a question" } else { words.clone() }, rest: if is_long { words } else { why }, whole, gist: no_gist(), options, is_guarded, is_coming }
+}
+
+/// Buttons with these words leave room for the message and for what stands under them.
+priv fn Rail.has_room(r: Rail, labels: Vec<str>) -> bool {
+    let h: f32 = 0.0
+    for l in labels { h += Type.Title.wrap(l, PICK_W).len().to_f32() * Type.Title.line() + 22.0 }
+    labels.len() <= MOST_PICKS && h <= r.room - FOOT_H - (if r.skin is .Wet { POUR_H } else { 0.0 })
+}
+
+priv fn filled_join(a: str, b: str) -> str { std.text.join([s.clone() for s in [a.clone(), b.clone()] if !ward.feeds.is_blank(s)], "\n\n") }
+
+/// The headline's lines: a poster when it is short and Anton has its letters.
+priv fn headline(text: str) -> (Vec<str>, Type) {
+    let room = DOCK_W - 2.0 * PAD
+    let has_letters = true
+    for c in text.chars() { if c >= 0x100 && !(c >= 0x2010 && c <= 0x2026) { has_letters = false } }
+    if has_letters && ward.feeds.char_count(text) <= POSTER_CHARS {
+        let lines = Type.Headline.wrap(caps(text), room)
+        if lines.len() <= 3 { return (if lines.len() == 2 { Type.Headline.balance(caps(text), room) } else { lines }, .Headline) }
+    }
+    (Type.Lead.fit_lines(text, room, LEAD_LINES), .Lead)
+}
+
+/// The message under its headline, which stands over it already.
+priv fn after_head(whole: str, head: str) -> str {
+    if !whole.starts_with(head) || head.is_empty() { return whole.clone() }
+    let at = head.len()
+    while at < whole.len() && (whole.byte(at) == '.' || whole.byte(at) == ':' || whole.byte(at) == ' ' || whole.byte(at) == '\n') { at += 1 }
+    whole[at..].clone()
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// A choice's words: as wide as this, on so many lines.
+priv const PICK_W: f32 = DOCK_W - 2.0 * PAD - 24.0
+priv const PICK_LINES: u64 = 4
+
+/// All of the message shows, and scrolls.
+priv fn Rail.shows_whole_deal(r: Rail, d: Deal) -> bool { (r.round.is_whole || d.is_guarded) && !ward.feeds.is_blank(d.whole) }
+
+/// The card's words, from 0 down: what scrolls.
+priv fn Rail.deal_words(r: Rail, d: Deal) -> Plan {
+    let p = Plan.new(DOCK_W)
+    let room = DOCK_W - 2.0 * PAD
+    let (lines, font) = headline(d.head)
+    let y = p.lines("deal-head", PAD, 0.0, lines, font, .Ink, room) + 9.0
+    let is_whole = r.shows_whole_deal(d)
+    // A headline that was cut is read in the message.
+    let is_cut = font is .Lead && Type.Lead.wrap(d.head, room).len() > LEAD_LINES
+    if is_whole { y += p.lines("deal-rest", PAD, y, Type.Read.wrap(if is_cut { d.whole.clone() } else { after_head(d.whole, d.head) }, room), .Read, .Ink, room) } else if !ward.feeds.is_blank(d.rest) {
+        let ink: Ink = if d.job.state is .Asks && d.options.is_empty() { .Ink } else { .Muted }
+        y += p.lines("deal-rest", PAD, y, Type.Read.fit_lines(d.rest, room, REST_LINES), .Read, ink, room)
+    }
+    let hides = !is_whole && !ward.feeds.is_blank(d.whole) && (is_cut || Type.Read.wrap(d.rest, room).len() > REST_LINES || d.whole.len() > d.head.len() + d.rest.len() + 4)
+    if hides {
+        let text = "Read it all ›"
+        p.pieces.push(Piece { key: "deal-whole", x: PAD - 8.0, y: y + 3.0, w: Type.Meta.width(text) + 16.0, h: 24.0, look: .Button { text, face: .Plain }, act: .Some(.Whole) })
+        y += 30.0
+    }
+    p.h = y + 8.0
+    p.content_h = p.h
+    p
+}
+
+/// One choice, from `y` down. Its height.
+priv fn pick_row(mut p: Plan, i: u64, label: str, y: f32, act: Act, is_best: bool, is_ready: bool) -> f32 {
+    let lines = Type.Title.fit_lines(label, PICK_W, PICK_LINES)
+    let best_w = if is_best { Type.Small.width(BEST) } else { 0.0 }
+    // Beside the words when there is room, else under them.
+    let is_beside = is_best && lines.len() == 1 && Type.Title.width(lines[0]) + best_w + 14.0 <= PICK_W
+    let h = lines.len().to_f32() * Type.Title.line() + 16.0 + (if is_best && !is_beside { Type.Small.line() + 1.0 } else { 0.0 })
+    p.pieces.push(Piece { key: "deal-pick-$i", x: PAD, y, w: DOCK_W - 2.0 * PAD, h, look: .Fill { ink: .Tint, strength: 1.0, radius: 10.0 }, act: .Some(act.clone()), label: if is_best { "$label. $BEST" } else { label.clone() }, strength: if is_ready { 1.0 } else { 0.6 } })
+    let ink: Ink = if is_ready { .Ink } else { .Muted }
+    let _ = p.lines("deal-pick-text-$i", PAD + 12.0, y + 8.0, lines, .Title, ink, PICK_W)
+    if is_best { let _ = p.line("deal-best", if is_beside { DOCK_W - PAD - 12.0 - best_w } else { PAD + 12.0 }, if is_beside { y + 10.0 } else { y + h - 8.0 - Type.Small.line() }, BEST, .Small, .Muted, 120.0) }
+    h
+}
+
+/// What stands under the words, from 0 down: the choices, the box, and how to go on.
+priv fn Rail.deal_foot(r: Rail, d: Deal, left: u64) -> Plan {
+    let j = d.job.clone()
+    let on = Dealt { key: j.key.clone(), since: j.since }
+    let p = Plan.new(DOCK_W)
+    let room = DOCK_W - 2.0 * PAD
+    let y: f32 = 10.0
+    let ask: Option<ward.feeds.Session> = if j.asks.is_empty() { .None } else { r.session(j.asks[0]) }
+    let is_sending = r.prompts.get_view(j.key) is .Some(.Sending) || (ask is .Some(s) && s.top_ask() is .Some(a) && r.is_sending(a.id))
+    let is_unread = r.is_unread(d)
+    if !is_sending {
+        if is_unread { let _ = p.line("deal-unread", PAD, y, "Read to the end to choose", .Meta, .Muted, room); y += 23.0 }
+        else if !d.gist.picks.is_empty() && !d.gist.question.is_empty() && (d.gist.question != d.head || r.shows_whole_deal(d)) { y += p.lines("deal-question", PAD, y, Type.Title.fit_lines(d.gist.question, room, 3), .Title, .Ink, room) + 7.0 }
+        for i in 0..d.gist.picks.len() { y += pick_row(mut p, i, d.gist.picks[i].label, y, if is_unread { .ReadOn(on.clone()) } else { .Pick { on: on.clone(), say: d.gist.picks[i].say.clone() } }, d.gist.best == .Some(i), !is_unread) + 6.0 }
+        if ask is .Some(s) {
+            // Its choices and its box rest from here on.
+            let (first, content) = (y, r.content(s))
+            for i in 0..d.options.len() { y += pick_row(mut p, i, d.options[i].label, y, if is_unread { .ReadOn(on.clone()) } else { .Choose { key: s.key.clone(), content: content.clone(), value: d.options[i].value.clone() } }, false, !is_unread) + 6.0 }
+            if s.top_ask() is .Some(a) { p.answers.push(AskAt { request: a.id.clone(), content, y: first, h: y - first + FIELD_H }) }
+        }
+        if d.gist.picks.is_empty() { for i in 0..d.gist.asks.len() { y += p.lines("deal-ask-$i", PAD, y, Type.Title.fit_lines(d.gist.asks[i], room, 3), .Title, .Ink, room) + 6.0 } }
+    }
+    let to = r.reply_to(j)
+    // An ask the card can't take whole goes to the answer card, and a choice it can't show to its tool.
+    let is_shut = d.gist.is_guarded && d.whole.ends_with("…")
+    if !is_sending && ((j.state is .Asks && to.is_none() && d.options.is_empty()) || is_shut) {
+        let can_answer = r.can_answer(j)
+        let text = if can_answer { "Answer" } else { "Open in ${j.key.tool.label()}" }
+        p.pieces.push(Piece { key: "deal-open", x: PAD, y, w: Type.Title.width(text) + 30.0, h: 30.0, look: .Button { text, face: .Blood }, act: .Some(if can_answer { .Answer(j.asks[0].clone()) } else { open_act(j) }) })
+        y += 38.0
+    }
+    if to.is_some() || is_sending {
+        let hint = if !d.gist.picks.is_empty() || !d.options.is_empty() { "Or say something else" } else if j.state is .Finished && !d.gist.wants_answer() { "Ask for something else" } else { "Reply" }
+        y += r.reply_box(mut p, j, to, y, hint) + 4.0
+    }
+    let y0 = y
+    let go = if j.state is .Asks || d.gist.wants_answer() || d.is_coming || j.is_stale { ("Next ›", Pass.Next) } else { ("Got it ›", Pass.Got) }
+    let w = Type.Title.width(go.0) + 20.0
+    p.pieces.push(Piece { key: "deal-next", x: DOCK_W - PAD - w + 10.0, y: y0 + 4.0, w, h: 28.0, look: .Row, act: .Some(.Pass { on: on.clone(), how: go.1 }), label: go.0.clone() })
+    let _ = p.line("deal-next-text", DOCK_W - PAD - w + 20.0, y0 + 9.0, go.0, .Title, .Ink, w)
+    if left > 1 { p.pieces.push(Piece { key: "deal-later", x: PAD - 8.0, y: y0 + 4.0, w: Type.Meta.width("Later") + 16.0, h: 28.0, look: .Button { text: "Later", face: .Plain }, act: .Some(.Pass { on, how: .Later }) }) }
+    p.h = y0 + 40.0
+    p
+}
+
+/// How far the round is, and the way to the list. Its height.
+priv fn Rail.deal_top(r: Rail, mut p: Plan, top: f32, left: u64, all: u64) -> f32 {
+    let total = r.round.done + left
+    if total > MOST_DROPS {
+        p.pieces.push(Piece { key: "deal-drop-0", x: PAD, y: top + 14.0, w: 17.0, h: 17.0, look: .Icon { mark: .Drop, ink: .Ink } })
+        let _ = p.line("deal-count", PAD + 24.0, top + 14.0, "${r.round.done} of $total", .Code, .Muted, 120.0)
+    } else {
+        for i in 0..total { p.pieces.push(Piece { key: "deal-drop-$i", x: PAD - 1.0 + i.to_f32() * 19.0, y: top + 14.0, w: 17.0, h: 17.0, look: .Icon { mark: .Drop, ink: .Ink }, strength: if i < r.round.done { 1.0 } else { 0.24 } }) }
+    }
+    let text = if all == 0 { "See all" } else { "See all $all" }
+    let w = Type.Meta.width(text) + 16.0
+    p.pieces.push(Piece { key: "deal-all", x: DOCK_W - PAD - w + 8.0, y: top + 10.0, w, h: 26.0, look: .Button { text, face: .Plain }, act: .Some(.List(true)) })
+    let y = top + 42.0
+    for f in r.dock_troubles() {
+        let _ = p.line("problem-${f.0}", PAD, y, "${f.0.label()} is offline", .Meta, .Warning, DOCK_W - 2.0 * PAD)
+        p.pieces[p.pieces.len() - 1].help = f.1.what.clone()
+        y += 22.0
+    }
+    y - top
+}
+
+/// The open dock with one job, or with none left.
+fn Rail.round_plan(r: Rail) -> Plan {
+    let all = r.jobs()
+    let deck = r.deck()
+    let p = Plan.new(DOCK_W)
+    let top: f32 = 0.0
+    if r.skin is .Wet { p.pieces.push(Piece { key: "pour", x: 0.0, y: 0.0, w: DOCK_W, h: POUR_H, look: .Pour }); top = POUR_H - 14.0 }
+    let y = top + r.deal_top(mut p, top, deck.len(), all.len())
+    let .Some(j) = r.dealt() else { r.caught_up(mut p, y, all); return p }
+    let d = r.deal(j)
+    // Whose words. A press opens the job.
+    p.pieces.push(Piece { key: "deal-job", x: 8.0, y, w: DOCK_W - 16.0, h: 30.0, look: .Row, act: .Some(.Job(j.key.clone())), label: "Open ${j.title}" })
+    let waits = j.state is .Asks || d.gist.wants_answer()
+    p.pieces.push(Piece { key: "deal-shape", x: PAD, y: y + 6.0, w: 18.0, h: 18.0, look: .Icon { mark: if j.state is .Failed { .Cross } else if waits { .Drop } else { .Check }, ink: .Ink } })
+    let old = "${age(r.now, j.since)} ago"
+    let old_w = Type.Meta.width(old)
+    let _ = p.line("deal-title", PAD + 27.0, y + 7.0, j.title, .Meta, .Muted, DOCK_W - 2.0 * PAD - 27.0 - old_w - 10.0)
+    let _ = p.line("deal-age", DOCK_W - PAD - old_w, y + 7.0, old, .Meta, .Muted, old_w + 1.0)
+    y += 36.0
+    let words = r.deal_words(d)
+    let foot = r.deal_foot(d, deck.len())
+    let h = std.num.min(std.num.max(DEAL_H + top, y + foot.h + LEAST_WORDS * 2.0), r.room)
+    let view_h = std.num.max(h - y - foot.h, LEAST_WORDS)
+    p.view = Area { x: 0.0, y, w: DOCK_W, h: view_h }
+    p.content_h = words.h
+    let scroll = std.num.clamp(r.scroll, 0.0, std.num.max(words.h - view_h, 0.0))
+    p.take(move words, 0.0, y - scroll, true)
+    if scroll > 0.5 { p.pieces.push(Piece { key: "fade-top", x: 1.0, y, w: DOCK_W - 2.0, h: 14.0, look: .Fade { is_top: true } }) }
+    if scroll + view_h < p.content_h - 0.5 { p.pieces.push(Piece { key: "fade-bottom", x: 1.0, y: y + view_h - 14.0, w: DOCK_W - 2.0, h: 14.0, look: .Fade { is_top: false } }) }
+    y += view_h
+    for a in foot.answers { p.answers.push(AskAt { y: a.y + y, ..a.clone() }) }
+    let foot_h = foot.h
+    p.take(move foot, 0.0, y, false)
+    p.h = y + foot_h
+    p
+}
+
+/// Nothing is left in this round: what still waits, and what works.
+priv fn Rail.caught_up(r: Rail, mut p: Plan, top: f32, all: Vec<ward.feeds.Job>) {
+    let y = top + 18.0
+    p.view = Area { x: 0.0, y: top, w: DOCK_W, h: 0.0 }
+    p.pieces.push(Piece { key: "deal-done", x: (DOCK_W - 72.0) / 2.0, y, w: 72.0, h: 72.0, look: .Icon { mark: .Drop, ink: .Ink } })
+    y += 86.0
+    let is_loading = r.awaits_t3()
+    let head = if is_loading { "LOADING YOUR JOBS" } else { "ALL CAUGHT UP" }
+    let _ = p.line("deal-head-0", (DOCK_W - Type.Headline.width(head)) / 2.0, y, head, .Headline, .Ink, DOCK_W)
+    y += 44.0
+    let left = all.filter({ j => j.state.needs_you() }).len()
+    let words = if is_loading { "T3 Code is sending your threads." } else if left == 0 { "Go back to what you were doing." } else if left == 1 { "1 still waits for you" } else { "$left still wait for you" }
+    let _ = p.line("deal-left", (DOCK_W - Type.Read.width(words)) / 2.0, y, words, .Read, .Muted, DOCK_W)
+    y += 46.0
+    let work = all.filter({ j => j.state is .Working })
+    if !work.is_empty() {
+        p.fill("work-rule", Area { x: 0.0, y, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
+        let _ = p.line("work-title", PAD, y + 11.0, "still working", .Code, .Muted, 240.0)
+        y += 34.0
+        for i in 0..std.num.min(work.len(), WORK_ROWS) { r.dock_row(mut p, work[i], y, ROW_H); y += ROW_H }
+        if work.len() > WORK_ROWS { let _ = p.line("work-more", WORDS_X, y + 6.0, "and ${work.len() - WORK_ROWS} more", .Meta, .Muted, 200.0); y += 28.0 }
+    }
+    p.h = y + 10.0
+}

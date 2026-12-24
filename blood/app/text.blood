@@ -4,13 +4,14 @@ namespace ward.app
 
 /// One style of text. Sans is Inter, a poster is Anton, and the rest is OpenMono.
 @derive(Copy, Eq, Hash, Show)
-pub enum Type { Huge, Headline, Cap, Read, Big, Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
+pub enum Type { Huge, Headline, Lead, Cap, Read, Big, Head, Title, Section, Button, Meta, Prose, Small, Count, Badge, Mono, Code, Diff, StripCount, StripAge, Field }
 
 /// Its size and its line's height, in points.
 pub fn Type.size(t: Type) -> f32 {
     match t {
         .Huge => 62.0
         .Headline => 32.0
+        .Lead => 21.0
         .Cap => 23.0
         .Big => 17.0
         .Count => 16.0
@@ -26,6 +27,7 @@ pub fn Type.line(t: Type) -> f32 {
     match t {
         .Huge => 62.0
         .Headline => 37.0
+        .Lead => 27.0
         .Cap => 26.0
         .Big | .Read => 22.0
         .Count | .Head => 20.0
@@ -42,7 +44,7 @@ pub fn Type.line(t: Type) -> f32 {
 pub fn Type.is_mono(t: Type) -> bool { t is .Count | .Badge | .Mono | .Code | .Diff | .StripCount | .StripAge }
 /// Anton, set only in capitals (`caps`).
 pub fn Type.is_poster(t: Type) -> bool { t is .Huge | .Headline | .Cap }
-priv fn Type.is_strong(t: Type) -> bool { t is .Big | .Head | .Title | .Section | .Button }
+priv fn Type.is_strong(t: Type) -> bool { t is .Lead | .Big | .Head | .Title | .Section | .Button }
 
 /// OpenMono's cell, in parts of the size.
 const CELL: f32 = 0.6
