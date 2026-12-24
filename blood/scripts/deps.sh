@@ -5,9 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-tag=v0.0.20
+tag=v0.0.22
 # What the tag names. A tag can move; the commit can't.
-blood=aca318dd3399d2e5fd63f1c4ac201eb34419c615
+blood=0d07ddcf89721ce27cff19f8a346029fc0f28937
 packages=(abi http regex schedule time tls toml ui verify)
 # anomalyco/psychoscript, a commit whose `rt_*` sessions are public.
 engine=02a954549d25e0fe9feaaa66fe1cdd1566300155

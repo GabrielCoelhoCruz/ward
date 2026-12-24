@@ -82,7 +82,7 @@ priv fn send_now(h: Hub, out: ward.feeds.Outgoing) -> Option<NotSent> needs { So
         .Claude => {
             let .Prompt { to, text, .. } = out else { return .Some(.Failed("no hook holds this ask")) }
             try {
-                h.typing.with_try { mut n => {
+                h.typing.with { mut n => {
                     n += 1
                     type_prompt(h.places, to, text)?
                 } }

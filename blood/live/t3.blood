@@ -44,7 +44,7 @@ fn t3_cli(p: Places) -> str { std.path.join(p.t3_home, "bin/t3") }
 /// callers never issue two.
 fn t3_token(h: Hub) -> str needs { std.sys.Process, std.sys.Clock } fails { Stuck } {
     let stale = false
-    let secret = h.t3.with_try { mut t => {
+    let secret = h.t3.with { mut t => {
         if t.held is .Some(k) && k.until > std.sys.Clock.now() { k.secret.clone() } else {
             let fresh = t3_issue(h.places)?
             let s = fresh.secret.clone()
