@@ -222,8 +222,9 @@ fn Rail.job_plan(r: Rail, v: Viewing) -> Plan {
     let j = v.job.clone()
     let p = Plan.new(DOCK_W)
     let room = DOCK_W - 2.0 * PAD
-    p.pieces.push(Piece { key: "view-back", x: PAD - 8.0, y: 9.0, w: Type.Code.width("‹ all jobs") + 16.0, h: 28.0, look: .Row, act: .Some(.Back), label: "Back to all jobs" })
-    let _ = p.line("view-back-text", PAD, 14.0, "‹ all jobs", .Code, .Muted, 100.0)
+    let back = if r.lists { "‹ all jobs" } else { "‹ back" }
+    p.pieces.push(Piece { key: "view-back", x: PAD - 8.0, y: 9.0, w: Type.Code.width(back) + 16.0, h: 28.0, look: .Row, act: .Some(.Back), label: if r.lists { "Back to all jobs" } else { "Back" } })
+    let _ = p.line("view-back-text", PAD, 14.0, back, .Code, .Muted, 100.0)
     let open = "Open in ${j.key.tool.label()}"
     let ow = Type.Meta.width(open) + 16.0
     p.pieces.push(Piece { key: "view-open", x: DOCK_W - PAD - ow + 8.0, y: 9.0, w: ow, h: 28.0, look: .Button { text: open, face: .Plain }, act: .Some(open_act(j)) })

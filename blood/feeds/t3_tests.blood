@@ -407,3 +407,11 @@ test "no feed input crashes" (seed: u64) {
         }
     }
 }
+
+test "a /compact after the last message hides neither the message nor what was asked" {
+    let p = t3_items([(1, "user_message", "'text':'ship it'"), (2, "assistant_message", "'text':'Looking.'"), (3, "assistant_message", "'text':'**It is live.** Nothing is open.'"), (4, "user_message", "'text':'/compact'")])
+    let c = t3_context(p, "", READ_CHARS) ?? Context { asked: .None, said: .None, change: .None }
+    assert c.asked == .Some("ship it") && c.last == .Some("**It is live.** Nothing is open.")
+    // What an ask reads stays short, so it has no whole message.
+    assert t3_context(p, "") is .Some(short) && short.last.is_none()
+}

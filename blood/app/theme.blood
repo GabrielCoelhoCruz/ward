@@ -106,7 +106,7 @@ const POSTER: u8 = ui.FACE_USER + 4
 fn Type.font(t: Type) -> ui.Font {
     let face = match t {
         .Huge | .Headline | .Cap => POSTER
-        .Big | .Head | .Title | .Section | .Button => STRONG
+        .Lead | .Big | .Head | .Title | .Section | .Button => STRONG
         .Meta | .Prose | .Small | .Field | .Read => TEXT
         .Count | .Badge | .StripCount => MONO_BOLD
         .Mono | .Code | .Diff | .StripAge => MONO

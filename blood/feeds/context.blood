@@ -12,6 +12,8 @@ pub struct Context {
     /// end, so the words right before the call stay.
     pub said: Option<str>
     pub change: Option<Change>
+    /// The newest thing it wrote, whole, for a reader who asked for more than an ask shows.
+    pub last: Option<str> = .None
 }
 
 /// A file change, as diff lines with a little context around each edit. The counts stay true when
@@ -34,6 +36,8 @@ pub const ASKED_CHARS: u64 = 160
 pub const SAID_CHARS: u64 = 420
 /// The same for a job the user opened to read.
 pub const READ_CHARS: u64 = 6_000
+/// A last message longer than this ends in `…`.
+priv const LAST_CHARS: u64 = 20_000
 /// Unchanged lines kept on each side of an edit.
 priv const AROUND: u64 = 2
 /// Lines past this are left out of a diff.
@@ -51,7 +55,7 @@ pub fn context_from_claude(jsonl: str, most: u64 = SAID_CHARS) -> Option<Context
     let said: Vec<str> = []
     for line in lines(jsonl) {
         let .Some(v) = json_of(line) else { continue }
-        if is_true(v, "isMeta") || is_true(v, "isSidechain") { continue }
+        if is_true(v, "isMeta") || is_true(v, "isSidechain") || is_true(v, "isCompactSummary") { continue }
         let .Some(content) = at_path(v, "/message/content") else { continue }
         if is_type(v, "user") {
             // A tool result is not a prompt; a command's own output (`<local-command…>`) neither.
@@ -235,7 +239,8 @@ pub fn context_of(asked: Option<str>, said: Vec<str>, change: Option<Change>, mo
     let words_said: Option<str> = if joined.is_empty() { .None } else { .Some(tail_chars(joined, most)) }
     let prompt: Option<str> = if asked is .Some(a) { .Some(head_chars(std.text.join(words(a), " "), ASKED_CHARS)) } else { .None }
     if prompt.is_none() && words_said.is_none() && change.is_none() { return .None }
-    .Some(Context { asked: prompt, said: words_said, change: change.clone() })
+    let last: Option<str> = if most > SAID_CHARS && !said.is_empty() { .Some(head_chars(said[said.len() - 1], LAST_CHARS)) } else { .None }
+    .Some(Context { asked: prompt, said: words_said, change: change.clone(), last })
 }
 
 /// `text` cut to its first `n` characters, with `…` when cut.

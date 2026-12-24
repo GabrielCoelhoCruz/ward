@@ -255,6 +255,8 @@ pub fn jobs_rail() -> Rail {
     let r = first_run()
     r.board.set_health(.T3, .Live(0))
     r.shows_jobs = true
+    // The scenes and tests of the list; Catch up turns this off.
+    r.lists = true
     let projects: Vec<ward.feeds.Project> = [ward.feeds.Project { id: "p0", title: "No project" }, ward.feeds.Project { id: "p1", title: "ward" }, ward.feeds.Project { id: "p2", title: "photos" }]
     let threads: Vec<ward.feeds.Thread> = []
     let ask = thread_at("ask", "p0", "Local music player", "running", 360)

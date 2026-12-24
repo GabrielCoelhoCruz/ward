@@ -1,0 +1,173 @@
+/// Failure modes: the dock opens on a long list; a double-click answers the next job too; a card changes
+/// under the pointer; a message that failed is lost; a job that waits is gone for good after Next; a choice
+/// that publishes goes out before its message was read.
+namespace ward.app
+
+/// The dock as it opens: one job at a time.
+fn catch_rig() -> Rig { let r = jobs_rail(); r.lists = false; rig(move r) }
+
+fn t3(id: str) -> ward.feeds.Key { ward.feeds.Key.new(.T3, id) }
+
+/// `id`'s last message arrived.
+fn Rig.says(mut g: Rig, id: str, last: str) {
+    g.tell(.Heard(.Read { key: t3(id), context: .Some(ward.feeds.Context { asked: .None, said: .Some(last.clone()), change: .None, last: .Some(last.clone()) }) }))
+    g.wait(1_000)
+}
+
+/// All the words of a text that takes several lines.
+fn Rig.all(g: Rig, key: str) -> str { std.text.join([p.text() for p in g.plan().pieces if p.key.starts_with("$key-")], " ") }
+
+fn reads(g: Rig) -> u64 { g.s.rail.orders.filter({ o => o is .Read(_) }).len() }
+
+/// Moves on until `id`'s card shows.
+fn Rig.deal(mut g: Rig, id: str) {
+    for _ in 0..5u64 { if g.s.rail.round.card is .Some(c) && c.key.id == id { return }; g.click("deal-later") }
+    assert false
+}
+
+const READY: str = "**It is ready.** Your OK is missing.\n\n**Which one?**\n1. **Blue** (recommended): the calm one.\n2. **Green:** the loud one."
+
+test "the dock opens on one job, the one with a question first" {
+    let g = catch_rig()
+    assert g.text("deal-title") == "Local music player" && g.all("deal-head") == "THE DEMO BUILD WORKS. WHAT SHOULD IT PLAY FIRST?"
+    assert g.text("deal-all") == "See all 9" && !g.has("work-title") && g.has("deal-drop-2") && !g.has("deal-drop-3")
+}
+
+test "a choice of the tool's own question goes to that question" {
+    let g = catch_rig()
+    g.click("deal-pick-0")
+    assert g.sent() == "r-ask:choose(My local files)"
+}
+
+test "a finished job's own words are the card, and its choice is sent as a message" {
+    let g = catch_rig()
+    g.says("done", READY)
+    g.deal("done")
+    assert g.all("deal-head") == "IT IS READY" && g.all("deal-question") == "Which one?" && g.text("deal-pick-text-0-0") == "Blue" && g.has("deal-best")
+    g.click("deal-pick-0")
+    assert g.sent() == "done>1. Blue"
+    // It shows that it goes, and moves on once it went.
+    assert g.text("reply-status") == SENDING && !g.has("deal-pick-0")
+    g.tell(.Heard(.Sent { out: .Prompt { to: .T3("done"), text: "1. Blue", delivery: .Queue }, failed: .None }))
+    g.wait(400)
+    assert g.text("deal-title") != "Split the history by project" && g.has("deal-drop-2")
+}
+
+test "a choice that failed stays on its card with the reason" {
+    let g = catch_rig()
+    g.says("done", READY)
+    g.deal("done")
+    g.click("deal-pick-1")
+    g.tell(.Heard(.Sent { out: .Prompt { to: .T3("done"), text: "2. Green", delivery: .Queue }, failed: .Some("offline") }))
+    g.wait(400)
+    assert g.text("deal-title") == "Split the history by project" && g.plan().pieces.any({ p => p.key.starts_with("reply-failure") }) && g.has("deal-pick-0")
+}
+
+test "the second half of a double-click does nothing to the next card" {
+    let g = catch_rig()
+    g.deal("done")
+    let at = g.over("deal-next")
+    g.press_at(at)
+    g.clock += 60
+    g.press_at(at)
+    assert g.s.rail.seen_jobs.len() == 1 && g.s.rail.round.done == 1
+}
+
+test "a choice that publishes waits until the whole message has shown" {
+    let long = "**It is ready.** Your OK is missing.\n\n${"One more line of what changes for the people who use it. ".repeat(60)}\n\n**Which one?**\n1. **Publish now** (recommended)\n2. **Wait**"
+    let g = catch_rig()
+    g.says("done", long)
+    g.deal("done")
+    assert g.has("deal-unread") && g.piece("deal-pick-0").strength < 1.0
+    // Each press shows the next part and sends nothing.
+    g.click("deal-pick-0")
+    assert g.sent() == "" && g.s.rail.scroll > 0.0
+    for _ in 0..40u64 { if g.has("deal-unread") { g.click("deal-pick-0") } }
+    assert g.sent() == "" && !g.has("deal-unread")
+    g.click("deal-pick-0")
+    assert g.sent() == "done>1. Publish now"
+}
+
+test "a message too long to show whole has no button that publishes" {
+    let g = catch_rig()
+    g.says("done", "**It is ready.**\n\nWhich one?\n1. Publish now\n2. Wait\n\n…")
+    g.deal("done")
+    assert !g.has("deal-pick-0") && g.has("deal-open")
+}
+
+test "Read it all shows the rest of a message, and choosing needs no more than one press" {
+    let g = catch_rig()
+    g.says("done", "**It is ready.** Your OK is missing.\n\n${"A line. ".repeat(80)}\n\nThe very end.")
+    g.deal("done")
+    assert !g.plan().pieces.any({ p => p.text().contains("The very end.") })
+    g.click("deal-whole")
+    assert g.plan().pieces.any({ p => p.text().contains("The very end.") })
+}
+
+test "Next keeps a job that waits, and Got it clears one that ended" {
+    let g = catch_rig()
+    g.click("deal-next")
+    assert g.text("deal-title") != "Local music player" && g.s.rail.jobs().any({ j => j.key.id == "ask" }) && g.s.rail.round.done == 1
+    g.deal("done")
+    assert g.text("deal-next") == "Got it ›"
+    g.click("deal-next")
+    assert !g.s.rail.jobs().any({ j => j.key.id == "done" }) && g.s.saved().seen.contains("done")
+}
+
+test "after the last card it says so, names what still waits and what works" {
+    let g = catch_rig()
+    for _ in 0..3u64 { g.click("deal-next") }
+    assert g.all("deal-head") == "ALL CAUGHT UP" && g.text("deal-left") == "1 still waits for you" && g.has("job-title-port") && !g.has("deal-next")
+    g.click("deal-all")
+    assert g.has("card-title-ask")
+}
+
+test "See all opens the list with its search, and Catch up leads back" {
+    let g = catch_rig()
+    g.click("deal-all")
+    assert g.head() == "3 NEED YOU" && g.has("find")
+    g.click("catch-up")
+    assert g.has("deal-title")
+}
+
+test "a reply is typed on the card, kept when the dock closes, and sent to that job" {
+    let g = catch_rig()
+    g.deal("done")
+    g.click("reply")
+    g.type_text("Now the photos")
+    g.s.rail.close()
+    g.s.rail.open(g.clock)
+    g.wait(1_000)
+    assert g.text("reply-text") == "Now the photos"
+    g.click("reply")
+    g.click("reply-send")
+    assert g.sent() == "done>Now the photos"
+}
+
+test "a job that comes in does not replace the card being read" {
+    let g = catch_rig()
+    g.deal("done")
+    let late = ward.feeds.Thread { id: "late", project_id: "p1", title: "Late one", status: "failed", latest_run_started_at: .Some(stamp(50)), latest_run_completed_at: .Some(stamp(1)), updated_at: .Some(stamp(1)) }
+    ward.feeds.t3_apply(mut g.s.rail.board, [.Thread { sequence: 2, thread: late }], SCENE_NOW)
+    g.wait(1_000)
+    assert g.text("deal-title") == "Split the history by project" && g.has("deal-drop-3")
+}
+
+test "no text of a card leaves the dock, and its buttons stand under its words" {
+    let g = catch_rig()
+    g.says("done", "**${"Averyveryverylongwordwithoutaspace".repeat(3)} ends here.** ${"More words. ".repeat(50)}\n\nWhich of these many things do you want me to do for you now?\n1. ${"A long choice with many words in it ".repeat(3)}(recommended)\n2. B\n3. C\n4. D\n5. E")
+    g.deal("done")
+    let p = g.plan()
+    for one in p.pieces { assert one.x >= 0.0 && one.x + one.w <= DOCK_W + 0.5 }
+    assert p.h <= g.s.rail.room + 0.5 && p.view.h >= 60.0 && g.piece("deal-pick-0").y >= p.view.y + p.view.h && g.piece("deal-next").y + 20.0 <= p.h
+}
+
+test "one read at a time, the open card's first, and each end once" {
+    let g = catch_rig()
+    g.deal("done")
+    assert reads(g) == 1
+    g.says("bad", "I built two.")
+    g.says("done", READY)
+    g.wait(5_000)
+    assert reads(g) <= 3
+}

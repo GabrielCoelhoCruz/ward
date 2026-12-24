@@ -24,9 +24,11 @@ pub fn Rail.poll(mut r: Rail, clock: u64) {
     r.want_contexts()
     r.feel()
     r.tend_job(clock)
+    r.tend_round(clock)
     r.sync_card()
     r.tend_fires(clock)
     r.lay_out(clock)
+    if r.count_deal(clock) { r.lay_out(clock) }
     if r.count_seen(clock) { r.lay_out(clock) }
 }
 
@@ -72,7 +74,7 @@ priv fn Rail.expire(mut r: Rail, clock: u64) {
     for id in [k.clone() for k in r.unfolded.items_view()] { if !asks.contains(id) { let _ = r.unfolded.remove(id) } }
     for id in [k.clone() for k in r.contexts.keys_view()] { if !asks.contains(id) { let _ = r.contexts.remove(id) } }
     for key in [k.clone() for k in r.drawn.keys_view()] { if !keys.contains(key) { let _ = r.drawn.remove(key) } }
-    for key in [k.clone() for k in r.rests.keys_view()] { if key.1 != SEND_REST && !asks.contains(key.1) { let _ = r.rests.remove(key) } }
+    for key in [k.clone() for k in r.rests.keys_view()] { if key.1 != SEND_REST && !key.1.starts_with(DEAL_REST) && !asks.contains(key.1) { let _ = r.rests.remove(key) } }
     for one in r.seen.clone().into_entries() { if asks.lookup(one.0.1) != .Some(one.1.content.clone()) { let _ = r.seen.remove(one.0) } }
     for key in [k.clone() for k in r.changes.keys_view()] { if !keys.contains(key) { let _ = r.changes.remove(key) } }
     for key in [k.clone() for k in r.undone.keys_view()] { if !keys.contains(key) { let _ = r.undone.remove(key) } }
@@ -129,6 +131,9 @@ priv fn Rail.lay_out(mut r: Rail, clock: u64) {
             for a in p.answers { r.rest(.Row, a.request, r.top + a.y, clock) }
             let send: Option<Piece> = if p.find("send") is .Some(one) { .Some(one) } else { p.find("reply-send") }
             if send is .Some(one) { r.rest(.Row, SEND_REST, r.top + one.y, clock) } else { let _ = r.rests.remove((.Row, SEND_REST.clone())) }
+            let deal = r.deal_rest()
+            for key in [k.clone() for k in r.rests.keys_view()] { if key.1.starts_with(DEAL_REST) && deal != .Some(key.1.clone()) { let _ = r.rests.remove(key) } }
+            if deal is .Some(name) && p.find("deal-next") is .Some(one) { r.rest(.Row, name, r.top + one.y, clock); r.watch_deal(p, clock) }
             r.watch(.Row, p, clock)
         }
         // The dock shows another question or job where the box was: its words are kept, and Return sends nothing.
@@ -175,6 +180,7 @@ priv fn Rail.rest(mut r: Rail, pane: Pane, request: str, y: f32, clock: u64) {
 }
 
 priv fn Rail.unrest(mut r: Rail, pane: Pane) {
+    if pane is .Row && r.round.read.clone() is .Some(s) { s.hide(); r.round.read = .Some(s) }
     r.drawn = []
     for key in [k.clone() for k in r.rests.keys_view()] { if key.0 == pane { let _ = r.rests.remove(key) } }
     for key in [k.clone() for k in r.seen.keys_view()] { if key.0 == pane { r.unsee(key) } }
@@ -260,7 +266,7 @@ fn Rail.review(mut r: Rail, pane: Pane, s: ward.feeds.Session) {
 pub fn Rail.open(mut r: Rail, clock: u64) {
     r.is_open = true
     r.is_placed = false
-    if clock > r.open_at + KEEP_MS { r.viewing = .None }
+    if clock > r.open_at + KEEP_MS { r.viewing = .None; r.new_round() }
     r.scroll = 0.0
     r.hold = .None
     r.leaves_at = .None
@@ -298,6 +304,7 @@ pub fn Rail.next_wake(r: Rail, clock: u64) -> Option<u64> {
     r.jump_errors.for_each({ _, e => all.push(e.1) })
     r.seen.for_each({ _, s => if s.counts_at() is .Some(at) { all.push(at) } })
     if r.is_open { r.drawn.for_each({ _, at => all.push(at) }) }
+    if r.round.read is .Some(s) && s.counts_at() is .Some(at) { all.push(at) }
     if r.is_open && r.viewing is .Some(v) { all.push(v.next_read()) }
     for d in r.dissolves { all.push(d.start + DISSOLVE_MS) }
     for c in r.coolings { all.push(c.at + COOL_MS) }

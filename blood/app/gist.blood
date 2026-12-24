@@ -1,0 +1,215 @@
+/// What a job's last message comes to: its own opening sentence, and the choices or questions it ends on.
+/// Every word is the agent's; nothing is made up, and what is unclear gives no button.
+namespace ward.app
+
+/// More choices than this are read and answered in words.
+pub const MOST_PICKS: u64 = 6
+/// A choice longer than this is no button: its end would not show.
+priv const MOST_SAY: u64 = 160
+
+/// A choice as its button says it, and with its number, as it is sent.
+@derive(Eq, Show)
+pub struct Choice { pub label: str, pub say: str }
+
+@derive(Eq, Show)
+pub struct Gist {
+    pub head: str = ""
+    /// What follows the headline.
+    pub rest: str = ""
+    /// What the choices answer.
+    pub question: str = ""
+    pub picks: Vec<Choice>
+    /// The one it recommends.
+    pub best: Option<u64> = .None
+    /// Questions without choices.
+    pub asks: Vec<str>
+    /// A choice publishes, merges, deletes, sends or pays: the whole message shows before it can be pressed.
+    pub is_guarded: bool = false
+}
+
+pub fn Gist.wants_answer(g: Gist) -> bool { !g.picks.is_empty() || !g.asks.is_empty() || g.head.ends_with("?") }
+
+/// How a choice that reaches further than its job begins, in English and Portuguese.
+priv const FAR: [str; 30] = [
+    "publi", "merg", "delet", "remov", "apag", "exclu", "deploy", "releas", "ship", "send", "envi", "post", "drop", "force", "reset", "pay", "paga", "buy", "compr", "instal", "overwrit", "sobrescrev", "push", "mescl", "lanç", "rollback", "revert", "cancel", "wipe", "destro",
+]
+/// What the line over a list says when the list is a choice.
+priv const CHOOSES: [str; 14] = ["choose", "choice", "pick", "prefer", "which", "your call", "answer 1", "reply 1", "reply with", "escolh", "responda", "qual ", "decida", "1 or 2"]
+
+pub fn Gist.of(text: str) -> Gist {
+    let g = Gist { picks: [], asks: [] }
+    let lines = prose(text)
+    let .Some(first) = lines.find_index({ l => !ward.feeds.is_blank(l) && !l.starts_with("|") }) else { return g }
+    let (head, rest) = opening(unmarked(lines[first]))
+    g.head = head
+    g.rest = rest
+    if ward.feeds.is_blank(g.rest) {
+        for l in lines.slice(first + 1, lines.len()) { if !ward.feeds.is_blank(l) && !l.starts_with("|") { g.rest = ward.feeds.trim(plain(l)); break } }
+    }
+    g.choose(lines)
+    if g.picks.is_empty() { g.asks = questions(lines, g.head) }
+    g
+}
+
+/// The lines outside code.
+priv fn prose(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_code = false
+    for l in text.split("\n") {
+        if ward.feeds.trim(l).starts_with("```") { in_code = !in_code; continue }
+        if !in_code { out.push(l.clone()) }
+    }
+    out
+}
+
+/// A line without its heading marks.
+priv fn unmarked(line: str) -> str {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n > 0 && n < line.len() && line.byte(n) == ' ' { ward.feeds.trim(line[n..].clone()) } else { ward.feeds.trim(line) }
+}
+
+/// Where `what` is in `s`, from `at` on.
+priv fn where_is(s: str, what: str, at: u64) -> Option<u64> { if at > s.len() { .None } else { (try s.find_from(what, at)).ok() } }
+
+/// Its first bold words from `at`, and where they end.
+priv fn bold(line: str, at: u64) -> Option<(str, u64, u64)> {
+    let a = where_is(line, "**", at)?
+    let b = where_is(line, "**", a + 2)?
+    .Some((line[a + 2..b].clone(), a, b + 2))
+}
+
+priv fn ends_sentence(s: str) -> bool { s.ends_with(".") || s.ends_with("!") || s.ends_with("?") || s.ends_with(":") }
+
+/// The first sentence of the message's first line, and the rest of that line. A bold sentence near the
+/// start is the one the agent meant.
+priv fn opening(line: str) -> (str, str) {
+    if bold(line, 0) is .Some(b) {
+        let (before, after) = (ward.feeds.trim(line[..b.1].clone()), ward.feeds.trim(plain(line[b.2..].clone())))
+        let said = ward.feeds.trim(plain(b.0))
+        if !said.is_empty() && (ends_sentence(said) || after.is_empty()) && (before.is_empty() || ends_sentence(before)) {
+            let (one, more) = sentence(said)
+            return (tidy_end(one), ward.feeds.trim("$more $after"))
+        }
+    }
+    let (one, more) = sentence(ward.feeds.trim(plain(line)))
+    (tidy_end(one), more)
+}
+
+/// A sentence ends at a mark with a space and a new beginning after it, so `9:11`, `1.2.4` and `cli.rs` do not end one.
+priv fn sentence(s: str) -> (str, str) {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if d.c == 0x3002 && at < s.len() { return (s[..at].clone(), ward.feeds.trim(s[at..].clone())) }
+        if !(d.c == '.' || d.c == '!' || d.c == '?') || at + 1 >= s.len() || s.byte(at) != ' ' { continue }
+        let n = std.text.decode_char(s, at + 1)
+        if (n.c >= 'A' && n.c <= 'Z') || (n.c >= '0' && n.c <= '9') || n.c == '"' || n.c == '(' || (n.c >= 0xC0 && n.c <= 0xDE) || n.c >= 0x1100 { return (s[..at].clone(), ward.feeds.trim(s[at + 1..].clone())) }
+    }
+    (s.clone(), "")
+}
+
+priv fn tidy_end(s: str) -> str { ward.feeds.trim_end_set(ward.feeds.trim(s), ".:, ") }
+
+/// `2. words` as its number and its words.
+priv fn numbered(line: str) -> Option<(u64, str)> {
+    let l = ward.feeds.trim(line)
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < l.len() && at < 2 && l.byte(at) >= '0' && l.byte(at) <= '9' { n = n * 10 + (l.byte(at) - '0').to_u64(); at += 1 }
+    if at == 0 || at + 1 >= l.len() || !(l.byte(at) == '.' || l.byte(at) == ')') || l.byte(at + 1) != ' ' { return .None }
+    .Some((n, ward.feeds.trim(l[at + 1..].clone())))
+}
+
+/// The last numbered list that is a choice becomes the picks.
+priv fn Gist.choose(mut g: Gist, lines: Vec<str>) {
+    let (items, lead, over): (Vec<str>, str, str) = ([], "", "")
+    for l in lines {
+        if ward.feeds.is_blank(l) { continue }
+        if numbered(l) is .Some(one) {
+            if one.0 == items.len() + 1 && one.0 > 1 { items.push(one.1); continue }
+            g.offer(items, over)
+            items = if one.0 == 1 { [one.1] } else { [] }
+            over = lead.clone()
+            continue
+        }
+        // An indented line goes on with its item.
+        if !items.is_empty() && (l.starts_with("  ") || l.starts_with("\t")) { let last = items.len() - 1; items[last] = "${items[last]} ${ward.feeds.trim(l)}"; continue }
+        g.offer(items, over)
+        items = []
+        lead = l.clone()
+    }
+    g.offer(items, over)
+}
+
+priv fn Gist.offer(mut g: Gist, items: Vec<str>, lead: str) {
+    if items.len() < 2 || items.len() > MOST_PICKS { return }
+    let over = std.text.ascii_lower_str(plain(lead))
+    let best = items.find_index({ i => is_recommended(i) })
+    let words = ward.feeds.trim(plain(unmarked(lead)))
+    if best.is_none() && !words.ends_with("?") && !CHOOSES.any({ w => over.contains(w) }) { return }
+    let picks: Vec<Choice> = []
+    for i in 0..items.len() {
+        let label = label_of(items[i])
+        if label.is_empty() || label.ends_with("?") || !ward.feeds.shows_as_is(label) || ward.feeds.char_count(label) > MOST_SAY { return }
+        picks.push(Choice { label: label.clone(), say: "${i + 1}. $label" })
+    }
+    let question = ward.feeds.trim_end_set(if words.starts_with("• ") { words["• ".len()..].clone() } else { words }, ": ")
+    g.question = if question == g.head || ward.feeds.is_blank(question) { "" } else { question }
+    g.picks = picks
+    g.best = best
+    g.is_guarded = items.any({ i => reaches_far(i) })
+}
+
+priv fn is_recommended(item: str) -> bool { std.text.ascii_lower_str(item).contains("recom") }
+
+/// Its bold words, else its first sentence, without what says that it is the recommended one.
+priv fn label_of(item: str) -> str {
+    let words = item.clone()
+    if item.starts_with("**") && bold(item, 0) is .Some(b) { words = b.0 } else { words = plain(item) }
+    let s = ward.feeds.trim(plain(words))
+    let at: u64 = 0
+    while where_is(s, "(", at) is .Some(a) {
+        let end = if where_is(s, ")", a) is .Some(b) { b + 1 } else { s.len() }
+        if is_recommended(s[a..end].clone()) { s = "${ward.feeds.trim(s[..a].clone())}${s[end..]}"; break }
+        at = a + 1
+    }
+    tidy_end(sentence(s).0)
+}
+
+priv fn reaches_far(item: str) -> bool {
+    let s = std.text.ascii_lower_str(plain(item))
+    for w in FAR {
+        let at: u64 = 0
+        while where_is(s, w, at) is .Some(i) {
+            if i == 0 || !is_letter(s.byte(i - 1)) { return true }
+            at = i + 1
+        }
+    }
+    false
+}
+
+/// A byte of an accented letter counts too.
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || b >= 0x80 }
+
+/// The questions it asks in bold, else the one its last line ends on; two at most.
+priv fn questions(lines: Vec<str>, head: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = ""
+    for l in lines {
+        if !ward.feeds.is_blank(l) { last = ward.feeds.trim(plain(l)) }
+        let at: u64 = 0
+        while bold(l, at) is .Some(b) {
+            let q = ward.feeds.trim(plain(b.0))
+            if q.len() > 1 && q.ends_with("?") && q != head && out.len() < 2 { out.push(q) }
+            at = b.2
+        }
+    }
+    if out.is_empty() && last.len() > 1 && last.ends_with("?") {
+        let rest = last
+        loop { let (_, more) = sentence(rest); if more.is_empty() { break }; rest = more }
+        if rest != head { out.push(rest) }
+    }
+    out
+}
