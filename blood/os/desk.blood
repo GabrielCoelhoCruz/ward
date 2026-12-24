@@ -69,6 +69,8 @@ pub service Desk {
     /// Posts a notification with its sound. False when this process can't: play the sound instead.
     /// `id` comes back in `Event.NoticeClick`, even after a restart: never use one again.
     fn notify(port: Port, id: u32, title: str, body: str) -> bool
+    /// Takes the shadow off the app's window with this title: one that lies in another looks part of it.
+    fn flat(title: str)
     /// The system's "Glass" sound.
     fn sound()
     /// Whether the system draws dark.
@@ -103,6 +105,7 @@ pub layer Desk.Native: Desk needs { Cf, TraySys, HotkeySys, NoticeSys, std.os.Li
         if port.bundled { notice_post(id, title, body) }
         port.bundled
     }
+    fn flat(title: str) { window_flat(title) }
     fn sound() { glass() }
     fn dark() -> bool { tray_dark() }
     fn reduced() -> bool { less_motion() }

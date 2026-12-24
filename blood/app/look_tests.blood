@@ -286,6 +286,42 @@ test "a headline has two lines of about the same width" {
     assert Type.Headline.balance("PORT", 344.0) == ["PORT"] && Type.Headline.balance("WORD ".repeat(60), 344.0).len() == 2
 }
 
+/// `inner` lies inside `outer`.
+fn Rig.holds(g: Rig, outer: str, inner: str) -> bool { let (a, b) = (g.piece(outer), g.piece(inner)); b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h }
+
+test "the message box holds its words, when they go and its Send, open or closed" {
+    let g = rig(jobs_rail())
+    g.click("job-title-quiet")
+    for one in ["write-text", "mode-queue", "mode-steer", "send"] { assert g.holds("write-box", one) }
+    assert g.label("mode-queue") == "Queue for later, picked"
+    let was = g.piece("write-box")
+    g.click("write-text")
+    assert g.s.shows(.Box) && g.holds("write-box", "draft") && g.holds("write-box", "send")
+    let now = g.piece("write-box")
+    assert (was.x, was.y, was.w, was.h) == (now.x, now.y, now.w, now.h)
+}
+
+test "Steer now on the closed box opens it, aimed at this run" {
+    let g = rig(jobs_rail())
+    g.click("job-title-quiet")
+    g.click("mode-steer")
+    assert g.s.shows(.Box) && g.label("mode-steer") == "Steer now, picked" && g.sent().is_empty()
+    g.type_text("Leave the thumbnails")
+    g.tell(.Enter)
+    assert g.sent() == "quiet>Leave the thumbnails@run-q"
+}
+
+test "a job at rest says what a message does and offers no steer" {
+    let g = rig(jobs_rail())
+    g.click("card-title-done")
+    assert !g.has("mode-steer") && g.text("write-hint") == "Starts its next run"
+}
+
+test "the reply in the list holds its Send" {
+    let g = rig(jobs_rail())
+    assert g.holds("reply", "reply-send")
+}
+
 test "headlines are capitals, with their accents" {
     assert caps("Corrigir a sessão, já: ação 2") == "CORRIGIR A SESSÃO, JÁ: AÇÃO 2"
     for word in ["FINISH", "WWWW", "ÇÃO"] { assert Type.Headline.width(word) > 0.0 && Type.Huge.width(word) > Type.Headline.width(word) }

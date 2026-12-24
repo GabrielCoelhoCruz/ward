@@ -21,6 +21,7 @@ priv fn Ink.hex(ink: Ink, dark: bool) -> (u32, f32) {
         match ink {
             .Blood => (0xe8213f, 1.0)
             .Tint => (0x2c0b13, 1.0)
+            .Box => (0x1a1716, 1.0)
             .Surface => (0x0a0909, 1.0)
             .Strip => (0x0a0909, 1.0)
             .Raised => (0x242424, 1.0)
@@ -42,6 +43,7 @@ priv fn Ink.hex(ink: Ink, dark: bool) -> (u32, f32) {
         match ink {
             .Blood => (0xd3142f, 1.0)
             .Tint => (0xf6d5d3, 1.0)
+            .Box => (0xfffcf8, 1.0)
             .Surface => (0xf7f1ea, 1.0)
             .Strip => (0xf7f1ea, 1.0)
             .Raised => (0xfafafa, 1.0)

@@ -2,12 +2,12 @@
 /// Its tool's own window opens only from the button that names it.
 namespace ward.app
 
-/// The message box, beside its Send button.
-pub const WRITE_W: f32 = DOCK_W - SEND_W - 2.0 * WRITE_PAD
+/// The words of the message box. Under them stand when they go and Send.
+pub const WRITE_W: f32 = DOCK_W - 2.0 * WRITE_PAD - 10.0
 priv const WRITE_PAD: f32 = 10.0
-priv const SEND_W: f32 = 52.0
-/// The bar they stand in.
-priv const WRITE_H: f32 = 48.0
+priv const SEND_W: f32 = 28.0
+/// The box around them.
+priv const WRITE_H: f32 = 80.0
 /// A working job is read again this often, and one at rest less.
 priv const READ_MS: u64 = 3_000
 priv const REST_READ_MS: u64 = 15_000
@@ -189,18 +189,22 @@ priv fn Rail.write_box(r: Rail, v: Viewing) -> Plan {
         .Some(step) => { let _ = p.line("prompt-status", PAD, y, if step is .Sending { SENDING } else { "Sent" }, .Small, .Muted, room); y += 20.0 }
         .None => {}
     }
-    let has_lines = !p.pieces.is_empty()
-    let bar = if has_lines { y } else { 0.0 }
-    let gap = (WRITE_H - FIELD_H) / 2.0
-    let used = r.draft_slot(mut p, .Prompt { to: to.clone(), delivery: .Queue }, WRITE_PAD, bar + gap, 0.0, WRITE_W)
-    if used > 0.0 { bar += used - FIELD_H } else {
+    let open: Option<Target> = if r.draft.clone() is .Some(d) && d.same_box(.Prompt { to: to.clone(), delivery: .Queue }) { .Some(d) } else { .None }
+    p.pieces.push(Piece { key: "write-box", x: WRITE_PAD, y, w: DOCK_W - 2.0 * WRITE_PAD, h: WRITE_H, look: .Fill { ink: .Box, strength: 1.0, radius: 13.0, border: if open.is_some() { .Blood } else { .Edge }, border_strength: 1.0 } })
+    let words_y = y + 8.0
+    if open is .Some(d) { p.pieces.push(Piece { key: "draft", x: WRITE_PAD + 5.0, y: words_y, w: WRITE_W, h: FIELD_H, look: .Field, label: d.placeholder(r.offers_choice(d)) }) } else {
         let kept = r.kept.lookup(j.key) ?? ""
-        p.pieces.push(Piece { key: "write", x: 0.0, y: bar, w: DOCK_W - SEND_W, h: WRITE_H, look: .Fill { ink: .Surface, strength: 0.0 }, act: .Some(.Message(to)), label: "Message ${j.title}" })
-        let _ = p.line("write-text", PAD, bar + (WRITE_H - Type.Field.line()) / 2.0, if kept.is_empty() { "Message this job" } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, WRITE_W - 16.0)
+        p.pieces.push(Piece { key: "write", x: WRITE_PAD, y, w: DOCK_W - 2.0 * WRITE_PAD, h: WRITE_H, look: .Fill { ink: .Box, strength: 0.0 }, act: .Some(.Message(to.clone())), label: "Message ${j.title}" })
+        let _ = p.line("write-text", WRITE_PAD + 13.0, words_y + (FIELD_H - Type.Field.line()) / 2.0, if kept.is_empty() { "Message this job" } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, WRITE_W - 16.0)
     }
-    let is_ready = used > 0.0 && !ward.feeds.is_blank(r.typed) && !(r.prompts.get_view(j.key) is .Some(.Sending))
-    p.send_button("send", Area { x: DOCK_W - SEND_W, y: bar, w: SEND_W, h: WRITE_H }, is_ready)
-    p.h = bar + WRITE_H
+    // Under the words, when they go.
+    let row_y = y + WRITE_H - 8.0 - SEND_W
+    let aim: Target = open ?? .Prompt { to: to.clone(), delivery: .Queue }
+    if r.offers_choice(aim) { r.choices(mut p, aim, WRITE_PAD + 7.0, row_y + (SEND_W - CHOICE_H) / 2.0) }
+    else { let _ = p.line("write-hint", WRITE_PAD + 13.0, row_y + (SEND_W - Type.Meta.line()) / 2.0, if j.state is .Working | .Asks { "Goes when this run ends" } else { "Starts its next run" }, .Meta, .Muted, 240.0) }
+    let is_ready = open.is_some() && !ward.feeds.is_blank(r.typed) && !(r.prompts.get_view(j.key) is .Some(.Sending))
+    p.send_button("send", Area { x: DOCK_W - WRITE_PAD - 8.0 - SEND_W, y: row_y, w: SEND_W, h: SEND_W }, is_ready)
+    p.h = y + WRITE_H + WRITE_PAD
     p
 }
 
@@ -245,7 +249,7 @@ fn Rail.job_plan(r: Rail, v: Viewing) -> Plan {
     if scroll > 0.5 { p.pieces.push(Piece { key: "fade-top", x: 1.0, y, w: DOCK_W - 2.0, h: 14.0, look: .Fade { is_top: true } }) }
     if scroll + view_h < p.content_h - 0.5 { p.pieces.push(Piece { key: "fade-bottom", x: 1.0, y: y + view_h - 14.0, w: DOCK_W - 2.0, h: 14.0, look: .Fade { is_top: false } }) }
     y += view_h
-    p.fill("foot-rule", Area { x: 0.0, y, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
+    if foot.find("write-box").is_none() { p.fill("foot-rule", Area { x: 0.0, y, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0) }
     y += 1.0
     let foot_h = foot.h
     p.take(move foot, 0.0, y, false)

@@ -51,12 +51,15 @@ priv fn State.placed(s: State, win: Win, clock: u64) -> Option<ui.app.Point> {
     place(s, win, p.w, p.h)
 }
 
+/// The text box's window, by its title.
+priv const BOX_TITLE: str = "ward text"
+
 /// Declares `win`. Until it is ready, with its faces and marks, it stands empty.
 priv fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>, win: Win, clock: u64) {
     let p = s.plan(win, clock)
     let origin = s.placed(win, clock)
     let focus: ui.PanelFocus = if win is .Card || win is .Box { .NonActivating } else { .NoKey }
-    sh.window_with(win, "ward", ui.app.WindowSpec {
+    sh.window_with(win, if win is .Box { BOX_TITLE } else { "ward" }, ui.app.WindowSpec {
         kind: .FloatingPanel { size: ui.app.Size { w: p.w, h: p.h }, origin, focus, visible: s.shows(win) }
         theme: if s.dark { .Dark } else { .Light }
         capacity: 4096
@@ -345,6 +348,8 @@ priv fn live(move start: Option<State>, judge: Judge, once: Option<bool>) -> u8 
             for w in up {
                 if ready.contains(w) { continue }
                 dress(mut r, mut art, w, res, s.dark)
+                // In the dock the box is drawn by the panel, and the window is only its words.
+                if w is .Box && s.rail.shows_jobs { ward.os.Desk.flat(BOX_TITLE) }
                 ready.push(w)
                 s.is_changed = true
                 r.wake_now()

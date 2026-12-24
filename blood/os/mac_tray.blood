@@ -51,6 +51,11 @@ pub extern service TraySys {
 
     @objc_class("NSApplication") fn app_class() -> Ref
     @objc("sharedApplication") fn app(class: Ref) -> Ref
+    @objc("windows") fn windows(app: Ref) -> Ref
+    @objc("count") fn len(list: Ref) -> u64
+    @objc("objectAtIndex:") fn at(list: Ref, i: u64) -> Ref
+    @objc("title") fn title(window: Ref) -> Option<Ref>
+    @objc("setHasShadow:") fn set_shadow(window: Ref, on: u8)
     @objc("effectiveAppearance") fn appearance(app: Ref) -> Ref
     @objc("name") fn name(appearance: Ref) -> Option<Ref>
     @objc_class("NSWorkspace") fn workspace_class() -> Ref
@@ -114,6 +119,16 @@ fn tray_open(pipe: Pipe, icon: str) -> Ref needs { Cf, TraySys } fails { Refused
     let _ = TraySys.send_action_on(button, ON_UP)
     TraySys.set_label(button, ns("ward"))
     object
+}
+
+fn window_flat(title: str) needs { Cf, TraySys } {
+    let pool = Cf.pool_push()
+    defer Cf.pool_pop(pool)
+    let all = TraySys.windows(TraySys.app(TraySys.app_class()))
+    for i in 0..TraySys.len(all) {
+        let one = TraySys.at(all, i)
+        if text_of(TraySys.title(one)) == .Some(title.clone()) { TraySys.set_shadow(one, 0) }
+    }
 }
 
 fn tray_close(object: Ref) needs { Cf, TraySys } {

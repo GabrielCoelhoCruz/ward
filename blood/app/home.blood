@@ -178,18 +178,22 @@ priv fn Rail.lead_block(r: Rail, mut p: Plan, j: ward.feeds.Job, top: f32) -> f3
             _ => {}
         }
     }
-    if is_sending { let _ = p.line("reply-status", PAD, y + 5.0, SENDING, .Meta, .Muted, room); y += FIELD_H }
+    if is_sending { let _ = p.line("reply-status", PAD, y + 5.0, SENDING, .Meta, .Muted, room); y += FIELD_H + 10.0 }
     else if to is .Some(target) {
-        let w = room - FIELD_H - 6.0
-        let taken = r.draft_slot(mut p, target, PAD, y, 0.0, w)
-        if taken > 0.0 { y += taken } else {
+        let h = FIELD_H + 10.0
+        let is_open = if r.draft.clone() is .Some(d) { d.same_box(target) } else { false }
+        let w = room - 44.0
+        if is_open {
+            p.pieces.push(Piece { key: "reply-box", x: PAD, y, w: room, h, look: .Fill { ink: .Surface, strength: 1.0, radius: 11.0, border: .Blood, border_strength: 1.0 } })
+            let _ = r.draft_slot(mut p, target, PAD + 4.0, y + 5.0, 0.0, w)
+        } else {
             let kept = match target { .Text(reply) => r.kept_answers.lookup(reply.request()) ?? "", .Prompt { to: key, .. } => r.kept.lookup(key.key()) ?? "", _ => "" }
             let act: Act = if target is .Prompt { to: key, .. } { .Message(key.clone()) } else { .Type(target) }
-            p.pieces.push(Piece { key: "reply", x: PAD, y, w, h: FIELD_H, look: .Fill { ink: .Surface, strength: 1.0, border: .Edge, border_strength: 1.0 }, act: .Some(act), label: "Reply to ${j.title}" })
-            let _ = p.line("reply-text", PAD + 9.0, y + (FIELD_H - Type.Field.line()) / 2.0, if kept.is_empty() { "Reply" } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, w - 18.0)
-            y += FIELD_H
+            p.pieces.push(Piece { key: "reply", x: PAD, y, w: room, h, look: .Fill { ink: .Surface, strength: 1.0, radius: 11.0, border: .Edge, border_strength: 1.0 }, act: .Some(act), label: "Reply to ${j.title}" })
+            let _ = p.line("reply-text", PAD + 12.0, y + (h - Type.Field.line()) / 2.0, if kept.is_empty() { "Reply" } else { kept.clone() }, .Field, if kept.is_empty() { .Muted } else { .Ink }, w - 18.0)
         }
-        p.send_button("reply-send", Area { x: DOCK_W - PAD - FIELD_H, y: y - FIELD_H, w: FIELD_H, h: FIELD_H }, taken > 0.0 && !ward.feeds.is_blank(r.typed))
+        p.send_button("reply-send", Area { x: DOCK_W - PAD - 5.0 - FIELD_H, y: y + 5.0, w: FIELD_H, h: FIELD_H }, is_open && !ward.feeds.is_blank(r.typed))
+        y += h
     } else {
         let act: Act = if can_answer { .Answer(j.asks[0].clone()) } else { .Job(j.key.clone()) }
         let text = if can_answer { "Answer" } else { "Open" }
@@ -289,7 +293,7 @@ priv fn Rail.find_row(r: Rail, mut p: Plan, y: f32) {
         let _ = p.line("find-text", 55.0, y + 14.0, FIND, .Field, .Muted, w)
     }
     p.pieces.push(Piece { key: "dock-drop", x: DOCK_W - PAD - 20.0, y: y + 13.0, w: 20.0, h: 20.0, look: .Icon { mark: .Drop, ink: .Ink } })
-    p.fill("find-rule", Area { x: 0.0, y: y + FIND_H - 1.0, w: DOCK_W, h: 1.0 }, .Line, 1.0, 0.0)
+    p.fill("find-rule", Area { x: 0.0, y: y + FIND_H - 1.0, w: DOCK_W, h: 1.0 }, if r.draft is .Some(.Find) { .Blood } else { .Line }, 1.0, 0.0)
 }
 
 /// How many jobs need the user, as large as it gets, from `y` down.
