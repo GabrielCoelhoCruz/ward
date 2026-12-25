@@ -571,10 +571,9 @@ mod tests {
         rail(r)
     }
 
-    /// Half a second, in coarse steps: Rune still polls at each timer's deadline inside a step.
     fn settle<S: 'static>(rt: &mut Runtime<S>) {
-        for _ in 0..5 {
-            rt.frame(0.1);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
         }
     }
 
@@ -1020,9 +1019,6 @@ mod tests {
         open_card(&mut rt);
         let [x, y, w, h] = rect(&rt, CARD_SCROLL);
         for _ in 0..40 {
-            if at_the_end(&rt) {
-                break;
-            }
             rt.wheel(x + w / 2.0, y + h / 2.0, -40.0);
             settle(&mut rt);
         }

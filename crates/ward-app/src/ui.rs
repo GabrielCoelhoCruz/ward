@@ -3515,10 +3515,9 @@ mod tests {
     }
 
     /// Half a second: past the rail's hover delays (80 ms in, 220 ms out) and the panel spring.
-    /// Coarse steps: Rune still polls at each timer's deadline inside a step.
     fn settle<S: 'static>(rt: &mut Runtime<S>) {
-        for _ in 0..5 {
-            rt.frame(0.1);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
         }
     }
 
