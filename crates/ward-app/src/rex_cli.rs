@@ -118,7 +118,7 @@ pub fn block_pids(keep: impl Fn(&str, &str) -> bool) -> Result<Vec<BlockPids>, S
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");

@@ -8,7 +8,7 @@
 //! changes a file it cannot read as settings; a summary hides part of what will run.
 
 use serde_json::{Value, json};
-use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply, PreToolRequest};
+use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply};
 
 /// Claude Code's `PreToolUse` hook input, as its hooks reference documents it.
 fn claude_stdin(mode: &str, tool: &str, input: Value) -> String {
