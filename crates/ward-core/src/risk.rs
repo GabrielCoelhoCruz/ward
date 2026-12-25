@@ -1163,6 +1163,19 @@ impl Cwd {
     }
 }
 
+/// How many commands this thread has judged, for tests.
+#[cfg(feature = "count-runs")]
+pub mod runs {
+    thread_local! {
+        pub(super) static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        RUNS.take()
+    }
+}
+
 /// What each command and pipe of `command` risks, nested substitutions first. See [`analyze_shell`].
 pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, protected: &[String], allowed: &[String]) -> Vec<Pipeline> {
     assess_within(command, cwd, repo_root, protected, allowed, &Budget::new(repo_root.or(cwd).map(normalize).as_deref()))
@@ -1170,6 +1183,8 @@ pub(crate) fn assess(command: &str, cwd: Option<&str>, repo_root: Option<&str>, 
 
 /// [`assess`], its work counted in `budget`.
 pub(crate) fn assess_within(command: &str, cwd: Option<&str>, repo_root: Option<&str>, protected: &[String], allowed: &[String], budget: &Budget) -> Vec<Pipeline> {
+    #[cfg(feature = "count-runs")]
+    runs::RUNS.set(runs::RUNS.get() + 1);
     let cwd = cwd.map(normalize);
     let root = repo_root.map(normalize).or_else(|| cwd.clone());
     let home = root.as_deref().and_then(home_of).or_else(|| cwd.as_deref().and_then(home_of));

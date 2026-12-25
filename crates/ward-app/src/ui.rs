@@ -982,7 +982,7 @@ impl Rail {
     /// `ask` destroys work or the policy judged it Red Zone where it runs ([`Ask::danger`]): its
     /// Allow takes two presses, unfolds first when cut, and offers no Always and no Allow repo.
     fn dangerous(&self, ask: &Ask) -> bool {
-        ask.destructive() || !ask.danger(&self.board).is_empty()
+        !ask.danger(&self.board).is_empty()
     }
 
     /// Starts `kind` on `key`'s row. A click with no pointer (an accessibility action) has no
@@ -997,9 +997,11 @@ impl Rail {
     fn armed_destructive(&self) -> BTreeMap<String, (String, f64)> {
         let mut out = BTreeMap::new();
         for s in self.board.rows(self.now) {
-            if let Some(ask) = s.top_ask().filter(|a| self.dangerous(a))
+            // Every frame asks: only an armed ask is worth judging.
+            if let Some(ask) = s.top_ask()
                 && let Some(reply) = &ask.reply
                 && let Some(ReplyStep::Confirm { until, .. }) = self.replies.get(reply.request())
+                && self.dangerous(ask)
             {
                 out.insert(reply.request().to_owned(), (s.key.id.clone(), until - CONFIRM_S));
             }
@@ -2461,9 +2463,9 @@ fn section_header(p: Palette, k: &Kit, section: Section, count: usize, reduced: 
 
 /// When `s`'s destructive ask was armed, while it waits for its confirm.
 fn armed_at(r: &Rail, s: &Session) -> Option<f64> {
-    let reply = s.top_ask().filter(|a| r.dangerous(a))?.reply.as_ref()?;
-    match r.replies.get(reply.request()) {
-        Some(ReplyStep::Confirm { until, .. }) => Some(until - CONFIRM_S),
+    let ask = s.top_ask()?;
+    match r.replies.get(ask.reply.as_ref()?.request()) {
+        Some(ReplyStep::Confirm { until, .. }) if r.dangerous(ask) => Some(until - CONFIRM_S),
         _ => None,
     }
 }
@@ -7446,5 +7448,111 @@ mod tests {
             prop_assert!(!shows_whole(&change) || change.added + change.removed > 0, "{old:?} -> {new:?} is a change with no changed line");
         })
         .check();
+    }
+
+    // How often the rail judges a command, and with what: each run parses the whole command and
+    // may read the disk, on the UI thread. Failure modes: a frame or a closed HUD's event judges
+    // what it does not draw; a press uses the verdict its button was drawn with.
+
+    /// Claude Code's hook holds `command` on row `id`, with the policy's Red Zone category.
+    fn held(r: &mut Rail, id: &str, command: &str, red_zone: Option<&str>) {
+        let req = ward_core::claude_hook::HookRequest {
+            session_id: id.into(),
+            cwd: "/w".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": command }),
+            pid: Some(7),
+            red_zone: red_zone.map(str::to_owned),
+            ..Default::default()
+        };
+        ward_core::claude_hook::arrive(&mut r.board, &req, &format!("{id}-a"), demo::NOW);
+    }
+
+    /// A board where only `command` waits, held by its hook, beside a session that works.
+    fn one_waiting(command: &str) -> Rail {
+        let mut r = demo::claude_rail();
+        for id in ["cc-a", "cc-b", "cc-c"] {
+            r.board.remove(&Key::new(Tool::Claude, id));
+        }
+        held(&mut r, "one", command, None);
+        r
+    }
+
+    #[test]
+    fn a_frame_that_only_animates_judges_no_command() {
+        let mut rt = hooks(one_waiting("cargo test"));
+        assert!(rt.find("allow-one").is_some());
+        ward_core::risk::runs::take();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(ward_core::risk::runs::take(), 0);
+    }
+
+    #[test]
+    fn a_feed_event_while_the_hud_is_closed_judges_no_command() {
+        let mut r = one_waiting("cargo test");
+        (r.open, r.layout) = (false, LayoutMode::Hud);
+        let mut rt = hooks(r);
+        ward_core::risk::runs::take();
+        rt.update(|r, _| r.board.get_mut(&Key::new(Tool::Claude, "cc-d")).unwrap().title = "Renamed".into());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(ward_core::risk::runs::take(), 0);
+    }
+
+    /// A command whose write lands behind a symlink is routine or destructive by where the link
+    /// points. The press goes by where it points then, not when its button was drawn.
+    #[cfg(unix)]
+    #[test]
+    fn a_press_judges_the_disk_as_it_is_then_not_as_its_button_was_drawn() {
+        let folder = std::env::temp_dir().join(format!("ward-judge-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("safe")).unwrap();
+        let link = folder.join("link");
+        let point_at = |to: &std::path::Path| {
+            std::fs::remove_file(&link).ok();
+            std::os::unix::fs::symlink(to, &link).unwrap();
+        };
+        let key = Key::new(Tool::Claude, "one");
+        let command = format!("echo hi > {}/ward-test.conf", link.display());
+        for press in ["allow-one", "allow-repo-one", "card"] {
+            point_at(&folder.join("safe"));
+            let mut rt = hooks(one_waiting(&command));
+            if press == "card" {
+                rt.update(|r, _| r.answer_oldest());
+                settle(&mut rt);
+                let card = rt.state.card().expect("a card");
+                assert_eq!(card.destructive, None);
+            } else {
+                assert!(rt.find(press).is_some(), "{press} is offered on a write to a plain folder");
+            }
+            point_at(std::path::Path::new("/etc"));
+            if press == "card" {
+                rt.update(|r, tx| {
+                    r.press_card(CardAction { request: Some("one-a".into()), press: CardPress::Allow }, tx.clock() + 10.0);
+                    r.press_card(CardAction { request: Some("one-a".into()), press: CardPress::AllowRepo }, tx.clock() + 10.0);
+                });
+            } else {
+                click(&mut rt, press);
+            }
+            assert!(replied().is_empty() && hooked().is_empty(), "{press} sent {:?}", replied());
+            settle(&mut rt);
+            assert!(rt.state.destructive(&key));
+        }
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// The same, when the policy's own verdict on the held call changes under the button.
+    #[test]
+    fn a_press_goes_by_the_policys_verdict_as_it_is_then() {
+        for press in [Rail::press_allow, Rail::press_always] {
+            let mut rt = hooks(one_waiting("git push origin main"));
+            assert_eq!(label(&rt, "allow-one").as_deref(), Some(say::ALLOW_ONCE));
+            held(&mut rt.state, "one", "git push origin main", Some("protected branch push"));
+            rt.update(|r, tx| {
+                press(r, &Key::new(Tool::Claude, "one"), tx.clock() + 10.0, None);
+                r.press_allow_repo(&Key::new(Tool::Claude, "one"), tx.clock() + 10.0, None);
+            });
+            assert!(replied().is_empty() && hooked().is_empty(), "sent {:?}", replied());
+        }
     }
 }
