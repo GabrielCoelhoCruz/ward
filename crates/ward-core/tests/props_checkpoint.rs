@@ -362,7 +362,15 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         // undo brought back stays when the rules before or after this undo ignore it: an undo deletes
         // no ignored file.
         if let Some(safety) = res.safety_checkpoint {
+            let (between, (_, ignored_between)) = (sb.tree(), sb.split());
             let back = checkpoint::restore(&sb.repo, Some(&safety.id), 3_000);
+            // It refuses to write over a file the first undo brought back that is ignored now.
+            if let Err(checkpoint::CheckpointError::Unsafe { paths, .. }) = &back {
+                cx.collect("undo of undo refused");
+                prop_assert!(!paths.is_empty() && paths.iter().all(|p| ignored_between.contains_key(p) && seen_at_cp.contains_key(p)), "{back:?}");
+                prop_assert_eq!(sb.tree(), between, "a refused undo changes no file");
+                return;
+            }
             prop_assert!(back.is_ok(), "undo of undo failed: {back:?}");
             let ignored_back = sb.matched_by_ignore_rules();
             let mut tree = sb.tree();
