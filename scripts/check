@@ -1,6 +1,18 @@
 #!/bin/sh
 # The checks CI runs. Run before every PR.
+#
+#   scripts/check        everything
+#   scripts/check core   ward-core's tests only (no UI libraries needed)
+#   scripts/check rest   everything else: clippy on all crates, and the other crates' tests
 set -eu
-cargo check --locked --all-targets
-cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets -- -D warnings
+part=${1:-all}
+case $part in all | core | rest) ;; *) echo "usage: scripts/check [core|rest]" >&2; exit 2 ;; esac
+
+# Clippy reports every error `cargo check` does, so there is no separate check.
+[ "$part" = core ] || cargo clippy --locked --workspace --all-targets -- -D warnings
+case $part in
+  all) cargo test --locked --workspace ;;
+  # ward-app turns preserve_order on for the whole build, so test ward-core the way it ships.
+  core) cargo test --locked -p ward-core --features serde_json/preserve_order ;;
+  rest) cargo test --locked --workspace --exclude ward-core ;;
+esac

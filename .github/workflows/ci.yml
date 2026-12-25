@@ -36,6 +36,25 @@ jobs:
       - name: Check, test, clippy
         run: scripts/check
 
+  # Two halves that run side by side; together they are all of `scripts/check`.
+  linux-core:
+    name: Linux checks (ward-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test ward-core
+        run: scripts/check core
+      - name: Installer tests (sh and dash)
+        run: scripts/test-install.sh
+      - name: README release links match Cargo.toml
+        run: scripts/check-release-docs.sh
+
   linux:
     name: Linux checks
     runs-on: ubuntu-latest
@@ -48,10 +67,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Libraries the app links on Linux
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev dash
-      - name: Check, test, clippy
-        run: scripts/check
-      - name: Installer tests (sh and dash)
-        run: scripts/test-install.sh
-      - name: README release links match Cargo.toml
-        run: scripts/check-release-docs.sh
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+      - name: Clippy, test the other crates
+        run: scripts/check rest
