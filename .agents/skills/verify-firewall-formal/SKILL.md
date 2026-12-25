@@ -35,7 +35,7 @@ It builds `ward-cli` tests in release mode and prints progress (`verify: N hook 
 then one `PASS`/`FAIL` line per property, with the number of checks, and for a failure the first
 counterexample per call. 69,120 hook runs, almost all of it time spent in git. Measured at the
 sync commit: 6.5 to 9.5 min wall time on a 15-core Mac under a load average of 100 to 200 from
-other jobs (`verify/evidence/after.log`); expect less on an idle machine. Run it in the
+other jobs; expect less on an idle machine. Run it in the
 background if your tool call limit is 10 minutes.
 
 ## The properties
@@ -138,7 +138,7 @@ still make a checkpoint fail), and run `scripts/verify-formal`.
 
 None open: P1 to P5 all pass. Fixed: a deny rule holding a redirection (`cargo build > /dev/null`)
 never matched, so the command ran, or its allow rule won (found at d6d98f4, P2, 1,146 of 9,000
-checks, `verify/evidence/after.log`; fixed in 2085a5f, test
+checks; fixed in 2085a5f, test
 `a_deny_rule_with_a_redirection_denies_that_command` in `crates/ward-core/tests/policy.rs`). Any
 failure now is new.
 
@@ -167,6 +167,6 @@ failure now is new.
   `Sig`, or table B will treat rows that now differ as one.
 - Before you hand off, prove the check still fails on a break: `verify/evidence/breaks/` holds one
   patch per property against the real code, and `verify/evidence/breaks/run-breaks.sh [patch …]`
-  applies each, runs the check into `verify/evidence/<patch>.log`, and reverts it. Each must
-  `FAIL` on its own property. Fix a patch that no longer applies to break the same rule.
+  applies each, runs the check into `verify/evidence/<patch>.log` (gitignored), and reverts it. It
+  exits 0 only when each `FAIL`s on its own property. Fix a patch that no longer applies to break the same rule.
 - Then move the sync commit and the timing above.

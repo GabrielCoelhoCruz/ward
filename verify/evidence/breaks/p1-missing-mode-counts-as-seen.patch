@@ -1,8 +1,7 @@
 diff --git a/crates/ward-core/src/pre_tool.rs b/crates/ward-core/src/pre_tool.rs
-index 07b4abf..8b483c0 100644
 --- a/crates/ward-core/src/pre_tool.rs
 +++ b/crates/ward-core/src/pre_tool.rs
-@@ -120,7 +120,7 @@ impl PreToolRequest {
+@@ -120,7 +120,7 @@
      /// input does not name or this version does not know, which counts as bypass for a Red Zone
      /// call. [`PermissionMode::Default`] and [`PermissionMode::Plan`] ask on their own.
      pub fn may_run_unseen(&self) -> bool {

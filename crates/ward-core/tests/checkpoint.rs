@@ -766,6 +766,127 @@ fn a_checkpoint_holds_the_exact_bytes_of_a_file_staged_through_an_untracked_gita
     assert_eq!(repo.read("a").as_deref(), Some("two\r\nlines\r\n"));
 }
 
+/// A repository whose index holds the LF form of the CRLF files `a.txt` and `b.txt`, staged under a
+/// setting that is gone now: a `.gitattributes`, or else `core.autocrlf`. git still trusts their stat.
+fn converted_before(by_attributes: bool) -> Repo {
+    let repo = Repo::empty();
+    if by_attributes {
+        repo.write(".gitattributes", "* text=auto\n");
+    } else {
+        repo.git(&["config", "core.autocrlf", "true"]);
+    }
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for name in ["a.txt", "b.txt"] {
+        repo.write(name, "one\r\ntwo\r\n");
+        // An hour old, so git trusts the index entry's stat instead of hashing the file again.
+        fs::File::options().write(true).open(repo.path().join(name)).unwrap().set_modified(hour_ago).unwrap();
+    }
+    repo.commit_all("crlf");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one\ntwo\n", "git converted the staged copy");
+    if by_attributes {
+        repo.git(&["rm", "-q", ".gitattributes"]);
+        repo.git(&["commit", "-q", "--no-verify", "-m", "no attributes"]);
+    } else {
+        repo.git(&["config", "core.autocrlf", "false"]);
+    }
+    repo
+}
+
+#[test]
+fn undo_puts_back_the_exact_bytes_after_the_setting_that_converted_them_is_gone() {
+    for by_attributes in [true, false] {
+        let repo = converted_before(by_attributes);
+        let before = repo.observable();
+        let cp = checkpoint::create(repo.path(), "s", "Bash", "crlf", 1_000).unwrap().unwrap();
+        assert_eq!(repo.observable(), before);
+
+        repo.write("a.txt", "agent\n");
+        let undone = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+        assert_eq!(repo.read("a.txt").as_deref(), Some("one\r\ntwo\r\n"), "by_attributes: {by_attributes}");
+        assert_eq!(repo.read("b.txt").as_deref(), Some("one\r\ntwo\r\n"), "by_attributes: {by_attributes}");
+        assert_eq!(undone.files_restored, 1, "only the file the agent changed");
+    }
+}
+
+/// An older ward saved such files in the form git had stored. Undoing to that checkpoint must not
+/// change the line endings of every file nobody touched, whatever attributes the agent added.
+#[test]
+fn undoing_to_an_older_wards_checkpoint_leaves_untouched_converted_files_alone() {
+    for new_attributes in [false, true] {
+        let repo = converted_before(true);
+        let body = r#"{"created_ms":900,"session":"s1","tool":"Bash","summary":"old"}"#;
+        let commit = repo.git(&["commit-tree", "HEAD^{tree}", "-m", "ward checkpoint: old", "-m", body]);
+        repo.git(&["update-ref", "refs/ward/checkpoints/900-0", commit.trim()]);
+
+        repo.write(if new_attributes { ".gitattributes" } else { "new.txt" }, "*.png binary\n");
+        repo.write("b.txt", "agent\n");
+        let undone = checkpoint::restore(repo.path(), Some("900-0"), 2_000).unwrap();
+
+        assert_eq!(repo.read("a.txt").as_deref(), Some("one\r\ntwo\r\n"), "new_attributes: {new_attributes}");
+        assert_eq!(repo.read("b.txt").as_deref(), Some("one\ntwo\n"), "all the old checkpoint has of it");
+        assert_eq!((repo.read("new.txt"), repo.read(".gitattributes")), (None, None));
+        assert_eq!(undone.files_restored, 2);
+    }
+}
+
+/// Else the new session would undo to a checkpoint that is not marked as exact.
+#[test]
+fn a_tree_an_older_ward_saved_is_saved_again() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "x", 1_000).unwrap().unwrap();
+    assert!(cp.exact);
+    let message = repo.git(&["show", "-s", "--format=%B", &cp.commit_oid]);
+    assert!(message.contains(r#","exact":true"#), "{message}");
+    let old = repo.git(&["commit-tree", &cp.tree_oid, "-m", &message.replace(r#","exact":true"#, "")]);
+    repo.git(&["update-ref", &cp.ref_name, old.trim()]);
+
+    assert!(checkpoint::create(repo.path(), "s", "Bash", "x", 2_000).unwrap().is_some_and(|cp| cp.exact));
+    assert_eq!(checkpoint::create(repo.path(), "s", "Bash", "x", 3_000).unwrap(), None);
+}
+
+/// With `core.splitIndex`, most of the index is in a file of its own, which git replaces when it
+/// writes an index: also ward's copy, after which the real index would name a file that is gone.
+#[test]
+fn a_checkpoint_and_an_undo_leave_a_split_index_whole() {
+    let repo = Repo::seeded();
+    repo.git(&["config", "core.splitIndex", "true"]);
+    repo.git(&["config", "splitIndex.sharedIndexExpire", "now"]);
+    repo.write("one.txt", "one\n");
+    repo.commit_all("split");
+    let shared = || {
+        let mut names: Vec<_> = fs::read_dir(repo.path().join(".git")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("sharedindex.")).collect();
+        names.sort();
+        names
+    };
+    let before = shared();
+    assert_eq!(before.len(), 1);
+    for i in 0..20 {
+        repo.write(&format!("new-{i}.txt"), "new\n");
+    }
+
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "x", 1_000).unwrap().unwrap();
+    assert_eq!(shared(), before);
+    repo.write("one.txt", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(shared(), before);
+    assert_eq!(repo.git(&["status", "--porcelain", "--untracked-files=no"]), "");
+}
+
+/// `git check-attr` answers with more than it is asked, so it has to be read while it is written to.
+#[test]
+fn a_checkpoint_of_many_files_with_info_attributes_ends() {
+    let repo = Repo::empty();
+    for i in 0..3_000 {
+        repo.write(&format!("a-folder-with-a-longer-name/inside/file-number-{i:06}.txt"), "x\n");
+    }
+    repo.info_attributes("*.nothing text\n");
+    let (done, ended) = std::sync::mpsc::channel();
+    let path = repo.path().to_owned();
+    std::thread::spawn(move || done.send(checkpoint::create(&path, "s", "Bash", "many", 1_000).map(|cp| cp.is_some())));
+    assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(60)).expect("the checkpoint ends"), Ok(true));
+}
+
 /// The first undo keeps `.env` because the `.gitignore` it restores ignores it; undoing that undo
 /// writes the same `.env` back over itself, which loses nothing.
 #[test]
@@ -813,6 +934,56 @@ fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
 
     assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
     assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
+/// The same, once `git add -A` has staged the file: git reports no staged file as ignored unless
+/// it is told to look at the rules alone.
+#[test]
+fn undo_keeps_an_ignored_file_that_the_agent_unignored_and_staged() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n.env\n");
+    repo.commit_all("ignore .env");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit .gitignore", 1_000).unwrap().unwrap();
+
+    repo.write(".gitignore", "target/\n");
+    repo.git(&["add", "-A"]);
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
+/// Tools mark their folders with a `.gitignore` that ignores itself too (`.venv`, `.mypy_cache`). No
+/// checkpoint holds it, so once it is staged it looks like one the agent added: it stays, and so do
+/// the files it ignores.
+#[test]
+fn undo_keeps_a_folder_that_ignores_itself_and_was_staged_since() {
+    let repo = Repo::seeded();
+    repo.write("cache/.gitignore", "*\n");
+    repo.write("cache/data", "mine\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "git add -f", 1_000).unwrap().unwrap();
+    assert!(!repo.files_in(&cp.commit_oid).iter().any(|f| f.starts_with("cache/")));
+
+    repo.git(&["add", "-f", "cache"]);
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read("cache/data").as_deref(), Some("mine\n"));
+    assert_eq!(repo.read("cache/.gitignore").as_deref(), Some("*\n"));
+}
+
+/// The rules that count are the checkpoint's: ones the agent added since keep nothing of its own.
+/// The folder's name is one that no ignore file of the person running this test has.
+#[test]
+fn undo_removes_staged_files_that_only_a_new_gitignore_ignores() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "install", 1_000).unwrap().unwrap();
+    repo.write("web/made-by-the-agent/x.js", "x\n");
+    repo.git(&["add", "-A"]);
+    repo.write("web/.gitignore", "made-by-the-agent/\n");
+
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert!(!repo.path().join("web").exists());
 }
 
 impl Repo {

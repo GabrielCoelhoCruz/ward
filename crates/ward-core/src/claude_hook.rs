@@ -100,6 +100,8 @@ pub(crate) struct Hooks {
 
 struct Held {
     key: Key,
+    /// The config dir the hook named, for a row whose jump names none.
+    config: Option<String>,
     /// A poll has seen the session wait since the ask arrived.
     seen_waiting: bool,
     /// The change a file edit makes, from this call's own input.
@@ -121,6 +123,20 @@ pub enum Arrival {
 /// not listed the session yet. A question the rail cannot answer in one click, and a session the
 /// user removed, pass.
 pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Arrival {
+    arrive_with(board, req, change_of(req), id, now)
+}
+
+/// The change `req`'s file edit makes to the file as it is now. It reads the file and diffs it,
+/// which takes milliseconds for a long one, so the rail runs it off the UI thread. `None` for any
+/// other call, for an edit the rail cannot read, and for an ask [`arrive`] would pass.
+pub fn change_of(req: &HookRequest) -> Option<Change> {
+    shape_of(req)?;
+    context::claude_change(&req.tool_name, &req.tool_input, &req.cwd)
+}
+
+/// [`arrive`] with `change`: [`change_of`] this same `req`, or `None` when it was not made in time,
+/// which shows as an edit the rail cannot read.
+pub fn arrive_with(board: &mut Board, req: &HookRequest, change: Option<Change>, id: &str, now: Millis) -> Arrival {
     let Some((kind, summary, shape)) = shape_of(req) else { return Arrival::Pass };
     let key = Key::new(Tool::Claude, req.session_id.clone());
     let jump = match req.pid {
@@ -135,14 +151,14 @@ pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Ar
     let reply = Reply { route: Route::Claude { session: req.session_id.clone(), ask: id.to_owned() }, shape };
     s.asks.push(Ask { id: id.to_owned(), kind, summary, since: now, live: true, reply: Some(reply) });
     board.hooks.quiet.remove(&key);
-    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd), req.red_zone.clone());
+    hold(board, id, key, req.config.clone(), change, req.red_zone.clone());
     Arrival::Shown
 }
 
-/// Records that a hook holds ask `id` on `key`'s row, with the change it makes and its Red Zone
-/// category.
-pub(crate) fn hold(board: &mut Board, id: &str, key: Key, change: Option<Change>, red_zone: Option<String>) {
-    board.hooks.held.insert(id.to_owned(), Held { key, seen_waiting: false, change, red_zone });
+/// Records that a hook holds ask `id` on `key`'s row, with the config dir it named, the change it
+/// makes and its Red Zone category.
+pub(crate) fn hold(board: &mut Board, id: &str, key: Key, config: Option<String>, change: Option<Change>, red_zone: Option<String>) {
+    board.hooks.held.insert(id.to_owned(), Held { key, config, seen_waiting: false, change, red_zone });
 }
 
 /// The policy's Red Zone category for the held ask `id`, when it judged the call Red Zone.
@@ -214,6 +230,11 @@ pub(crate) fn settle(board: &mut Board, key: &Key, waiting: bool, now: Millis) -
 /// A hook holds an ask of `key`'s.
 pub(crate) fn holds(board: &Board, key: &Key) -> bool {
     board.hooks.held.values().any(|h| &h.key == key)
+}
+
+/// The config dir a hook that holds an ask of `key`'s named.
+pub(crate) fn held_config(board: &Board, key: &Key) -> Option<String> {
+    board.hooks.held.values().filter(|h| &h.key == key).find_map(|h| h.config.clone())
 }
 
 /// The rail answered `key` so recently that a poll showing it waiting is behind.

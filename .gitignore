@@ -7,3 +7,5 @@ target/
 # Fetched by blood/scripts/deps.sh, and what the Blood app builds.
 /blood/pkg/
 /blood/build/
+# Written by verify/evidence/breaks/run-breaks.sh.
+/verify/evidence/*.log

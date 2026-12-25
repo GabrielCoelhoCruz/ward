@@ -8,7 +8,7 @@
 //! changes a file it cannot read as settings; a summary hides part of what will run.
 
 use serde_json::{Value, json};
-use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply};
+use ward_core::pre_tool::{self, PermissionMode, PreToolAgent, PreToolReply, PreToolRequest};
 
 /// Claude Code's `PreToolUse` hook input, as its hooks reference documents it.
 fn claude_stdin(mode: &str, tool: &str, input: Value) -> String {
@@ -99,6 +99,16 @@ fn a_request_without_cwd_or_input_still_parses() {
     let req = pre_tool::parse_claude(&json!({ "session_id": "s", "tool_name": "ExitPlanMode" }).to_string()).expect("parses");
     assert_eq!((req.cwd.as_str(), &req.tool_input), ("", &Value::Null));
     assert_eq!(req.mode(), PermissionMode::Default, "no mode reads as the default");
+}
+
+#[test]
+fn a_request_round_trips_as_one_line_for_the_socket() {
+    let mut req = pre_tool::parse_codex(&codex_stdin("dontAsk", "Bash", json!({ "command": "echo a\necho b" }))).unwrap();
+    req.pid = Some(51);
+    req.title = Some("fix the build".into());
+    let line = serde_json::to_string(&req).unwrap();
+    assert!(!line.contains('\n'));
+    assert_eq!(serde_json::from_str::<PreToolRequest>(&line).unwrap(), req);
 }
 
 #[test]
@@ -207,6 +217,20 @@ fn codex_permission_request_reads_the_same_decision_as_the_rails_hook() {
     let empty = printed(pre_tool::codex_permission_output(&PreToolReply::Deny { reason: String::new() }));
     assert_eq!(empty["hookSpecificOutput"]["decision"]["message"], json!("The user denied this from ward."));
     assert_eq!(pre_tool::codex_permission_output(&PreToolReply::Ask { reason: None }), None, "Codex's own prompt decides");
+}
+
+#[test]
+fn a_reply_round_trips_for_the_socket() {
+    for reply in [
+        PreToolReply::Allow { reason: None },
+        PreToolReply::AllowAndSaveRepoRule { rule: "Bash(ls:*)".into(), reason: Some("r".into()) },
+        PreToolReply::Deny { reason: "no".into() },
+        PreToolReply::Ask { reason: None },
+        PreToolReply::Pass,
+    ] {
+        let line = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<PreToolReply>(&line).unwrap(), reply, "{line}");
+    }
 }
 
 // Claude Code settings

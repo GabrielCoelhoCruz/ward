@@ -202,12 +202,21 @@ impl Sandbox {
 
     /// The tree split into what git sees (not ignored, or tracked) and the ignored rest.
     fn split(&self) -> (BTreeMap<String, Entry>, BTreeMap<String, Entry>) {
+        self.split_by(&["check-ignore", "-z", "--stdin"])
+    }
+
+    /// The files the ignore rules match, tracked or not.
+    fn matched_by_ignore_rules(&self) -> BTreeMap<String, Entry> {
+        self.split_by(&["check-ignore", "--no-index", "-z", "--stdin"]).1
+    }
+
+    fn split_by(&self, check_ignore: &[&str]) -> (BTreeMap<String, Entry>, BTreeMap<String, Entry>) {
         let tree = self.tree();
         let input: Vec<u8> = tree.keys().flat_map(|k| k.bytes().chain([0])).collect();
         let ignored = {
             let mut child = Command::new("git")
                 .current_dir(&self.repo)
-                .args(["check-ignore", "-z", "--stdin"])
+                .args(check_ignore)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -329,7 +338,7 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         }
         prop_assert!(res.is_ok(), "restore failed: {res:?}");
         let res = res.unwrap();
-        let (_, ignored_now) = sb.split();
+        let ignored_now = sb.matched_by_ignore_rules();
         let now = sb.tree();
         for (path, entry) in &seen_at_cp {
             prop_assert_eq!(now.get(path), Some(entry), "{path:?} is back as the checkpoint saved it");
@@ -350,13 +359,22 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         prop_assert!(sb.outside_untouched());
 
         // Undoing the undo gives back the whole tree it replaced, ignored files too. A file the first
-        // undo brought back stays when the rules put back ignore it: an undo deletes no ignored file.
+        // undo brought back stays when the rules before or after this undo ignore it: an undo deletes
+        // no ignored file.
         if let Some(safety) = res.safety_checkpoint {
+            let (between, (_, ignored_between)) = (sb.tree(), sb.split());
             let back = checkpoint::restore(&sb.repo, Some(&safety.id), 3_000);
+            // It refuses to write over a file the first undo brought back that is ignored now.
+            if let Err(checkpoint::CheckpointError::Unsafe { paths, .. }) = &back {
+                cx.collect("undo of undo refused");
+                prop_assert!(!paths.is_empty() && paths.iter().all(|p| ignored_between.contains_key(p) && seen_at_cp.contains_key(p)), "{back:?}");
+                prop_assert_eq!(sb.tree(), between, "a refused undo changes no file");
+                return;
+            }
             prop_assert!(back.is_ok(), "undo of undo failed: {back:?}");
-            let (_, ignored_back) = sb.split();
+            let ignored_back = sb.matched_by_ignore_rules();
             let mut tree = sb.tree();
-            tree.retain(|path, entry| pre_undo_tree.contains_key(path) || !ignored_back.contains_key(path) || seen_at_cp.get(path) != Some(entry));
+            tree.retain(|path, entry| pre_undo_tree.contains_key(path) || !(ignored_now.contains_key(path) || ignored_back.contains_key(path)) || seen_at_cp.get(path) != Some(entry));
             prop_assert_eq!(tree, pre_undo_tree, "undoing the undo");
             prop_assert!(sb.outside_untouched());
         }

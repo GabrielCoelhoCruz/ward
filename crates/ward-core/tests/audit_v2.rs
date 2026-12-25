@@ -496,6 +496,17 @@ fn opencode_rows_count_but_never_feed_a_headline() {
 }
 
 #[test]
+fn sed_whose_script_runs_or_writes_is_not_harmless() {
+    // `e` runs the result as a command, `w` writes a file.
+    for command in ["sed 's/x/rm -rf src/e' notes.txt", "sed -n 'e rm -rf src' notes.txt", "sed 's/x/y/w out.txt' notes.txt", "sed -i 's/x/y/' notes.txt"] {
+        assert_ne!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
+    }
+    for command in ["sed -n '1,5p' src/main.rs", "sed 's/x/y/g' notes.txt", "git log | sed -e 's/a/b/' -e '/^$/d'"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
+    }
+}
+
+#[test]
 fn awk_that_runs_or_writes_and_a_hostname_change_are_not_harmless() {
     for command in [
         "awk 'BEGIN { system(\"make deploy\") }'",

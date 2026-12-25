@@ -1,16 +1,19 @@
 //! The Capy feed, its sender, and `ward capy login|logout`. Off until the user stores an API key
 //! with `ward capy login`. The feed polls `GET /threads` every 15 s over HTTPS to api.capy.ai
 //! only, newest first and back to [`capy::WINDOW_MS`], reads a thread's last reply only when
-//! Capy's ask has no text, and backs off on 429 and errors.
+//! Capy's ask has no text, and backs off on 429 and errors, but not while this Mac has no network.
 //!
 //! The key lives in the macOS login Keychain and, while the rail runs, in this process's memory.
 //! It never goes in argv, a log, an error's text, a Debug print or a file.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, IsTerminal, Read};
+use std::net::SocketAddr;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 use ward_core::capy::{self, ApiError, ApiKey, Fetched, Message, Thread};
 use ward_core::problem::Problem;
 use ward_core::{Millis, Outgoing, Tool};
@@ -55,7 +58,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub enum CallError {
     Unauthorized,
     RateLimited { retry_after_s: Option<u64> },
-    /// Not reached: offline, DNS, TLS, a timeout.
+    /// Never left this Mac: the name lookup failed, or this Mac has no route to Capy.
+    NoNetwork(String),
+    /// Not reached: refused, reset, TLS, a timeout.
     Offline(String),
     /// Reached, and refused with this status and tag.
     Status(u16, String),
@@ -68,7 +73,7 @@ impl std::fmt::Display for CallError {
         match self {
             CallError::Unauthorized => f.write_str("Capy rejected the API key"),
             CallError::RateLimited { .. } => f.write_str("Capy asked the rail to slow down"),
-            CallError::Offline(why) => write!(f, "Capy did not answer: {why}"),
+            CallError::NoNetwork(why) | CallError::Offline(why) => write!(f, "Capy did not answer: {why}"),
             CallError::Status(code, tag) => write!(f, "Capy answered HTTP {code} {tag}"),
             CallError::Unreadable(why) => f.write_str(why),
         }
@@ -89,8 +94,7 @@ impl Api {
     }
 
     fn at(base: &str, key: ApiKey, https_only: bool) -> Self {
-        let agent = ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).https_only(https_only).build().into();
-        Self { base: base.trim_end_matches('/').to_owned(), key, agent }
+        Self { base: base.trim_end_matches('/').to_owned(), key, agent: ureq::Agent::with_parts(config(https_only, TIMEOUT).build(), Connect { ureq: DefaultConnector::default(), may_have_route }, Lookup(DefaultResolver::default())) }
     }
 
     fn get(&self, path_and_query: &str) -> Result<String, CallError> {
@@ -104,10 +108,77 @@ impl Api {
     }
 }
 
+fn config(https_only: bool, timeout: Duration) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).https_only(https_only)
+}
+
+/// Marks a call that failed before it left this Mac. It is set where the call fails, because
+/// ureq reports a failed lookup as an I/O error whose kind stable Rust cannot match.
+#[derive(Debug)]
+struct NeverLeft(ureq::Error);
+
+impl std::fmt::Display for NeverLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for NeverLeft {}
+
+fn never_left(e: ureq::Error) -> ureq::Error {
+    ureq::Error::Other(Box::new(NeverLeft(e)))
+}
+
+/// ureq's lookup, with a failed one marked [`NeverLeft`]. One that times out is not marked.
+#[derive(Debug)]
+struct Lookup<R>(R);
+
+impl<R: Resolver> Resolver for Lookup<R> {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        self.0.resolve(uri, config, timeout).map_err(|e| match e {
+            ureq::Error::Io(_) | ureq::Error::HostNotFound => never_left(e),
+            e => e,
+        })
+    }
+}
+
+/// ureq's connect, with a failed one marked [`NeverLeft`] when this Mac has no route to any address.
+/// ureq reports only the last address's failure, so its error cannot tell.
+#[derive(Debug)]
+struct Connect<C> {
+    ureq: C,
+    may_have_route: fn(&SocketAddr) -> bool,
+}
+
+impl<C: Connector<Out = Box<dyn Transport>>> Connector for Connect<C> {
+    type Out = Box<dyn Transport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
+        self.ureq.connect(details, chained).map_err(|e| {
+            // Behind a proxy that resolves names the list is empty, which says nothing; ureq
+            // connects to the proxy itself through a call of its own to this connector.
+            let gone = !details.addrs.is_empty() && !details.addrs.iter().any(self.may_have_route);
+            if gone { never_left(e) } else { e }
+        })
+    }
+}
+
+/// Whether this Mac may have a route to `addr`; any doubt counts as one. A UDP connect looks the
+/// route up and sends nothing.
+fn may_have_route(addr: &SocketAddr) -> bool {
+    use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkDown, NetworkUnreachable};
+    let any = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let Ok(socket) = std::net::UdpSocket::bind(any) else { return true };
+    !socket.connect(addr).is_err_and(|e| matches!(e.kind(), NetworkUnreachable | HostUnreachable | NetworkDown | AddrNotAvailable))
+}
+
 /// A response's body, or why the call failed. A transport error's text holds the URL at most:
 /// ureq never prints headers.
 fn read(resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String, CallError> {
-    let mut resp = resp.map_err(|e| CallError::Offline(e.to_string()))?;
+    let mut resp = resp.map_err(|e| match e {
+        ureq::Error::Other(e) if e.is::<NeverLeft>() => CallError::NoNetwork(e.to_string()),
+        e => CallError::Offline(e.to_string()),
+    })?;
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().unwrap_or_default();
     if (200..300).contains(&status) {
@@ -150,7 +221,7 @@ impl Feed {
         for t in threads {
             // A thread gone between the two calls, or an odd transcript, costs only its reply text.
             let reply = match capy::wants_reply(&t, now).then(|| self.reply(api, &t)) {
-                Some(Err(e @ (CallError::Unauthorized | CallError::RateLimited { .. } | CallError::Offline(_)))) => return Err(e),
+                Some(Err(e @ (CallError::Unauthorized | CallError::RateLimited { .. } | CallError::NoNetwork(_) | CallError::Offline(_)))) => return Err(e),
                 Some(Ok(reply)) => reply,
                 Some(Err(_)) | None => None,
             };
@@ -252,11 +323,13 @@ struct Pace {
     backoff: Duration,
     first: bool,
     due: Option<std::time::Instant>,
+    /// When the last rate limit ends.
+    limited_until: Option<std::time::Instant>,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { backoff: POLL, first: true, due: None }
+        Self { backoff: POLL, first: true, due: None, limited_until: None }
     }
 }
 
@@ -286,7 +359,8 @@ fn cycle(feed: &mut Feed, pace: &mut Pace, sink: &Sink, load: impl FnOnce() -> R
         pace.due = None;
         return OFF_POLL;
     };
-    if let Some(due) = pace.due
+    // A send clears `due` to poll early, which never cuts a rate limit short.
+    if let Some(due) = pace.due.max(pace.limited_until)
         && now < due
     {
         return (due - now).min(OFF_POLL);
@@ -314,7 +388,9 @@ fn cycle(feed: &mut Feed, pace: &mut Pace, sink: &Sink, load: impl FnOnce() -> R
         }
         Err(CallError::RateLimited { retry_after_s }) => {
             pace.backoff = (pace.backoff * 2).min(MAX_BACKOFF);
-            retry_after_s.map_or(pace.backoff, |s| Duration::from_secs(s).clamp(POLL, MAX_BACKOFF))
+            let wait_for = retry_after_s.map_or(pace.backoff, |s| Duration::from_secs(s).clamp(POLL, MAX_BACKOFF));
+            pace.limited_until = Some(now + wait_for);
+            wait_for
         }
         Err(e) => {
             if e == CallError::Unauthorized {
@@ -323,8 +399,14 @@ fn cycle(feed: &mut Feed, pace: &mut Pace, sink: &Sink, load: impl FnOnce() -> R
             }
             let reason = problem(&e);
             sink(Box::new(move |b, now| apply_health(b, Tool::Capy, Err(reason), now)));
-            pace.backoff = (pace.backoff * 2).min(MAX_BACKOFF);
-            pace.backoff
+            if matches!(e, CallError::NoNetwork(_)) {
+                // Capy never saw this call, so it earns no backoff: the feed is back within
+                // [`POLL`] of the network.
+                POLL
+            } else {
+                pace.backoff = (pace.backoff * 2).min(MAX_BACKOFF);
+                pace.backoff
+            }
         }
     };
     pace.due = Some(now + wait_for);
@@ -538,7 +620,7 @@ mod keychain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
     use std::sync::Arc;
     use ward_core::{Answer, Reply, Route, Shape};
 
@@ -589,7 +671,64 @@ mod tests {
     }
 
     fn api(url: &str) -> Api {
-        Api::at(url, ApiKey::parse(SECRET).unwrap(), false)
+        wired(url, DefaultResolver::default(), DefaultConnector::default(), may_have_route)
+    }
+
+    /// The feed's API with a lookup, a connect and a route table of the test's, and no proxy from
+    /// the environment.
+    fn wired(url: &str, lookup: impl Resolver, connect: impl Connector<Out = Box<dyn Transport>>, may_have_route: fn(&SocketAddr) -> bool) -> Api {
+        with_config(url, config(false, TIMEOUT).proxy(None).build(), lookup, connect, may_have_route)
+    }
+
+    fn with_config(url: &str, config: ureq::config::Config, lookup: impl Resolver, connect: impl Connector<Out = Box<dyn Transport>>, may_have_route: fn(&SocketAddr) -> bool) -> Api {
+        Api { base: url.into(), key: ApiKey::parse(SECRET).unwrap(), agent: ureq::Agent::with_parts(config, Connect { ureq: connect, may_have_route }, Lookup(lookup)) }
+    }
+
+    /// A lookup that gives these addresses, or fails, and asks no name server.
+    #[derive(Debug)]
+    enum Names {
+        Are(&'static [&'static str]),
+        Fail(fn() -> ureq::Error),
+    }
+
+    impl Resolver for Names {
+        fn resolve(&self, _: &ureq::http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            match self {
+                Names::Are(addrs) => {
+                    let mut out = self.empty();
+                    addrs.iter().for_each(|a| out.push(a.parse().unwrap()));
+                    Ok(out)
+                }
+                Names::Fail(e) => Err(e()),
+            }
+        }
+    }
+
+    /// A connect that fails with this kind and opens no socket.
+    #[derive(Debug)]
+    struct ConnectFails(ErrorKind);
+
+    impl Connector for ConnectFails {
+        type Out = Box<dyn Transport>;
+
+        fn connect(&self, _: &ConnectionDetails, _: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
+            Err(ureq::Error::Io(self.0.into()))
+        }
+    }
+
+    const CAPY: &str = "http://capy.test/api/v1";
+
+    fn no_lookup() -> Api {
+        wired(CAPY, Names::Fail(|| ureq::Error::Io(std::io::Error::other("failed to lookup address information"))), DefaultConnector::default(), |_| true)
+    }
+
+    /// A connect to `addrs` that ends in "no route", with the routes `may_have_route` tells.
+    fn unreachable_at(addrs: &'static [&'static str], may_have_route: fn(&SocketAddr) -> bool) -> Api {
+        wired(CAPY, Names::Are(addrs), ConnectFails(ErrorKind::HostUnreachable), may_have_route)
+    }
+
+    fn no_route() -> Api {
+        unreachable_at(&["192.0.2.1:80", "[2001:db8::1]:80"], |_| false)
     }
 
     #[test]
@@ -732,23 +871,177 @@ mod tests {
         let (mut feed, mut pace) = (Feed::default(), Pace::default());
         let key = || Ok(Some(ApiKey::parse(SECRET).unwrap()));
         let t0 = std::time::Instant::now();
-        assert_eq!(cycle(&mut feed, &mut pace, &sink, key, |k| Api::at(&url, k, false), t0), POLL);
+        assert_eq!(cycle(&mut feed, &mut pace, &sink, key, |_| api(&url), t0), POLL);
         let polled = lock(&seen).len();
         assert!(polled > 0, "logged in: the feed reads Capy");
         // A Keychain that cannot be read keeps the key the feed had.
-        cycle(&mut feed, &mut pace, &sink, || Err("locked".into()), |k| Api::at(&url, k, false), t0 + POLL);
+        cycle(&mut feed, &mut pace, &sink, || Err("locked".into()), |_| api(&url), t0 + POLL);
         let polled = lock(&seen).len();
         // `ward capy logout` ran elsewhere: the next look, at most 30 s on even in a long backoff,
         // turns Capy off and sends nothing.
         pace.due = Some(t0 + MAX_BACKOFF);
         assert_eq!(cycle(&mut feed, &mut pace, &sink, key, |_| unreachable!("not due"), t0 + POLL * 2), OFF_POLL, "a long wait is cut to 30 s");
-        assert_eq!(cycle(&mut feed, &mut pace, &sink, || Ok(None), |k| Api::at(&url, k, false), t0 + POLL * 2 + OFF_POLL), OFF_POLL);
+        assert_eq!(cycle(&mut feed, &mut pace, &sink, || Ok(None), |_| api(&url), t0 + POLL * 2 + OFF_POLL), OFF_POLL);
         assert_eq!(lock(&seen).len(), polled, "no call after the key is gone");
         assert!(matches!(lock(&board).health(Tool::Capy), ward_core::Health::Off { .. }), "Capy shows off");
         assert!(lock(&KEY).is_none(), "the copy in memory is gone");
         // A failing Keychain read now has no key to fall back on.
-        cycle(&mut feed, &mut pace, &sink, || Err("locked".into()), |k| Api::at(&url, k, false), t0 + POLL * 4);
+        cycle(&mut feed, &mut pace, &sink, || Err("locked".into()), |_| api(&url), t0 + POLL * 4);
         assert_eq!(lock(&seen).len(), polled);
+    }
+
+    /// The feed as `run` drives it, on a clock the test sets. `at` is in seconds.
+    struct Clock {
+        feed: Feed,
+        pace: Pace,
+        sink: Sink,
+        board: Arc<Mutex<ward_core::Board>>,
+        t0: std::time::Instant,
+    }
+
+    impl Clock {
+        fn new() -> Self {
+            let (sink, board) = board_sink();
+            Self { feed: Feed::default(), pace: Pace::default(), sink, board, t0: std::time::Instant::now() }
+        }
+
+        /// One look at `at`. True when it called `api`.
+        fn look(&mut self, at: u64, api: Api) -> bool {
+            let (mut called, mut key_read) = (false, false);
+            let key = || {
+                key_read = true;
+                Ok(Some(ApiKey::parse(SECRET).unwrap()))
+            };
+            let next = cycle(&mut self.feed, &mut self.pace, &self.sink, key, |_| {
+                called = true;
+                api
+            }, self.t0 + Duration::from_secs(at));
+            assert!(key_read && next <= OFF_POLL, "a logout is seen within 30 s, whatever failed");
+            called
+        }
+
+        /// Calls `api` at `at`, and gives the seconds until the next call is due.
+        fn wait_after(&mut self, at: u64, api: Api) -> u64 {
+            assert!(self.look(at, api), "a call is due at {at} s");
+            (self.pace.due.unwrap() - self.t0).as_secs() - at
+        }
+
+        fn live(&self) -> bool {
+            matches!(lock(&self.board).health(Tool::Capy), ward_core::Health::Live { .. })
+        }
+    }
+
+    fn capy_up() -> (String, Arc<Mutex<Vec<String>>>) {
+        mock(vec![("/threads?limit=50&cursor=", 200, PAGE2), ("/threads?limit=50", 200, PAGE1), ("/projects", 200, PROJECTS)])
+    }
+
+    #[test]
+    fn the_feed_is_back_15_s_after_a_long_loss_of_network() {
+        let _one = lock(&KEY_TESTS);
+        for (what, away) in [("no lookup", no_lookup as fn() -> Api), ("no route", no_route)] {
+            let (url, seen) = capy_up();
+            let mut clock = Clock::new();
+            assert_eq!(clock.wait_after(0, api(&url)), 15);
+            // Ten minutes with no network: one try every 15 s, and Capy shows as down.
+            for at in (15..=600).step_by(15) {
+                assert_eq!(clock.wait_after(at, away()), 15, "{what} at {at} s");
+                assert!(!clock.live());
+            }
+            let before = lock(&seen).len();
+            assert!(!clock.look(614, api(&url)), "never more than one poll per 15 s");
+            assert_eq!(lock(&seen).len(), before);
+            assert!(clock.look(615, api(&url)));
+            assert!(lock(&seen).len() > before && clock.live(), "the first try after the network returns reads Capy");
+        }
+    }
+
+    #[test]
+    fn a_loss_of_network_neither_grows_nor_resets_the_wait_a_sick_capy_earned() {
+        let _one = lock(&KEY_TESTS);
+        let (sick, _) = mock(vec![("/threads", 503, "{}")]);
+        let mut clock = Clock::new();
+        assert_eq!(clock.wait_after(0, api(&sick)), 30);
+        assert_eq!(clock.wait_after(30, api(&sick)), 60);
+        assert_eq!(clock.wait_after(90, no_lookup()), 15);
+        assert_eq!(clock.wait_after(105, api(&sick)), 120);
+    }
+
+    #[test]
+    fn every_other_failure_still_doubles_the_wait() {
+        let _one = lock(&KEY_TESTS);
+        let hang_up = |answer: &'static [u8], hold: Duration| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut conn) = conn else { break };
+                    let _ = conn.write_all(answer);
+                    std::thread::sleep(hold);
+                }
+            });
+            host
+        };
+        let status = |code, body| api(&mock(vec![("/threads", code, body)]).0);
+        let plain = hang_up(b"HTTP/1.1 200 OK\r\n\r\n", Duration::ZERO);
+        let closed = hang_up(b"", Duration::ZERO);
+        let silent = hang_up(b"", Duration::from_secs(5));
+        type Failing = Box<dyn Fn() -> Api>;
+        let cases: Vec<(&str, Failing)> = vec![
+            ("refused", Box::new(|| api("http://127.0.0.1:1/api/v1"))),
+            ("refused by a proxy", Box::new(|| {
+                let proxy = ureq::Proxy::new("http://127.0.0.1:1").unwrap();
+                with_config(CAPY, config(false, TIMEOUT).proxy(Some(proxy)).build(), Names::Are(&["127.0.0.1:1"]), DefaultConnector::default(), may_have_route)
+            })),
+            ("a lookup that times out", Box::new(|| wired(CAPY, Names::Fail(|| ureq::Error::Timeout(ureq::Timeout::Resolve)), DefaultConnector::default(), |_| false))),
+            ("closed with no answer", Box::new(move || api(&format!("http://{closed}/api/v1")))),
+            ("not TLS", Box::new(move || api(&format!("https://{plain}/api/v1")))),
+            ("a timeout", Box::new(move || with_config(&format!("http://{silent}"), config(false, Duration::from_millis(100)).proxy(None).build(), DefaultResolver::default(), DefaultConnector::default(), may_have_route))),
+            ("a login page", Box::new(move || status(200, "<html>"))),
+            ("503", Box::new(move || status(503, "{}"))),
+            ("401", Box::new(move || status(401, "{}"))),
+            ("429", Box::new(move || status(429, "{}"))),
+        ];
+        for (what, failing) in cases {
+            let mut clock = Clock::new();
+            let waits: Vec<u64> = [0, 30, 90, 210, 450].map(|at| clock.wait_after(at, failing())).into();
+            assert_eq!(waits, [30, 60, 120, 240, 300], "{what}");
+        }
+    }
+
+    /// ureq keeps only the last address's failure, and none of these are a loss of network.
+    #[test]
+    fn no_route_to_one_address_is_no_loss_of_network_while_another_may_have_one() {
+        let _one = lock(&KEY_TESTS);
+        type Failing = fn() -> Api;
+        let cases: [(&str, Failing); 5] = [
+            ("the first of two IPv4 addresses was reached", || unreachable_at(&["192.0.2.1:80", "192.0.2.2:80"], |a| a.to_string() == "192.0.2.1:80")),
+            ("the last one was", || unreachable_at(&["192.0.2.1:80", "192.0.2.2:80"], |a| a.to_string() == "192.0.2.2:80")),
+            ("IPv4 was, and there is no IPv6", || unreachable_at(&["192.0.2.1:80", "[2001:db8::1]:80"], |a| a.is_ipv4())),
+            ("a router answered for the only address", || unreachable_at(&["192.0.2.1:80"], |_| true)),
+            ("a proxy resolves the name, so there is no address to look at", || unreachable_at(&[], |_| false)),
+        ];
+        let waits = cases.map(|(what, failing)| (what, Clock::new().wait_after(0, failing())));
+        assert_eq!(waits, cases.map(|(what, _)| (what, 30)));
+    }
+
+    #[test]
+    fn a_rate_limit_holds_every_call_until_it_ends_even_after_a_send() {
+        let _one = lock(&KEY_TESTS);
+        for (body, limit) in [(r#"{"_tag":"capy/RateLimited","retryAfterSeconds":120}"#, 120), ("{}", 30)] {
+            let (url, seen) = capy_up();
+            let (limited, _) = mock(vec![("/threads", 429, body)]);
+            let mut clock = Clock::new();
+            assert_eq!(clock.wait_after(0, api(&limited)), limit);
+            for at in [1, 10, limit - 1] {
+                // `run` clears `due` when a send wants the feed to poll now.
+                clock.pace.due = None;
+                assert!(!clock.look(at, api(&url)), "a call at {at} s of {limit}");
+            }
+            assert!(lock(&seen).is_empty());
+            // The limit over, a loss of network waits 15 s, and Capy is read after it.
+            assert_eq!(clock.wait_after(limit, no_lookup()), 15);
+            assert!(clock.look(limit + 15, api(&url)) && clock.live());
+        }
     }
 
     #[test]
@@ -758,7 +1051,7 @@ mod tests {
         *lock(&KEY) = Some(ApiKey::parse(SECRET).unwrap());
         let to = Reply { route: Route::Capy { thread: "jam_01idleunread".into(), ask: "evt_y".into() }, shape: Shape::Question { question: String::new(), field: String::new(), choices: vec![], custom: true } };
         let out = Outgoing::Answer { to, answer: Answer::Text("Yes.".into()) };
-        let err = send_with(&out, || Ok(None), |k| Api::at(&url, k, false)).unwrap_err();
+        let err = send_with(&out, || Ok(None), |_| api(&url)).unwrap_err();
         assert_eq!(err, ReplyError::Failed("no Capy key; run ward capy login".into()));
         assert!(lock(&seen).is_empty(), "nothing reached Capy");
         assert!(lock(&KEY).is_none());
@@ -768,8 +1061,10 @@ mod tests {
     fn errors_never_hold_the_key() {
         let (url, _) = mock(vec![("/threads", 500, r#"{"_tag":"capy/Internal"}"#)]);
         let e = Feed::default().poll(&api(&url), NOW).unwrap_err();
-        let unreachable = Feed::default().poll(&Api::at("http://127.0.0.1:1/api/v1", ApiKey::parse(SECRET).unwrap(), false), NOW).unwrap_err();
-        for text in [e.to_string(), format!("{e:?}"), unreachable.to_string(), format!("{unreachable:?}")] {
+        let unreachable = Feed::default().poll(&api("http://127.0.0.1:1/api/v1"), NOW).unwrap_err();
+        let no_network = Feed::default().poll(&no_lookup(), NOW).unwrap_err();
+        assert!(matches!(no_network, CallError::NoNetwork(_)), "{no_network:?}");
+        for text in [e.to_string(), format!("{e:?}"), unreachable.to_string(), format!("{unreachable:?}"), no_network.to_string(), format!("{no_network:?}")] {
             assert!(!text.contains("t3stsecret"), "{text}");
         }
     }

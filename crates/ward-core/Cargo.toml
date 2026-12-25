@@ -6,6 +6,10 @@ version.workspace = true
 # The integration tests are the package in tests/.
 autotests = false
 
+[features]
+# Counts judgements (`risk::runs`), for tests that hold the rail to a number of them.
+count-runs = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
