@@ -114,7 +114,10 @@ fn a_wait_log_reads_back_what_it_wrote() {
 #[tear_pbt::test(runs = 500)]
 fn the_unreachable_message_never_shows_a_user_or_password() {
     let part = || gens::alphanumeric().filter(|s| !s.is_empty());
-    property(gens::tuple((part(), part(), part(), gens::u16_range(1..=u16::MAX), text())), |_cx, (user, pass, host, port, path)| {
+    // A password of digits can equal the start of the port, and `user:pass` would then match the
+    // `host:port` the message shows.
+    let pass = part().map(|p| format!("p{p}"));
+    property(gens::tuple((part(), pass, part(), gens::u16_range(1..=u16::MAX), text())), |_cx, (user, pass, host, port, path)| {
         let url = format!("http://{user}:{pass}@{host}:{port}/{path}");
         let what = problem::opencode_unreachable(&url, problem::Unreachable::TimedOut).what;
         prop_assert!(what.contains(&format!("{host}:{port}")), "{what}");
