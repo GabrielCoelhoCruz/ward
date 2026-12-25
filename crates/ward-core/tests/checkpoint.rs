@@ -828,6 +828,24 @@ fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
     assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
 }
 
+/// The same, once `git add -A` has staged the file: git reports no staged file as ignored unless
+/// it is told to look at the rules alone.
+#[test]
+fn undo_keeps_an_ignored_file_that_the_agent_unignored_and_staged() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n.env\n");
+    repo.commit_all("ignore .env");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit .gitignore", 1_000).unwrap().unwrap();
+
+    repo.write(".gitignore", "target/\n");
+    repo.git(&["add", "-A"]);
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
 impl Repo {
     /// A git repository of its own at `rel`, holding `f.txt`; with `commit`, `f.txt` is committed.
     fn nested(&self, rel: &str, commit: bool) {
