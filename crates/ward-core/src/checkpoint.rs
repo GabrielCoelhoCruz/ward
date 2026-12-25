@@ -623,7 +623,7 @@ fn resized(root: &Path) -> Result<HashMap<String, String>> {
             Some((path, id, on_disk.len()))
         })
         .collect();
-    let ids: Vec<u8> = files.iter().flat_map(|(_, id, _)| id.bytes().chain([b'\n'])).collect();
+    let ids: Vec<u8> = files.iter().flat_map(|(_, id, _)| id.bytes().chain(*b"\n")).collect();
     // A partial clone may lack a blob: that one is not fetched, and counts as another length.
     let sizes = run_with_input(git(root).env("GIT_NO_LAZY_FETCH", "1").args(["cat-file", "--buffer", "--batch-check=%(objectsize)"]), &ids)?;
     let sizes = String::from_utf8_lossy(&sizes.stdout);
