@@ -139,6 +139,22 @@ fn creating_a_checkpoint_leaves_status_log_stash_and_staging_unchanged() {
 }
 
 #[test]
+fn an_unchanged_tree_keeps_its_first_and_its_latest_checkpoint() {
+    let repo = Repo::seeded();
+    repo.write("src/main.rs", "fn main() { 1; }\n");
+    assert!(checkpoint::create(repo.path(), "s1", "Bash", "first", 1_000).unwrap().is_some());
+
+    checkpoint::create(repo.path(), "s1", "Bash", "again", 2_000).unwrap().unwrap();
+    checkpoint::create(repo.path(), "s1", "Bash", "latest", 2_500).unwrap().unwrap();
+    assert_eq!(checkpoint::list(repo.path(), 10).unwrap().iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["latest", "first"]);
+    checkpoint::create(repo.path(), "cli", "manual", "asked for", 2_600).unwrap().unwrap();
+    assert_eq!(checkpoint::create(repo.path(), "cli", "manual", "asked again", 2_700).unwrap(), None, "`ward checkpoint` says there is nothing new to save");
+
+    repo.write("src/main.rs", "fn main() { 2; }\n");
+    assert!(checkpoint::create(repo.path(), "s1", "Bash", "changed", 3_000).unwrap().is_some());
+}
+
+#[test]
 fn list_is_newest_first_with_its_metadata_and_respects_the_limit() {
     let repo = Repo::seeded();
     for (i, summary) in ["one", "two", "three"].into_iter().enumerate() {
@@ -461,7 +477,7 @@ fn an_empty_repository_with_no_files_checkpoints_without_error() {
     let repo = Repo::empty();
     let cp = checkpoint::create(repo.path(), "s", "Bash", "nothing", 1_000).unwrap().unwrap();
     assert!(repo.files_in(&cp.commit_oid).is_empty());
-    assert_eq!(checkpoint::create(repo.path(), "s", "Bash", "nothing", 2_000).unwrap(), None);
+    assert!(checkpoint::create(repo.path(), "s", "Bash", "nothing", 2_000).unwrap().is_some());
 }
 
 #[test]
@@ -616,7 +632,37 @@ fn a_sessions_first_checkpoint_is_kept_even_when_another_session_saved_the_same_
     let s2 = checkpoint::create(repo.path(), "s2", "Edit", "s2 first", 2_000).unwrap().expect("s2's run needs its own starting point");
     assert_eq!(s1.tree_oid, s2.tree_oid);
     assert_eq!(checkpoint::first_for_session(repo.path(), "s2", 1_500).unwrap(), Some(s2));
-    assert_eq!(checkpoint::create(repo.path(), "s2", "Edit", "again", 3_000).unwrap(), None, "the same session's unchanged tree is still one checkpoint");
+}
+
+#[test]
+fn a_run_that_starts_on_an_unchanged_tree_has_its_own_starting_checkpoint() {
+    let repo = Repo::seeded();
+    repo.write("a.txt", "run one\n");
+    let one = checkpoint::create(repo.path(), "s1", "Bash", "run one ends with its tests", 1_000).unwrap().unwrap();
+    // The user answers at 2 s; the next run's first edit finds the tree as run one left it.
+    checkpoint::create(repo.path(), "s1", "Edit", "run two's first edit", 2_500).unwrap();
+    repo.write("a.txt", "first edit\n");
+    checkpoint::create(repo.path(), "s1", "Edit", "run two's second edit", 3_000).unwrap().unwrap();
+    repo.write("a.txt", "second edit\n");
+
+    let start = checkpoint::first_for_session(repo.path(), "s1", 2_000).unwrap().unwrap();
+    checkpoint::restore(repo.path(), Some(&start.id), 4_000).unwrap();
+    assert_eq!(repo.read("a.txt").as_deref(), Some("run one\n"), "Undo takes back both of run two's edits");
+    assert_eq!(checkpoint::first_for_session(repo.path(), "s1", 0).unwrap(), Some(one), "and run one keeps its own start");
+}
+
+#[test]
+fn calls_that_change_nothing_never_push_older_checkpoints_out() {
+    let repo = Repo::seeded();
+    repo.write("a.txt", "older\n");
+    let older = checkpoint::create(repo.path(), "s1", "Edit", "older", 1_000).unwrap().unwrap();
+    repo.write("a.txt", "newer\n");
+    for i in 0..(checkpoint::DEFAULT_KEEP as u64 + 10) {
+        checkpoint::create(repo.path(), "s1", "Bash", "tests", 2_000 + i).unwrap().unwrap();
+    }
+    let all = checkpoint::list(repo.path(), usize::MAX).unwrap();
+    assert_eq!(all.iter().map(|c| c.created_ms).collect::<Vec<_>>(), [2_059, 2_000, 1_000], "the first and the latest on one tree");
+    assert_eq!(all.last(), Some(&older));
 }
 
 #[test]
@@ -711,6 +757,22 @@ fn a_later_runs_start_survives_pruning_in_a_session_that_spans_turns() {
     }
     assert_eq!(checkpoint::first_for_session(repo.path(), "long", run_start_ms).unwrap(), Some(start), "turn two's Undo reaches its start");
     assert_eq!(checkpoint::first_for_session(repo.path(), "long", 0).unwrap(), Some(first), "and the session's first stays");
+}
+
+#[test]
+fn a_runs_start_survives_pruning_when_the_run_itself_pauses() {
+    let repo = Repo::seeded();
+    repo.write("a.txt", "turn one\n");
+    checkpoint::create(repo.path(), "long", "Edit", "turn one", 1_000).unwrap().unwrap();
+    let run_start_ms = 10 * 60 * 1000;
+    repo.write("a.txt", "before turn two\n");
+    let start = checkpoint::create(repo.path(), "long", "Edit", "turn two", run_start_ms).unwrap().unwrap();
+    // A build of 90 s, then more calls than are kept.
+    for i in 0..(checkpoint::DEFAULT_KEEP as u64 + 5) {
+        repo.write("a.txt", &format!("turn two step {i}\n"));
+        checkpoint::create(repo.path(), "long", "Edit", "step", run_start_ms + 90_000 + i).unwrap().unwrap();
+    }
+    assert_eq!(checkpoint::first_for_session(repo.path(), "long", run_start_ms).unwrap(), Some(start), "turn two's Undo reaches its start, not the state after the build");
 }
 
 #[test]
@@ -842,7 +904,12 @@ fn a_tree_an_older_ward_saved_is_saved_again() {
     repo.git(&["update-ref", &cp.ref_name, old.trim()]);
 
     assert!(checkpoint::create(repo.path(), "s", "Bash", "x", 2_000).unwrap().is_some_and(|cp| cp.exact));
-    assert_eq!(checkpoint::create(repo.path(), "s", "Bash", "x", 3_000).unwrap(), None);
+    assert_eq!(checkpoint::create(repo.path(), "s", checkpoint::MANUAL_TOOL, "x", 3_000).unwrap(), None);
+    // Of the ones on this tree the first exact one stays: the start of the run.
+    checkpoint::create(repo.path(), "s", "Bash", "x", 4_000).unwrap();
+    checkpoint::create(repo.path(), "s", "Bash", "x", 5_000).unwrap();
+    let taken: Vec<_> = checkpoint::list(repo.path(), 10).unwrap().iter().map(|c| (c.created_ms, c.exact)).collect();
+    assert_eq!(taken, [(5_000, true), (2_000, true), (1_000, false)]);
 }
 
 /// With `core.splitIndex`, most of the index is in a file of its own, which git replaces when it

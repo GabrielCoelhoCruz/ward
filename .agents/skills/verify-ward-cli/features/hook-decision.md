@@ -53,7 +53,7 @@ Preconditions:
 ## Gotchas
 
 - Run from an agent shell without `hook.sh` and `CLAUDE_CODE_ENTRYPOINT=t3-code` leaks in: that changes answers (a non-terminal session is never held). `hook.sh` clears it.
-- A checkpoint is skipped when the tree matches the latest checkpoint, so `checkpoints 1 -> 1` after an allowed Edit on an unchanged tree is correct. Change a file first to see one taken.
+- Each `hook.sh` call is a session of its own, so an allowed Edit takes a checkpoint on an unchanged tree too. One session keeps its first and its latest checkpoint of an unchanged tree.
 - `ask` and `deny` on a Red Zone call in `default` mode take the checkpoint before the user answers; a denied (policy `Deny` or bypass block) call takes none.
 - Codex's silence means "go ahead", and Codex has no `ask`: assert `silent`, not `allow`.
 - The deny reason names `~/.config/ward/policy.toml` even with `XDG_CONFIG_HOME` set (known finding); the rule only works in `$XDG_CONFIG_HOME/ward/policy.toml`, which in the sandbox is `$SB/xdg-config/ward/policy.toml`.

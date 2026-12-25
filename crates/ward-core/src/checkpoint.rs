@@ -42,6 +42,9 @@ pub const DEFAULT_KEEP: usize = 50;
 /// The `tool` of the snapshot [`restore`] takes before it changes anything.
 pub const UNDO_TOOL: &str = "ward-undo";
 
+/// The `tool` of a checkpoint the user asks for (`ward checkpoint`).
+pub const MANUAL_TOOL: &str = "manual";
+
 const UNDO_SUMMARY: &str = "pre-undo safety snapshot";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -403,20 +406,23 @@ fn merged(a: &[Uncovered], b: &[Uncovered]) -> Vec<Uncovered> {
 
 /// Deletes all but this worktree's newest `keep` checkpoints, and says how many it deleted. A
 /// live session (one with a checkpoint among those `keep`) also keeps its oldest checkpoint and
-/// its latest run's first, the starts an Undo puts back. Other worktrees' checkpoints, and those
+/// the first of each of its latest runs, the starts an Undo puts back. Other worktrees' checkpoints, and those
 /// that name none, stay.
 pub fn prune(cwd: &Path, keep: usize) -> Result<usize> {
     let root = repo_root(cwd)?;
     prune_mine(&root, &mine(&root)?, keep)
 }
 
-/// A session that takes no checkpoint for this long has ended a run; its next checkpoint starts
-/// another.
+/// A session that takes no checkpoint for this long may have ended a run; its next checkpoint may
+/// start another. It may also have waited for a build, so every such start is kept.
 const RUN_GAP_MS: u64 = 60 * 1000;
 
+/// How many such starts a session keeps, newest first.
+const STARTS_KEPT: usize = 200;
+
 /// [`prune`] over `mine`, this worktree's checkpoints newest first. Each live session keeps its
-/// oldest checkpoint and the start of its latest run (its first after a [`RUN_GAP_MS`] pause), so
-/// both a whole-session and a this-run Undo still reach their start.
+/// oldest checkpoint and its first after each [`RUN_GAP_MS`] pause, up to [`STARTS_KEPT`], so both a
+/// whole-session and a this-run Undo still reach their start.
 fn prune_mine(root: &Path, mine: &[Checkpoint], keep: usize) -> Result<usize> {
     let (kept, older) = mine.split_at(keep.min(mine.len()));
     let live: std::collections::BTreeSet<&str> = kept.iter().filter(|c| c.tool != UNDO_TOOL).map(|c| c.session.as_str()).collect();
@@ -424,8 +430,8 @@ fn prune_mine(root: &Path, mine: &[Checkpoint], keep: usize) -> Result<usize> {
     for session in live {
         // Oldest first.
         let theirs: Vec<&Checkpoint> = mine.iter().rev().filter(|c| c.session == session && c.tool != UNDO_TOOL).collect();
-        let latest_run = theirs.windows(2).filter(|w| w[1].created_ms.saturating_sub(w[0].created_ms) >= RUN_GAP_MS).map(|w| w[1]).next_back();
-        stays.extend(theirs.first().copied().into_iter().chain(latest_run).map(|c| c.id.as_str()));
+        let starts = theirs.windows(2).rev().filter(|w| w[1].created_ms.saturating_sub(w[0].created_ms) >= RUN_GAP_MS).map(|w| w[1]).take(STARTS_KEPT);
+        stays.extend(theirs.first().copied().into_iter().chain(starts).map(|c| c.id.as_str()));
     }
     let gone: Vec<Checkpoint> = older.iter().filter(|c| !stays.contains(c.id.as_str())).cloned().collect();
     delete(root, &gone)
@@ -787,18 +793,20 @@ fn converting_config(root: &Path) -> Result<bool> {
     Ok(matches!(last("core.autocrlf"), "true" | "input") || user_file)
 }
 
-/// Commits the snapshot's tree as a checkpoint on top of `HEAD`, unless this worktree's newest
-/// checkpoint has that tree and was taken for the same session (an undo's safety snapshot: for
-/// any session), so each session's run keeps its own starting point. One an older ward took does not
-/// count: it is not marked as exact.
+/// Commits the snapshot's tree as a checkpoint on top of `HEAD`. A run may start on the tree the
+/// last one left, and ward cannot tell from here, so an unchanged tree gets a checkpoint too; of
+/// those a session takes in a row on one tree, the first and the latest stay. An undo's safety
+/// snapshot, or one the user asks for again, is skipped when this worktree's newest checkpoint has
+/// its tree. One an older ward took does not count as a repeat: it is not marked as exact.
 fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
     let tree = snap.tree.as_str();
     let existing = &snap.checkpoints;
     let worktree = worktree_name(root);
     let mine: Vec<Checkpoint> = existing.iter().filter(|c| c.worktree.as_deref() == Some(worktree.as_str())).cloned().collect();
-    if mine.first().is_some_and(|c| c.exact && c.tree_oid == tree && (tool == UNDO_TOOL || c.session == session)) {
+    if mine.first().is_some_and(|c| c.exact && c.tree_oid == tree && (tool == UNDO_TOOL || (tool == MANUAL_TOOL && c.session == session))) {
         return Ok(None);
     }
+    let repeats = mine.iter().take_while(|c| c.exact && c.tree_oid == tree && c.session == session).count().saturating_sub(1);
     let summary = noted(&redact(summary), &snap.uncovered);
     let meta = Meta { created_ms: now_ms, session: session.to_owned(), tool: tool.to_owned(), summary: summary.clone(), worktree: Some(worktree), uncovered: snap.uncovered.clone(), exact: true };
     let json = serde_json::to_string(&meta).map_err(|e| CheckpointError::Io(e.to_string()))?;
@@ -829,7 +837,8 @@ fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str
 
     let cp = Checkpoint { id, ref_name, commit_oid, tree_oid: tree.to_owned(), created_ms: now_ms, session: meta.session, tool: meta.tool, summary: meta.summary, worktree: meta.worktree, uncovered: meta.uncovered, exact: meta.exact };
     // A parallel create may prune the same old refs first; the new checkpoint is saved either way.
-    let mine: Vec<Checkpoint> = std::iter::once(cp.clone()).chain(mine).collect();
+    let _ = delete(root, &mine[..repeats]);
+    let mine: Vec<Checkpoint> = std::iter::once(cp.clone()).chain(mine.into_iter().skip(repeats)).collect();
     let _ = prune_mine(root, &mine, DEFAULT_KEEP);
     let _ = prune_orphans(root, existing, DEFAULT_KEEP);
     Ok(Some(cp))

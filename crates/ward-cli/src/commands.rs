@@ -191,7 +191,7 @@ pub fn policy(args: &[&str]) {
 /// `ward checkpoint [summary]`: a shadow checkpoint of the work tree now.
 pub fn checkpoint(args: &[&str]) {
     let summary = if args.is_empty() { "manual checkpoint".to_owned() } else { args.join(" ") };
-    match checkpoint::create(&cwd(), "cli", "manual", &summary, ward_core::now_ms()) {
+    match checkpoint::create(&cwd(), "cli", checkpoint::MANUAL_TOOL, &summary, ward_core::now_ms()) {
         Ok(Some(cp)) => println!("Created checkpoint {} ({})", cp.id, cp.summary),
         Ok(None) => println!("Working tree matches the latest checkpoint; nothing new saved."),
         Err(e) => fail(format!("ward checkpoint: {e}"), 1),
