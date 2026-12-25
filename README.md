@@ -409,6 +409,13 @@ with no screen: `cargo build -p ward-app && ./target/debug/ward --list-scenes`, 
 `./target/debug/ward --scene hud --snap out.png`. `scripts/media/render.sh` renders the hero
 and social preview in `media/` this way.
 
+### The Blood port is not protection
+
+`blood/` holds an experimental port of ward to the Blood language. It has known holes: it can let
+dangerous commands run that the Rust version stops, and the project's checks do not build or test
+it. Do not use it to guard an agent. Every release and every command in this README is the Rust
+version.
+
 ## Architecture
 
 - `crates/ward-core`: pure cross-platform model — threat analyzer (`risk.rs`), `.ward.toml` policy engine (`policy.rs`), `PreToolUse` protocol (`pre_tool.rs`), shadow git checkpoints (`checkpoint.rs`), ephemeral runner (`runner.rs`), `audit_v2.rs`, board state & tool parsers. Zero extra dependencies beyond `serde`/`serde_json`.
