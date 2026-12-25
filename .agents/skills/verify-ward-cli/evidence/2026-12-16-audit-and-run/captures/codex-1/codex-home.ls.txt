@@ -1,4 +1,0 @@
-total 8
-drwxr-xr-x@ 3 gabcruz  staff   96 Dec 16 04:27 .
-drwx------@ 3 gabcruz  staff   96 Dec 16 04:27 ..
--rw-r--r--@ 1 gabcruz  staff  856 Dec 16 04:27 hooks.json

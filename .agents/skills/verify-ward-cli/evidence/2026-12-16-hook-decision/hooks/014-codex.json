@@ -1,1 +1,0 @@
-{"session_id":"verify-14","transcript_path":null,"cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":["bash","-lc","cargo test"]},"tool_use_id":"call_verify-14","turn_id":"t1","model":"gpt-6.2-sol"}
