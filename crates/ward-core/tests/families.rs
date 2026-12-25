@@ -405,6 +405,7 @@ fn git_in_another_folder_only_reads_this_repo() {
         "git -C src reset --hard",
         "git -C -C -C .git log --output=hooks/pre-commit",
         "git -C .aws show credentials",
+        "git --git-dir foo -C .aws status",
         "git -C src blame -S ../.env a",
         "git blame -S .env a",
         "git blame -wS.env a",
@@ -422,6 +423,9 @@ fn git_in_another_folder_only_reads_this_repo() {
         "git -C src diff --ext-diff",
         "git -C src diff --no-index a b",
         "git -C src blame --contents a b",
+        "git -C src blame --con=a b",
+        "git -C src blame -S a b",
+        "git -C src blame -wSa b",
         "git -C src blame --ignore-revs-file a b",
         "git -C src diff ../../other/a",
         "git -C src -p log",
@@ -455,12 +459,16 @@ fn git_in_a_folder_with_a_config_of_its_own_asks() {
     };
     std::fs::write(root.join(".env"), "").unwrap();
     std::os::unix::fs::symlink("../.env", root.join("src/notes")).unwrap();
-    let input = json!({ "command": "git -C src diff --no-index notes /dev/null" });
-    let secret = PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: root.to_str().unwrap(), repo_root: root.to_str() });
+    std::fs::create_dir_all(top.join("out/.aws")).unwrap();
+    std::os::unix::fs::symlink(top.join("out/.aws"), root.join("cloud")).unwrap();
+    let secrets = ["git -C src diff --no-index notes /dev/null", "git -C cloud status", "git -C src -C ../cloud log -1"].map(|command| {
+        let input = json!({ "command": command });
+        PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: root.to_str().unwrap(), repo_root: root.to_str() })
+    });
     let root = root.to_str().unwrap();
     let got = [".", "src/deep", root, "nested", "nested/src", "bare", "bare/refs", "link", "../out", ".git"].map(free);
     std::fs::remove_dir_all(&top).unwrap();
-    assert!(matches!(secret, Verdict::Escalate { level: RiskLevel::RedZone, .. }), "{secret:?}");
+    assert!(secrets.iter().all(|v| matches!(v, Verdict::Escalate { level: RiskLevel::RedZone, .. })), "{secrets:?}");
     assert_eq!(got, [true, true, true, false, false, false, false, false, false, false]);
 }
 
@@ -495,17 +503,33 @@ fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
                 "! cd APP/missing && touch ../etc/f",
                 "cd APP/missing && true | true || touch ../etc/f",
                 "cd APP/missing && (true) || touch ../etc/f",
+                // What leaves a loop, or stands in one branch of two, is not undone by a `cd` that never ran.
+                "for i in 1; do cd ..; break; cd ROOT || exit; done; touch f",
+                "f() { cd ROOT || exit; }; true | cd ROOT || exit; touch ../etc/f",
+                "f() { cd ROOT || exit; }; false && cd ROOT; touch ../etc/f",
+                "for i in 1; do cd ..; for j in 1; do cd APP/missing || break 2; done; cd ROOT || exit; done; touch f",
+                "f() { cd ..; return; cd ROOT || exit; }; f; touch f",
+                "if true; then cd ..; else cd ROOT || exit; fi; touch f",
+                "if cd ..; false; then cd ROOT || exit; else touch f; fi",
+                "if false; then cd ROOT || exit; elif cd ..; then touch f; fi",
+                "while cd ..; false; do cd ROOT || exit; done; touch f",
+                "case x in x) cd .. ;; y) cd ROOT || exit ;; esac; touch f",
+                "case x in (y) cd ROOT/a || exit ;; (x) touch ../f ;; esac",
                 // The body of a function runs when it is called, however it is written.
                 "f() { mkdir -p APP; cd APP; }; touch ../etc/f",
                 "f()\n{ cd APP; }\ntouch ../etc/f",
                 "function f { cd APP; }; touch ../etc/f",
                 "function f\n{\ncd APP\n}\ntouch ../etc/f",
             ]
-            .map(|c| format!("cd ..; {}", c.replace("APP", app))),
+            .map(|c| format!("cd ..; {}", c.replace("ROOT", at).replace("APP", app))),
         );
     let fine = [
         "cd missing || exit 1; touch ../etc/f",
         "[ -d missing ] && cd missing || exit 1; touch ../etc/f",
+        "if false; then cd ..; else touch f; fi",
+        "mkdir -p a; for d in a; do cd a || break; touch ../f; cd ..; done",
+        "mkdir -p a; f() { cd ROOT/a || return; touch ../f; }",
+        "for d in a; do cd missing || exit 1; touch ../etc/f; break; done",
         "if true; then cd missing || exit 1; touch ../etc/f; fi",
         "for d in a; do cd missing || continue; touch ../etc/f; done",
         "while true; do if true; then cd missing || break; touch ../etc/f; fi; done",
@@ -515,7 +539,7 @@ fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
         "cd missing || mkdir -p missing && cd missing; touch f",
     ];
     let red = |command: &str| matches!(judge(command), Verdict::Escalate { level: RiskLevel::RedZone, .. });
-    let wrong: Vec<String> = danger.filter(|c| !red(c)).chain(fine.map(str::to_owned).into_iter().filter(|c| red(c))).collect();
+    let wrong: Vec<String> = danger.filter(|c| !red(c)).chain(fine.map(|c| c.replace("ROOT", at)).into_iter().filter(|c| red(c))).collect();
     std::fs::remove_dir_all(&root).unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

@@ -1195,10 +1195,19 @@ impl Cwd {
         Self { dir: dir.map(Rc::from), moved: false, lost: false, maybe: Vec::new() }
     }
 
+    /// Whether `self` stands for the same places as `other`.
+    fn same(&self, other: &Cwd) -> bool {
+        self.dir == other.dir && self.lost == other.lost && self.maybe == other.maybe
+    }
+
     /// The command may run where `other` says instead.
     fn or(&mut self, other: Cwd) {
         /// More places than this are as good as anywhere.
         const MAX: usize = 8;
+        if self.dir == other.dir && self.lost == other.lost && other.maybe.iter().all(|d| self.maybe.contains(d)) {
+            self.moved |= other.moved;
+            return;
+        }
         self.moved = true;
         for dir in other.dir.iter().chain(&other.maybe) {
             if self.dir.as_ref() != Some(dir) && !self.maybe.contains(dir) {
@@ -1409,8 +1418,20 @@ struct Block {
     chained: bool,
     doubt: Option<Cwd>,
     worked: Option<Cwd>,
-    /// Where a `break` or a `return` after a failed `cd` leaves it from.
+    /// Where a `break`, a `return` or a branch that ended leaves it from.
     left: Option<Cwd>,
+    /// Where the next `else` or `elif` starts: past the condition before it.
+    branch: Option<Cwd>,
+}
+
+impl Block {
+    /// The shell may leave this block from `at`, whatever a later `cd` in it does.
+    fn leave(&mut self, at: &Cwd) {
+        match &mut self.left {
+            Some(left) => left.or(at.clone()),
+            none => *none = Some(at.clone()),
+        }
+    }
 }
 
 impl<'a> Walk<'a> {
@@ -1439,6 +1460,7 @@ impl<'a> Walk<'a> {
     fn after(&mut self, s: &Simple, at: &mut Cwd, ctx: &Ctx) {
         self.fresh = false;
         let word = s.words.first().map_or("", |w| w.text.as_str());
+        let moved = !at.same(&self.unit.at);
         // `cd x || exit`: past it, the `cd` worked. Outside a loop or a function the other words print a
         // warning and go on; inside, what comes after the loop or the function may start from here.
         let leaves = match word {
@@ -1446,19 +1468,21 @@ impl<'a> Walk<'a> {
             "return" => self.blocks().iter().rposition(|b| b.body || b.by == "(").filter(|&k| self.open[k].body),
             _ => None,
         };
-        if self.last == "||" && (word == "exit" || leaves.is_some()) {
-            if let Some(b) = leaves.and_then(|k| self.open.get_mut(k)) {
-                match &mut b.left {
-                    Some(left) => left.or(at.clone()),
-                    none => *none = Some(at.clone()),
-                }
+        if let Some(k) = leaves {
+            // `break 2` leaves the loop around this one too.
+            let far = word != "return" && s.words.get(1).is_some_and(|w| w.text != "1");
+            let from = if far { self.blocks().iter().rposition(|b| b.body || b.by == "(").map_or(0, |j| j + 1) } else { k };
+            if let Some(blocks) = self.open.get_mut(from..=k) {
+                blocks.iter_mut().filter(|b| b.body || !matches!(b.by, "{" | "if" | "case")).for_each(|b| b.leave(at));
             }
+        }
+        if self.last == "||" && (word == "exit" || leaves.is_some()) {
             self.doubt = None;
             if let Some(there) = &self.worked {
                 *at = there.clone();
             }
         }
-        if at.dir != self.unit.at.dir {
+        if moved {
             let gone = |dir: &str| ctx.root.as_deref().is_some_and(|r| !ctx.budget.no_folder(r)) && ctx.budget.no_folder(dir);
             // A `( … )` around it takes the change back, so what decides if it runs stands inside.
             let may_not_run = self.chained || self.blocks().iter().rev().take_while(|b| b.by != "(").any(|b| b.chained || b.by != "{");
@@ -1486,7 +1510,7 @@ impl<'a> Walk<'a> {
         // `f() { … }`: the body runs when the function is called, if it is.
         let body = by == "{" && self.last == HEAD;
         let chained = self.chained || body;
-        self.open.push(Block { by, body, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained, doubt: self.doubt.clone(), worked: self.worked.take(), left: None });
+        self.open.push(Block { by, body, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained, doubt: self.doubt.clone(), worked: self.worked.take(), left: None, branch: None });
         self.chained = false;
     }
 
@@ -1525,7 +1549,7 @@ impl<'a> Walk<'a> {
                         if let Some(left) = b.left {
                             at.or(left);
                         }
-                        if at.dir != b.at.dir && (b.chained || !matches!(b.by, "(" | "{")) {
+                        if b.chained || !matches!(b.by, "(" | "{") {
                             // It may not have run at all, also when `cd x || exit` in it left no doubt.
                             at.or(b.at.clone());
                         }
@@ -1533,8 +1557,32 @@ impl<'a> Walk<'a> {
                         self.unit = Unit { first: b.reads.as_ref().map_or(b.first, |r| r.start), at: b.at, doubt: b.doubt, piped: b.reads.is_some(), negated: false };
                         self.last = if op == ")" && b.first == i { HEAD } else { op }.to_owned();
                         self.fresh = false;
+                    }
+                    // Past the pattern of a `case` another branch starts, or goes on (`;&`).
+                    if let Some(b) = self.open.last_mut().filter(|b| op == ")" && b.by == "case") {
+                        b.leave(at);
+                        at.or(b.at.clone());
+                    }
+                    if mine.is_some() {
                         continue;
                     }
+                }
+                "then" | "do" | "else" | "elif" => {
+                    self.settle(at);
+                    match self.open.last_mut() {
+                        Some(b) if b.by == "if" && op == "then" => {
+                            b.leave(at);
+                            b.branch = Some(at.clone());
+                        }
+                        Some(b) if b.by == "if" && op != "do" => {
+                            b.leave(at);
+                            *at = b.branch.as_ref().unwrap_or(&b.at).clone();
+                        }
+                        Some(b) if matches!(b.by, "while" | "until") => b.leave(at),
+                        _ => {}
+                    }
+                    self.list = at.clone();
+                    self.chained = false;
                 }
                 "!" => {
                     self.negated = true;
@@ -1582,7 +1630,7 @@ impl<'a> Walk<'a> {
 
     /// The last stage of a pipe runs in the shell itself in zsh, and in one of its own in bash.
     fn end_pipe(&mut self, at: &mut Cwd) {
-        if self.unit.piped && at.dir != self.unit.at.dir {
+        if self.unit.piped && !at.same(&self.unit.at) {
             let moved = std::mem::replace(at, self.unit.at.clone());
             at.or(moved);
         }
@@ -3167,7 +3215,8 @@ fn git_reads_here(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
         }
     }
     let reads = matches!(args.get(i), Some(&("status" | "diff" | "log" | "show" | "rev-parse" | "blame" | "ls-files" | "describe" | "shortlog" | "merge-base")));
-    if !reads || args[i..].iter().any(|a| ["--ou", "--ext", "--no-in", "--cont", "--ignore-r"].iter().any(|o| a.starts_with(o))) || at.lost || !at.maybe.is_empty() {
+    let names_file = args.get(i) == Some(&"blame") && !values_of(&args[i + 1..], &["-S"], &["-L", "-C", "-M"]).is_empty();
+    if !reads || names_file || args[i..].iter().any(|a| ["--ou", "--ext", "--no-in", "--con", "--ignore-r"].iter().any(|o| a.starts_with(o))) || at.lost || !at.maybe.is_empty() {
         return false;
     }
     let (Some(root), Some(dir)) = (ctx.real_root.as_deref(), git_dir(args, at.dir.as_deref(), ctx).and_then(|d| ctx.budget.real(&d))) else { return false };
@@ -4043,15 +4092,23 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
         if name == "git" {
             // The files git names count from the folder of `-C`; the shell's redirects do not. A
             // `HEAD:.env` is no path of this folder.
-            for dir in git_folders(args).iter().rev() {
-                let reads = f.reads.iter_mut().filter(|w| !w.contains(':'));
-                for w in f.writes[shell..].iter_mut().chain(reads).filter(|w| !w.starts_with(['/', '~', '$', '`'])) {
-                    if !ctx.budget.spend(dir.len() + w.len()) {
-                        return;
-                    }
-                    *w = format!("{dir}/{w}");
+            let from_here = |w: &str| !w.starts_with(['/', '~', '$', '`']);
+            let (mut dir, mut folders) = (String::new(), Vec::new());
+            for step in git_folders(args) {
+                dir = if dir.is_empty() || !from_here(step) { step.to_owned() } else { format!("{dir}/{step}") };
+                if !ctx.budget.spend(dir.len()) {
+                    return;
                 }
+                folders.push(dir.clone());
             }
+            let reads = f.reads.iter_mut().filter(|w| !w.contains(':'));
+            for w in f.writes[shell..].iter_mut().chain(reads).filter(|w| !dir.is_empty() && from_here(w)) {
+                if !ctx.budget.spend(dir.len() + w.len()) {
+                    return;
+                }
+                *w = format!("{dir}/{w}");
+            }
+            f.reads.extend(folders);
         }
     }
     // `rsync` writes to another machine too; every other write names a file here, whatever
@@ -4490,13 +4547,6 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
             reads.extend(pos.iter().skip(usize::from(!given)).map(own));
         }
         "git" => {
-            let mut i = 0;
-            while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-                if *a == "-C" {
-                    reads.extend(args.get(i + 1).map(own));
-                }
-                i += if matches!(*a, "-C" | "-c") { 2 } else { 1 };
-            }
             let skip = 1 + usize::from(pos.first() == Some(&"grep"));
             reads.extend(pos.iter().skip(skip).map(own));
             // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
