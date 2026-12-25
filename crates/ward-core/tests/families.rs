@@ -533,8 +533,8 @@ fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
         "mkdir -p a; f() { cd ROOT/a || return; touch ../f; }",
         "for d in a; do cd missing || exit 1; touch ../etc/f; break; done",
         "if true; then cd missing || exit 1; touch ../etc/f; fi",
-        "for d in a; do cd missing || continue; touch ../etc/f; done",
-        "while true; do if true; then cd missing || break; touch ../etc/f; fi; done",
+        "for d in a; do cd missing || continue; touch ../etc/f; cd ROOT; done",
+        "while true; do if true; then cd missing || break; touch ../etc/f; cd ROOT; fi; done",
         "f() { cd missing || return; touch ../etc/f; }",
         "f()\n{\ncd missing || return\ntouch ../etc/f\n}",
         "function f { cd missing || return; touch ../etc/f; }",
@@ -671,4 +671,83 @@ fn the_folder_above_a_link_is_the_one_above_its_target() {
     }
     std::fs::remove_dir_all(&top).unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A loop runs again from the folder its last pass left, a function from where it is called, and a
+/// trap from wherever the shell is then.
+#[test]
+fn what_runs_again_is_judged_from_every_folder_it_may_run_in() {
+    let root = std::env::current_dir().unwrap().join(format!("../../target/ward-loops-{}/top/app", std::process::id()));
+    std::fs::create_dir_all(root.join("src/a")).unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let at = root.to_str().unwrap();
+    let judge = |command: &str| PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command.replace("ROOT", at) }), cwd: at, repo_root: Some(at) });
+    let danger = [
+        "for i in 1 2; do touch f; cd ..; done",
+        "for ((i=0;i<2;i++)); do touch f; cd ..; done",
+        "while true; do touch f; cd ..; done",
+        "until false; do touch f; cd ..; done",
+        "while cd ..; do :; done; touch f",
+        "while touch f; do cd ..; done",
+        "while touch f && cd ..; do :; done",
+        "cd src/a; for i in 1 2 3; do touch ../f; cd ..; done",
+        "for i in 1 2; do for j in 1 2; do touch f; done; cd ..; done",
+        "for i in 1 2; do touch f; for j in 1 2; do cd ..; done; done",
+        "for i in 1 2; do touch f; cd .. || break; done",
+        "for i in 1 2; do touch f; cd ..; continue; cd ROOT; done",
+        "for i in 1 2; do for j in 1; do touch f; cd ..; continue 2; done; cd ROOT; done",
+        "for i in 1 2; do touch f; if true; then cd ..; fi; done",
+        "for i in 1 2; do touch f; pushd ..; done",
+        "for i in 1 2; do touch f; popd; done",
+        "for i in 1 2; do rm f; touch f; cd $D; done",
+        "(for i in 1 2; do touch f; cd ..; done)",
+        "seq 2 | while read i; do touch f; cd ..; done",
+        "f() { for i in 1 2; do touch f; cd ..; done; }; f",
+        "sh -c 'for i in 1 2; do touch f; cd ..; done'",
+        "eval 'while true; do touch f; cd ..; done'",
+        "for i in 1 2; do touch f; eval 'cd ..'; done",
+        // A function runs in the folder of its call, and may leave the shell in another.
+        "f() { touch f; }; cd ..; f",
+        "f() { touch ../f; }; (cd src; f); f",
+        "function f { touch f; }; cd ..; x=$(f)",
+        "function f { for i in 1 2; do touch f; cd ..; done; }",
+        "f() ( touch f ); cd .. && f",
+        "f() { touch f; cd ..; }; f; f",
+        "f() { cd ..; }; cd src; f; f; touch f",
+        "f() { touch f; cd ..; f; }; f",
+        "if true; then function f { cd src; touch f; }; fi; cd ..; touch f",
+        "while function go { cd src; }; true; do touch ../f; done",
+        "g() { touch f; }; f() { cd ..; g; }; f",
+        // A trap runs later, wherever the shell is.
+        "trap 'touch f' EXIT; cd ..",
+        "trap 'rm -rf src' EXIT",
+        "clean() { touch f; }; trap clean EXIT; cd ..",
+        "trap 'cd ..' DEBUG; touch f",
+        // With `CDPATH`, a relative `cd` may land anywhere.
+        "CDPATH=.. cd lib; touch f",
+        "export CDPATH=/tmp; cd lib; touch f",
+    ];
+    let fine = [
+        "for i in 1 2; do touch f; done",
+        "for i in 1 2; do (cd ..; ls); touch f; done",
+        "cd src; for i in 1 2; do touch ../f; done",
+        "for i in 1 2; do cd ROOT/src; touch ../f; done",
+        "for i in 1 2; do cd ROOT/src && touch ../f; done",
+        "for i in 1 2; do touch f; cd ROOT/src; done",
+        "for d in a b; do (cd src && touch ../f); done",
+        "while true; do cd ROOT; touch f; break; done",
+        "f() { touch f; }; f; cd src; f",
+        "f() { ls; }; cd src; f; touch ../f",
+        "f() ( cd ..; ls ); f; f; touch f",
+        "trap 'touch f' EXIT; ls",
+        "trap - EXIT; touch f",
+        "clean() { touch f; }; trap clean EXIT; ls",
+        "CDPATH= cd ./src; touch ../f",
+    ];
+    let red = |command: &str| matches!(judge(command), Verdict::Escalate { level: RiskLevel::RedZone, .. });
+    let missed: Vec<&str> = danger.into_iter().filter(|c| !red(c)).collect();
+    let alarms: Vec<&str> = fine.into_iter().filter(|c| red(c)).collect();
+    std::fs::remove_dir_all(root.ancestors().nth(2).unwrap()).unwrap();
+    assert!(missed.is_empty() && alarms.is_empty(), "missed: {missed:#?}\nfalse alarms: {alarms:#?}");
 }
