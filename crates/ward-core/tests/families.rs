@@ -282,6 +282,8 @@ fn a_sed_script_is_read_to_its_end_or_asked_about() {
         "sed 's/[[:alpha:]/]/g#/w .git/hooks/pre-commit' notes.txt",
         "sed -i 's/[[=a=]/]/g#/w .git/hooks/pre-commit' notes.txt",
         "sed 's/[^][.a.]/]/g#/w .git/hooks/pre-commit' notes.txt",
+        // Only the first `^` turns a class around.
+        "sed 's/[/][^^]/x/w .git/hooks/pre-commit\n#]/y/' notes.txt",
     ]);
     for command in ["sed '/x/s/x/y/ e' notes.txt", "sed '/x/s/x/y/e; /y/mp' notes.txt", "sed '/x/m e rm -rf src' notes.txt", "sed '/x/w out.txt; /y/mp' notes.txt", "sed 's/[[:alpha:]/]/ls#/e' notes.txt", "sed '/x/k' notes.txt", r#"sed -n "$(cat n),+3p" notes.txt"#] {
         assert!(matches!(verdict(command), Verdict::Escalate { .. }), "{command}");
@@ -290,6 +292,7 @@ fn a_sed_script_is_read_to_its_end_or_asked_about() {
         "sed -n '/x/ I p' notes.txt",
         "sed -n '1~2p' notes.txt",
         "sed 's/[^/]*$//; s/[[:space:]]*$//' notes.txt",
+        "sed 's/[^^]*$//' notes.txt",
         "sed -E 's/[[:alnum:]_/]+/x/g' notes.txt",
         "sed 's/a;w/b/g' notes.txt",
         "sed -n '/^fn a/,/^}/p' src/main.rs",
@@ -402,6 +405,9 @@ fn git_in_another_folder_only_reads_this_repo() {
         "git -C src reset --hard",
         "git -C -C -C .git log --output=hooks/pre-commit",
         "git -C .aws show credentials",
+        "git -C src blame -S ../.env a",
+        "git blame -S .env a",
+        "git blame -wS.env a",
     ]);
     for command in [
         "git -C .git log",
@@ -472,12 +478,40 @@ fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
     let danger = ["cd missing || cd ..; touch ../etc/f".to_owned()]
         .into_iter()
         .chain(["break", "continue", "return", "exit | true", "{ return; }"].map(|stop| format!("cd ..; cd {app}/missing || {stop}; touch ../etc/f")))
-        .chain([format!("cd ..; for i in 1; do (cd {app}/missing || break; touch ../etc/f); done")]);
+        .chain(
+            [
+                "for i in 1; do (cd APP/missing || break; touch ../etc/f); done",
+                // `break` leaves the loop, and `return` the function, from the folder before the `cd`.
+                "while true; do cd APP/missing || break; done; touch ../etc/f",
+                "for i in 1; do { cd APP/missing || continue; }; done; touch ../etc/f",
+                "f() { for i in 1; do cd APP/missing || return; done; }; f; touch ../etc/f",
+                // A function is no part of the loop around it, and a pattern of `case` starts none.
+                "for i in 1; do f() { cd APP/missing || break; touch ../etc/f; }; f; done",
+                "case x in x) { cd APP/missing || return; touch ../etc/f; } ;; esac",
+                "case x in (x) { cd APP/missing || return; touch ../etc/f; } ;; esac",
+                // A `cd` that never ran, or ran in one place of two.
+                "true || cd APP && touch ../etc/f",
+                "if false; then cd APP || exit; fi; touch ../etc/f",
+                "! cd APP/missing && touch ../etc/f",
+                "cd APP/missing && true | true || touch ../etc/f",
+                "cd APP/missing && (true) || touch ../etc/f",
+                // The body of a function runs when it is called, however it is written.
+                "f() { mkdir -p APP; cd APP; }; touch ../etc/f",
+                "f()\n{ cd APP; }\ntouch ../etc/f",
+                "function f { cd APP; }; touch ../etc/f",
+                "function f\n{\ncd APP\n}\ntouch ../etc/f",
+            ]
+            .map(|c| format!("cd ..; {}", c.replace("APP", app))),
+        );
     let fine = [
         "cd missing || exit 1; touch ../etc/f",
+        "[ -d missing ] && cd missing || exit 1; touch ../etc/f",
+        "if true; then cd missing || exit 1; touch ../etc/f; fi",
         "for d in a; do cd missing || continue; touch ../etc/f; done",
         "while true; do if true; then cd missing || break; touch ../etc/f; fi; done",
         "f() { cd missing || return; touch ../etc/f; }",
+        "f()\n{\ncd missing || return\ntouch ../etc/f\n}",
+        "function f { cd missing || return; touch ../etc/f; }",
         "cd missing || mkdir -p missing && cd missing; touch f",
     ];
     let red = |command: &str| matches!(judge(command), Verdict::Escalate { level: RiskLevel::RedZone, .. });

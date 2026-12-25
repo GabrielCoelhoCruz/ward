@@ -1372,10 +1372,12 @@ struct Walk<'a> {
     chained: bool,
     /// Where the shell still is if the last `cd` did not happen.
     doubt: Option<Cwd>,
-    /// Right after a `||`: where the shell is if that `cd` worked.
+    /// Past a `||` in that list: where the shell is if what stands before it worked.
     worked: Option<Cwd>,
     /// The operator or keyword before the next command.
     last: String,
+    /// A `!` stands before the next command.
+    negated: bool,
     /// No command since the last operator, so a newline here is only space.
     fresh: bool,
 }
@@ -1385,8 +1387,15 @@ struct Walk<'a> {
 struct Unit {
     first: usize,
     at: Cwd,
+    /// The doubt before it.
+    doubt: Option<Cwd>,
     piped: bool,
+    /// Behind a `!`.
+    negated: bool,
 }
+
+/// In [`Walk::last`], the name of a function whose body comes next.
+const HEAD: &str = "f()";
 
 /// A bracket or block keyword still open.
 struct Block {
@@ -1398,18 +1407,26 @@ struct Block {
     at: Cwd,
     list: Cwd,
     chained: bool,
+    doubt: Option<Cwd>,
+    worked: Option<Cwd>,
+    /// Where a `break` or a `return` after a failed `cd` leaves it from.
+    left: Option<Cwd>,
 }
 
 impl<'a> Walk<'a> {
     fn new(at: &Cwd, budget: &'a Budget) -> Self {
-        Self { budget, open: Vec::new(), unit: Unit { first: 0, at: at.clone(), piped: false }, input: None, list: at.clone(), chained: false, doubt: None, worked: None, last: String::new(), fresh: true }
+        Self { budget, open: Vec::new(), unit: Unit { first: 0, at: at.clone(), doubt: None, piped: false, negated: false }, input: None, list: at.clone(), chained: false, doubt: None, worked: None, last: String::new(), negated: false, fresh: true }
     }
 
     /// Moves `at` to where command `i` runs, and gives the commands that feed it.
     fn before(&mut self, s: &Simple, i: usize, at: &mut Cwd) -> Range<usize> {
         self.operators(&s.sep, i, at);
+        if let [function, _, open, ..] = &s.words[..] && function.text == "function" && open.text == "{" {
+            self.last = HEAD.to_owned();
+            self.begin("{", i, None, at);
+        }
         let fed = self.input.take();
-        self.unit = Unit { first: fed.as_ref().map_or(i, |f| f.start), at: at.clone(), piped: fed.is_some() };
+        self.unit = Unit { first: fed.as_ref().map_or(i, |f| f.start), at: at.clone(), doubt: self.doubt.clone(), piped: fed.is_some(), negated: std::mem::take(&mut self.negated) };
         fed.or_else(|| self.blocks().iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i)
     }
 
@@ -1422,29 +1439,42 @@ impl<'a> Walk<'a> {
     fn after(&mut self, s: &Simple, at: &mut Cwd, ctx: &Ctx) {
         self.fresh = false;
         let word = s.words.first().map_or("", |w| w.text.as_str());
-        let worked = self.worked.take();
-        // Outside a loop or a function these print a warning and go on.
-        let inside = |own: fn(&Block) -> bool| self.blocks().iter().rev().take_while(|b| b.by != "(").any(own);
-        let stops = match word {
-            "exit" => true,
-            "return" => inside(|b| b.body),
-            "break" | "continue" => inside(|b| matches!(b.by, "for" | "select" | "while" | "until")),
-            _ => false,
+        // `cd x || exit`: past it, the `cd` worked. Outside a loop or a function the other words print a
+        // warning and go on; inside, what comes after the loop or the function may start from here.
+        let leaves = match word {
+            "break" | "continue" => self.blocks().iter().rposition(|b| b.body || matches!(b.by, "(" | "for" | "select" | "while" | "until")).filter(|&k| !self.open[k].body && self.open[k].by != "("),
+            "return" => self.blocks().iter().rposition(|b| b.body || b.by == "(").filter(|&k| self.open[k].body),
+            _ => None,
         };
-        if self.last == "||" && stops {
-            // `cd x || exit`: past it, the `cd` worked.
+        if self.last == "||" && (word == "exit" || leaves.is_some()) {
+            if let Some(b) = leaves.and_then(|k| self.open.get_mut(k)) {
+                match &mut b.left {
+                    Some(left) => left.or(at.clone()),
+                    none => *none = Some(at.clone()),
+                }
+            }
             self.doubt = None;
-            if let Some(there) = worked {
-                *at = there;
+            if let Some(there) = &self.worked {
+                *at = there.clone();
             }
         }
         if at.dir != self.unit.at.dir {
             let gone = |dir: &str| ctx.root.as_deref().is_some_and(|r| !ctx.budget.no_folder(r)) && ctx.budget.no_folder(dir);
             // A `( … )` around it takes the change back, so what decides if it runs stands inside.
             let may_not_run = self.chained || self.blocks().iter().rev().take_while(|b| b.by != "(").any(|b| b.chained || b.by != "{");
-            if may_not_run || at.dir.as_deref().is_some_and(gone) {
-                self.doubt.get_or_insert_with(|| self.unit.at.clone());
+            if may_not_run || at.dir.iter().chain(&at.maybe).any(|d| gone(d)) {
+                match &mut self.doubt {
+                    Some(doubt) => doubt.or(self.unit.at.clone()),
+                    none => *none = Some(self.unit.at.clone()),
+                }
             }
+            if self.unit.negated {
+                // `! cd x && b`: `b` runs when the `cd` failed.
+                at.or(self.unit.at.clone());
+            }
+        }
+        if word == "function" && s.words.len() == 2 {
+            self.last = HEAD.to_owned();
         }
         if let Some(by) = ["for", "select", "case"].into_iter().find(|k| *k == word) {
             let reads = self.unit.piped.then(|| self.unit.first..self.unit.first + 1);
@@ -1454,9 +1484,9 @@ impl<'a> Walk<'a> {
 
     fn begin(&mut self, by: &'static str, first: usize, reads: Option<Range<usize>>, at: &Cwd) {
         // `f() { … }`: the body runs when the function is called, if it is.
-        let body = by == "{" && self.last == ")";
+        let body = by == "{" && self.last == HEAD;
         let chained = self.chained || body;
-        self.open.push(Block { by, body, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained });
+        self.open.push(Block { by, body, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained, doubt: self.doubt.clone(), worked: self.worked.take(), left: None });
         self.chained = false;
     }
 
@@ -1467,7 +1497,7 @@ impl<'a> Walk<'a> {
                 "|" | "|&" => {
                     // What feeds a pipe runs in a shell of its own.
                     *at = self.unit.at.clone();
-                    self.doubt = None;
+                    self.doubt = self.unit.doubt.clone();
                     self.input = Some(self.unit.first..i);
                 }
                 "(" | "{" | "if" | "while" | "until" => {
@@ -1490,21 +1520,43 @@ impl<'a> Walk<'a> {
                         if op == ")" {
                             *at = b.at.clone();
                         }
+                        self.doubt = b.doubt.clone();
+                        self.worked = b.worked;
+                        if let Some(left) = b.left {
+                            at.or(left);
+                        }
+                        if at.dir != b.at.dir && (b.chained || !matches!(b.by, "(" | "{")) {
+                            // It may not have run at all, also when `cd x || exit` in it left no doubt.
+                            at.or(b.at.clone());
+                        }
                         (self.list, self.chained) = (b.list, b.chained);
-                        self.unit = Unit { first: b.reads.as_ref().map_or(b.first, |r| r.start), at: b.at, piped: b.reads.is_some() };
-                        self.last = op.to_owned();
+                        self.unit = Unit { first: b.reads.as_ref().map_or(b.first, |r| r.start), at: b.at, doubt: b.doubt, piped: b.reads.is_some(), negated: false };
+                        self.last = if op == ")" && b.first == i { HEAD } else { op }.to_owned();
                         self.fresh = false;
                         continue;
                     }
+                }
+                "!" => {
+                    self.negated = true;
+                    continue;
                 }
                 _ if self.fresh => continue,
                 "&&" | "||" => {
                     self.end_pipe(at);
                     self.chained = true;
-                    // What follows a `cd` that failed runs where the shell was.
-                    if let Some(old) = self.doubt.clone().filter(|_| op == "||") {
-                        self.worked = Some(at.clone());
-                        at.or(old);
+                    if op == "||" {
+                        // What follows a `cd` that failed runs where the shell was.
+                        let there = at.clone();
+                        if let Some(old) = self.doubt.clone() {
+                            at.or(old);
+                        }
+                        match &mut self.worked {
+                            Some(worked) => worked.or(there),
+                            none => *none = Some(there),
+                        }
+                    } else if let Some(there) = self.worked.take() {
+                        // `a || cd x && b`: when `a` works, `b` runs with no `cd`.
+                        at.or(there);
                     }
                 }
                 "&" => {
@@ -1516,6 +1568,11 @@ impl<'a> Walk<'a> {
                     self.settle(at);
                     self.list = at.clone();
                     self.chained = false;
+                    if self.last == HEAD {
+                        // The body may stand on the next line.
+                        self.fresh = true;
+                        continue;
+                    }
                 }
             }
             self.last = op.to_owned();
@@ -1534,6 +1591,7 @@ impl<'a> Walk<'a> {
     /// The end of a list, after which a `cd` in it may not have happened.
     fn settle(&mut self, at: &mut Cwd) {
         self.end_pipe(at);
+        self.worked = None;
         if let Some(old) = self.doubt.take() {
             at.or(old);
         }
@@ -4451,6 +4509,10 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
                 }
             }
             let i = git_sub(args);
+            // `blame -S file` prints the lines of a file it cannot use; in `log` it is a text.
+            if matches!(args.get(i), Some(&("blame" | "annotate"))) {
+                reads.extend(values_of(&args[i + 1..], &["-S"], &["-L", "-C", "-M"]).iter().map(own));
+            }
             if matches!(args.get(i), Some(&("archive" | "format-patch"))) {
                 writes.extend(values_of(&args[i + 1..], &["-o", "--output", "--output-directory"], &[]).iter().map(own));
             }
@@ -4828,7 +4890,7 @@ impl SedReader<'_> {
                 self.i += 1;
             } else if c == b'[' && brackets {
                 // A `]` first in the class is a letter of it.
-                self.skip(b"^");
+                self.i += usize::from(self.peek() == b'^');
                 self.i += usize::from(self.peek() == b']');
                 while self.i < self.b.len() && self.b[self.i] != b']' {
                     self.i += 1;
