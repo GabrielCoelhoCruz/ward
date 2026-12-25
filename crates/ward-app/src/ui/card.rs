@@ -947,13 +947,6 @@ mod tests {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
     }
 
-    /// Some changed line of the card's diff lies outside the card's scroll view.
-    fn a_diff_line_is_hidden(rt: &Runtime<Rail>) -> bool {
-        let [_, top, _, h] = rect(rt, "card-scroll");
-        let lines = rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("diff-line-card-")));
-        lines.into_iter().any(|e| e.rect[1] < top - 0.5 || e.rect[1] + e.rect[3] > top + h + 0.5)
-    }
-
     /// The card's view is at the end of its body.
     fn at_the_end(rt: &Runtime<Rail>) -> bool {
         let [_, top, _, h] = rect(rt, "card-scroll");

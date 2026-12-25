@@ -6806,10 +6806,6 @@ mod tests {
     // review; a destructive one sends on one press, skips its review when cut, or forgets that
     // the second press is pinned to what armed; a file edit sends before its diff has shown.
 
-    fn rm1(answer: Answer) -> Outgoing {
-        Outgoing::Answer { to: Reply::opencode_permission("rm1", "rm1-a", vec![]), answer }
-    }
-
     #[test]
     fn allow_on_a_command_that_destroys_nothing_sends_on_the_first_press() {
         let mut rt = runtime_of(demo::stakes_rail());

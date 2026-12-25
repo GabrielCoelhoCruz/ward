@@ -627,7 +627,7 @@ fn a_live_sessions_starting_checkpoint_survives_more_than_the_default_number() {
     checkpoint::create(repo.path(), "done", "Edit", "an old session", 500).unwrap().unwrap();
     repo.write("a.txt", "before the run\n");
     let start = checkpoint::create(repo.path(), "long", "Edit", "run start", 1_000).unwrap().unwrap();
-    let session = |i: u64| if i % 3 == 0 { "other" } else { "long" };
+    let session = |i: u64| if i.is_multiple_of(3) { "other" } else { "long" };
     let steps = checkpoint::DEFAULT_KEEP as u64 + 10;
     history::seed(repo.path(), (0..steps - 5).map(|i| (2_000 + i, session(i).into(), format!("n{i}"))));
     for i in steps - 5..steps {
