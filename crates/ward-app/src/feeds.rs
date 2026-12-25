@@ -1710,13 +1710,16 @@ mod tests {
 
     #[test]
     fn a_broken_service_keeps_its_backoff_and_a_new_service_file_ends_it() {
-        let answers: [(&str, fn() -> Fake); 4] = [("401", || Fake::Json(401, "{}".into())), ("500", || Fake::Json(500, "{}".into())), ("closes", || Fake::Close), ("resets", || Fake::Reset)];
-        for (how, answer) in answers {
+        for how in ["401", "500", "closes", "resets"] {
             let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let n = asked.clone();
             let broken = fake(move |_| {
                 n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                answer()
+                match how {
+                    "closes" => Fake::Close,
+                    "resets" => Fake::Reset,
+                    status => Fake::Json(status.parse().unwrap(), "{}".into()),
+                }
             });
             let file = temp_file(&format!("broken-{how}"), None);
             write_service(&file, &broken.url);
