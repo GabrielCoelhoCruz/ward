@@ -828,6 +828,56 @@ fn undo_keeps_an_ignored_file_that_the_agent_unignored() {
     assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
 }
 
+/// The same, once `git add -A` has staged the file: git reports no staged file as ignored unless
+/// it is told to look at the rules alone.
+#[test]
+fn undo_keeps_an_ignored_file_that_the_agent_unignored_and_staged() {
+    let repo = Repo::seeded();
+    repo.write(".gitignore", "target/\n.env\n");
+    repo.commit_all("ignore .env");
+    repo.write(".env", "SECRET=1\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "edit .gitignore", 1_000).unwrap().unwrap();
+
+    repo.write(".gitignore", "target/\n");
+    repo.git(&["add", "-A"]);
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read(".gitignore").as_deref(), Some("target/\n.env\n"));
+    assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
+}
+
+/// Tools mark their folders with a `.gitignore` that ignores itself too (`.venv`, `.mypy_cache`). No
+/// checkpoint holds it, so once it is staged it looks like one the agent added: it stays, and so do
+/// the files it ignores.
+#[test]
+fn undo_keeps_a_folder_that_ignores_itself_and_was_staged_since() {
+    let repo = Repo::seeded();
+    repo.write("cache/.gitignore", "*\n");
+    repo.write("cache/data", "mine\n");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "git add -f", 1_000).unwrap().unwrap();
+    assert!(!repo.files_in(&cp.commit_oid).iter().any(|f| f.starts_with("cache/")));
+
+    repo.git(&["add", "-f", "cache"]);
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+    assert_eq!(repo.read("cache/data").as_deref(), Some("mine\n"));
+    assert_eq!(repo.read("cache/.gitignore").as_deref(), Some("*\n"));
+}
+
+/// The rules that count are the checkpoint's: ones the agent added since keep nothing of its own.
+/// The folder's name is one that no ignore file of the person running this test has.
+#[test]
+fn undo_removes_staged_files_that_only_a_new_gitignore_ignores() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "install", 1_000).unwrap().unwrap();
+    repo.write("web/made-by-the-agent/x.js", "x\n");
+    repo.git(&["add", "-A"]);
+    repo.write("web/.gitignore", "made-by-the-agent/\n");
+
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert!(!repo.path().join("web").exists());
+}
+
 impl Repo {
     /// A git repository of its own at `rel`, holding `f.txt`; with `commit`, `f.txt` is committed.
     fn nested(&self, rel: &str, commit: bool) {
