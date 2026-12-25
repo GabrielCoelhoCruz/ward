@@ -659,6 +659,10 @@ impl Rail {
     pub fn take_finished_runs(&mut self) -> Vec<Finished> {
         let mut finished = Vec::new();
         for (key, started) in std::mem::take(&mut self.running) {
+            // What the run before offered: its Undo would take this run back too.
+            self.diff_stats.remove(&key);
+            self.undo_armed.remove(&key);
+            self.undone.remove(&key);
             if let Some(s) = self.board.get(&key)
                 && !s.stale
                 && matches!(s.base, Base::Idle | Base::Done)
@@ -4065,6 +4069,24 @@ mod tests {
             assert_eq!(label(&rt, "undo-long").as_deref(), Some(say::UNDO), "open={open} alert={alert}");
             assert_eq!(label(&rt, "diff-stat-long").as_deref(), Some("+2 -1 · 1f"));
         }
+    }
+
+    #[test]
+    fn a_new_run_takes_away_the_undo_of_the_one_before() {
+        let mut r = demo::idle_strip();
+        let key = working(&mut r, "long", 600);
+        r.take_finished_runs();
+        finish(&mut r, &key, ward_core::Base::Done);
+        r.take_finished_runs();
+        r.set_changes(key.clone(), Some(Changes { stat: "+2 -1 · 1f".into(), checkpoint: "1-0".into() }));
+        // The next run is too short for an Undo of its own.
+        let key = working(&mut r, "long", 30);
+        r.take_finished_runs();
+        finish(&mut r, &key, ward_core::Base::Done);
+        assert!(r.take_finished_runs().is_empty());
+        r.open = true;
+        let rt = runtime_of(r);
+        assert!(rt.find("undo-long").is_none() && rt.find("diff-stat-long").is_none(), "that Undo would take back both runs and name only the first");
     }
 
     #[test]
