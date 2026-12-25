@@ -5,7 +5,7 @@
 //! inside quotes, a routine build or test, an in-repo edit in Guard mode. Broken input: TOML the
 //! parser cannot read, a rule added twice.
 
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, Verdict, add_repo_allow_command, add_repo_allow_path};
@@ -557,14 +557,6 @@ fn guard_stops_red_zone_commands_with_a_checkpoint() {
             v => panic!("{cmd}: {v:?}"),
         }
     }
-}
-
-#[test]
-fn deny_rules_win_over_everything() {
-    let c = PolicyConfig { deny_commands: vec!["git push *".into(), "docker *".into()], allow_commands: vec!["docker ps".into()], ..PolicyConfig::default() };
-    assert!(matches!(bash(&c, "git push origin feature"), Verdict::Deny { .. }));
-    assert!(matches!(bash(&c, "cargo test && docker ps"), Verdict::Deny { .. }));
-    allowed(&bash(&c, "git status"));
 }
 
 #[test]

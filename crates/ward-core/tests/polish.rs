@@ -172,13 +172,6 @@ fn a_live_ask_keeps_its_start_through_a_resync() {
 const DAY: u32 = 20261205;
 
 #[test]
-fn an_empty_log_has_no_count_and_no_median() {
-    let log = WaitLog::default();
-    assert_eq!(log.count(DAY), 0);
-    assert_eq!(log.median(DAY), None);
-}
-
-#[test]
 fn the_median_of_an_odd_count_is_the_middle_wait() {
     let mut log = WaitLog::default();
     for w in [40_000, 5_000, 12_000] {

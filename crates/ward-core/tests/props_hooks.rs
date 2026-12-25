@@ -91,9 +91,10 @@ enum Line {
     Hunk(String),
 }
 
-/// A line's text: anything but a line break.
+/// A line's text: anything but a line break. Codex reads a CR before the newline as part of the
+/// break, so a text never ends in one.
 fn line_text() -> Gen<String> {
-    text().map(|t| t.replace('\n', ""))
+    text().map(|t| t.replace('\n', "").trim_end_matches('\r').to_owned())
 }
 
 fn line() -> Gen<Line> {

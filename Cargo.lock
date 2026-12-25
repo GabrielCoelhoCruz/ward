@@ -4072,10 +4072,19 @@ dependencies = [
 name = "ward-core"
 version = "0.3.0"
 dependencies = [
- "libc",
  "serde",
  "serde_json",
  "tear-pbt",
+]
+
+[[package]]
+name = "ward-core-tests"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tear-pbt",
+ "ward-core",
 ]
 
 [[package]]

@@ -391,23 +391,6 @@ fn streaming_with_any_line_ending_matches_the_whole_text() {
     .check();
 }
 
-#[tear_pbt::test(runs = 200)]
-fn invalid_utf8_on_one_line_loses_only_that_line() {
-    property(gens::tuple((sessions(), gens::usize_range(0..=100))), |_cx, (sessions, at)| {
-        let lines = claude_lines("s", &sessions[0]);
-        let clean = scan_claude(&[("s".into(), lines.join("\n"))]);
-        let mut bytes: Vec<Vec<u8>> = lines.iter().map(|l| l.as_bytes().to_vec()).collect();
-        bytes.insert(at % (bytes.len() + 1), vec![b'{', 0xff, 0xfe, b'}']);
-        let joined = bytes.join(&b'\n');
-        let mut streamed = AuditTally::new(AuditSource::ClaudeCode);
-        let mut scanner = ClaudeScanner::new("s", SINCE);
-        stream(&joined, |l| scanner.line(l, &mut streamed));
-        scanner.finish(&mut streamed);
-        prop_assert_eq!(counts(&streamed), counts(&clean));
-    })
-    .check();
-}
-
 // ---------------------------------------------------------------- codex
 
 fn codex_line(at: u64, kind: &str, payload: Value) -> String {

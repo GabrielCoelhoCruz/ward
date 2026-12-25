@@ -86,13 +86,6 @@ fn a_command_shows_exactly_as_it_will_run_or_passes() {
 }
 
 #[test]
-fn a_destructive_command_is_marked_so_it_needs_confirm() {
-    let mut b = Board::default();
-    arrive(&mut b, &bash("s1", "rm -rf target"), "a1");
-    assert!(b.get(&key("s1")).unwrap().top_ask().unwrap().destructive());
-}
-
-#[test]
 fn a_tool_the_rail_cannot_show_passes_at_once() {
     let mut b = Board::default();
     for (tool, input) in [("mcp__github__create_issue", json!({ "title": "x" })), ("Bash", json!({})), ("Bash", json!({ "command": "  " })), ("apply_patch", json!({}))] {

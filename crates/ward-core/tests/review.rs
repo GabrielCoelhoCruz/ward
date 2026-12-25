@@ -3,7 +3,7 @@
 //! commands run through `cargo` and `open`, wrappers, writes after a `cd` nobody can follow, and
 //! commands built to outlast the hook. Each case asserts what the policy decides.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

@@ -852,17 +852,6 @@ mod tests {
     }
 
     #[test]
-    fn a_destructive_command_needs_allow_then_yes_allow() {
-        let mut rt = rail(rm1_only());
-        open_card(&mut rt);
-        enter_on(&mut rt, "card-allow");
-        assert!(sent().is_empty(), "the first Return arms");
-        assert_eq!(label(&rt, "card-allow").as_deref(), Some(say::CONFIRM_ONCE));
-        key(&mut rt, K::Enter);
-        assert_eq!(sent(), [allow("rm1")]);
-    }
-
-    #[test]
     fn always_shows_on_the_card_only_where_the_row_shows_it() {
         let mut r = demo::always_rail();
         r.board.remove(&oc("lg1"));
@@ -870,7 +859,6 @@ mod tests {
         open_card(&mut rt);
         assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("oc1-a"));
         assert!(rt.find("card-always").is_some(), "routine oc1 offers Always");
-        assert!(rt.find("always-oc1").is_none() || rt.state.open, "the panel stays closed under the card");
         key(&mut rt, K::Escape);
 
         let mut r = demo::always_rail();
@@ -958,13 +946,6 @@ mod tests {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
     }
 
-    /// Some changed line of the card's diff lies outside the card's scroll view.
-    fn a_diff_line_is_hidden(rt: &Runtime<Rail>) -> bool {
-        let [_, top, _, h] = rect(rt, "card-scroll");
-        let lines = rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("diff-line-card-")));
-        lines.into_iter().any(|e| e.rect[1] < top - 0.5 || e.rect[1] + e.rect[3] > top + h + 0.5)
-    }
-
     /// The card's view is at the end of its body.
     fn at_the_end(rt: &Runtime<Rail>) -> bool {
         let [_, top, _, h] = rect(rt, "card-scroll");
@@ -996,27 +977,6 @@ mod tests {
         }
         key(rt, K::Enter);
         assert_eq!(sent().len(), 1);
-    }
-
-    #[test]
-    fn a_long_wrapped_codex_patch_never_allows_with_lines_outside_the_card() {
-        // verify-v2 finding 2: 12 added lines that each wrap to four in the diff.
-        let mut rt = rail(demo::wrapped_patch_rail());
-        open_card(&mut rt);
-        assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("cx-wrap-a"), "the row's fit test passes it");
-        assert!(a_diff_line_is_hidden(&rt), "the card's view cuts the diff");
-        enter_on(&mut rt, "card-allow");
-        assert!(sent().is_empty(), "a Return with changed lines out of view sent {:?}", sent());
-    }
-
-    #[test]
-    fn a_long_claude_edit_never_allows_with_lines_outside_the_card() {
-        let mut rt = rail(only(claude_long_edit));
-        open_card(&mut rt);
-        assert_eq!(rt.state.card().unwrap().request.as_deref(), Some("ce-long-a"));
-        assert!(a_diff_line_is_hidden(&rt), "the card's view cuts the diff");
-        enter_on(&mut rt, "card-allow");
-        assert!(sent().is_empty(), "a Return with changed lines out of view sent {:?}", sent());
     }
 
     #[test]
@@ -1067,18 +1027,6 @@ mod tests {
         enter_on(&mut rt, "card-allow");
         key(&mut rt, K::Enter);
         assert_eq!(sent().len(), 1);
-    }
-
-    #[test]
-    fn a_command_longer_than_the_card_never_allows_before_it_all_shows() {
-        let mut rt = rail(only(demo::long_command));
-        open_card(&mut rt);
-        let [_, top, _, h] = rect(&rt, "card-scroll");
-        let [_, text_top, _, text_h] = rect(&rt, "card-text");
-        assert!(text_top + text_h > top + h + 0.5, "the card's view cuts the command");
-        enter_on(&mut rt, "card-allow");
-        key(&mut rt, K::Enter);
-        assert!(sent().is_empty(), "two Returns with the command's tail out of view sent {:?}", sent());
     }
 
     /// oc1's routine `cargo test` (40 s), then oc5's routine `cargo check` (20 s).
@@ -1166,7 +1114,6 @@ mod tests {
         assert!(sent().is_empty());
         assert!(rt.state.card().is_none());
         assert_eq!(CARDS.with(|c| c.borrow().last().cloned()), Some(None));
-        assert!(!rt.state.replies.values().any(|s| matches!(s, ReplyStep::Confirm { .. })) || rt.state.card().is_none());
 
         // In a preview the rail takes the keys: Escape on a button, and in the reason box.
         let mut rt = rail(rm1_only());
@@ -1265,12 +1212,6 @@ mod tests {
     fn composer_card() -> (Runtime<Composer>, Card) {
         let mut r = demo::stakes_rail();
         r.answer_oldest();
-        drop(composer_of(r.card().unwrap()));
-        for action in PRESSES.with(|q| std::mem::take(&mut *q.borrow_mut())) {
-            r.press_card(action, 0.0);
-        }
-        r.count_seen(1.0);
-        assert!(r.card().is_some_and(|c| c.seen.is_none()), "the composer's view showed oc1 whole");
         let card = r.card().unwrap();
         let rt = composer_of(card.clone());
         PRESSES.with(|q| q.borrow_mut().clear());

@@ -1,0 +1,18 @@
+# ward-core's integration tests. A package of their own, because a profile covers a whole package:
+# ward-core builds optimized (see the root Cargo.toml), and its tests take 7 times longer to build
+# that way.
+[package]
+name = "ward-core-tests"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[test]]
+name = "all"
+path = "all.rs"
+
+[dev-dependencies]
+libc = "0.2"
+serde_json.workspace = true
+tear-pbt.workspace = true
+ward-core.workspace = true

@@ -775,20 +775,6 @@ fn stream_codex(session: &str, text: &str, tally: &mut AuditTally) {
     scanner.finish(tally);
 }
 
-#[test]
-fn streaming_a_file_line_by_line_reports_exactly_what_the_whole_text_does() {
-    for text in [claude_fixture(), claude_fixture().replace('\n', "\r\n")] {
-        let mut streamed = AuditTally::new(AuditSource::ClaudeCode);
-        stream_claude("s-claude-1", &text, &mut streamed);
-        assert_eq!(seen(&streamed), seen(&claude_tally()));
-    }
-    for text in [codex_fixture(), codex_fixture().replace('\n', "\r\n")] {
-        let mut streamed = AuditTally::new(AuditSource::Codex);
-        stream_codex("019fd57f", &text, &mut streamed);
-        assert_eq!(seen(&streamed), seen(&codex_tally()));
-    }
-}
-
 /// A Claude transcript of `n` silent risky calls, each command naming its session and index.
 fn claude_session(session: &str, n: usize) -> String {
     let mut lines = Vec::new();

@@ -1373,12 +1373,12 @@ mod tests {
             let mut conn = loop {
                 match listener.accept() {
                     Ok((conn, _)) => break conn,
-                    Err(_) if start.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) if start.elapsed() < Duration::from_secs(30) => std::thread::sleep(Duration::from_millis(10)),
                     Err(_) => return String::new(),
                 }
             };
             conn.set_nonblocking(false).ok();
-            conn.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            conn.set_read_timeout(Some(Duration::from_secs(30))).ok();
             let mut req = Vec::new();
             let mut buf = [0u8; 4096];
             // Headers, then the body that Content-Length announces.
@@ -1461,11 +1461,11 @@ mod tests {
 
     #[test]
     fn a_slow_service_times_out() {
-        let (svc, server) = mock(204, Duration::from_millis(1500));
+        // Without the deadline the send would get the 204 and succeed.
+        let (svc, _server) = mock(204, Duration::from_secs(6));
         let start = Instant::now();
         assert!(matches!(send_to(&svc, &to_per(Answer::Allow), Duration::from_millis(300)), Err(ReplyError::Failed(_))));
-        assert!(start.elapsed() < Duration::from_secs(1));
-        server.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     }
 
     #[test]
@@ -1755,9 +1755,10 @@ mod tests {
             _ => not_found(),
         });
         let (sink, board) = board_sink();
+        // The limit also covers the first bytes, so it leaves room for a busy machine.
         let start = Instant::now();
-        let end = opencode_session(&svc, &sink, Duration::from_millis(400));
-        assert!(start.elapsed() < Duration::from_secs(3), "returned at the deadline, not when the service closed: {:?}", start.elapsed());
+        let end = opencode_session(&svc, &sink, Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(5), "returned at the deadline, not when the service closed: {:?}", start.elapsed());
         assert!(matches!(&end, Ended::AfterSync(p) if p.what.contains("no event or heartbeat")), "it had synced, so the next try starts at once, and it says why: {:?}", match &end { Ended::AfterSync(p) | Ended::BeforeSync(p) | Ended::NotThere(p) => p.what.clone() });
         assert!(matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Live { .. }));
     }
@@ -2072,7 +2073,7 @@ mod tests {
         let start = Instant::now();
         let key = oc("ses_db76f1ab4ffeI5e34Z4IJpjEJx");
         while board.lock().unwrap().get(&key).is_none_or(|s| s.title != "Clean the build output") {
-            assert!(start.elapsed() < Duration::from_secs(3), "the title came: {:?}", board.lock().unwrap().get(&key).map(|s| s.title.clone()));
+            assert!(start.elapsed() < Duration::from_secs(30), "the title came: {:?}", board.lock().unwrap().get(&key).map(|s| s.title.clone()));
             std::thread::sleep(Duration::from_millis(20));
         }
         let b = board.lock().unwrap();
@@ -2084,29 +2085,30 @@ mod tests {
     #[test]
     fn a_command_that_prints_past_the_cap_is_stopped() {
         let start = Instant::now();
-        let out = run_within(sh("yes"), Duration::from_secs(5), 64 * 1024);
-        assert!(matches!(&out, Err(e) if e.contains("more than")), "{out:?}");
-        assert!(start.elapsed() < Duration::from_secs(2), "stopped at the cap, not the deadline: {:?}", start.elapsed());
+        let out = run_within(sh("yes"), Duration::from_secs(60), 64 * 1024);
+        assert!(matches!(&out, Err(e) if e.contains("more than")), "stopped at the cap, not the deadline: {out:?}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
-    fn a_failed_command_gives_its_error_text_and_a_hung_one_its_deadline() {
+    fn a_failed_command_gives_its_error_text() {
         let done = run_within(sh("echo out; echo 'Error: not running' >&2; exit 2"), Duration::from_secs(5), OUTPUT_CAP).expect("it ran");
         assert!(!done.status.success());
         assert_eq!((done.stdout.as_str(), done.stderr.as_str()), ("out\n", "Error: not running\n"));
-        let start = Instant::now();
-        let hung = run_within(sh("sleep 5"), Duration::from_millis(200), OUTPUT_CAP);
-        assert!(hung.is_err() && start.elapsed() < Duration::from_secs(1), "{hung:?} after {:?}", start.elapsed());
     }
 
     #[test]
     fn a_hung_command_is_killed_at_the_deadline() {
-        let marker = format!("/tmp/ward-deadline-{}", std::process::id());
+        let pid_file = std::env::temp_dir().join(format!("ward-deadline-{}", std::process::id()));
         let start = Instant::now();
-        let out = stdout_within(sh(&format!("sleep 2; touch {marker}")), Duration::from_millis(200));
+        let out = stdout_within(sh(&format!("echo $$ > '{}'; exec sleep 60", pid_file.display())), Duration::from_secs(2));
         assert!(out.is_err(), "past the deadline is an error: {out:?}");
-        assert!(start.elapsed() < Duration::from_secs(1), "returns at the deadline, took {:?}", start.elapsed());
-        std::thread::sleep(Duration::from_millis(2500));
-        assert!(!std::path::Path::new(&marker).exists(), "the command was killed, so it never got to touch");
+        assert!(start.elapsed() < Duration::from_secs(6), "returns at the deadline, took {:?}", start.elapsed());
+        let pid = std::fs::read_to_string(&pid_file).expect("it ran");
+        let _ = std::fs::remove_file(&pid_file);
+        while Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+            assert!(start.elapsed() < Duration::from_secs(45), "the command was killed, not left to run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

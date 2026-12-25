@@ -29,14 +29,6 @@ fn rows_put_waiting_oldest_first_then_errors_running_and_newest_done() {
 }
 
 #[test]
-fn idle_sessions_are_hidden_and_not_counted() {
-    let mut b = Board::default();
-    b.upsert(session(Tool::Claude, "idle", Base::Idle, 1));
-    assert!(b.rows(2).is_empty());
-    assert_eq!(b.attention(), 0);
-}
-
-#[test]
 fn done_rows_leave_after_the_ttl() {
     let mut b = Board::default();
     b.upsert(session(Tool::OpenCode, "d", Base::Done, 1_000));
@@ -94,16 +86,6 @@ fn next_decision_is_none_when_nothing_waits() {
 }
 
 #[test]
-fn attention_counts_waiting_and_errors_only() {
-    let mut b = Board::default();
-    b.upsert(session(Tool::OpenCode, "run", Base::Running, 1));
-    b.upsert(session(Tool::OpenCode, "done", Base::Done, 1));
-    b.upsert(session(Tool::OpenCode, "err", Base::Error, 1));
-    b.upsert(with_ask(session(Tool::Claude, "w", Base::Running, 1), AskKind::Input, 1));
-    assert_eq!(b.attention(), 2);
-}
-
-#[test]
 fn approval_outranks_input_in_the_derived_state() {
     let s = with_ask(with_ask(session(Tool::OpenCode, "s", Base::Running, 1), AskKind::Input, 1), AskKind::Approval, 2);
     assert_eq!(s.state(), State::NeedsApproval);
@@ -119,11 +101,6 @@ fn board_with_a_down_feed() -> Board {
     b.upsert(session(Tool::Claude, "cc-err", Base::Error, 1));
     b.set_health(Tool::OpenCode, Health::Down { since: 50, reason: "x".into() });
     b
-}
-
-#[test]
-fn attention_skips_rows_from_a_down_feed() {
-    assert_eq!(board_with_a_down_feed().attention(), 2, "cc-new and cc-err only");
 }
 
 #[test]

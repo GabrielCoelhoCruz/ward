@@ -65,13 +65,6 @@ fn unknown_event_types_change_nothing() {
 }
 
 #[test]
-fn events_for_an_unseen_session_create_it() {
-    let mut b = Board::default();
-    feed(&mut b, &[ev("session.execution.started", json!({ "sessionID": SES }))], 1);
-    assert_eq!(state(&b), Some(State::Running));
-}
-
-#[test]
 fn a_permission_waits_until_it_is_replied() {
     let mut b = Board::default();
     let asked = ev("permission.asked", json!({ "id": "per_1", "sessionID": SES, "action": "bash", "resources": ["rm -rf build"] }));

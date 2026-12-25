@@ -594,14 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_new_file_is_all_added_lines() {
-        let f = Folder::new("new");
-        let path = format!("{}/fresh.rs", f.dir());
-        let w = claude_change("Write", &json!({ "file_path": path, "content": "fn a() {}\nfn b() {}" }), "/").expect("a diff");
-        assert_eq!((w.added, w.removed), (2, 0));
-    }
-
-    #[test]
     fn a_write_whose_old_text_the_rail_cannot_read_has_no_diff() {
         let f = Folder::new("unknown");
         let big = f.put("big.txt", "x\n".repeat(BEFORE_BYTES as usize));

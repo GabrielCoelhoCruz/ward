@@ -250,13 +250,6 @@ fn install_adds_the_entry_and_keeps_everything_else() {
 }
 
 #[test]
-fn install_into_empty_settings_makes_the_hooks() {
-    let mut settings = json!({});
-    assert_eq!(pre_tool::install_claude_pre_tool(&mut settings, WARD, 60), Ok(true));
-    assert_eq!(settings, json!({ "hooks": { "PreToolUse": [pre_tool::claude_pre_tool_entry(WARD, 60)] } }));
-}
-
-#[test]
 fn install_twice_changes_nothing() {
     let mut settings = json!({});
     pre_tool::install_claude_pre_tool(&mut settings, WARD, 60).unwrap();

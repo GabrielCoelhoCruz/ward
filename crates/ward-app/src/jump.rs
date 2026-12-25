@@ -521,12 +521,12 @@ mod tests {
         tx.send(()).unwrap();
         let start = std::time::Instant::now();
         while GATE.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let (done, ran) = std::sync::mpsc::channel();
         assert!(one_at_a_time(&GATE, move || done.send(()).unwrap()), "after it ends, the next click runs");
-        ran.recv_timeout(std::time::Duration::from_secs(2)).expect("it ran");
+        ran.recv_timeout(std::time::Duration::from_secs(30)).expect("it ran");
     }
 
     #[test]

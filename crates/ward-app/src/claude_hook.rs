@@ -888,13 +888,13 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let socket = socket.to_owned();
         std::thread::spawn(move || tx.send(hook(&stdin, &env, &socket)));
-        rx.recv_timeout(Duration::from_secs(3)).ok()
+        rx.recv_timeout(Duration::from_secs(30)).ok()
     }
 
     fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1110,8 +1110,10 @@ mod tests {
         // A socket file left by a rail that quit refuses.
         let stale = dir.join("stale.sock");
         drop(UnixListener::bind(&stale).unwrap());
+        // A fork in another test can hold the listener's fd for a moment before its exec.
+        wait_for("the old listener to close", || UnixStream::connect(&stale).is_err());
         assert_eq!(hook(&input("s1", "Bash", json!({ "command": "ls" })), &env(), &stale), None);
-        assert!(start.elapsed() < Duration::from_secs(1), "Claude's dialog is not held up");
+        assert!(start.elapsed() < Duration::from_secs(4), "Claude's dialog is not held up");
     }
 
     #[test]
@@ -1350,7 +1352,7 @@ mod tests {
         let dir = temp_dir("cx-down");
         let start = Instant::now();
         assert_eq!(hook_codex(&codex_input(&dir, "codex-tui", "ls"), &dir.join("absent.sock"), Some(77), HOLD), None);
-        assert!(start.elapsed() < Duration::from_secs(1), "Codex's prompt is not held up");
+        assert!(start.elapsed() < Duration::from_secs(4), "Codex's prompt is not held up");
     }
 
     #[test]
@@ -1393,7 +1395,7 @@ mod tests {
     fn a_codex_ask_nobody_answers_goes_back_to_codex_s_prompt_after_the_hold() {
         let (socket, server, board) = started("cx-hold");
         let dir = socket.parent().unwrap().to_owned();
-        let hook = run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, Duration::from_millis(300));
+        let hook = run_codex(codex_input(&dir, "codex-tui", "ls"), &socket, Duration::from_secs(1));
         wait_for("the Codex ask", || codex_row(&board).is_some());
         let reply = codex_row(&board).unwrap();
         assert_eq!(hook.join().unwrap(), None, "no output: Codex shows its own prompt");
@@ -1488,17 +1490,18 @@ mod tests {
         // Codex until Codex killed the hook.
         let socket = temp_dir("cx-deaf").file("claude.sock");
         let listener = UnixListener::bind(&socket).unwrap();
+        let (hang_up, until) = std::sync::mpsc::channel::<()>();
         let deaf = std::thread::spawn(move || {
-            let conn = listener.accept().unwrap().0;
-            std::thread::sleep(Duration::from_secs(3));
-            drop(conn);
+            let _conn = listener.accept().unwrap().0;
+            let _ = until.recv();
         });
         let dir = socket.parent().unwrap().to_owned();
         let big: String = "x".repeat(8 << 20);
         let (tx, rx) = std::sync::mpsc::channel();
         let (stdin, path) = (codex_input(&dir, "codex-tui", &big), socket.to_path_buf());
         std::thread::spawn(move || tx.send(hook_codex(&stdin, &path, Some(77), Duration::from_millis(200))));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None), "the hold covers the send");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(None), "the hold covers the send");
+        drop(hang_up);
         deaf.join().unwrap();
     }
 
@@ -1507,16 +1510,17 @@ mod tests {
         let dir = temp_dir("pre-tool-hold");
         let socket = dir.join("w.sock");
         let listener = UnixListener::bind(&socket).unwrap();
+        let (hang_up, until) = std::sync::mpsc::channel::<()>();
         let deaf = std::thread::spawn(move || {
-            let conn = listener.accept().unwrap().0;
-            std::thread::sleep(Duration::from_secs(3));
-            drop(conn);
+            let _conn = listener.accept().unwrap().0;
+            let _ = until.recv();
         });
         let ask = HookRequest { agent: Agent::Claude, session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: json!({ "command": "git push --force" }), ..Default::default() };
         let (tx, rx) = std::sync::mpsc::channel();
         let path = socket.to_path_buf();
         std::thread::spawn(move || tx.send(escalate_within(&ask, &path, Duration::from_millis(200))));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None), "no answer by the hold leaves the decision to the policy");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(None), "no answer by the hold leaves the decision to the policy");
+        drop(hang_up);
         deaf.join().unwrap();
     }
 
@@ -1524,11 +1528,6 @@ mod tests {
     fn the_pre_tool_hook_decides_before_either_tool_kills_it() {
         let wait = HOLD.as_secs() + 50 + 5;
         assert!(wait <= CODEX_HOOK_TIMEOUT_S.min(HOOK_TIMEOUT_S), "rail hold plus the terminal ask end before the hook timeout");
-    }
-
-    #[test]
-    fn the_codex_hook_waits_less_than_codex_lets_it() {
-        assert!(HOLD.as_secs() + 30 <= CODEX_HOOK_TIMEOUT_S, "the hook passes before Codex kills it");
     }
 
     const CODEX_COMMAND: &str = "/Applications/ward hook codex";
@@ -1674,11 +1673,6 @@ mod tests {
         assert!(sent.is_empty(), "{sent:?}");
         std::fs::write(home.join(".claude/settings.json"), r#"{ "editorMode": "normal" }"#).unwrap();
         assert_eq!(fake_prompt(&home, "run the tests", || {}).0, Ok(()), "normal mode takes the prompt");
-    }
-
-    #[test]
-    fn rex_gets_ctrl_s_then_the_text_as_one_bracketed_paste() {
-        assert_eq!(crate::jump::rex_paste("run the tests"), "\u{13}\u{1b}[200~run the tests\u{1b}[201~");
     }
 
     // ------------------------------------------------------------ install

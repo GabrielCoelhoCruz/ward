@@ -615,7 +615,7 @@ mod tests {
     fn wait_for(board: &Arc<Mutex<Board>>, what: &str, ok: impl Fn(&Board) -> bool) {
         let start = Instant::now();
         while !ok(&board.lock().unwrap()) {
-            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -639,12 +639,11 @@ mod tests {
             let id = card["id"].as_str().unwrap().to_owned();
             let item = json!({ "item": { "type": "approval_request", "requestId": "r1", "requestKind": "command", "prompt": "touch rail-a.txt" } });
             ws.send(Message::Text(json!({ "_tag": "Exit", "requestId": id, "exit": { "_tag": "Success", "value": item } }).to_string().into())).unwrap();
-            std::thread::sleep(Duration::from_secs(2));
         });
         let (sink, board) = board_sink();
         let mut after = None;
         let feed = std::thread::spawn(move || {
-            let end = stream(&server, "tok-1", &sink, &mut after, &mut Cards::default(), Duration::from_millis(1500));
+            let end = stream(&server, "tok-1", &sink, &mut after, &mut Cards::default(), Duration::from_secs(30));
             (end, after)
         });
         wait_for(&board, "the card", |b| b.get(&t3k("t1")).and_then(|s| s.top_ask()).is_some_and(|a| a.summary == "command: touch rail-a.txt"));
@@ -688,13 +687,12 @@ mod tests {
             assert_eq!(card["tag"], "orchestration.getTurnItem", "{card}");
             let item = json!({ "item": { "type": "approval_request", "requestId": "r1", "requestKind": "command", "prompt": "touch a.txt" } });
             ws.send(Message::Text(json!({ "_tag": "Exit", "requestId": card["id"], "exit": { "_tag": "Success", "value": item } }).to_string().into())).unwrap();
-            std::thread::sleep(Duration::from_secs(2));
         });
         let (sink, board) = board_sink();
         let (mut after, mut cards) = (None, Cards::default());
-        stream(&server, "tok", &sink, &mut after, &mut cards, Duration::from_millis(800));
+        stream(&server, "tok", &sink, &mut after, &mut cards, Duration::from_secs(30));
         assert!(board.lock().unwrap().get(&t3k("t1")).and_then(|s| s.top_ask()).is_some_and(|a| a.reply.is_none()), "no card yet");
-        stream(&server, "tok", &sink, &mut after, &mut cards, Duration::from_millis(800));
+        stream(&server, "tok", &sink, &mut after, &mut cards, Duration::from_secs(30));
         let b = board.lock().unwrap();
         let ask = b.get(&t3k("t1")).and_then(|s| s.top_ask()).unwrap();
         assert_eq!(ask.summary, "command: touch a.txt");
@@ -708,13 +706,14 @@ mod tests {
             recv(ws, seen);
             ws.send(chunk(json!([snapshot(7, json!([]))]))).unwrap();
             recv(ws, seen);
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(10));
         });
         let (sink, board) = board_sink();
         let mut after = Some(5);
         let start = Instant::now();
-        let end = stream(&server, "tok", &sink, &mut after, &mut Cards::default(), Duration::from_millis(400));
-        assert!(start.elapsed() < Duration::from_secs(2), "ended at the deadline: {:?}", start.elapsed());
+        let end = stream(&server, "tok", &sink, &mut after, &mut Cards::default(), Duration::from_secs(1));
+        // The handshake's own limit is 5 s.
+        assert!(start.elapsed() < Duration::from_secs(4), "ended at the deadline: {:?}", start.elapsed());
         assert!(matches!(&end, End::Down { reason, synced: true } if reason.what.contains("sent nothing")), "{end:?}");
         assert_eq!(after, Some(7));
         let sub: Value = serde_json::from_str(&seen.lock().unwrap().texts[0]).unwrap();
@@ -862,10 +861,10 @@ mod tests {
         assert_eq!(send_to(&server, "stale", &deny(), REPLY_TIMEOUT), Err(Sent::Unauthorized));
         let (server, _) = fake(|ws, seen| {
             recv(ws, seen);
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(10));
         });
         let start = Instant::now();
         assert_eq!(send_to(&server, "tok", &deny(), Duration::from_millis(300)), Err(Sent::Reply(ReplyError::Failed("timed out".into()))));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     }
 }

@@ -3,6 +3,8 @@
 //! shell or the tool accepts, so a bypass session never runs it unseen; safe in-repo work stays
 //! out of the Red Zone; and no input makes the check panic.
 
+use crate::support;
+
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 use ward_core::policy::{PolicyConfig, ToolCall, Verdict};
@@ -380,7 +382,7 @@ fn a_short_command_is_judged_in_well_under_the_hook_timeout() {
     property(gens::vec(word, 20..=40), |cx, words| {
         let command = format!("find . {}", words.join(" "));
         cx.collect(if words.iter().filter(|w| w.starts_with('-')).count() > 15 { "over 15 chained" } else { "15 or fewer" });
-        let start = std::time::Instant::now();
+        let start = support::Work::start();
         let _ = red_shell(&command);
         let took = start.elapsed();
         prop_assert!(took < std::time::Duration::from_secs(10), "took {took:?}: {command}");

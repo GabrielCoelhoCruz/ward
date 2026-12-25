@@ -842,6 +842,7 @@ mod tests {
 
     #[test]
     fn a_typed_reply_posts_a_queued_message() {
+        let _one = lock(&KEY_TESTS); // another test's poll would prune ANSWERED
         let (url, seen) = mock(vec![("/threads/jam_01idleunread/message", 200, ADMIT)]);
         let to = Reply { route: Route::Capy { thread: "jam_01idleunread".into(), ask: "evt_x".into() }, shape: Shape::Question { question: String::new(), field: String::new(), choices: vec![], custom: true } };
         let out = Outgoing::Answer { to, answer: Answer::Text("Yes, bump it.".into()) };
@@ -1070,8 +1071,10 @@ mod tests {
 
     #[test]
     fn the_live_api_takes_only_https() {
-        let e = Api::at("http://api.capy.ai/api/v1", ApiKey::parse(SECRET).unwrap(), true).get("/projects").unwrap_err();
+        let (url, seen) = mock(vec![("/projects", 200, PROJECTS)]);
+        let e = Api::at(&url, ApiKey::parse(SECRET).unwrap(), true).get("/projects").unwrap_err();
         assert!(matches!(e, CallError::Offline(_)), "{e:?}");
+        assert!(lock(&seen).is_empty(), "the key never left over plain HTTP");
     }
 
     #[test]

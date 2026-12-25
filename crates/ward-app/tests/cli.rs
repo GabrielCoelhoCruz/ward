@@ -4,7 +4,7 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// `ward args…`'s exit code, stdout and stderr, or `None` if it still ran after 10 seconds (the
+/// `ward args…`'s exit code, stdout and stderr, or `None` if it still ran after 60 seconds (the
 /// rail opened).
 fn ward(args: &[&str]) -> Option<(i32, String, String)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ward"))
@@ -16,7 +16,7 @@ fn ward(args: &[&str]) -> Option<(i32, String, String)> {
         .unwrap();
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > Duration::from_secs(60) {
             let _ = child.kill();
             let _ = child.wait();
             return None;

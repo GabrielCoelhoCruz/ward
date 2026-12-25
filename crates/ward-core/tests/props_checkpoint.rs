@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tear_pbt::prelude::*;
 use ward_core::checkpoint;
+
+use crate::history;
 
 /// Paths the operations write; `a` and `a/inner` make a file turn into a folder and back.
 const PATHS: [&str; 10] = ["a", "a/inner", "b.txt", "d/x", "d/e/z", "sp ace.txt", "ünï.txt", "-dash", "new\nline", "d"];
@@ -100,11 +103,9 @@ impl Sandbox {
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("keep.txt"), "outside\n").unwrap();
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        for (key, value) in [("user.name", "Test"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
-            git(&repo, &["config", key, value]);
-        }
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let mut config = fs::OpenOptions::new().append(true).open(repo.join(".git/config")).unwrap();
+        config.write_all(b"[user]\n\tname = Test\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n").unwrap();
         let sb = Self { root, repo, outside };
         sb.set_gitignore(false);
         if commit {
@@ -220,7 +221,6 @@ impl Sandbox {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            use std::io::Write;
             child.stdin.take().unwrap().write_all(&input).unwrap();
             let out = child.wait_with_output().unwrap();
             String::from_utf8_lossy(&out.stdout).split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>()
@@ -315,10 +315,10 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
 
         after.iter().for_each(|op| sb.apply(op));
         let pre_undo_tree = sb.tree();
-        let (_, ignored_pre) = sb.split();
+        let (seen_pre, ignored_pre) = sb.split();
         let index_pre = git(&sb.repo, &["ls-files", "-s", "-z"]);
         let state_pre = sb.git_state()[1..].to_vec();
-        cx.collect(if pre_undo_tree == sb.tree() && seen_at_cp == sb.split().0 { "no change" } else { "changed" });
+        cx.collect(if seen_at_cp == seen_pre { "no change" } else { "changed" });
 
         let refs_pre = git(&sb.repo, &["for-each-ref", "refs/ward/"]);
         let res = checkpoint::restore(&sb.repo, Some(&cp.id), 2_000);
@@ -392,10 +392,7 @@ fn checkpoints_taken_at_once_all_survive_with_unique_ids() {
         let sb = Sandbox::new(true);
         // With `many`, the history is near the cap, so each create also prunes.
         let existing = if many { checkpoint::DEFAULT_KEEP - 2 } else { 0 };
-        for i in 0..existing {
-            fs::write(sb.repo.join("b.txt"), format!("{i}\n")).unwrap();
-            checkpoint::create(&sb.repo, "s", "Bash", "seed", i as u64).unwrap().unwrap();
-        }
+        history::seed(&sb.repo, (0..existing as u64).map(|i| (i, "s".into(), "seed".into())));
         fs::write(sb.repo.join("b.txt"), "concurrent\n").unwrap();
         cx.collect(if same_ms { "same ms" } else { "distinct ms" });
         let results: Vec<_> = std::thread::scope(|s| {
@@ -411,11 +408,10 @@ fn checkpoints_taken_at_once_all_survive_with_unique_ids() {
             prop_assert!(r.is_ok(), "a parallel create failed: {r:?}");
         }
         let made: Vec<_> = results.into_iter().filter_map(|r| r.ok().flatten()).collect();
-        prop_assert!(!made.is_empty());
+        prop_assert_eq!(made.len(), threads, "each session gets its own checkpoint");
         let list = checkpoint::list(&sb.repo, 1_000).unwrap();
-        let mut ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
-        let n = ids.len();
-        ids.dedup();
+        let n = list.len();
+        let ids: std::collections::BTreeSet<&str> = list.iter().map(|c| c.id.as_str()).collect();
         prop_assert_eq!(ids.len(), n, "no id twice");
         prop_assert!(list.windows(2).all(|w| w[0].created_ms >= w[1].created_ms), "newest first");
         // Each create prunes by what it saw, so parallel ones may leave a few over the cap.
