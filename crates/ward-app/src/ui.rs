@@ -4068,6 +4068,24 @@ mod tests {
     }
 
     #[test]
+    fn a_new_run_takes_away_the_undo_of_the_one_before() {
+        let mut r = demo::idle_strip();
+        let key = working(&mut r, "long", 600);
+        r.take_finished_runs();
+        finish(&mut r, &key, ward_core::Base::Done);
+        r.take_finished_runs();
+        r.set_changes(key.clone(), Some(Changes { stat: "+2 -1 · 1f".into(), checkpoint: "1-0".into() }));
+        // The next run is too short for an Undo of its own.
+        let key = working(&mut r, "long", 30);
+        r.take_finished_runs();
+        finish(&mut r, &key, ward_core::Base::Done);
+        assert!(r.take_finished_runs().is_empty());
+        r.open = true;
+        let rt = runtime_of(r);
+        assert!(rt.find("undo-long").is_none() && rt.find("diff-stat-long").is_none(), "that Undo would take back both runs and name only the first");
+    }
+
+    #[test]
     fn a_click_on_a_finished_alert_opens_its_session() {
         let mut rt = runtime(false);
         let key = ward_core::Key::new(Tool::Claude, "cc3");
