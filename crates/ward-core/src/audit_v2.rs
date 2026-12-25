@@ -958,9 +958,8 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "scp" => add(out, NetworkExfil, "scp"),
-        // `-i`, `-i.bak`, `-pi`, `-ni`.
-        "sed" | "perl" if args.iter().any(|a| a.starts_with("--in-place") || (a.starts_with('-') && a.chars().skip(1).take_while(|c| "pnlawsiErz".contains(*c)).any(|c| c == 'i'))) => {
-            for p in edited_files(args) {
+        "sed" => {
+            for p in crate::risk::sed_writes(args).iter().filter(|p| !matches!(p.as_str(), "" | "/dev/null" | "/dev/stdout" | "/dev/stderr")) {
                 write_target(p, out);
             }
         }
@@ -995,6 +994,9 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             let inline = args.iter().any(|a| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print" | "eval"));
             if inline {
                 code_findings(&args.join(" "), out);
+            }
+            for p in if prog == "perl" { perl_edits(args) } else { Vec::new() } {
+                write_target(p, out);
             }
         }
         "rimraf" => add(out, RecursiveDelete, "rmSync"),
@@ -1301,26 +1303,30 @@ fn output_file<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
     })
 }
 
-/// The files `sed -i` or `perl -i` edits: what is no option, no script and not the empty suffix macOS
-/// takes as a word of its own (`sed -i '' /x/d file`).
-fn edited_files<'a>(args: &[&'a str]) -> Vec<&'a str> {
-    let (mut files, mut scripted, mut i) = (Vec::new(), false, 0);
+/// The files `perl -i` edits. A letter's value may stand in its own word: `-i.bak`, `-Mstrict`, `-F:`.
+fn perl_edits<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let (mut files, mut scripted, mut in_place, mut i) = (Vec::new(), false, false, 0);
     while let Some(&a) = args.get(i) {
         i += 1;
-        let cluster = !a.starts_with("--") && !a.starts_with("-i");
-        if a.starts_with("--expression") || a.starts_with("--file") || (a.starts_with('-') && cluster && a.contains(['e', 'f', 'E'])) {
-            scripted = true;
-            // The script is the next word, unless this one holds it (`-es/a/b/`).
-            i += usize::from(!a.contains('=') && a.ends_with(['e', 'f', 'E']) || matches!(a, "--expression" | "--file"));
-        } else if !a.starts_with('-') && !a.is_empty() {
+        let Some(letters) = a.strip_prefix('-') else {
             files.push(a);
+            continue;
+        };
+        match letters.find(['e', 'E', 'i', 'I', 'm', 'M', 'F', 'x']).map(|k| (letters.as_bytes()[k], k + 1 == letters.len())) {
+            Some((b'e' | b'E', last)) => {
+                scripted = true;
+                // The script is the next word, unless this one holds it.
+                i += usize::from(last);
+            }
+            Some((b'i', _)) => in_place = true,
+            _ => {}
         }
     }
-    // Perl with no `-e` runs its first word as a script file.
+    // With no `-e` it runs its first word as a script file.
     if !scripted && !files.is_empty() {
         files.remove(0);
     }
-    files
+    if in_place { files } else { Vec::new() }
 }
 
 fn write_method(m: &str) -> bool {
@@ -1421,7 +1427,7 @@ fn harmless_segment(seg: &Segment) -> bool {
     match program_name(program).as_str() {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
         // Its script can run a command (`e`) or write a file (`w`).
-        "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place") && crate::risk::sed_edits_text(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>()),
+        "sed" => crate::risk::sed_prints(args),
         // A program file may run anything; an inline one is read.
         "awk" | "gawk" | "mawk" | "nawk" => !args.iter().any(|a| matches!(*a, "-f" | "--file") || (a.starts_with("-f") && a.len() > 2) || awk_runs_or_writes(a)),
         // With a name or `-F file` it sets the host name.

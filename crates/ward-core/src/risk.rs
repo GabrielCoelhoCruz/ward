@@ -4687,7 +4687,6 @@ fn sed_args<'a>(args: &[&'a str], bsd: bool) -> SedArgs<'a> {
             continue;
         }
         out.late |= !out.files.is_empty();
-        out.in_place |= short(a, 'i');
         let Some((name, value)) = option(a, VALUED, true) else { continue };
         let next = args.get(i).copied();
         match name {
@@ -4748,6 +4747,17 @@ fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
     // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
     out.writes.extend(gnu.suffixes.iter().filter(|v| v.contains('/')).map(|v| v.replace('*', "x")));
     out
+}
+
+/// `sed args` only edits text and prints it, and changes no file.
+pub(crate) fn sed_prints(args: &[&str]) -> bool {
+    let edit = sed_edit(args, &Budget::new(None));
+    edit.text_only && edit.writes.is_empty()
+}
+
+/// The files `sed args` writes: the ones it edits in place, and those its script names.
+pub(crate) fn sed_writes(args: &[&str]) -> Vec<String> {
+    sed_edit(args, &Budget::new(None)).writes
 }
 
 /// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.
