@@ -408,6 +408,8 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 struct Service {
     url: String,
     auth: String,
+    /// The process that wrote the file, when the file names one.
+    pid: Option<i32>,
 }
 
 /// The background service writes its URL and password here (OpenCode v2.4.4).
@@ -429,7 +431,8 @@ fn read_service_at(path: &std::path::Path) -> Result<Service, Problem> {
     }
     let password = v.get("password").and_then(Value::as_str).unwrap_or_default();
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
-    Ok(Service { url, auth })
+    let pid = v.get("pid").and_then(Value::as_i64).and_then(|pid| i32::try_from(pid).ok());
+    Ok(Service { url, auth, pid })
 }
 
 /// `url` is plain HTTP to loopback, the only place the rail sends OpenCode's password.
@@ -650,12 +653,14 @@ fn opencode_feed(file: &std::path::Path, sink: &Sink, look: Duration, mut backof
     let mut shown: Option<Problem> = None;
     let mut seen = file_stamp(file);
     loop {
-        let end = match read_service_at(file) {
-            Ok(svc) => opencode_session(&svc, sink, EVENT_SILENCE),
-            Err(reason) => Ended::NotThere(reason),
+        let (end, left_behind) = match read_service_at(file) {
+            Ok(svc) => (opencode_session(&svc, sink, EVENT_SILENCE), svc.pid.is_some_and(|pid| !process_runs(pid))),
+            Err(reason) => (Ended::NotThere(reason), false),
         };
+        // Another program may take the port of a service that has ended, and would get its password:
+        // only a new file, not that port, is looked for at every look.
         let wait = match end {
-            Ended::NotThere(_) => look,
+            Ended::NotThere(_) if !left_behind => look,
             _ => {
                 backoff = next_backoff(backoff, &end);
                 backoff
@@ -1252,7 +1257,7 @@ mod tests {
             let _ = write!(conn, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             String::from_utf8_lossy(&req).into_owned()
         });
-        (Service { url, auth: "Basic b3BlbmNvZGU6cHc=".into() }, server)
+        (Service { url, auth: "Basic b3BlbmNvZGU6cHc=".into(), pid: None }, server)
     }
 
     fn per() -> Reply {
@@ -1323,7 +1328,7 @@ mod tests {
     #[test]
     fn a_refused_send_makes_no_request() {
         // Port 9 has no listener: a request would fail with a connection error, not these.
-        let svc = Service { url: "http://127.0.0.1:9".into(), auth: String::new() };
+        let svc = Service { url: "http://127.0.0.1:9".into(), auth: String::new(), pid: None };
         let bad = Outgoing::Answer { to: Reply::opencode_permission("ses_1/../x", "per_2", vec![]), answer: Answer::Allow };
         assert_eq!(send_to(&svc, &bad, Duration::from_secs(1)), Err(ReplyError::Failed("bad request id".into())));
         assert_eq!(send_to(&svc, &to_per(Answer::Choose("x".into())), Duration::from_secs(1)), Err(ReplyError::Failed("that answer does not fit this request".into())));
@@ -1452,7 +1457,7 @@ mod tests {
     #[test]
     fn an_unreachable_service_says_how_it_failed() {
         // Port 9 has no listener: refused.
-        let svc = Service { url: "http://127.0.0.1:9".into(), auth: String::new() };
+        let svc = Service { url: "http://127.0.0.1:9".into(), auth: String::new(), pid: None };
         assert_eq!(get_json(&svc, "/api/session/active").err(), Some(problem::opencode_unreachable("http://127.0.0.1:9", Unreachable::Refused)));
         for (status, why) in [(401, Unreachable::Unauthorized), (403, Unreachable::Unauthorized), (500, Unreachable::Status(500))] {
             let (svc, server) = mock(status, Duration::ZERO);
@@ -1502,6 +1507,9 @@ mod tests {
         Json(u16, String),
         /// An event stream: these lines at once, then the connection stays open this long.
         Stream(Vec<String>, Duration),
+        /// No answer: the connection closes, or is reset.
+        Close,
+        Reset,
     }
 
     /// A fake OpenCode service on a local port. Each connection gets its own thread, so the
@@ -1542,11 +1550,30 @@ mod tests {
                             let _ = conn.flush();
                             std::thread::sleep(hold);
                         }
+                        Fake::Close => {}
+                        Fake::Reset => reset(conn),
                     }
                 });
             }
         });
-        Service { url, auth: "Basic b3BlbmNvZGU6cHc=".into() }
+        Service { url, auth: "Basic b3BlbmNvZGU6cHc=".into(), pid: None }
+    }
+
+    /// Closes `conn` so that the other end reads "connection reset", not an end.
+    #[allow(unsafe_code)]
+    fn reset(conn: std::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        let now = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: the socket is open, and the value is a `linger` of the length given.
+        let set = unsafe { libc::setsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const now).cast(), size_of::<libc::linger>() as libc::socklen_t) };
+        assert_eq!(set, 0);
+    }
+
+    /// A free port below the ones the system hands to other tests, another one at each call.
+    fn unused_port() -> u16 {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let first = ((std::process::id() + 100 * CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) % 10_000) as u16;
+        (0..10_000).map(|i| 20_000 + (first + i) % 10_000).find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()).expect("a free port")
     }
 
     fn json_ok(v: Value) -> Fake {
@@ -1668,9 +1695,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1, "the same news is sent once, however often the feed looks");
 
-        // The file of a service that is gone: nothing listens at its port, which is below the ones
-        // the system hands to other tests.
-        let port = 20_000 + (std::process::id() % 10_000) as u16;
+        // Nothing listens at the port the file names.
+        let port = unused_port();
         let url = format!("http://127.0.0.1:{port}");
         write_service(&file, &url);
         assert!(down(problem::opencode_unreachable(&url, Unreachable::Refused)), "the panel names what is wrong now");
@@ -1684,26 +1710,82 @@ mod tests {
 
     #[test]
     fn a_broken_service_keeps_its_backoff_and_a_new_service_file_ends_it() {
-        // 0: the service accepts and drops the connection before it answers.
-        for status in [401, 500, 0] {
+        let answers: [(&str, fn() -> Fake); 4] = [("401", || Fake::Json(401, "{}".into())), ("500", || Fake::Json(500, "{}".into())), ("closes", || Fake::Close), ("resets", || Fake::Reset)];
+        for (how, answer) in answers {
             let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let n = asked.clone();
             let broken = fake(move |_| {
                 n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                assert!(status != 0, "drops the connection");
-                Fake::Json(status, "{}".into())
+                answer()
             });
-            let file = temp_file(&format!("broken-{status}"), None);
+            let file = temp_file(&format!("broken-{how}"), None);
             write_service(&file, &broken.url);
             let (sink, board, _) = counting_sink();
             feed_after_a_long_outage(&file, sink);
             assert!(soon(|| matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Down { .. })));
             std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{status}: one request, then the backoff");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{how}: one request, then the backoff");
 
             write_service(&file, &fake(one_ask).url);
-            assert!(soon(|| shows_the_ask(&board)), "{status}: the new service does not wait for the broken one's turn");
+            assert!(soon(|| shows_the_ask(&board)), "{how}: the new service does not wait for the broken one's turn");
         }
+    }
+
+    /// Asks must not look answerable while the service is gone, also the second time it goes for the
+    /// same reason.
+    #[test]
+    fn a_service_that_goes_again_for_the_same_reason_shows_as_gone_again() {
+        let svc = fake(|path| match one_ask(path) {
+            Fake::Stream(lines, _) => Fake::Stream(lines, Duration::from_millis(50)),
+            other => other,
+        });
+        let file = temp_file("goes-again", None);
+        write_service(&file, &svc.url);
+        let (to_board, board) = board_sink();
+        let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = states.clone();
+        let sink: Sink = Arc::new(move |change| {
+            to_board(change);
+            let state = match board.lock().unwrap().health(Tool::OpenCode) {
+                Health::Down { reason, .. } => reason.what.clone(),
+                Health::Live { .. } => "live".to_owned(),
+                _ => return,
+            };
+            let mut seen = seen.lock().unwrap();
+            if seen.last() != Some(&state) {
+                seen.push(state);
+            }
+        });
+        feed_after_a_long_outage(&file, sink);
+        assert!(soon(|| states.lock().unwrap().len() >= 4), "live, gone, live, gone: {:?}", states.lock().unwrap());
+        let states = states.lock().unwrap();
+        assert_eq!((states[0].as_str(), states[2].as_str()), ("live", "live"));
+        assert_eq!(states[1], states[3], "the same reason twice");
+    }
+
+    /// The password must not go sooner to whatever takes the port of an OpenCode that has ended.
+    #[test]
+    fn the_port_an_ended_service_left_behind_keeps_the_long_wait_and_a_new_file_ends_it() {
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let port = unused_port();
+        let file = temp_file("left-behind", None);
+        std::fs::write(&file, serde_json::json!({ "url": format!("http://127.0.0.1:{port}"), "password": "pw", "pid": ended.id() }).to_string()).unwrap();
+        let (sink, board, _) = counting_sink();
+        feed_after_a_long_outage(&file, sink);
+        assert!(soon(|| matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Down { .. })));
+
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = asked.clone();
+        fake_on(port, move |_| {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            not_found()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "the other program is not asked at every look");
+
+        write_service(&file, &fake(one_ask).url);
+        assert!(soon(|| shows_the_ask(&board)), "a new service shows at the next look");
     }
 
     #[test]
