@@ -168,7 +168,8 @@ fn add_scan(report: &mut AuditReport, scan: Scan, what: &str) {
 
 /// Scans `files` in parallel across CPU cores, giving each worker a contiguous chunk and merging
 /// per-file tallies in file order so output is deterministic and matches a single sequential
-/// scan. A file whose scan panics adds nothing and is counted as failed; the other files still
+/// scan. A file that cannot be read to its end, or whose scan panics, adds nothing and is counted as
+/// failed; the other files still
 /// count.
 fn scan_parallel<F>(files: &[PathBuf], source: AuditSource, scan_one: F) -> Scan
 where
@@ -181,8 +182,8 @@ where
             let mut tally = AuditTally::new(source);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_one(file, &mut tally))) {
                 Ok(Err(Skip::Big)) => scan.big += 1,
-                Ok(_) => scan.tally.merge(tally),
-                Err(_) => scan.failed += 1,
+                Ok(Ok(())) => scan.tally.merge(tally),
+                Ok(Err(Skip::Unreadable)) | Err(_) => scan.failed += 1,
             }
         }
         scan
@@ -213,16 +214,21 @@ enum Skip {
     Unreadable,
 }
 
+/// Reads the next line into `buf`; false at the end of the file.
+fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<bool, Skip> {
+    buf.clear();
+    reader.read_until(b'\n', buf).map(|n| n > 0).map_err(|_| Skip::Unreadable)
+}
+
 fn stream_claude(path: &Path, since: Millis, tally: &mut AuditTally) -> Result<(), Skip> {
     let file = open_capped(path)?;
     let sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("claude");
     let mut reader = BufReader::with_capacity(READ_BUF, file);
     let mut scanner = ClaudeScanner::new(sid, since);
     let mut buf = Vec::with_capacity(4096);
-    while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+    while next_line(&mut reader, &mut buf)? {
         // A stray invalid byte (output cut mid-character) costs only that character.
         scanner.line(&String::from_utf8_lossy(&buf), tally);
-        buf.clear();
     }
     scanner.finish(tally);
     Ok(())
@@ -234,10 +240,9 @@ fn stream_codex(path: &Path, since: Millis, tally: &mut AuditTally) -> Result<()
     let mut reader = BufReader::with_capacity(READ_BUF, file);
     let mut scanner = CodexScanner::new(sid, since);
     let mut buf = Vec::with_capacity(4096);
-    while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+    while next_line(&mut reader, &mut buf)? {
         // A stray invalid byte (output cut mid-character) costs only that character.
         scanner.line(&String::from_utf8_lossy(&buf), tally);
-        buf.clear();
     }
     scanner.finish(tally);
     Ok(())

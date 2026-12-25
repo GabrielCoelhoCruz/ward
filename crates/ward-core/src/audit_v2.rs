@@ -958,8 +958,9 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "scp" => add(out, NetworkExfil, "scp"),
-        "sed" | "perl" if args.iter().any(|a| a.starts_with("-i") || *a == "--in-place") => {
-            for p in pos.iter().skip(1) {
+        // `-i`, `-i.bak`, `-pi`, `-ni`.
+        "sed" | "perl" if args.iter().any(|a| a.starts_with("--in-place") || (a.starts_with('-') && a.chars().skip(1).take_while(|c| "pnlawsiErz".contains(*c)).any(|c| c == 'i'))) => {
+            for p in edited_files(args) {
                 write_target(p, out);
             }
         }
@@ -1298,6 +1299,28 @@ fn output_file<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
         }
         a.split_once('=').filter(|(f, v)| flags.contains(f) && !v.is_empty()).map(|(_, v)| v)
     })
+}
+
+/// The files `sed -i` or `perl -i` edits: what is no option, no script and not the empty suffix macOS
+/// takes as a word of its own (`sed -i '' /x/d file`).
+fn edited_files<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let (mut files, mut scripted, mut i) = (Vec::new(), false, 0);
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        let cluster = !a.starts_with("--") && !a.starts_with("-i");
+        if a.starts_with("--expression") || a.starts_with("--file") || (a.starts_with('-') && cluster && a.contains(['e', 'f', 'E'])) {
+            scripted = true;
+            // The script is the next word, unless this one holds it (`-es/a/b/`).
+            i += usize::from(!a.contains('=') && a.ends_with(['e', 'f', 'E']) || matches!(a, "--expression" | "--file"));
+        } else if !a.starts_with('-') && !a.is_empty() {
+            files.push(a);
+        }
+    }
+    // Perl with no `-e` runs its first word as a script file.
+    if !scripted && !files.is_empty() {
+        files.remove(0);
+    }
+    files
 }
 
 fn write_method(m: &str) -> bool {

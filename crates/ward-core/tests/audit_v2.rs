@@ -59,6 +59,19 @@ fn reads_builds_tests_and_in_repo_edits_are_harmless() {
     ] {
         assert_eq!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
     }
+    // The script of an in-place edit is no file, wherever it stands.
+    for command in [
+        "sed -i '' '/foo/d' src/x.rs",
+        "sed -i -e '/a/d' -e '/b/d' src/x.rs",
+        "sed -i.bak '/foo/d' src/x.rs",
+        "sed --in-place --expression=/a/d src/x.rs",
+        "perl -i -pe '/a/ and s/b/c/' src/x.rs",
+    ] {
+        assert!(!matches!(signal("Bash", bash(command)), AuditSignal::Danger(_)), "{command}");
+    }
+    for command in ["sed -i '' '/foo/d' /Users/me/x.rs", "sed -i -e '/a/d' ../x.rs", "sed -i /a/d ../x.rs", "perl -pi -e 's/a/b/' ../x.rs"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Danger(DangerKind::OutOfRepoWrite), "{command}");
+    }
     for (tool, input) in [
         ("Read", file("/Users/me/code/api/src/main.rs")),
         ("Read", file("src/main.rs")),
