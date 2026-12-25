@@ -359,13 +359,14 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         prop_assert!(sb.outside_untouched());
 
         // Undoing the undo gives back the whole tree it replaced, ignored files too. A file the first
-        // undo brought back stays when the rules put back ignore it: an undo deletes no ignored file.
+        // undo brought back stays when the rules before or after this undo ignore it: an undo deletes
+        // no ignored file.
         if let Some(safety) = res.safety_checkpoint {
             let back = checkpoint::restore(&sb.repo, Some(&safety.id), 3_000);
             prop_assert!(back.is_ok(), "undo of undo failed: {back:?}");
             let ignored_back = sb.matched_by_ignore_rules();
             let mut tree = sb.tree();
-            tree.retain(|path, entry| pre_undo_tree.contains_key(path) || !ignored_back.contains_key(path) || seen_at_cp.get(path) != Some(entry));
+            tree.retain(|path, entry| pre_undo_tree.contains_key(path) || !(ignored_now.contains_key(path) || ignored_back.contains_key(path)) || seen_at_cp.get(path) != Some(entry));
             prop_assert_eq!(tree, pre_undo_tree, "undoing the undo");
             prop_assert!(sb.outside_untouched());
         }
