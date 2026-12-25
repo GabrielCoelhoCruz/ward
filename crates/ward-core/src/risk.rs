@@ -1720,7 +1720,10 @@ impl<'a> Walk<'a> {
                 at.or(self.unit.at.clone());
             }
         }
-        if self.last != HEAD {
+        if self.last == HEAD {
+            // The body began at this command, so the next bracket begins no other.
+            self.last.clear();
+        } else {
             self.word = s.words.last().map_or(String::new(), |w| w.text.clone());
             self.header(s, at);
         }
