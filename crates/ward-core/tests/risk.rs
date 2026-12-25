@@ -723,6 +723,8 @@ fn a_command_built_to_cost_time_is_judged_in_time_that_follows_its_length() {
         ("lists never closed", format!("perl -e 'system {}'", "qw(a b ".repeat(n / 7))),
         ("a subcommand many times", format!("docker {}", "-x compose ".repeat(n / 11))),
         ("a container command many times", format!("docker {}", "-x exec ".repeat(n / 8))),
+        ("a git folder many times", format!("git {}log --output=x", "-C a ".repeat(n / 5))),
+        ("many git folders", format!("git -C src status; {}", "git -C a/b/c log; ".repeat(n / 18))),
         ("a runner many times", format!("pnpm {}", "-x exec ".repeat(n / 8))),
         ("commands in many blocks", format!("{}{}", "{ ".repeat(n / 4), "cd a;".repeat(n / 10))),
         ("ends that close nothing", format!("{}{}", "( ".repeat(n / 4), "} ; ".repeat(n / 8))),

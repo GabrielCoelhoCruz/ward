@@ -354,7 +354,13 @@ fn everyday_commands_of_the_same_shapes_run_unasked() {
         "make check",
         "git --version",
         "git -C . log -3",
-        "git -C src commit -m x",
+        "git -C src log --oneline -S 'fn a' --format='%h %s' -- a",
+        "git --no-pager -C src diff --stat HEAD~1 -- a",
+        "git -C src rev-parse --short HEAD 2>/dev/null",
+        "sed -i 's/{a}/{b}/; s/x w/e/' src/a.rs",
+        "sed -i \"s/import { a } from '..\\/b'/import { c } from '..\\/b'/\" src/a.ts",
+        "(cd src; ls) > names.txt",
+        "cd src && ls & echo x > names.txt",
         "rg --version",
     ]);
 }
@@ -364,8 +370,124 @@ fn a_git_folder_ward_cannot_read_asks() {
     no_danger(&[
         r#"git -C "$DIR" commit -m x"#,
         "git -C ../other commit -m x",
+        "git -C src commit -m x",
     ]);
     for command in [r#"git -C "$DIR" commit -m x"#, "git -C ../other commit -m x", "git -c core.pager=x log", "git grep -On x -- src", "git --exec-path=/tmp/x log", "git --git-dir=/tmp/x status", "git --work-tree=/tmp/x diff", "git --config-env=core.pager=X log"] {
         assert!(matches!(verdict(command), Verdict::Escalate { .. }), "{command}");
+    }
+}
+
+/// `git -C` runs without a question only to read, and only in this repo. What it writes counts from
+/// the folder it names.
+#[test]
+fn git_in_another_folder_only_reads_this_repo() {
+    stop(&[
+        "git -C .git diff --output=hooks/pre-commit",
+        "git -C .git/hooks log -1 --output pre-commit",
+        "git -C src -C ../.git log --output=hooks/pre-commit",
+        "git -C .. diff --output=x",
+        "git -C src log -S '--output' --output=../../x",
+        "git -C src log; rm -rf src",
+        "git -C src log --format=\"$(rm -rf src)\"",
+        "git -C src log > ../x",
+        "git -C src show HEAD:.env",
+        "git -C src reset --hard",
+    ]);
+    for command in [
+        "git -C .git log",
+        "git -C .. status",
+        "git -C src -C ../.. status",
+        "git -C /tmp/x status",
+        "git -C ~ status",
+        "git -C $DIR status",
+        "cd $DIR; git -C src status",
+        "git -C src log -p --output=x.txt",
+        "git -C src log --outp=x.txt",
+        "git -C src diff --ext-diff",
+        "git -C src -p log",
+        "git -C src -c core.fsmonitor=x status",
+        "git -C src --git-dir=/tmp/x status",
+        "git -C src grep -Ox foo",
+        "git -C src commit --amend -m x",
+        "git -C src tag -d v1",
+        "git -C src fetch",
+        "git -C src log | sh",
+    ] {
+        assert!(!matches!(verdict(command), Verdict::Allow { .. }), "{command}");
+    }
+}
+
+/// A folder with a repo of its own, or one that only looks like a repo, has its own config, which may
+/// name programs; a link leads out of this one.
+#[cfg(unix)]
+#[test]
+fn git_in_a_folder_with_a_config_of_its_own_asks() {
+    let top = std::env::temp_dir().join(format!("ward-families-{}", std::process::id()));
+    let root = top.join("app");
+    for dir in ["app/.git", "app/src/deep", "app/nested/.git", "app/nested/src", "app/bare/refs", "out"] {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::os::unix::fs::symlink(top.join("out"), root.join("link")).unwrap();
+    let root = root.to_str().unwrap();
+    let free = |dir: &str| {
+        let input = json!({ "command": format!("git -C {dir} status") });
+        matches!(PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: root, repo_root: Some(root) }), Verdict::Allow { .. })
+    };
+    let got = [".", "src/deep", root, "nested", "nested/src", "bare", "bare/refs", "link", "../out", ".git"].map(free);
+    std::fs::remove_dir_all(&top).unwrap();
+    assert_eq!(got, [true, true, true, false, false, false, false, false, false, false]);
+}
+
+/// Past `cd x || exit` the shell is in `x`, and what stands after `||` ran where it was before.
+#[cfg(unix)]
+#[test]
+fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
+    let root = std::env::temp_dir().join(format!("ward-families-cd-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let at = root.to_str().unwrap();
+    let judge = |command: &str| PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command }), cwd: at, repo_root: Some(at) });
+    let got = ["cd missing || cd ..; touch ../etc/f", "cd missing || exit 1; touch f", "cd missing || mkdir -p missing && cd missing; touch f"].map(|c| matches!(judge(c), Verdict::Escalate { level: RiskLevel::RedZone, .. }));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(got, [true, false, false]);
+}
+
+/// Where a `cd` holds, the write after it counts from there.
+#[test]
+fn a_cd_that_may_have_run_is_followed() {
+    stop(&[
+        "cd .. && : ; echo x > f",
+        "{ cd ..; }; echo x > f",
+        "if cd ..; then :; fi; echo x > f",
+        "cd .. || true; echo x > f",
+        "false || cd ..; echo x > f",
+        "for i in 1; do cd ..; done; echo x > f",
+        "echo | cd ..; echo x > f",
+        "cd .. & cd ..; echo x > f",
+        "(cd src; ls); cd ..; echo x > f",
+        "(cd ..; echo x > f)",
+        "(cd ..; ls) > ../f",
+        "(cd $DIR; echo x > f)",
+        "{ cd $DIR; } > a; echo x > f",
+        "command cd ..; echo x > f",
+    ]);
+}
+
+/// An edit in place that reads like text and is more.
+#[test]
+fn a_sed_edit_that_runs_or_writes_more_than_its_file_stops() {
+    stop(&[
+        "sed -i 's/{a}/{x} e/; e rm -rf src' f",
+        "sed -i 's/{a}/{b}/w .git/hooks/pre-commit' f",
+        "sed -i '1,3{s/a/b/;e rm -rf src\n}' f",
+        "sed -i 's/a/b/;#x\ne rm -rf src' f",
+        "sed -i 'a\\\nx\ne rm -rf src' f",
+        "sed -i 's/{a}/b/' ../f",
+        "sed -i 's/{a}/b/' .git/config",
+        "sed -i \"s/{a}/$(rm -rf src)/\" f",
+        "sed -i 's/{a}/b/' f; rm -rf src",
+    ]);
+    for command in ["sed -i 's/{a}/b/e' f", "sed -i 's/[/]/x/e;s/a/b/' f", "sed -i -f x.sed f", "sed -i '/{a}/{s//b/;r /etc/passwd\n}' f"] {
+        assert!(!matches!(verdict(command), Verdict::Allow { .. }), "{command}");
     }
 }

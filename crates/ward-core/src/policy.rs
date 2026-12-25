@@ -698,8 +698,8 @@ fn guard_safe(c: &risk::Command) -> bool {
     if risk::launches(program, args) {
         return false; // `rg --pre x`, `fd -x x`: whatever `x` is
     }
-    // `git -C dir log` is `git log` there, when `dir` can be read. Its other options with a value
-    // change what git runs.
+    // Where `git -C dir` may run is for [`risk`] to say. Its other options with a value change what
+    // git runs.
     let args = if program == "git" {
         let sub = risk::git_sub(&args.iter().map(String::as_str).collect::<Vec<_>>());
         if args[..sub].iter().any(|a| a.contains(['$', '`']) || matches!(a.split('=').next().unwrap_or(a), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env")) {

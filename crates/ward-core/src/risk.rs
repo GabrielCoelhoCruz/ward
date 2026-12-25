@@ -1154,6 +1154,11 @@ impl Budget {
         !is
     }
 
+    /// Something stands at `path` (absolute), or ward may not look.
+    fn exists(&self, path: &str) -> bool {
+        on_demand(path, self.root.as_deref()) || !self.take() || std::fs::symlink_metadata(path).is_ok()
+    }
+
     /// The text of the small file at `path` (absolute), cached, within the budget. `None` when it
     /// is missing, is a folder, is over 1 MiB, or the budget is spent.
     fn read(&self, path: &str) -> Option<String> {
@@ -1367,6 +1372,8 @@ struct Walk<'a> {
     chained: bool,
     /// Where the shell still is if the last `cd` did not happen.
     doubt: Option<Cwd>,
+    /// Right after a `||`: where the shell is if that `cd` worked.
+    worked: Option<Cwd>,
     /// The operator or keyword before the next command.
     last: String,
     /// No command since the last operator, so a newline here is only space.
@@ -1393,7 +1400,7 @@ struct Block {
 
 impl<'a> Walk<'a> {
     fn new(at: &Cwd, budget: &'a Budget) -> Self {
-        Self { budget, open: Vec::new(), unit: Unit { first: 0, at: at.clone(), piped: false }, input: None, list: at.clone(), chained: false, doubt: None, last: String::new(), fresh: true }
+        Self { budget, open: Vec::new(), unit: Unit { first: 0, at: at.clone(), piped: false }, input: None, list: at.clone(), chained: false, doubt: None, worked: None, last: String::new(), fresh: true }
     }
 
     /// Moves `at` to where command `i` runs, and gives the commands that feed it.
@@ -1410,11 +1417,16 @@ impl<'a> Walk<'a> {
     }
 
     /// Notes what the command `s`, just judged, did to the folder.
-    fn after(&mut self, s: &Simple, at: &Cwd, ctx: &Ctx) {
+    fn after(&mut self, s: &Simple, at: &mut Cwd, ctx: &Ctx) {
         self.fresh = false;
         let word = s.words.first().map_or("", |w| w.text.as_str());
+        let worked = self.worked.take();
         if self.last == "||" && matches!(word, "exit" | "return" | "break" | "continue") {
-            self.doubt = None; // `cd x || exit`: past it, the `cd` worked
+            // `cd x || exit`: past it, the `cd` worked.
+            self.doubt = None;
+            if let Some(there) = worked {
+                *at = there;
+            }
         }
         if at.dir != self.unit.at.dir {
             let gone = |dir: &str| ctx.root.as_deref().is_some_and(|r| !ctx.budget.no_folder(r)) && ctx.budget.no_folder(dir);
@@ -1478,6 +1490,11 @@ impl<'a> Walk<'a> {
                 "&&" | "||" => {
                     self.end_pipe(at);
                     self.chained = true;
+                    // What follows a `cd` that failed runs where the shell was.
+                    if let Some(old) = self.doubt.clone().filter(|_| op == "||") {
+                        self.worked = Some(at.clone());
+                        at.or(old);
+                    }
                 }
                 "&" => {
                     self.settle(at);
@@ -3045,6 +3062,38 @@ fn options<'a>(args: &[&'a str], valued: &[&'static str]) -> Vec<&'a str> {
     out
 }
 
+/// The folder git runs in after its `-C` options, from `dir`. `None` when ward cannot tell.
+fn git_dir(args: &[&str], dir: Option<&str>, ctx: &Ctx) -> Option<String> {
+    let values = args[..git_sub(args)].windows(2).filter(|w| w[0] == "-C").map(|w| w[1]);
+    values.fold(dir.map(str::to_owned), |dir, v| resolve(v, dir.as_deref(), ctx.home.as_deref()).filter(|d| ctx.budget.spend(d.len())))
+}
+
+/// `git -C dir …` only reads this repo: a reading command, with no option that writes a file or
+/// starts a program, in a folder of the repo that is not git's own, holds no repo and lies in none
+/// (another repo has another config, which may name programs).
+fn git_reads_here(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
+    let i = git_sub(args);
+    let mut before = args[..i].iter();
+    while let Some(a) = before.next() {
+        match *a {
+            "-C" => _ = before.next(),
+            "--no-pager" | "-P" | "--no-optional-locks" => {}
+            _ => return false,
+        }
+    }
+    let reads = matches!(args.get(i), Some(&("status" | "diff" | "log" | "show" | "rev-parse" | "blame" | "ls-files" | "describe" | "shortlog" | "merge-base")));
+    if !reads || args[i..].iter().any(|a| a.starts_with("--ou") || a.starts_with("--ext")) || at.lost || !at.maybe.is_empty() {
+        return false;
+    }
+    let (Some(root), Some(dir)) = (ctx.real_root.as_deref(), git_dir(args, at.dir.as_deref(), ctx).and_then(|d| ctx.budget.real(&d))) else { return false };
+    let Some(inside) = dir.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/')) else { return false };
+    let mut folder = root.to_owned();
+    inside.split('/').skip(1).all(|name| {
+        folder = format!("{folder}/{name}");
+        !name.eq_ignore_ascii_case(".git") && !["/.git", "/HEAD"].iter().any(|f| ctx.budget.exists(&format!("{folder}{f}")))
+    })
+}
+
 /// The command git runs for `setting` (`core.pager=less`, `alias.x=!make`), if it is one that names a
 /// command.
 fn setting_runs(setting: &str) -> Option<&str> {
@@ -3123,6 +3172,9 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
         }
         i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
     }
+    if args[..i.min(args.len())].contains(&"-C") && !git_reads_here(args, ctx, at) {
+        caution(out, C::ScopeEscape, "git in another folder", "runs git in a folder named by -C");
+    }
     let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return };
     let has = |w: &str| rest.contains(&w);
     let forced = long(rest, "--force") || rest.iter().any(|a| short(a, 'f'));
@@ -3150,10 +3202,7 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
         "worktree" if rest.first() == Some(&"remove") && forced => red(out, C::DestructiveGit, "git worktree remove --force", "deletes a worktree and its uncommitted changes"),
         "push" => {
             // `git -C dir` runs in `dir`; the repo is found from there.
-            let mut dir = at.dir.as_deref().or(ctx.root.as_deref()).map(str::to_owned);
-            for w in args[..i].windows(2).filter(|w| w[0] == "-C") {
-                dir = resolve(w[1], dir.as_deref(), ctx.home.as_deref());
-            }
+            let dir = git_dir(args, at.dir.as_deref().or(ctx.root.as_deref()), ctx);
             let repo = if ctx.remote { None } else { dir.as_deref().and_then(|d| GitRepo::find(d, ctx)) };
             git_push(rest, ctx.protected, repo.as_ref(), forced, out);
         }
@@ -3904,7 +3953,19 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
         if op.contains('>') { f.writes.push(t.text.clone()) } else { fed.push(t.text.clone()) }
     }
     if !TEXT.contains(&name) && !name.is_empty() {
+        let shell = f.writes.len();
         roles(name, args, ctx.budget, &mut f);
+        if name == "git" {
+            // What git writes counts from the folder `-C` names; the shell's redirects do not.
+            for dir in args[..git_sub(args)].windows(2).filter(|w| w[0] == "-C").map(|w| w[1]).collect::<Vec<_>>().iter().rev() {
+                for w in f.writes[shell..].iter_mut().filter(|w| !w.starts_with(['/', '~', '$', '`'])) {
+                    if !ctx.budget.spend(dir.len() + w.len()) {
+                        return;
+                    }
+                    *w = format!("{dir}/{w}");
+                }
+            }
+        }
     }
     // `rsync` writes to another machine too; every other write names a file here, whatever
     // characters its name holds.
