@@ -1310,7 +1310,7 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
         return;
     }
     let Lexed { simples, tail, .. } = lex_full(line);
-    let mut walk = Walk::new(at);
+    let mut walk = Walk::new(at, ctx.budget);
     let mut i = 0;
     while i < simples.len() {
         let start = i;
@@ -1354,7 +1354,8 @@ struct Input<'a> {
 /// Follows a line's operators, brackets and block keywords from command to command: the folder each
 /// command runs in, and the commands that feed it. A `( … )`, a stage of a pipe and a list before `&`
 /// have a folder of their own; a `cd` that may not run, or may fail, leaves two places possible.
-struct Walk {
+struct Walk<'a> {
+    budget: &'a Budget,
     open: Vec<Block>,
     /// The last command or closed block.
     unit: Unit,
@@ -1390,9 +1391,9 @@ struct Block {
     chained: bool,
 }
 
-impl Walk {
-    fn new(at: &Cwd) -> Self {
-        Self { open: Vec::new(), unit: Unit { first: 0, at: at.clone(), piped: false }, input: None, list: at.clone(), chained: false, doubt: None, last: String::new(), fresh: true }
+impl<'a> Walk<'a> {
+    fn new(at: &Cwd, budget: &'a Budget) -> Self {
+        Self { budget, open: Vec::new(), unit: Unit { first: 0, at: at.clone(), piped: false }, input: None, list: at.clone(), chained: false, doubt: None, last: String::new(), fresh: true }
     }
 
     /// Moves `at` to where command `i` runs, and gives the commands that feed it.
@@ -1400,7 +1401,12 @@ impl Walk {
         self.operators(&s.sep, i, at);
         let fed = self.input.take();
         self.unit = Unit { first: fed.as_ref().map_or(i, |f| f.start), at: at.clone(), piped: fed.is_some() };
-        fed.or_else(|| self.open.iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i)
+        fed.or_else(|| self.blocks().iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i)
+    }
+
+    /// The open blocks, to look through: none once the budget is spent.
+    fn blocks(&self) -> &[Block] {
+        if self.budget.spend(self.open.len()) { &self.open } else { &[] }
     }
 
     /// Notes what the command `s`, just judged, did to the folder.
@@ -1413,7 +1419,7 @@ impl Walk {
         if at.dir != self.unit.at.dir {
             let gone = |dir: &str| ctx.root.as_deref().is_some_and(|r| !ctx.budget.no_folder(r)) && ctx.budget.no_folder(dir);
             // A `( … )` around it takes the change back, so what decides if it runs stands inside.
-            let may_not_run = self.chained || self.open.iter().rev().take_while(|b| b.by != "(").any(|b| b.chained || b.by != "{");
+            let may_not_run = self.chained || self.blocks().iter().rev().take_while(|b| b.by != "(").any(|b| b.chained || b.by != "{");
             if may_not_run || at.dir.as_deref().is_some_and(gone) {
                 self.doubt.get_or_insert_with(|| self.unit.at.clone());
             }
@@ -1454,7 +1460,7 @@ impl Walk {
                         "esac" => by == "case",
                         _ => matches!(by, "while" | "until" | "for" | "select"),
                     };
-                    let mine = self.open.iter().rposition(|b| opens(b.by) || (op == ")" && b.by == "case")).filter(|&k| opens(self.open[k].by));
+                    let mine = self.blocks().iter().rposition(|b| opens(b.by) || (op == ")" && b.by == "case")).filter(|&k| opens(self.open[k].by));
                     if let Some(k) = mine {
                         self.settle(at);
                         let b = self.open.drain(k..).next().expect("in range");
@@ -1596,6 +1602,9 @@ fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
 /// The risks of the words `args` run on another machine as they are (`docker exec`), and as a line
 /// that lost its quotes, where a `*` is a glob again.
 fn remote_args(args: &[&str], ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
+    if !ctx.budget.spend(args.iter().map(|a| a.len() + 1).sum()) {
+        return;
+    }
     remote(&args.join(" "), ctx, depth, into);
     if args.iter().any(|w| quote(w) != *w) {
         remote(&args.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" "), ctx, depth, into);
@@ -1654,6 +1663,22 @@ fn values_of<'a>(args: &[&'a str], names: &[&'static str], others: &[&'static st
         _ => None,
     };
     args.iter().enumerate().filter_map(value).collect()
+}
+
+/// The options among `valued` that `args` gives up to a `--`, each with its value, which is never
+/// read as an option itself (`-e --pre`). One of `attached` takes a value only in its own word.
+fn given<'a>(args: &[&'a str], valued: &[&'static str], attached: &[&'static str]) -> Vec<(&'static str, &'a str)> {
+    let all = [valued, attached].concat();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(&a) = args.get(i).filter(|a| **a != "--") {
+        i += 1;
+        if let Some((name, value)) = option(a, &all, true) {
+            let next = value.is_none() && valued.contains(&name);
+            out.push((name, value.or_else(|| args.get(i).copied().filter(|_| next)).unwrap_or_default()));
+            i += usize::from(next);
+        }
+    }
+    out
 }
 
 /// A short flag cluster (`-rf`) that holds `flag`.
@@ -2254,6 +2279,9 @@ pub(crate) fn shell_run<'a>(args: &[&'a str]) -> ShellRun<'a> {
     ShellRun { code: operand.filter(|_| command), stdin: !command && (stdin || itself) }
 }
 
+/// The variables that name a command another program runs.
+const RUN_BY_NAME: &[&str] = &["PAGER", "GIT_PAGER", "EDITOR", "VISUAL", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS"];
+
 /// Adds the risks of one simple command to `found` and returns where its program starts.
 fn judge(s: &Simple, input: Input, ctx: &Ctx, at: &mut Cwd, many: bool, depth: usize, found: &mut Found) -> usize {
     use RiskCategory as C;
@@ -2288,6 +2316,10 @@ fn judge(s: &Simple, input: Input, ctx: &Ctx, at: &mut Cwd, many: bool, depth: u
         // as a command too.
     }
     let out = &mut found.mine;
+    // `GIT_PAGER=x git log` runs `x`.
+    for (_, line) in words[..start].iter().filter_map(|w| w.split_once('=')).filter(|(k, _)| RUN_BY_NAME.contains(k)) {
+        nested(line, ctx, at, depth, out);
+    }
     if s.words.get(start).is_some_and(|w| fetches(&w.subs)) {
         red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
     }
@@ -2636,9 +2668,9 @@ const MAKE_VALUED: &[&str] = &["-C", "-f", "-I", "-j", "-l", "-o", "-W", "--dire
 fn launched<'a>(name: &str, args: &[&'a str]) -> Vec<Vec<&'a str>> {
     const FD: &[&str] = &[
         "-x", "--exec", "-X", "--exec-batch", "-d", "--max-depth", "--min-depth", "--exact-depth", "-E", "--exclude", "-e", "--extension", "-t", "--type", "-S", "--size", "-c", "--color", "-j", "--threads",
-        "-o", "--owner", "-C", "--base-directory", "--changed-within", "--changed-before", "--max-results", "--ignore-file", "--search-path", "--path-separator", "--batch-size", "--format", "--and", "--hyperlink",
+        "-o", "--owner", "-C", "--base-directory", "--changed-within", "--changed-before", "--max-results", "--ignore-file", "--search-path", "--path-separator", "--batch-size", "--format", "--and",
     ];
-    let one = |names: &[&'static str], others: &[&'static str]| values_of(args, names, others).into_iter().map(|p| vec![p]).collect();
+    let one = |names: &[&'static str], others: &[&'static str]| given(args, &[names, others].concat(), &[]).into_iter().filter(|(o, _)| names.contains(o)).map(|(_, p)| vec![p]).collect();
     match name {
         "fd" | "fdfind" => {
             let (mut out, mut i) = (Vec::new(), 0);
@@ -2656,7 +2688,7 @@ fn launched<'a>(name: &str, args: &[&'a str]) -> Vec<Vec<&'a str>> {
             }
             out
         }
-        "rg" => one(&["--pre", "--hostname-bin"], &["-e", "-f", "-g", "-t", "-T", "-A", "-B", "-C", "-m", "-r", "-j", "-M", "-d", "-E", "--regexp", "--file", "--replace", "--pre-glob", "--pretty"]),
+        "rg" => one(&["--pre", "--hostname-bin"], &["-e", "-f", "-g", "-t", "-T", "-A", "-B", "-C", "-m", "-r", "-j", "-M", "-d", "-E", "--regexp", "--file", "--replace", "--pre-glob"]),
         "sort" => one(&["--compress-program"], &["-k", "-o", "-S", "-t", "-T"]),
         "just" => {
             let run = |a: &str| matches!(option(a, &["-c", "--command", "-d", "-f", "--working-directory", "--justfile"], true), Some(("-c" | "--command", _)));
@@ -2716,6 +2748,16 @@ fn leads<'o, 'a>(ops: &'o [Operand<'a>], from: usize) -> &'o [Operand<'a>] {
     &rest[..rest.iter().position(|o| !o.value).map_or(rest.len(), |i| i + 1)]
 }
 
+/// The words of `ops` that `names` holds, each to be judged as the subcommand. More than a person
+/// would type spend the budget: each reads the rest of the line again.
+fn candidates<'a>(ops: impl Iterator<Item = Operand<'a>>, names: &[&str], budget: &Budget) -> Vec<Operand<'a>> {
+    let found: Vec<_> = ops.filter(|o| names.contains(&o.word)).take(17).collect();
+    if found.len() > 16 {
+        budget.spend(WORK);
+    }
+    found
+}
+
 /// Production, publishing and cloud commands, and the wrappers that run another program
 /// (`npx`, `pnpm dlx`, `docker exec`, `kubectl exec`).
 fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
@@ -2725,7 +2767,11 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
     let firsts = leads(&ops, 0);
     let first = |names: &[&str]| firsts.iter().any(|o| names.contains(&o.word));
     // The words that may follow the first word `names` holds.
-    let after = |names: &[&str]| firsts.iter().enumerate().filter(|(_, o)| names.contains(&o.word)).flat_map(|(i, _)| leads(&ops, i + 1)).copied().collect::<Vec<_>>();
+    let after = |names: &[&str]| {
+        let named = |o: &Operand| names.contains(&o.word);
+        let (Some(from), Some(last)) = (firsts.iter().position(named), firsts.iter().rposition(named)) else { return &[][..] };
+        &ops[from + 1..last + 1 + leads(&ops, last + 1).len()]
+    };
     let pair = |a: &str, b: &str| after(&[a]).iter().any(|o| o.word == b);
     let dry = has("--dry-run") || has("-n");
     match name {
@@ -2757,7 +2803,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
             let deletes = |op: &str| {
                 matches!(op, "rm" | "rb" | "mv") || ["delete", "terminate", "destroy", "remove", "purge", "deregister"].iter().any(|d| op.starts_with(d)) || (op == "sync" && has("--delete"))
             };
-            if (0..firsts.len()).any(|i| leads(&ops, i + 1).iter().any(|o| deletes(o.word))) {
+            if firsts.iter().skip(1).chain(leads(&ops, firsts.len())).any(|o| deletes(o.word)) {
                 red(out, C::InfraProd, "aws delete", "deletes cloud resources or data");
             }
         }
@@ -2784,7 +2830,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
             } else {
                 // `yarn workspace web exec …`: the workspace's name stands between.
                 let nested = firsts.iter().position(|o| o.word == "workspace").map_or(&[][..], |i| leads(&ops, i + 2));
-                for o in firsts.iter().chain(nested).filter(|o| matches!(o.word, "dlx" | "exec" | "x")) {
+                for o in candidates(firsts.iter().chain(nested).copied(), &["dlx", "exec", "x"], ctx.budget) {
                     package_runner(&args[o.at + 1..], ctx, at, depth, out);
                 }
             }
@@ -2795,7 +2841,7 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
             let composed = after(&["compose"]);
             let compose = name.ends_with("-compose") || !composed.is_empty();
             let groups = after(&["container", "image"]);
-            for sub in firsts.iter().chain(&composed).chain(&groups) {
+            for sub in candidates(firsts.iter().chain(composed).chain(groups).copied(), &["push", "exec", "run", "create"], ctx.budget) {
                 match sub.word {
                     "push" => red(out, C::InfraProd, "docker push", "publishes an image to a registry"),
                     "exec" => container(&args[sub.at + 1..], &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index", "--detach-keys"], ctx, depth, out),
@@ -2987,6 +3033,18 @@ fn options<'a>(args: &[&'a str], valued: &[&'static str]) -> Vec<&'a str> {
     out
 }
 
+/// The command git runs for `setting` (`core.pager=less`, `alias.x=!make`), if it is one that names a
+/// command.
+fn setting_runs(setting: &str) -> Option<&str> {
+    const KEYS: &[&str] = &["pager", "editor", "sshcommand", "askpass", "external", "helper", "program", "command", "cmd", "driver", "textconv", "clean", "smudge", "process", "fsmonitor"];
+    let (key, value) = setting.split_once('=')?;
+    let key = key.to_ascii_lowercase();
+    if key.starts_with("alias.") {
+        return value.strip_prefix('!');
+    }
+    (key.starts_with("pager.") || KEYS.contains(&key.rsplit('.').next()?)).then(|| value.trim_start_matches('!'))
+}
+
 /// The commands a git subcommand runs: `submodule foreach`, `bisect run`, `rebase --exec`, the pager
 /// of `grep -O`, and the program at the other end of a fetch or push.
 fn git_runs(sub: &str, rest: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
@@ -3015,7 +3073,8 @@ fn git_runs(sub: &str, rest: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
             }
         }
         "fetch" | "pull" | "push" | "clone" | "ls-remote" | "archive" => {
-            for line in git_transports(rest) {
+            let upload = if sub == "clone" { values_of(rest, &["-u"], &["-o", "-b", "-c", "-j"]) } else { Vec::new() };
+            for line in git_transports(rest).into_iter().chain(upload) {
                 nested(line, ctx, at, depth, out);
             }
         }
@@ -3025,9 +3084,8 @@ fn git_runs(sub: &str, rest: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &m
 
 /// The program each `-O` or `--open-files-in-pager` of `git grep` names: empty for the usual pager.
 fn grep_pagers<'a>(rest: &[&'a str]) -> Vec<&'a str> {
-    const VALUED: &[&str] = &["-O", "--open-files-in-pager", "-e", "-f", "-A", "-B", "-C", "-m"];
-    let given = rest.iter().take_while(|a| **a != "--").filter_map(|a| option(a, VALUED, true));
-    given.filter(|(o, _)| matches!(*o, "-O" | "--open-files-in-pager")).map(|(_, v)| v.unwrap_or_default()).collect()
+    const PAGER: &[&str] = &["-O", "--open-files-in-pager"];
+    given(rest, &["-e", "-f", "-A", "-B", "-C", "-m"], PAGER).into_iter().filter(|(o, _)| PAGER.contains(o)).map(|(_, v)| v).collect()
 }
 
 /// The programs `--upload-pack` and its kind name, which git runs through a shell.
@@ -3047,6 +3105,9 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
         };
         if setting.is_some_and(|v| v.split_once('=').is_some_and(|(k, _)| hooks_path(k))) {
             hooks_path_change(out);
+        }
+        if let Some(line) = setting.filter(|_| *a == "-c").and_then(setting_runs) {
+            nested(line, ctx, at, depth, out);
         }
         i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
     }
@@ -3482,7 +3543,7 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
     let shells_out = ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"].iter().any(|m| code.contains(m));
     if shells_out {
         // `["rm", "-rf", "x"]`: one command, a word to a string.
-        let words = literal_lists(code);
+        let words = literal_lists(code, ctx.budget);
         for list in words.iter().map(|l| l.iter().map(String::as_str).collect::<Vec<_>>()) {
             let mut inner = Vec::new();
             nested_words(&list, false, ctx, at, depth, &mut inner);
@@ -3651,7 +3712,7 @@ fn string_literal(expr: &str) -> Option<String> {
 /// The strings of `code` that stand in one list or call, two or more: only commas, brackets that open
 /// and names stand between them (`"rm", ["-rf", path, "x"]`). And the words of Perl's `qw(…)` and
 /// Ruby's `%w[…]`.
-fn literal_lists(code: &str) -> Vec<Vec<String>> {
+fn literal_lists(code: &str, budget: &Budget) -> Vec<Vec<String>> {
     let (mut lists, mut list, mut between) = (Vec::new(), Vec::new(), String::new());
     each_literal(code, |part| match part {
         Ok(lit) => {
@@ -3673,7 +3734,12 @@ fn literal_lists(code: &str) -> Vec<Vec<String>> {
             Some(c @ ('/' | '|' | '!')) => c,
             _ => continue,
         };
-        lists.push(rest.as_str().split(close).next().unwrap_or_default().split_whitespace().map(str::to_owned).collect());
+        let words = rest.as_str().split(close).next().unwrap_or_default();
+        // Many that are never closed would each be read to the end.
+        if !budget.spend(words.len()) {
+            break;
+        }
+        lists.push(words.split_whitespace().map(str::to_owned).collect());
     }
     lists.retain(|l| l.len() > 1);
     lists
@@ -4285,6 +4351,9 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
             let i = git_sub(args);
             if matches!(args.get(i), Some(&("archive" | "format-patch"))) {
                 writes.extend(values_of(&args[i + 1..], &["-o", "--output", "--output-directory"], &[]).iter().map(own));
+            }
+            if let ["bundle", "create", rest @ ..] = &args[i..] {
+                writes.extend(positionals(rest).first().map(own));
             }
         }
         // The second file is where the result goes.

@@ -26,6 +26,20 @@ fn run(commands: &[&str]) {
     assert!(asked.is_empty(), "asked about: {asked:#?}");
 }
 
+#[test]
+fn a_program_a_git_setting_names_is_judged() {
+    stop(&[
+        "git -c core.pager='rm -rf src' log",
+        "git -c alias.x='!rm -rf src' x",
+        "git -c diff.external='rm -rf src' diff",
+        "GIT_PAGER='rm -rf src' git log",
+        "GIT_SSH_COMMAND='rm -rf src' git fetch",
+        "git clone -u 'rm -rf src' a b",
+        "git bundle create ../x.bundle HEAD",
+    ]);
+    no_danger(&["GIT_PAGER=cat git log", "PAGER= git log", "git -c core.pager=cat log", "git -c alias.x='log -1' x", "GIT_EDITOR=true git rebase --continue"]);
+}
+
 /// Each command may ask, as one ward does not know, but is no danger.
 #[track_caller]
 fn no_danger(commands: &[&str]) {
@@ -129,6 +143,9 @@ fn a_program_a_search_or_a_sort_starts_is_judged() {
         "fd -Hx rm",
         "fd -xrm",
         "fd --exec=rm",
+        "fd --hyperlink -x rm",
+        "rg --pretty --pre rm x",
+        "git grep -e x -Orm",
         "fd --exec-batch=rm",
         "fd -HX rm -rf",
         "rg --pre rm x .",
@@ -271,6 +288,10 @@ fn everyday_commands_of_the_same_shapes_run_unasked() {
         "fd -H -t f x src",
         "rg -n 'pre' src",
         "rg --pretty x src",
+        "rg -- --pre src",
+        "rg -e --pre src",
+        "git grep -e -O src",
+        "git grep x -- -O",
         "git grep -n x",
         "git diff --output-indicator-new=x",
         "git show HEAD:src/a.rs",
