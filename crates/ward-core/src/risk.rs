@@ -3567,7 +3567,10 @@ impl GitRepo {
         for r in self.remotes(remote) {
             let maps = self.values(&format!("remote.{r}.push"));
             if !maps.is_empty() {
-                out.extend(self.mapped(Some(&r), Some(branch))?);
+                // With no refspec named, git sends every mapping.
+                for m in maps {
+                    out.push(self.mapping(m)?.1);
+                }
                 continue;
             }
             let modes = self.values("push.default");
@@ -3584,7 +3587,7 @@ impl GitRepo {
     }
 
     /// Where a push of `src` (the current branch when `None`) to `remote` lands through the
-    /// remote's `push` mappings: `src` itself when it has none. `None` when it cannot be told.
+    /// remote's `push` mappings: `src` itself when none names it. `None` when it cannot be told.
     fn mapped(&self, remote: Option<&str>, src: Option<&str>) -> Option<Vec<String>> {
         let src = match src {
             Some(s) => s.strip_prefix("refs/heads/").unwrap_or(s),
@@ -3592,24 +3595,32 @@ impl GitRepo {
         };
         let mut out = Vec::new();
         for r in self.remotes(remote) {
-            let maps = self.values(&format!("remote.{r}.push"));
-            if maps.is_empty() {
-                out.push(src.to_owned());
+            let before = out.len();
+            for m in self.values(&format!("remote.{r}.push")) {
+                let (from, to) = self.mapping(m)?;
+                if from == src {
+                    out.push(to);
+                }
             }
-            for m in maps {
-                let m = m.trim_start_matches('+');
-                let (from, to) = m.split_once(':').unwrap_or((m, m));
-                if from.contains('*') || to.contains('*') {
-                    return None;
-                }
-                let from = from.strip_prefix("refs/heads/").unwrap_or(from);
-                let to = if to.is_empty() { from } else { to };
-                if from == src || (from == "HEAD" && self.branch.as_deref() == Some(src)) {
-                    out.push(to.to_owned());
-                }
+            if out.len() == before {
+                out.push(src.to_owned());
             }
         }
         Some(out)
+    }
+
+    /// The branch a `push` mapping sends and where it lands, `HEAD` read as the current branch. `None`
+    /// for one that names many (`refs/heads/*`, `:`).
+    fn mapping(&self, m: &str) -> Option<(String, String)> {
+        let m = m.trim_start_matches('+');
+        if m.contains('*') || m == ":" {
+            return None;
+        }
+        let named = |r: &str| if matches!(r, "HEAD" | "@") { self.branch.clone() } else { Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_owned()) };
+        let (from, to) = m.split_once(':').unwrap_or((m, ""));
+        let from = named(from)?;
+        let to = if to.is_empty() { from.clone() } else { to.to_owned() };
+        Some((from, to))
     }
 }
 
@@ -4676,7 +4687,6 @@ fn sed_args<'a>(args: &[&'a str], bsd: bool) -> SedArgs<'a> {
             continue;
         }
         out.late |= !out.files.is_empty();
-        out.in_place |= short(a, 'i');
         let Some((name, value)) = option(a, VALUED, true) else { continue };
         let next = args.get(i).copied();
         match name {
@@ -4737,6 +4747,17 @@ fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
     // GNU keeps the backup in another folder when the suffix names one (`-i'/x/*'`).
     out.writes.extend(gnu.suffixes.iter().filter(|v| v.contains('/')).map(|v| v.replace('*', "x")));
     out
+}
+
+/// `sed args` only edits text and prints it, and changes no file.
+pub(crate) fn sed_prints(args: &[&str]) -> bool {
+    let edit = sed_edit(args, &Budget::new(None));
+    edit.text_only && edit.writes.is_empty()
+}
+
+/// The files `sed args` writes: the ones it edits in place, and those its script names.
+pub(crate) fn sed_writes(args: &[&str]) -> Vec<String> {
+    sed_edit(args, &Budget::new(None)).writes
 }
 
 /// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.

@@ -319,6 +319,19 @@ fn a_push_follows_the_upstream_and_push_mappings_in_the_repo_config() {
     let mapped = repo("mapped", "ref: refs/heads/feature\n", "[remote \"origin\"]\n\turl = x\n\tpush = refs/heads/feature:refs/heads/master\n");
     pushes_to_protected("git push", &mapped, "master");
     pushes_to_protected("git push origin feature", &mapped, "master");
+    // A branch no mapping names goes to its own name; a bare push sends every mapping.
+    let review = repo("review", "ref: refs/heads/feature\n", "[remote \"origin\"]\n\tpush = refs/heads/feature:refs/heads/review\n");
+    pushes_to_protected("git push origin main", &review, "main");
+    push_is_caution("git push", &review);
+    push_is_caution("git push origin feature", &review);
+    let other = repo("other", "ref: refs/heads/feature\n", "[remote \"origin\"]\n\tpush = refs/heads/main\n");
+    pushes_to_protected("git push", &other, "main");
+    push_is_caution("git push origin feature", &other);
+    let head = repo("head", "ref: refs/heads/main\n", "[remote \"origin\"]\n\tpush = HEAD\n");
+    pushes_to_protected("git push", &head, "main");
+    pushes_to_protected("git push origin HEAD", &head, "main");
+    let head = repo("head-feature", "ref: refs/heads/feature\n", "[remote \"origin\"]\n\tpush = HEAD\n");
+    push_is_caution("git push", &head);
     let matching = repo("matching", "ref: refs/heads/feature\n", "[push]\n\tdefault = matching\n");
     red_push("git push", &matching);
     let detached = repo("detached", "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n", "");

@@ -342,6 +342,23 @@ fn audit_examples_never_print_a_credential_in_text_or_json() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_audit_that_could_not_read_a_transcript_says_it_is_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = audit_home(&["ls"]);
+    let locked = home.path().join(".claude/projects/-work-app/s2.jsonl");
+    fs::write(&locked, "{}\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        return; // root reads any file
+    }
+    let v: Value = serde_json::from_str(&stdout(&audit(&home, &["--json"]))).unwrap();
+    assert_eq!(v["complete"], json!(false), "{v}");
+    let text = stdout(&audit(&home, &[]));
+    assert!(text.contains("INCOMPLETE: Claude Code: 1 file"), "{text}");
+}
+
 // ---- A judgement that dies or stalls ------------------------------------------------------------
 
 /// The hook's answer to `command` in `mode` when the step `fault` names dies as it says, and how long

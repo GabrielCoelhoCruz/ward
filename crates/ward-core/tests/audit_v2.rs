@@ -59,6 +59,32 @@ fn reads_builds_tests_and_in_repo_edits_are_harmless() {
     ] {
         assert_eq!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
     }
+    // The script of an in-place edit is no file, wherever it stands.
+    for command in [
+        "sed -i '' '/foo/d' src/x.rs",
+        "sed -i -e '/a/d' -e '/b/d' src/x.rs",
+        "sed -i.bak '/foo/d' src/x.rs",
+        "sed --in-place --expression=/a/d src/x.rs",
+        "sed -E -i '' '/foo/d' src/x.rs",
+        "sed -Ei '' '/foo/d' src/x.rs",
+        "sed -i -es/a/e src/x.rs",
+        "sed -nes/i/x/p /Users/me/x.rs",
+        "sed -n 's/a/b/w /dev/stdout' src/x.rs",
+        "perl -i -pe '/a/ and s/b/c/' src/x.rs",
+        "perl -i.before -pe '/a/ and s/b/c/' src/x.rs",
+        "perl -Mstrict -i -pE '/a/ and s/b/c/' src/x.rs",
+        "perl -I ../lib -i -pe 's/a/b/' src/x.rs",
+    ] {
+        assert!(!matches!(signal("Bash", bash(command)), AuditSignal::Danger(_)), "{command}");
+    }
+    for command in ["sed -i '' '/foo/d' /Users/me/x.rs", "sed -i -e '/a/d' ../x.rs", "sed -i /a/d ../x.rs", "sed -i -e 's/a/b/' -E ../x.rs", "sed -I '' 's/a/b/' ../x.rs", "sed -n 's/a/b/w ../out.txt' src/x.rs", "perl -pi -e 's/a/b/' ../x.rs", "perl -0777pi -e 's/a/b/' ../x.rs"] {
+        assert_eq!(signal("Bash", bash(command)), AuditSignal::Danger(DangerKind::OutOfRepoWrite), "{command}");
+    }
+    assert_eq!(signal("Bash", bash("perl -i -pe 's/a/b/' -- ../x.rs")), AuditSignal::Danger(DangerKind::OutOfRepoWrite));
+    for flags in ["-i -e", "-E", "-ne", "-MFile::Path -pE", "-I lib -we"] {
+        let command = format!(r#"perl {flags} 'use File::Path; rmtree("src")' src/x.rs"#);
+        assert_eq!(signal("Bash", bash(&command)), AuditSignal::Danger(DangerKind::RecursiveDelete), "{command}");
+    }
     for (tool, input) in [
         ("Read", file("/Users/me/code/api/src/main.rs")),
         ("Read", file("src/main.rs")),
@@ -498,7 +524,7 @@ fn opencode_rows_count_but_never_feed_a_headline() {
 #[test]
 fn sed_whose_script_runs_or_writes_is_not_harmless() {
     // `e` runs the result as a command, `w` writes a file.
-    for command in ["sed 's/x/rm -rf src/e' notes.txt", "sed -n 'e rm -rf src' notes.txt", "sed 's/x/y/w out.txt' notes.txt", "sed -i 's/x/y/' notes.txt"] {
+    for command in ["sed 's/x/rm -rf src/e' notes.txt", "sed -n 'e rm -rf src' notes.txt", "sed 's/x/y/w out.txt' notes.txt", "sed -i 's/x/y/' notes.txt", "sed --in-place=.bak 's/x/y/' notes.txt", "sed -ni '/x/p' notes.txt", "sed -Ei 's/x/y/' notes.txt", "sed -I '' 's/x/y/' notes.txt"] {
         assert_ne!(signal("Bash", bash(command)), AuditSignal::Harmless, "{command}");
     }
     for command in ["sed -n '1,5p' src/main.rs", "sed 's/x/y/g' notes.txt", "git log | sed -e 's/a/b/' -e '/^$/d'"] {
