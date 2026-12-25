@@ -229,6 +229,25 @@ enum AllowGate {
     Open,
 }
 
+/// What an ask is judged to be, by [`Rail::judge`]. Judging parses the whole command and reads the
+/// disk, so a view build or a card snapshot judges each ask once and hands this on. It goes with
+/// that build, never into the rail: symlinks and the policy's verdict change, so a press judges anew.
+struct Verdict {
+    /// What makes it destructive where it runs ([`Ask::danger`]); empty when nothing does.
+    danger: Vec<String>,
+    gate: AllowGate,
+    /// A press on its Allow counts only once every point of the ask has shown in one pane: a
+    /// destructive command and a file change. A command that destroys nothing sends unwatched.
+    watched: bool,
+}
+
+impl Verdict {
+    /// Its Allow takes two presses, unfolds first when cut, and offers no Always and no Allow repo.
+    fn dangerous(&self) -> bool {
+        !self.danger.is_empty()
+    }
+}
+
 /// How much of an ask's body (its request and its change) has shown in one [`Pane`]'s scroll
 /// view, readable: merged spans in points from the body's top, for a body `height` points tall,
 /// of the body whose content is `body` ([`Rail::body`]). A new height starts over, since the old
@@ -744,7 +763,8 @@ impl Rail {
     /// A click on Always, which only a permission with patterns to save and a command that
     /// destroys nothing offers. See [`Rail::press_confirm`].
     pub fn press_always(&mut self, key: &Key, clock: f64, at: Option<[f32; 2]>) -> Option<f64> {
-        if self.always(key).is_empty() {
+        let verdict = self.judge(self.board.get(key)?);
+        if self.always(key, &verdict).is_empty() {
             return None;
         }
         self.press_confirm(key, Answer::AllowAlways, clock, at)
@@ -752,10 +772,9 @@ impl Rail {
 
     /// The patterns an Always on `key`'s row would save: none on a destructive command, so a
     /// standing rule never covers one.
-    fn always(&self, key: &Key) -> &[String] {
-        let open = self.board.get(key).is_some_and(|s| self.allow_gate(s) == AllowGate::Open);
+    fn always(&self, key: &Key, verdict: &Verdict) -> &[String] {
         match self.answerable(key) {
-            Some(Reply { shape: Shape::Permission { always }, .. }) if !self.destructive(key) && !open => always,
+            Some(Reply { shape: Shape::Permission { always }, .. }) if !verdict.dangerous() && verdict.gate != AllowGate::Open => always,
             _ => &[],
         }
     }
@@ -769,7 +788,7 @@ impl Rail {
             return None;
         }
         let s = self.board.get(key)?;
-        let (body, gate, watched) = (self.body(s)?, self.allow_gate(s), self.watched(s));
+        let (body, Verdict { gate, watched, .. }) = (self.body(s)?, self.judge(s));
         // Nothing is allowed unseen: a cut destructive command or a file change opens first, a
         // file change the row cannot show whole opens the session instead, and either waits
         // until a pane has shown every point of the ask as it is now.
@@ -808,11 +827,14 @@ impl Rail {
     /// [`Rail::repo_allower`] and allows the ask, with a ripple. Only an ask [`Rail::repo_rule`]
     /// names a rule for offers it.
     pub fn press_allow_repo(&mut self, key: &Key, clock: f64, at: Option<[f32; 2]>) {
-        let Some(s) = self.board.get(key).filter(|s| self.repo_rule(s).is_some()) else { return };
+        let Some(s) = self.board.get(key) else { return };
+        let verdict = self.judge(s);
+        if self.repo_rule(s, &verdict).is_none() {
+            return;
+        }
         let (Some(summary), Some(body)) = (s.top_ask().map(|a| a.summary.clone()), self.body(s)) else { return };
-        let watched = self.watched(s);
         let Some(reply) = self.answerable(key).cloned().filter(|r| self.settled(r, clock)) else { return };
-        if watched && !self.seen_whole(reply.request(), body) {
+        if verdict.watched && !self.seen_whole(reply.request(), body) {
             return;
         }
         (self.repo_allower)(key, &summary);
@@ -825,14 +847,15 @@ impl Rail {
     /// rule takes effect; an `allow_commands` rule never covers a file edit), as a permission
     /// whose Allow sends at once, with no answer on its way. A destructive command arms, so it
     /// never offers one.
-    pub(crate) fn repo_rule(&self, s: &Session) -> Option<String> {
+    fn repo_rule(&self, s: &Session, verdict: &Verdict) -> Option<String> {
         let ask = s.top_ask().filter(|a| held_by_hook(a))?;
         let command = ask.summary.strip_prefix("shell: ")?;
         let reply = self.answerable(&s.key).filter(|r| matches!(r.shape, Shape::Permission { .. }))?;
-        if self.allow_gate(s) != AllowGate::Send || self.sending(reply) {
+        if verdict.gate != AllowGate::Send || self.sending(reply) {
             return None;
         }
-        ward_cli::policy_eval::repo_allow_rule(command).ok()
+        // The verdict covers `command`; a rule that reads otherwise is judged on its own.
+        ward_cli::policy_eval::repo_allow_rule_judged(command, |rule| rule != command && ward_core::risk::destructive(rule)).ok()
     }
 
     /// How saving `key`'s Allow repo rule went: `Ok` with the rule saved, `Err` with why not. The
@@ -1436,12 +1459,26 @@ impl Rail {
     /// ([`ward_core::claude_hook::shows_as_is`]) opens the session, from any tool: Claude Code's
     /// and Codex's hooks already pass those.
     fn allow_gate(&self, s: &Session) -> AllowGate {
+        self.judge(s).gate
+    }
+
+    /// Judges `s`'s ask as it, the disk and the policy are now.
+    fn judge(&self, s: &Session) -> Verdict {
+        let ask = s.top_ask();
+        let danger = ask.map_or_else(Vec::new, |a| a.danger(&self.board));
+        let gate = self.gate(s, !danger.is_empty());
+        let watched = matches!(gate, AllowGate::Send | AllowGate::Arm) && (!danger.is_empty() || ask.is_some_and(Ask::edits_file));
+        Verdict { danger, gate, watched }
+    }
+
+    /// [`Rail::allow_gate`] for an ask judged `dangerous` or not.
+    fn gate(&self, s: &Session, dangerous: bool) -> AllowGate {
         let Some(ask) = s.top_ask() else { return AllowGate::Send };
         if ask.kind == AskKind::Approval && !ward_core::claude_hook::shows_as_is(&ask.summary) {
             return AllowGate::Open;
         }
         let shown = self.shows_all(s);
-        let allow = if self.dangerous(ask) { AllowGate::Arm } else { AllowGate::Send };
+        let allow = if dangerous { AllowGate::Arm } else { AllowGate::Send };
         if ask.edits_file() {
             return match self.change_of(s) {
                 Some(c) if !shows_whole(c) => AllowGate::Open,
@@ -1452,13 +1489,7 @@ impl Rail {
             };
         }
         // The demo shows Review first, so a new user sees the whole turn open before Allow.
-        if self.dangerous(ask) && (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { allow }
-    }
-
-    /// A press on `s`'s Allow counts only once every point of its ask has shown in one pane: a
-    /// destructive command and a file change. A command that destroys nothing sends unwatched.
-    fn watched(&self, s: &Session) -> bool {
-        matches!(self.allow_gate(s), AllowGate::Send | AllowGate::Arm) && s.top_ask().is_some_and(|a| self.dangerous(a) || a.edits_file())
+        if dangerous && (self.hides_text(s) || s.key.tool == Tool::Demo) && !shown { AllowGate::Review } else { allow }
     }
 
     /// `ask`'s change may still come: its context is on its way. A hook's change came with the ask.
@@ -1869,11 +1900,11 @@ const IDLE: Glyph = [".....", ".....", "..#..", ".....", "....."];
 /// A permission to run a destructive command: a cross, in the danger colour.
 const DESTRUCTIVE: Glyph = ["#...#", "##.##", ".###.", "##.##", "#...#"];
 
-/// `s`'s glyph and its colour: a destructive permission's own cross in the danger colour, or
+/// `s`'s glyph and its colour: a `dangerous` permission's own cross in the danger colour, or
 /// its state's.
-fn session_mark(p: Palette, r: &Rail, s: &Session) -> (&'static Glyph, Color) {
+fn session_mark(p: Palette, s: &Session, dangerous: bool) -> (&'static Glyph, Color) {
     let state = s.state();
-    if state == State::NeedsApproval && s.top_ask().is_some_and(|a| r.dangerous(a)) {
+    if state == State::NeedsApproval && dangerous {
         let ink = if s.stale { p.danger.mix(p.surface, 0.5) } else { p.danger };
         return (&DESTRUCTIVE, ink);
     }
@@ -2161,7 +2192,7 @@ fn strip(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool) -> El 
     for s in rows {
         let id = &s.key.id;
         let late = !s.stale && s.waiting_since().is_some_and(|since| r.now.saturating_sub(since) >= LATE_MS);
-        let (pattern, ink) = match session_mark(p, r, s) {
+        let (pattern, ink) = match session_mark(p, s, s.top_ask().is_some_and(|a| r.dangerous(a))) {
             (pattern, _) if late && pattern != &DESTRUCTIVE => (pattern, p.warning),
             mark => mark,
         };
@@ -2461,21 +2492,20 @@ fn section_header(p: Palette, k: &Kit, section: Section, count: usize, reduced: 
     text_entrance(header, i, n)
 }
 
-/// When `s`'s destructive ask was armed, while it waits for its confirm.
-fn armed_at(r: &Rail, s: &Session) -> Option<f64> {
-    let ask = s.top_ask()?;
-    match r.replies.get(ask.reply.as_ref()?.request()) {
-        Some(ReplyStep::Confirm { until, .. }) if r.dangerous(ask) => Some(until - CONFIRM_S),
+/// When `s`'s ask was armed, while it waits for its confirm and is still `dangerous`.
+fn armed_at(r: &Rail, s: &Session, dangerous: bool) -> Option<f64> {
+    match r.replies.get(s.top_ask()?.reply.as_ref()?.request()) {
+        Some(ReplyStep::Confirm { until, .. }) if dangerous => Some(until - CONFIRM_S),
         _ => None,
     }
 }
 
 /// The fire on `s`'s row: burning while armed, then cooling out. None under Reduce Motion.
-fn burn_data(r: &Rail, s: &Session, reduced: bool, light: bool) -> Option<[f32; 4]> {
+fn burn_data(r: &Rail, s: &Session, dangerous: bool, reduced: bool, light: bool) -> Option<[f32; 4]> {
     if reduced {
         return None;
     }
-    if let Some(armed) = armed_at(r, s) {
+    if let Some(armed) = armed_at(r, s, dangerous) {
         return Some(gfx::burn(armed, None, light));
     }
     r.flares.iter().rev().find_map(|f| match f.kind {
@@ -2589,7 +2619,8 @@ fn fill(slot: El) -> El {
 fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): (bool, bool), reduced: bool, i: usize, n: usize) -> El {
     let state = s.state();
     let id = &s.key.id;
-    let burn = burn_data(r, s, reduced, !k.dark);
+    let verdict = r.judge(s);
+    let burn = burn_data(r, s, verdict.dangerous(), reduced, !k.dark);
     let when = s.waiting_since().unwrap_or(s.since);
     let dismissable = matches!(state, State::Done | State::Error);
     let color = p.mark(state, s.stale);
@@ -2600,7 +2631,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
     let mark = if state == State::Running && !s.stale && !reduced {
         Spinner::new().size(10.0).color(color).build(k)
     } else {
-        let (pattern, color) = session_mark(p, r, s);
+        let (pattern, color) = session_mark(p, s, verdict.dangerous());
         mark_glyph(pattern, color)
     };
     // An answered ask's glyph dissolves in the lane; the new mark takes the lane after it.
@@ -2724,9 +2755,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         };
         // A destructive command keeps a quiet danger hairline at rest, and heat haze over it
         // while it burns.
-        let danger = ask.danger(&r.board);
-        let request = if !danger.is_empty() {
-            let kinds = say::destructive(&danger);
+        let request = if verdict.dangerous() {
+            let kinds = say::destructive(&verdict.danger);
             let mut inset = col()
                 .key(format!("inset-{id}"))
                 .w_full()
@@ -2753,7 +2783,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         // Nothing is allowed unseen: the panel's view is shorter than a tall ask, so until every
         // point of a destructive command or a file change has shown in it, Allow says Review.
         let unseen = match (r.answerable(&s.key), r.body(s)) {
-            (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if r.watched(s) && !r.seen_whole(reply.request(), content) => {
+            (Some(reply @ Reply { shape: Shape::Permission { .. }, .. }), Some(content)) if verdict.watched && !r.seen_whole(reply.request(), content) => {
                 Some((reply.request().to_owned(), r.seen_in(Pane::Row, reply.request(), content)))
             }
             _ => None,
@@ -2769,9 +2799,8 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         match r.answerable(&s.key) {
             Some(reply @ Reply { shape: Shape::Permission { .. }, .. }) => {
                 let held = r.held.get(reply.request());
-                let gate = r.allow_gate(s);
-                let repo = r.repo_rule(s).filter(|_| review.is_none());
-                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key), gate, review), step, (held, burn.is_some(), repo.as_deref(), r.destructive(&s.key)))));
+                let repo = r.repo_rule(s, &verdict).filter(|_| review.is_none());
+                ask_block = ask_block.child(arrival(reply, reply_buttons(p, k, s, (reply, r.always(&s.key, &verdict), verdict.gate, review), step, (held, burn.is_some(), repo.as_deref(), verdict.dangerous()))));
                 ask_block = with_draft(ask_block, r, p, k, &DraftTarget::Reason { to: reply.clone() });
             }
             Some(reply @ Reply { shape: Shape::Question { choices, custom, .. }, .. }) => {
@@ -2827,7 +2856,7 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
         .hover_group();
     // Ignition: the armed row becomes a card with a danger edge; flames rise inside it from its
     // foot, behind the text, and a warm glow rings it. Under Reduce Motion the edge alone says so.
-    if burn.is_some() || (reduced && armed_at(r, s).is_some()) {
+    if burn.is_some() || (reduced && armed_at(r, s, verdict.dangerous()).is_some()) {
         item = item.fill(p.raised).border(1.0, p.danger.alpha(if reduced { 1.0 } else { 0.7 }));
     }
     if let Some(burn) = burn {
@@ -7554,5 +7583,60 @@ mod tests {
             });
             assert!(replied().is_empty() && hooked().is_empty(), "sent {:?}", replied());
         }
+    }
+
+    thread_local! {
+        static VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn counted_view(r: &Rail, cx: &mut Cx<Rail>) -> El {
+        VIEWS.set(VIEWS.get() + 1);
+        view(r, cx)
+    }
+
+    #[test]
+    fn a_view_build_judges_a_waiting_command_once() {
+        for (command, armed) in [("cargo test", false), ("rm -rf target", false), ("rm -rf target", true)] {
+            for open in [true, false] {
+                let mut r = one_waiting(command);
+                r.open = open;
+                if armed {
+                    r.arm("one-a", Answer::Allow, f64::MAX);
+                }
+                let mut rt = Runtime::new(r, counted_view, SIZE, Env { system_dark: true, scale: 2.0 });
+                settle(&mut rt);
+                VIEWS.take();
+                ward_core::risk::runs::take();
+                rt.invalidate();
+                rt.frame(1.0 / 60.0);
+                assert!(VIEWS.get() > 0, "the panel was built");
+                assert_eq!(ward_core::risk::runs::take(), VIEWS.take(), "{command}, armed: {armed}, open: {open}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_with_the_card_open_judges_its_command_once() {
+        for command in ["cargo test", "rm -rf target"] {
+            let mut r = one_waiting(command);
+            r.card_link = Some(Arc::new(|_| {}));
+            let mut rt = hooks(r);
+            rt.update(|r, _| r.answer_oldest());
+            settle(&mut rt);
+            assert_eq!(rt.state.card().and_then(|c| c.request).as_deref(), Some("one-a"));
+            ward_core::risk::runs::take();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(ward_core::risk::runs::take(), 1, "{command}");
+        }
+    }
+
+    /// Allow repo's rule drops a tool's name in front of the command, so the rule's text can be
+    /// destructive where the ask's own is not.
+    #[test]
+    fn allow_repo_judges_a_rule_that_reads_other_than_its_command() {
+        let rt = hooks(one_waiting("bash: rm -rf target"));
+        assert_eq!(label(&rt, "allow-one").as_deref(), Some(say::ALLOW_ONCE));
+        assert!(!keyed(&rt, "danger-one"), "the ask's own text is not judged destructive");
+        assert!(rt.find("allow-repo-one").is_none());
     }
 }
