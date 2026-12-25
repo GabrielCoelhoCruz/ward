@@ -1100,8 +1100,12 @@ impl Rail {
     /// Rows on the board whose title line sits under the list's view, as layout last placed
     /// them.
     fn below_fold(&self) -> usize {
-        let Some([_, view_y, _, view_h]) = self.list_view else { return 0 };
-        self.board.rows(self.now).iter().filter(|s| self.row_tops.get(&s.key.id).is_some_and(|y| y + ROW_TITLE.1 > view_y + view_h)).count()
+        self.board.rows(self.now).iter().filter(|s| self.row_tops.get(&s.key.id).is_some_and(|top| self.under_fold(*top))).count()
+    }
+
+    /// The title line of a row with its top at `top` sits under the list's view.
+    fn under_fold(&self, top: f32) -> bool {
+        self.list_view.is_some_and(|[_, view_y, _, view_h]| top + ROW_TITLE.1 > view_y + view_h)
     }
 
     /// The composer is done with `target`'s box at `clock`: sends what Enter built, then closes
@@ -2267,6 +2271,8 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool, list_h
     // With one agent tool on screen, its name on every row is noise. A Rex row keeps it: it
     // names the program that reported.
     let one_tool = rows.first().is_some_and(|first| !matches!(first.key.tool, Tool::Rex | Tool::Demo) && rows.iter().all(|s| s.key.tool == first.key.tool));
+    let dirs: Vec<String> = rows.iter().map(|s| untilde(&s.dir, &r.home)).collect();
+    let places: BTreeMap<&Key, String> = rows.iter().map(|s| &s.key).zip(ward_core::place_names(&dirs)).collect();
     // The row under the pointer keeps its height; one that left its place leaves a blank there.
     let held = r.hold.as_ref().and_then(|h| h.row.as_ref());
     let blank = held.filter(|h| !held_in_place(r, h));
@@ -2296,7 +2302,7 @@ fn panel(r: &Rail, p: Palette, k: &Kit, rows: &[&Session], reduced: bool, list_h
                 continue;
             };
             let is_next = next.as_ref() == Some(&s.key);
-            let item = session_row(r, p, k, s, (is_next, one_tool), reduced, i, rows.len());
+            let item = session_row(r, p, k, (s, &places[&s.key]), (is_next, one_tool), reduced, i, rows.len());
             let mut item = watch_row(item, &s.key.id, is_next);
             if let Some(h) = held.filter(|h| h.id == s.key.id && h.section == section) {
                 item = item.min_h(h.h);
@@ -2616,7 +2622,7 @@ fn fill(slot: El) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): (bool, bool), reduced: bool, i: usize, n: usize) -> El {
+fn session_row(r: &Rail, p: Palette, k: &Kit, (s, folder): (&Session, &str), (is_next, one_tool): (bool, bool), reduced: bool, i: usize, n: usize) -> El {
     let state = s.state();
     let id = &s.key.id;
     let verdict = r.judge(s);
@@ -2694,7 +2700,6 @@ fn session_row(r: &Rail, p: Palette, k: &Kit, s: &Session, (is_next, one_tool): 
 
     // Meta line: tool and folder, and the state's word at the end. A row from an offline feed
     // says nothing more: it is muted, and the header's chip says the feed is offline.
-    let folder = r.place(s);
     let meta = if one_tool { folder.to_owned() } else { format!("{} · {folder}", source(s)) };
     let mut meta_line = row().w_full().center_y().gap(8.0);
     if s.key.tool != Tool::Demo {
@@ -3427,9 +3432,9 @@ fn footer(p: Palette, layout: LayoutMode, title: &str, out: bool, below: usize) 
 fn watch_row(row: El, id: &str, is_next: bool) -> El {
     let id = id.to_owned();
     row.on_layout_tx(move |r: &mut Rail, [_, y, _, _], tx| {
-        let below = r.below_fold();
-        r.row_tops.insert(id.clone(), y);
-        let mut changed = r.below_fold() != below;
+        // Only this row moved, so the count changes only when this row crosses the fold.
+        let before = r.row_tops.insert(id.clone(), y);
+        let mut changed = before.is_some_and(|top| r.under_fold(top)) != r.under_fold(y);
         if is_next {
             // The row's padding sits above its 18 pt title line.
             let (top, bottom) = (y + ROW_TITLE.0, y + ROW_TITLE.1);
@@ -4257,6 +4262,16 @@ mod tests {
         settle(&mut rt);
         assert_eq!(below(&rt), 0);
         assert!(!keyed(&rt, "footer-below"), "scrolled to the end, nothing is below");
+        // Back up a little at a time: rows cross the fold one by one, and the count keeps up.
+        let mut counts = BTreeSet::new();
+        for _ in 0..60 {
+            rt.wheel(x, y, 24.0);
+            settle(&mut rt);
+            let n = below(&rt);
+            assert_eq!(shown_text(&rt, "footer-below"), (n > 0).then(|| format!("+{n} below")));
+            counts.insert(n);
+        }
+        assert_eq!(counts, (0..=n).collect(), "every count from none to all of them");
     }
 
     /// The list takes the window's height: a tall window shows more rows than 540 points hold.

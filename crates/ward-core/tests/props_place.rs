@@ -2,7 +2,7 @@
 //! different folders never read the same.
 
 use tear_pbt::prelude::*;
-use ward_core::{PLACE_CHARS, place_name, place_name_among};
+use ward_core::{PLACE_CHARS, place_name, place_name_among, place_names};
 
 /// A path from a few folder names, so names repeat across paths.
 fn path() -> Gen<String> {
@@ -26,6 +26,18 @@ fn two_rows_in_different_folders_read_differently() {
         assume!(norm(&a) != norm(&b));
         let (na, nb) = (place_name_among(&a, [a.as_str(), b.as_str()]), place_name_among(&b, [a.as_str(), b.as_str()]));
         prop_assert_ne!(na, nb, "{a} and {b}");
+    })
+    .check();
+}
+
+/// Naming a list's folders at once gives each the name it gets on its own.
+#[tear_pbt::test(runs = 1000)]
+fn naming_all_rows_at_once_gives_the_names_each_gets_alone() {
+    // A path as a feed may spell it: a trailing or a doubled slash is the same folder.
+    let spelled = gens::tuple((path(), gens::constant_from(vec!["", "/", "//"]))).map(|(p, end)| format!("{p}{end}"));
+    property(gens::vec(spelled, 0..=12), |_cx, paths| {
+        let alone: Vec<String> = paths.iter().map(|p| place_name_among(p, paths.iter().map(String::as_str))).collect();
+        prop_assert_eq!(place_names(&paths), alone, "{paths:?}");
     })
     .check();
 }
