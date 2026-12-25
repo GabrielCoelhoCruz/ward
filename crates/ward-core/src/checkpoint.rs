@@ -854,9 +854,10 @@ fn in_real_folders(root: &Path, rel: &str) -> bool {
     parents_ok && fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir())
 }
 
-/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now.
+/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now, staged
+/// or not: without `--no-index`, a file in the index never counts as ignored.
 fn ignored(root: &Path, paths: &[u8]) -> Result<Vec<String>> {
-    let out = git(root).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+    let out = git(root).args(["check-ignore", "--no-index", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
         let _ = child.stdin.take().map(|mut stdin| stdin.write_all(paths));
         child.wait_with_output()
     })?;

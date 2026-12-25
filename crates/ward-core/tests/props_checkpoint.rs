@@ -201,12 +201,21 @@ impl Sandbox {
 
     /// The tree split into what git sees (not ignored, or tracked) and the ignored rest.
     fn split(&self) -> (BTreeMap<String, Entry>, BTreeMap<String, Entry>) {
+        self.split_by(&["check-ignore", "-z", "--stdin"])
+    }
+
+    /// The files the ignore rules match, tracked or not.
+    fn matched_by_ignore_rules(&self) -> BTreeMap<String, Entry> {
+        self.split_by(&["check-ignore", "--no-index", "-z", "--stdin"]).1
+    }
+
+    fn split_by(&self, check_ignore: &[&str]) -> (BTreeMap<String, Entry>, BTreeMap<String, Entry>) {
         let tree = self.tree();
         let input: Vec<u8> = tree.keys().flat_map(|k| k.bytes().chain([0])).collect();
         let ignored = {
             let mut child = Command::new("git")
                 .current_dir(&self.repo)
-                .args(["check-ignore", "-z", "--stdin"])
+                .args(check_ignore)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -329,7 +338,7 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         }
         prop_assert!(res.is_ok(), "restore failed: {res:?}");
         let res = res.unwrap();
-        let (_, ignored_now) = sb.split();
+        let ignored_now = sb.matched_by_ignore_rules();
         let now = sb.tree();
         for (path, entry) in &seen_at_cp {
             prop_assert_eq!(now.get(path), Some(entry), "{path:?} is back as the checkpoint saved it");
@@ -354,7 +363,7 @@ fn undo_restores_the_checkpoint_keeps_the_index_and_ignored_files_and_can_be_und
         if let Some(safety) = res.safety_checkpoint {
             let back = checkpoint::restore(&sb.repo, Some(&safety.id), 3_000);
             prop_assert!(back.is_ok(), "undo of undo failed: {back:?}");
-            let (_, ignored_back) = sb.split();
+            let ignored_back = sb.matched_by_ignore_rules();
             let mut tree = sb.tree();
             tree.retain(|path, entry| pre_undo_tree.contains_key(path) || !ignored_back.contains_key(path) || seen_at_cp.get(path) != Some(entry));
             prop_assert_eq!(tree, pre_undo_tree, "undoing the undo");
