@@ -1,5 +1,5 @@
-//! Every integration test of ward-core, as one program: 29 separate ones took most of CI's time to
-//! build. A new file in this folder needs a line here.
+//! Every integration test of ward-core, as one program: 29 separate ones each linked and ran on their
+//! own. A new file in this folder needs a line here.
 
 mod audit_v2;
 mod board;
@@ -39,7 +39,7 @@ mod support;
 #[test]
 fn every_test_file_in_this_folder_runs() {
     let listed = include_str!("all.rs");
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests")).unwrap() {
+    for entry in std::fs::read_dir(env!("CARGO_MANIFEST_DIR")).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         if let Some(module) = name.strip_suffix(".rs").filter(|m| *m != "all") {
             assert!(listed.lines().any(|l| l == format!("mod {module};")), "tests/{name} never runs: add `mod {module};` to tests/all.rs");

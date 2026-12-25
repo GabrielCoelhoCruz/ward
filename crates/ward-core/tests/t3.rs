@@ -353,7 +353,7 @@ fn the_desktop_link_names_the_environment_and_the_thread() {
 
 /// The first frame's cost on a real Mac. Capture one with `bun proof/control/w3/scripts/t3-frame.ts
 /// /tmp/t3-first-frame.json` (it holds thread titles, so it stays out of the repo), then run
-/// `T3_FRAME=/tmp/t3-first-frame.json cargo test -p ward-core --release --test all t3:: -- --ignored --nocapture`.
+/// `T3_FRAME=/tmp/t3-first-frame.json cargo test -p ward-core-tests --release t3:: -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a captured first frame in T3_FRAME"]
 fn measure_the_first_frame() {

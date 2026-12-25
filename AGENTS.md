@@ -10,6 +10,8 @@ This file is the engineering contract for ward. `README.md` describes what users
   `## Improvements`, `## Fixes`). `scripts/bundle.sh` builds `dist/Ward.app` and the release zip.
 - Bundle ID is `dev.ward`. State lives in `~/Library/Application Support/ward/` (the app moves an
   old `agent-rail/` folder there once).
+- `cargo test -p ward-core-tests` runs ward-core's integration tests (`crates/ward-core/tests`, one
+  program; a new file needs a line in `all.rs`). `-p ward-core` alone runs only its unit tests.
 - Write the test before the code. Assert what a user sees (button labels, what is sent, files on
   disk), not helpers.
 - Render UI changes headless before and after (`cargo run -p ward-app -- --scene <name> --snap
