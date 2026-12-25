@@ -1699,13 +1699,14 @@ mod tests {
     #[test]
     fn a_hung_command_is_killed_at_the_deadline() {
         let pid_file = std::env::temp_dir().join(format!("ward-deadline-{}", std::process::id()));
+        let start = Instant::now();
         let out = stdout_within(sh(&format!("echo $$ > '{}'; exec sleep 60", pid_file.display())), Duration::from_secs(1));
         assert!(out.is_err(), "past the deadline is an error: {out:?}");
+        assert!(start.elapsed() < Duration::from_secs(45), "it did not wait for the command to end by itself");
         let pid = std::fs::read_to_string(&pid_file).expect("it ran");
         let _ = std::fs::remove_file(&pid_file);
-        let start = Instant::now();
         while Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().unwrap().success() {
-            assert!(start.elapsed() < Duration::from_secs(30), "the command was killed, not left to run");
+            assert!(start.elapsed() < Duration::from_secs(45), "the command was killed, not left to run");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
