@@ -9,7 +9,7 @@
 //! shell, an SQL client or an interpreter, `find -exec`, `xargs`, `npx`, and commands sent over
 //! `ssh` or `docker exec`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -1021,7 +1021,112 @@ struct Ctx<'a> {
     remote: bool,
     /// The line sets `CDPATH`, so a relative `cd` may land in another folder.
     cdpath: bool,
+    later: &'a Later,
     budget: &'a Budget,
+}
+
+/// The functions and traps of a command line, those of the code nested in it too. They run in the
+/// folder of their call, so the line is judged until no call comes from a folder not judged yet.
+#[derive(Default)]
+struct Later {
+    /// By name, or by code after [`TRAP`].
+    runs: std::cell::RefCell<BTreeMap<String, Run>>,
+    pass: std::cell::Cell<usize>,
+    /// This pass learned something the code before it was not judged by.
+    changed: std::cell::Cell<bool>,
+    /// The command stands in a function, a trap or a loop, so what the line sets after it may be set.
+    inside: std::cell::Cell<bool>,
+}
+
+#[derive(Default)]
+struct Run {
+    /// The last pass that read its definition.
+    set: usize,
+    /// Every folder it is called from.
+    start: Option<Cwd>,
+    /// Where it leaves the shell, when it moves it.
+    end: Option<Cwd>,
+    /// How many passes added a folder, and the last that did.
+    grew: (usize, usize),
+}
+
+/// No function has a space in its name.
+const TRAP: &str = "trap ";
+
+impl Later {
+    /// The line defines `key` here. It runs in `at`, and in the folders of its calls.
+    fn define(&self, key: &str, at: &mut Cwd) {
+        let mut runs = self.runs.borrow_mut();
+        let run = runs.entry(key.to_owned()).or_insert_with(|| {
+            self.changed.set(true);
+            Run::default()
+        });
+        run.set = self.pass.get();
+        if let Some(start) = &run.start {
+            at.or(start.clone());
+        }
+        at.went = false;
+    }
+
+    /// It leaves the shell in `end`.
+    fn ends(&self, key: &str, end: &Cwd) {
+        if let Some(run) = self.runs.borrow_mut().get_mut(key).filter(|_| end.went) {
+            self.grow(&mut run.end, &mut run.grew, end);
+        }
+    }
+
+    fn grow(&self, places: &mut Option<Cwd>, grew: &mut (usize, usize), at: &Cwd) {
+        /// A folder more on each of these passes, as a function that climbs gives, never ends.
+        const PASSES: usize = 3;
+        if places.as_ref().is_some_and(|places| at.within(places)) {
+            return;
+        }
+        self.changed.set(true);
+        if grew.1 != self.pass.get() {
+            *grew = (grew.0 + 1, self.pass.get());
+        }
+        let far = Cwd::anywhere();
+        add(places, if grew.0 > PASSES { &far } else { at });
+    }
+
+    /// Runs the functions `text` names, then the traps, from where the shell is.
+    fn call(&self, text: &str, at: &mut Cwd, budget: &Budget) {
+        let mut runs = self.runs.borrow_mut();
+        if runs.is_empty() || !budget.spend(runs.len() * (text.len() + WORD)) {
+            return;
+        }
+        for traps in [false, true] {
+            for (key, run) in runs.iter_mut().filter(|(key, _)| key.starts_with(TRAP) == traps) {
+                if (run.set == self.pass.get() || self.inside.get()) && (traps || names(text, key)) {
+                    self.grow(&mut run.start, &mut run.grew, at);
+                    if let Some(end) = &run.end {
+                        at.or(end.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.runs.borrow().contains_key(name)
+    }
+}
+
+/// Whether `text` holds `name` as a word of its own.
+fn names(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/');
+    text.match_indices(name).any(|(i, _)| !text[..i].ends_with(part) && !text[i + name.len()..].starts_with(part))
+}
+
+/// Whether `line` gives `CDPATH` a value; `CDPATH= cd x` takes it away.
+fn sets_cdpath(line: &str) -> bool {
+    line.match_indices("CDPATH").any(|(i, name)| {
+        let rest = &line[i + name.len()..];
+        rest.strip_prefix("+=").or(rest.strip_prefix('=')).is_some_and(|v| {
+            let v = v.strip_prefix("''").or(v.strip_prefix("\"\"")).unwrap_or(v);
+            !v.is_empty() && !v.starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | ')'))
+        })
+    })
 }
 
 /// The longest command read at all; a longer one is Red Zone as [`too_large`].
@@ -1300,8 +1405,16 @@ pub(crate) fn assess_within(command: &str, cwd: Option<&str>, repo_root: Option<
         budget.exhausted.set(true);
     } else {
         let real_root = root.as_deref().map(|r| budget.real(r).unwrap_or_else(|| r.to_owned()));
-        let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, cdpath: command.contains("CDPATH="), budget };
-        pipelines(command, &ctx, &mut Cwd::new(cwd), &mut out, 0);
+        let ctx = Ctx { root, real_root, home, protected, allowed, remote: false, cdpath: sets_cdpath(command), later: &Later::default(), budget };
+        for pass in 1.. {
+            ctx.later.pass.set(pass);
+            ctx.later.changed.set(false);
+            out.clear();
+            pipelines(command, &ctx, &mut Cwd::new(cwd.clone()), &mut out, 0);
+            if !ctx.later.changed.get() || budget.exhausted() || !budget.spend(command.len()) {
+                break;
+            }
+        }
     }
     if budget.exhausted() {
         out.push(Pipeline { text: command.to_owned(), commands: Vec::new(), findings: vec![too_large()], moved: false });
@@ -1356,8 +1469,8 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
     let Lexed { simples, tail, .. } = lex_full(line);
     let (from, kept) = (at.clone(), out.len());
     let mut again = Again::default();
-    // What runs again (a loop, a function, a trap) may start from another folder than it did the first
-    // time. The line is judged again from those folders too, until a pass finds no new one.
+    // A pass of a loop may start from another folder than the first did. The line is judged again from
+    // those folders too, until nothing finds a new one.
     for pass in 0.. {
         let found = pass_over(&simples, &tail, ctx, at, out, depth, &again);
         if found.is_empty() || ctx.budget.exhausted() || !ctx.budget.spend(line.len()) {
@@ -1375,17 +1488,17 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
     }
 }
 
-/// The folders the blocks of a line may also start from, by the order they open in.
+/// The folders the loops of a line may also start from, by the order they open in.
 #[derive(Default)]
 struct Again {
     from: HashMap<usize, Cwd>,
-    /// A second pass found more, as `cd ..` in a loop always does: a block in `from` starts anywhere.
+    /// A second pass found more, as `cd ..` in a loop always does: a loop in `from` starts anywhere.
     anywhere: bool,
 }
 
-/// Judges `simples` once. Gives the blocks that may start from a folder `again` does not hold.
+/// Judges `simples` once. Gives the loops that may start from a folder `again` does not hold.
 fn pass_over(simples: &[Simple], tail: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth: usize, again: &Again) -> HashMap<usize, Cwd> {
-    let mut walk = Walk::new(at, ctx.budget, again);
+    let mut walk = Walk::new(at, ctx, again);
     let mut i = 0;
     while i < simples.len() {
         let start = i;
@@ -1400,6 +1513,7 @@ fn pass_over(simples: &[Simple], tail: &str, ctx: &Ctx, at: &mut Cwd, out: &mut 
             if k == 0 {
                 p.moved = at.moved;
             }
+            let inside = ctx.later.inside.replace(walk.inside());
             for body in s.subs() {
                 pipelines(body, ctx, &mut at.clone(), out, depth + 1);
             }
@@ -1408,6 +1522,7 @@ fn pass_over(simples: &[Simple], tail: &str, ctx: &Ctx, at: &mut Cwd, out: &mut 
             let start = judge(s, input, ctx, at, false, depth, &mut found);
             walk.after(s, at, ctx);
             walk.calls(s, at, ctx, depth, &mut found.mine);
+            ctx.later.inside.set(inside);
             p.commands.push(Command { words: s.texts(), start, text: s.text(), findings: found.mine });
             for f in found.pipe {
                 push(&mut p.findings, f.level, f.category, f.kind, f.detail);
@@ -1434,14 +1549,11 @@ struct Input<'a> {
 struct Walk<'a> {
     budget: &'a Budget,
     again: &'a Again,
-    /// How many blocks and traps the line opened so far.
+    /// How many loops the line opened so far.
     opened: usize,
-    /// The blocks that may start from a folder they were not judged from.
+    /// The loops that may start from a folder they were not judged from.
     found: HashMap<usize, Cwd>,
-    /// The functions and traps of the line so far.
-    later: Vec<Later>,
-    /// The code of the traps set so far.
-    traps: String,
+    later: &'a Later,
     /// The last word of the command before: the name in `f()` and `function f`.
     word: String,
     open: Vec<Block>,
@@ -1479,31 +1591,17 @@ struct Unit {
     cd: bool,
 }
 
-/// Code that runs later: the body of a function where its name stands, a trap anywhere.
-struct Later {
-    id: usize,
-    /// `None` for a trap.
-    name: Option<String>,
-    start: Cwd,
-    /// Where it leaves the shell.
-    end: Cwd,
-}
-
 /// In [`Walk::last`], the name of a function whose body comes next.
 const HEAD: &str = "f()";
 
 /// A bracket or block keyword still open.
 struct Block {
     by: &'static str,
-    /// The body of a function.
-    body: bool,
     first: usize,
     reads: Option<Range<usize>>,
     id: usize,
     /// The name, when it is the body of a function.
     name: Option<String>,
-    /// It calls itself.
-    recurs: bool,
     /// The folder before it.
     at: Cwd,
     /// Every folder it was judged from.
@@ -1541,8 +1639,8 @@ fn add(places: &mut Option<Cwd>, at: &Cwd) {
 }
 
 impl<'a> Walk<'a> {
-    fn new(at: &Cwd, budget: &'a Budget, again: &'a Again) -> Self {
-        Self { budget, again, opened: 0, found: HashMap::new(), later: Vec::new(), traps: String::new(), word: String::new(), open: Vec::new(), unit: Unit { first: 0, at: at.clone(), doubt: None, piped: false, negated: false, cd: false }, input: None, list: at.clone(), chained: false, doubt: None, worked: None, last: String::new(), negated: false, fresh: true }
+    fn new(at: &Cwd, ctx: &Ctx<'a>, again: &'a Again) -> Self {
+        Self { budget: ctx.budget, again, opened: 0, found: HashMap::new(), later: ctx.later, word: String::new(), open: Vec::new(), unit: Unit { first: 0, at: at.clone(), doubt: None, piped: false, negated: false, cd: false }, input: None, list: at.clone(), chained: false, doubt: None, worked: None, last: String::new(), negated: false, fresh: true }
     }
 
     /// Moves `at` to where command `i` runs, and gives the commands that feed it.
@@ -1550,7 +1648,7 @@ impl<'a> Walk<'a> {
         self.operators(&s.sep, i, at);
         let fed = self.input.take();
         self.unit = Unit { first: fed.as_ref().map_or(i, |f| f.start), at: at.clone(), doubt: self.doubt.clone(), piped: fed.is_some(), negated: std::mem::take(&mut self.negated), cd: false };
-        self.unit.cd = !self.unit.negated && s.words.first().is_some_and(|w| matches!(w.text.as_str(), "cd" | "pushd"));
+        self.unit.cd = !self.unit.negated && s.words.first().is_some_and(|w| matches!(w.text.as_str(), "cd" | "pushd") && !self.later.has(&w.text));
         fed.or_else(|| self.blocks().iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i)
     }
 
@@ -1567,16 +1665,16 @@ impl<'a> Walk<'a> {
         // `cd x || exit`: past it, the `cd` worked. Outside a loop or a function the other words print a
         // warning and go on; inside, what comes after the loop or the function may start from here.
         let leaves = match word {
-            "break" | "continue" => self.blocks().iter().rposition(|b| b.body || b.by == "(" || b.is_loop()).filter(|&k| !self.open[k].body && self.open[k].by != "("),
-            "return" => self.blocks().iter().rposition(|b| b.body || b.by == "(").filter(|&k| self.open[k].body),
+            "break" | "continue" => self.blocks().iter().rposition(|b| b.name.is_some() || b.by == "(" || b.is_loop()).filter(|&k| self.open[k].is_loop()),
+            "return" => self.blocks().iter().rposition(|b| b.name.is_some() || b.by == "(").filter(|&k| self.open[k].by != "("),
             _ => None,
         };
         if let Some(k) = leaves {
             // `break 2` leaves the loop around this one too.
             let far = word != "return" && s.words.get(1).is_some_and(|w| w.text != "1");
-            let from = if far { self.blocks().iter().rposition(|b| b.body || b.by == "(").map_or(0, |j| j + 1) } else { k };
+            let from = if far { self.blocks().iter().rposition(|b| b.name.is_some() || b.by == "(").map_or(0, |j| (j + 1).min(k)) } else { k };
             if let Some(blocks) = self.open.get_mut(from..=k) {
-                blocks.iter_mut().filter(|b| b.body || !matches!(b.by, "{" | "if" | "case")).for_each(|b| {
+                blocks.iter_mut().filter(|b| b.name.is_some() || !matches!(b.by, "{" | "if" | "case")).for_each(|b| {
                     b.leave(at);
                     if word == "continue" {
                         add(&mut b.next, at);
@@ -1619,15 +1717,18 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Counts a block or a trap at `at`, and adds the folders it may also start from.
+    /// Counts a loop at `at`, and adds the folders it may also start from.
     fn place(&mut self, at: &mut Cwd) -> usize {
         self.opened += 1;
-        at.went = false;
         if let Some(more) = self.again.from.get(&self.opened) {
             at.or(if self.again.anywhere { Cwd::anywhere() } else { more.clone() });
-            at.went = false;
         }
         self.opened
+    }
+
+    /// Whether what stands here may run again, or later.
+    fn inside(&self) -> bool {
+        self.later.inside.get() || self.blocks().iter().any(|b| b.name.is_some() || b.is_loop())
     }
 
     /// `id` may start from `at`, too.
@@ -1640,59 +1741,33 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Runs the functions `s` names and the traps set so far from where the shell is, and sets a trap.
+    /// Sets the trap `s` asks for, and runs the functions and traps that `s` may run.
     fn calls(&mut self, s: &Simple, at: &mut Cwd, ctx: &Ctx, depth: usize, out: &mut Vec<RiskFinding>) {
-        if s.words.first().is_some_and(|w| w.text == "trap") {
-            let code = s.words.iter().skip(1).map(|w| w.text.as_str()).find(|w| *w != "--").unwrap_or_default();
-            if !code.starts_with('-') && s.words.len() > 2 {
-                let mut end = at.clone();
-                let id = self.place(&mut end);
-                let start = end.clone();
+        let words: Vec<&str> = s.words.iter().map(|w| w.text.as_str()).collect();
+        if let Some(["trap", rest @ ..]) = words.get(program_start(&words).0..) {
+            let rest = rest.strip_prefix(&["--"]).unwrap_or(rest);
+            if let [code, _, ..] = rest && !code.starts_with('-') {
+                let (key, mut end) = (format!("{TRAP}{code}"), at.clone());
+                self.later.define(&key, &mut end);
+                let inside = self.later.inside.replace(true);
                 nested_here(code, ctx, &mut end, depth, out);
-                self.later.push(Later { id, name: None, start, end });
-                self.traps.push(' ');
-                self.traps.push_str(code);
+                self.later.inside.set(inside);
+                self.later.ends(&key, &end);
             }
         }
-        let set = std::mem::take(&mut self.later);
-        let bodies = self.blocks().iter().filter_map(|b| b.name.clone().map(|name| Later { id: b.id, name: Some(name), start: b.start.clone(), end: b.start.clone() }));
-        let runs: Vec<Later> = bodies.chain(set).collect();
-        if runs.is_empty() {
-            return;
-        }
-        // A trap may call a function too, after any command.
-        let text = s.text() + &self.traps;
-        if !self.budget.spend(runs.len() * (text.len() + WORD)) {
-            return;
-        }
-        let words: HashSet<&str> = text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | ':' | '/')).collect();
-        let open = self.open.iter().filter(|b| b.name.is_some()).count();
-        for (k, run) in runs.into_iter().enumerate() {
-            if run.name.as_deref().is_none_or(|n| words.contains(n)) {
-                self.reach(run.id, &run.start, at);
-                if k < open {
-                    self.open.iter_mut().filter(|b| b.id == run.id).for_each(|b| b.recurs = true);
-                }
-                if run.end.went || k < open {
-                    at.or(run.end.clone());
-                }
-            }
-            if k >= open {
-                self.later.push(run);
-            }
-        }
+        self.later.call(&s.text(), at, self.budget);
     }
 
     fn begin(&mut self, by: &'static str, first: usize, reads: Option<Range<usize>>, at: &mut Cwd) {
         // `f() { … }`: the body runs when the function is called, if it is.
         let name = (self.last == HEAD).then(|| self.word.clone());
-        let body = by == "{" && name.is_some();
-        let chained = self.chained || body;
+        let chained = self.chained || (by == "{" && name.is_some());
         let before = at.clone();
-        let went = std::mem::take(&mut at.went);
-        let id = self.place(at);
-        at.went = went && name.is_none();
-        self.open.push(Block { by, body, first, reads, id, name, recurs: false, at: before, start: at.clone(), next: None, dead: false, list: std::mem::replace(&mut self.list, at.clone()), chained, doubt: self.doubt.clone(), worked: self.worked.take(), left: None, branch: None });
+        if let Some(name) = &name {
+            self.later.define(name, at);
+        }
+        let id = if matches!(by, "for" | "select" | "while" | "until") { self.place(at) } else { 0 };
+        self.open.push(Block { by, first, reads, id, name, at: before, start: at.clone(), next: None, dead: false, list: std::mem::replace(&mut self.list, at.clone()), chained, doubt: self.doubt.clone(), worked: self.worked.take(), left: None, branch: None });
         self.chained = false;
     }
 
@@ -1739,17 +1814,14 @@ impl<'a> Walk<'a> {
                         }
                         if op == ")" {
                             *at = b.at.clone();
-                            end = b.start.clone();
-                        }
-                        if b.recurs {
-                            self.reach(b.id, &b.start, &end);
+                            end.went = false;
                         }
                         if let Some(name) = b.name.take() {
                             if !end.went {
                                 // Its calls start from elsewhere; the shell itself stays.
                                 (*at, b.left) = (b.at.clone(), None);
                             }
-                            self.later.push(Later { id: b.id, name: Some(name), start: b.start.clone(), end });
+                            self.later.ends(&name, &end);
                         }
                         self.doubt = b.doubt.clone();
                         self.worked = b.worked;
@@ -1944,7 +2016,7 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
 
 /// The risks of `text` run on another machine: no local paths.
 fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
-    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true, cdpath: false, budget: ctx.budget };
+    let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true, cdpath: false, later: &Later::default(), budget: ctx.budget };
     nested(text, &far, &Cwd::new(None), depth, into);
 }
 
@@ -2710,7 +2782,7 @@ fn judge(s: &Simple, input: Input, ctx: &Ctx, at: &mut Cwd, many: bool, depth: u
             // zsh reads `cd old new` as the working folder with `old` replaced, and `+1` is a folder
             // of its stack.
             let stack = |w: &str| w.len() > 1 && w.starts_with('+') && w[1..].bytes().all(|b| b.is_ascii_digit());
-            let to = pos.first().filter(|w| !w.starts_with(['/', '~', '.', '$', '-', '+', '`']));
+            let to = pos.first().filter(|w| !w.starts_with(['/', '~']) && !matches!(w.split('/').next(), Some("." | "..")));
             at.enter(pos.first().filter(|w| pos.len() == 1 && !stack(w)).copied().unwrap_or(if pos.is_empty() { "~" } else { "-" }), args.iter().any(|a| short(a, 'P')), ctx);
             if to.is_some() && ctx.cdpath {
                 // `CDPATH` names other folders to look in.
