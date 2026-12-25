@@ -266,16 +266,18 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     // Writing a path may have replaced a folder or link on the way to a removed path; such a
     // path is gone already, and following the link could reach outside the repo.
     let removed: Vec<&Change> = removed.into_iter().filter(|c| in_real_folders(&root, &c.path)).collect();
-    // A file the restored `.gitignore` ignores was ignored when the checkpoint was taken, so the
-    // checkpoint never held it: it stays, like every other ignored file.
-    let paths: Vec<u8> = removed.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
-    let ignored = if paths.is_empty() { Vec::new() } else { ignored(&root, &paths)? };
-    let removed: Vec<&Change> = removed.into_iter().filter(|c| !ignored.contains(&c.path)).collect();
-    for change in &removed {
-        remove_with_empty_parents(&root, &change.path)?;
+    // A file the checkpoint's ignore rules match may have been there, unseen, when it was taken: it
+    // stays, like every other ignored file. An ignore file new since then goes first, outer folders
+    // before inner ones, so its rules keep nothing.
+    let depth = |c: &Change| c.path.matches('/').count();
+    let (mut rules, rest): (Vec<&Change>, Vec<&Change>) = removed.into_iter().partition(|c| Path::new(&c.path).file_name().is_some_and(|n| n == ".gitignore"));
+    rules.sort_by_key(|c| depth(c));
+    let mut removed = 0;
+    for changes in rules.chunk_by(|a, b| depth(a) == depth(b)).chain([rest.as_slice()]) {
+        removed += remove_unless_ignored(&root, changes)?;
     }
     let uncovered = merged(&target.uncovered, &current.uncovered);
-    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed.len(), uncovered })
+    Ok(RestoreResult { restored: target, safety_checkpoint, files_restored: written.len() + removed, uncovered })
 }
 
 /// Checks the whole undo before it changes anything. Refuses one that would put an empty folder
@@ -926,14 +928,29 @@ fn in_real_folders(root: &Path, rel: &str) -> bool {
     parents_ok && fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir())
 }
 
-/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now.
+/// Which of the NUL-separated `paths` `.gitignore` and the other exclude files ignore now, staged
+/// or not: without `--no-index`, a file in the index never counts as ignored.
 fn ignored(root: &Path, paths: &[u8]) -> Result<Vec<String>> {
-    let out = feed(git(root).args(["check-ignore", "-z", "--stdin"]), paths)?;
+    let out = feed(git(root).args(["check-ignore", "--no-index", "-z", "--stdin"]), paths)?;
     // 1 means none of them is ignored.
     if !out.status.success() && out.status.code() != Some(1) {
         return Err(CheckpointError::GitFailed(format!("git check-ignore: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
     Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
+}
+
+/// Removes each of `changes` that no ignore rule matches now, and says how many.
+fn remove_unless_ignored(root: &Path, changes: &[&Change]) -> Result<usize> {
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let paths: Vec<u8> = changes.iter().flat_map(|c| c.path.bytes().chain([0])).collect();
+    let ignored = ignored(root, &paths)?;
+    let gone: Vec<&&Change> = changes.iter().filter(|c| !ignored.contains(&c.path)).collect();
+    for change in &gone {
+        remove_with_empty_parents(root, &change.path)?;
+    }
+    Ok(gone.len())
 }
 
 /// Removes `rel` and then each parent folder left empty, up to `root`. A folder that still holds
