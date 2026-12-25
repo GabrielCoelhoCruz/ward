@@ -125,6 +125,7 @@ fn a_thread_that_leaves_the_list_or_is_read_loses_its_row() {
     next.retain(|f| f.thread.id != "jam_04working");
     for f in &mut next {
         if f.thread.id == "jam_01idleunread" {
+            // Still unread. Seen on a real account: 43 idle unread threads, 12 that Capy says need you.
             f.thread.needs_you = false;
         }
         if f.thread.id == "jam_03failed" {
@@ -215,21 +216,6 @@ fn only_a_capy_key_is_taken() {
 #[test]
 fn a_row_click_opens_capy_threads_in_the_browser() {
     assert!(capy::link("jam_01").starts_with("https://capy.ai/"));
-}
-
-#[test]
-fn an_unread_idle_thread_capy_does_not_flag_stays_quiet() {
-    // Seen on a real account: 43 idle unread threads, 12 that Capy says need you.
-    let mut next = fetched();
-    for f in &mut next {
-        if f.thread.id == "jam_01idleunread" {
-            f.thread.needs_you = false;
-            f.thread.has_unreads = true;
-        }
-    }
-    let mut b = Board::default();
-    capy::apply(&mut b, next, &projects(), &BTreeSet::new(), false, NOW);
-    assert!(b.get(&key("jam_01idleunread")).is_none());
 }
 
 #[test]

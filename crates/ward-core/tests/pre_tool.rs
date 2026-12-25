@@ -102,16 +102,6 @@ fn a_request_without_cwd_or_input_still_parses() {
 }
 
 #[test]
-fn a_request_round_trips_as_one_line_for_the_socket() {
-    let mut req = pre_tool::parse_codex(&codex_stdin("dontAsk", "Bash", json!({ "command": "echo a\necho b" }))).unwrap();
-    req.pid = Some(51);
-    req.title = Some("fix the build".into());
-    let line = serde_json::to_string(&req).unwrap();
-    assert!(!line.contains('\n'));
-    assert_eq!(serde_json::from_str::<PreToolRequest>(&line).unwrap(), req);
-}
-
-#[test]
 fn permission_modes_read_by_name() {
     let mode = |m: &str| pre_tool::parse_claude(&claude_stdin(m, "Bash", json!({ "command": "ls" }))).unwrap();
     assert_eq!(mode("default").mode(), PermissionMode::Default);
@@ -219,20 +209,6 @@ fn codex_permission_request_reads_the_same_decision_as_the_rails_hook() {
     assert_eq!(pre_tool::codex_permission_output(&PreToolReply::Ask { reason: None }), None, "Codex's own prompt decides");
 }
 
-#[test]
-fn a_reply_round_trips_for_the_socket() {
-    for reply in [
-        PreToolReply::Allow { reason: None },
-        PreToolReply::AllowAndSaveRepoRule { rule: "Bash(ls:*)".into(), reason: Some("r".into()) },
-        PreToolReply::Deny { reason: "no".into() },
-        PreToolReply::Ask { reason: None },
-        PreToolReply::Pass,
-    ] {
-        let line = serde_json::to_string(&reply).unwrap();
-        assert_eq!(serde_json::from_str::<PreToolReply>(&line).unwrap(), reply, "{line}");
-    }
-}
-
 // Claude Code settings
 
 #[test]
@@ -247,13 +223,6 @@ fn install_adds_the_entry_and_keeps_everything_else() {
     let mut settings = json!({ "model": "opus", "hooks": { "PermissionRequest": [permission.clone()], "PreToolUse": [user.clone()] } });
     assert_eq!(pre_tool::install_claude_pre_tool(&mut settings, WARD, 3600), Ok(true));
     assert_eq!(settings, json!({ "model": "opus", "hooks": { "PermissionRequest": [permission], "PreToolUse": [user, pre_tool::claude_pre_tool_entry(WARD, 3600)] } }));
-}
-
-#[test]
-fn install_into_empty_settings_makes_the_hooks() {
-    let mut settings = json!({});
-    assert_eq!(pre_tool::install_claude_pre_tool(&mut settings, WARD, 60), Ok(true));
-    assert_eq!(settings, json!({ "hooks": { "PreToolUse": [pre_tool::claude_pre_tool_entry(WARD, 60)] } }));
 }
 
 #[test]

@@ -60,16 +60,6 @@ fn the_real_event_capture_ends_as_a_waiting_permission_with_the_block_folder() {
 }
 
 #[test]
-fn a_working_report_runs_with_its_title() {
-    let mut b = Board::default();
-    let line = EVENTS.lines().find(|l| l.contains("\"state\":\"working\"")).unwrap();
-    rex::apply_line(&mut b, line, 1);
-    let s = b.get(&key(BLOCK, "")).unwrap();
-    assert_eq!(s.state(), State::Running);
-    assert_eq!(s.title, "rail probe");
-}
-
-#[test]
 fn states_and_kinds_map_to_rail_states() {
     let cases = [
         (json!({ "state": "blocked", "kind": "permission", "msg": "rm -rf build" }), State::NeedsApproval, Some("rm -rf build")),

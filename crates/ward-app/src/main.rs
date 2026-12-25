@@ -1205,7 +1205,6 @@ mod tests {
         assert_eq!(menu("panel"), Some(TrayAction::TogglePanel));
         assert_eq!(menu("next"), Some(TrayAction::Next));
         assert_eq!(menu("answer"), Some(TrayAction::Answer));
-        assert_eq!(menu("one-click"), None, "the one-click setting is gone: one press is the rule");
         assert_eq!(menu("quit"), Some(TrayAction::Quit));
         assert_eq!(menu("layout-hud"), Some(TrayAction::Place { layout: LayoutMode::Hud, edge: None }), "the HUD keeps the saved edge");
         assert_eq!(menu("edge-left"), Some(TrayAction::Place { layout: LayoutMode::EdgeRail, edge: Some(Edge::Left) }));

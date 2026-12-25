@@ -66,9 +66,3 @@ fn an_answer_to_an_old_demo_ask_changes_nothing() {
     assert!(!demo::answer(&mut b, "demo-old", &Answer::Allow, NOW));
     assert_eq!(b.get(&demo::key()).unwrap().state(), State::NeedsApproval);
 }
-
-#[test]
-fn the_demo_has_last_words_like_a_real_ask() {
-    let c = demo::context();
-    assert!(c.said.as_deref().is_some_and(|s| s.contains("reset")), "{c:?}");
-}

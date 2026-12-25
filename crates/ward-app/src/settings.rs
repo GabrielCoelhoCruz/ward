@@ -148,14 +148,6 @@ mod tests {
     }
 
     #[test]
-    fn an_old_file_with_one_click_loads_its_other_choices() {
-        for text in [r#"{"edge":"left","alert":false,"one_click":true}"#, r#"{"edge":"left","alert":false,"one_click":false}"#] {
-            assert_eq!(Settings::from_json(text), Settings { layout: LayoutMode::Hud, edge: Edge::Left, alert: false }, "{text:?}");
-        }
-        assert!(!Settings::default().to_json().contains("one_click"), "a new save drops it");
-    }
-
-    #[test]
     fn the_hud_is_the_layout_until_the_edge_rail_is_chosen_and_the_choice_comes_back() {
         let path = temp("layout");
         assert_eq!(Settings::load(&path).layout, LayoutMode::Hud, "no file: the HUD");

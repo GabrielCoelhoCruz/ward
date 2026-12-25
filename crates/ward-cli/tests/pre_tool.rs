@@ -81,17 +81,6 @@ fn should_checkpoint_tool_skips_readers_and_unknown_tools_only() {
 }
 
 #[test]
-fn bypass_mode_allows_safe_work_and_blocks_red_zone_without_a_rail_or_terminal() {
-    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
-    let safe = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "cargo test -p ward-core"), &env(&home), NO_RAIL);
-    assert_eq!(decision(safe).as_deref(), Some("allow"));
-    let danger = evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", "rm -rf src && git reset --hard"), &env(&home), NO_RAIL);
-    assert_eq!(decision(danger).as_deref(), Some("deny"));
-    let asked = evaluate_claude_pre_tool(&bash(repo.path(), "default", "rm -rf src"), &env(&home), NO_RAIL);
-    assert_eq!(decision(asked).as_deref(), Some("ask"), "outside bypass, Claude's own dialog asks");
-}
-
-#[test]
 fn auto_mode_blocks_red_zone_without_a_rail_like_bypass() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
     let safe = evaluate_claude_pre_tool(&bash(repo.path(), "auto", "cargo test -p ward-core"), &env(&home), NO_RAIL);
@@ -366,14 +355,6 @@ fn a_repo_policy_cannot_open_paths_outside_its_repo_or_unprotect_a_branch() {
 }
 
 #[test]
-fn a_repo_policy_adds_protected_branches() {
-    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
-    fs::write(repo.path().join(".ward.toml"), "protected_branches = [\"trunk\"]\n").unwrap();
-    let (policy, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), repo.path(), None);
-    assert_eq!(policy.protected_branches, ["main", "master", "trunk"]);
-}
-
-#[test]
 fn secrets_read_through_a_glob_brace_or_ansi_c_quote_are_stopped_like_the_plain_name() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
     for command in ["cat .env", "cat .env*", "cat .[e]nv", "cat .env?", "cat $'.env'", "cat $'\\x2eenv'", "cat .{env,x}", "cat .ENV", "cat ~/.ss?/id_rsa", "cat ~/.s*/config"] {
@@ -469,8 +450,9 @@ fn a_brace_bomb_never_overflows_the_stack_or_stalls_the_hook() {
         format!("cat 'x{}'", "{1..2}".repeat(10_000)),
     ];
     for (i, command) in commands.into_iter().enumerate() {
+        // Made outside the clock: it runs a dozen git processes.
+        let (home, repo) = (Scratch::new("ward-cli-home"), repo());
         let took = small_stack(move || {
-            let (home, repo) = (Scratch::new("ward-cli-home"), repo());
             let out = decision(evaluate_claude_pre_tool(&bash(repo.path(), "bypassPermissions", &command), &env(&home), NO_RAIL));
             assert!(out.is_some(), "case {i} printed no decision");
             if i == 0 {

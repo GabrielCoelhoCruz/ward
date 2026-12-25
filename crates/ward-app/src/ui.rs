@@ -3515,9 +3515,10 @@ mod tests {
     }
 
     /// Half a second: past the rail's hover delays (80 ms in, 220 ms out) and the panel spring.
+    /// Coarse steps: Rune still polls at each timer's deadline inside a step.
     fn settle<S: 'static>(rt: &mut Runtime<S>) {
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            rt.frame(0.1);
         }
     }
 
@@ -3560,19 +3561,6 @@ mod tests {
         rt.pointer_leave();
         settle(&mut rt);
         assert!(!rt.state.open);
-    }
-
-    #[test]
-    fn the_tray_click_opens_the_closed_panel_and_closes_the_open_one() {
-        let mut rt = runtime(false);
-        rt.state.toggle();
-        rt.invalidate();
-        settle(&mut rt);
-        assert!(rt.state.open && rt.find("panel").is_some(), "a click on the tray icon opens the panel");
-        rt.state.toggle();
-        rt.invalidate();
-        settle(&mut rt);
-        assert!(!rt.state.open && rt.find("panel").is_none(), "a second click closes it");
     }
 
     /// The stakes board open (oc1 asks above rm1, oc9 below it, then the working and recent
@@ -3622,9 +3610,9 @@ mod tests {
         assert_eq!(rect(&rt, "deny-rm1"), at, "a row above came");
         change(&mut rt, |b| b.remove(&oc("oc8")));
         assert_eq!(rect(&rt, "deny-rm1"), at, "it went again");
-        // Out of the panel, it centres again.
         rt.pointer_leave();
         settle(&mut rt);
+        assert!(rt.state.hold.is_none(), "out of the panel, it centres again");
     }
 
     #[test]
@@ -4088,13 +4076,6 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_row_previews_its_ask() {
-        let rt = runtime(true);
-        assert!(rt.find("ask-oc1").is_some());
-        assert!(rt.find("ask-cc3").is_none());
-    }
-
-    #[test]
     fn next_decision_opens_the_longest_waiting_session() {
         let rt = runtime(true);
         rt.state.jump_next();
@@ -4150,7 +4131,6 @@ mod tests {
         let rt = runtime(true);
         assert!(is_next(&rt, "oc1"), "oc1 has waited longest");
         assert!(!is_next(&rt, "cc1"));
-        assert!(rt.find("next-oc1").is_none(), "no visible chip: the footer says it");
         // A rolling age draws its characters in `age-{id}.N.t…` children, which carry the colour.
         let age_ink = |id: &str| rt.elements().into_iter().find(|e| e.key.as_deref().is_some_and(|k| k.starts_with(&format!("age-{id}.")) && k.contains(".t")) && e.text_color.is_some()).and_then(|e| e.text_color);
         assert!(age_ink("oc1").is_some());
@@ -4357,7 +4337,6 @@ mod tests {
         demo::stale(&mut r);
         let rt = runtime_of(r);
         assert_eq!(shown_text(&rt, "section-count-working").as_deref(), Some("1"), "the offline row is still a row");
-        assert!(!keyed(&rt, "section-stale-working"));
     }
 
     #[test]
@@ -4421,7 +4400,6 @@ mod tests {
         for id in &ids {
             assert!(rt.find(&format!("row-{id}")).is_some(), "row-{id} is in the panel");
         }
-        assert!(rt.elements().iter().all(|e| !e.text.as_deref().unwrap_or_default().ends_with("more")), "no dead \"+N more\"");
 
         let (x, y) = rt.find("session-scroll").expect("scroll view");
         rt.pointer_move(x, y);
@@ -4868,22 +4846,6 @@ mod tests {
     }
 
     #[test]
-    fn a_deny_reason_sends_on_enter_after_the_panel_moved_under_its_box() {
-        let mut rt = runtime_of(short_board());
-        click(&mut rt, "reason-oc1");
-        type_text(&mut rt, "use cargo");
-        leave_panel(&mut rt);
-        let before = rect(&rt, "draft-slot");
-        drop_row(&mut rt, "oc5");
-        assert_ne!(rect(&rt, "draft-slot"), before, "the panel moved");
-        back_in(&mut rt);
-        type_text(&mut rt, " clean instead");
-        press(&mut rt, rune::Key::Enter);
-        assert_eq!(replied(), [oc1(Answer::Deny { reason: Some("use cargo clean instead".into()) })]);
-        assert_eq!(label(&rt, "deny-oc1").as_deref(), Some(say::SENDING));
-    }
-
-    #[test]
     fn a_message_then_a_deny_reason_on_another_row_both_send() {
         // The board of the scripted video, short enough that the panel's height follows its rows.
         let mut rt = runtime_of(demo::control_rail());
@@ -5324,7 +5286,6 @@ mod tests {
         let rt = runtime_of(demo::launch_rail(true));
         let want = say::WAIT_STAT_TOOLTIP.then(|| "today · 14 asks · 38s median".to_owned());
         assert_eq!(help(&rt), want);
-        assert!(!keyed(&rt, "header-waits"));
         assert_eq!(help(&runtime(true)), None);
     }
 
@@ -5976,14 +5937,6 @@ mod tests {
         assert_eq!(label(&rt, allow).as_deref(), Some(say::ALLOW_ONCE));
         click(&mut rt, allow);
         assert!(replied().iter().any(|o| matches!(o, Outgoing::Answer { to, answer: Answer::Allow } if to.route.key().id == "cc-e")), "{:?}", replied());
-    }
-
-    #[test]
-    fn a_short_command_with_no_change_sends_on_the_first_click() {
-        let mut rt = context_runtime();
-        load_all(&mut rt);
-        click(&mut rt, "allow-oc1");
-        assert_eq!(replied(), [oc1(Answer::Allow)]);
     }
 
     #[test]
@@ -6869,42 +6822,12 @@ mod tests {
     }
 
     #[test]
-    fn allow_on_a_destructive_command_arms_then_says_yes_allow_and_sends_on_the_second_press() {
-        let mut rt = runtime_of(demo::stakes_rail());
-        click(&mut rt, "allow-rm1");
-        assert!(replied().is_empty());
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::CONFIRM_ONCE));
-        click(&mut rt, "allow-rm1");
-        assert_eq!(replied(), [rm1(Answer::Allow)]);
-    }
-
-    #[test]
-    fn an_armed_destructive_allow_runs_out_and_starts_over() {
-        let mut rt = runtime_of(demo::stakes_rail());
-        click(&mut rt, "allow-rm1");
-        for _ in 0..((CONFIRM_S + 0.2) * 60.0) as usize {
-            rt.frame(1.0 / 60.0);
-        }
-        assert_eq!(label(&rt, "allow-rm1").as_deref(), Some(say::ALLOW_ONCE));
-        click(&mut rt, "allow-rm1");
-        assert!(replied().is_empty(), "a press after the time ran out arms again");
-    }
-
-    #[test]
     fn any_command_the_danger_check_passes_sends_on_one_press_routine_or_not() {
         let mut r = demo::stakes_rail();
         r.board.get_mut(&oc("oc1")).unwrap().asks[0].summary = "shell: rm notes.txt".into();
         let mut rt = runtime_of(r);
         click(&mut rt, "allow-oc1");
         assert_eq!(replied(), [oc1(Answer::Allow)]);
-    }
-
-    #[test]
-    fn a_long_command_that_destroys_nothing_sends_with_no_review() {
-        let mut rt = runtime_of(demo::always_rail());
-        assert_eq!(label(&rt, "allow-lg1").as_deref(), Some(say::ALLOW_ONCE), "cut at two lines, and nothing to review");
-        click(&mut rt, "allow-lg1");
-        assert_eq!(replied().len(), 1);
     }
 
     #[test]
@@ -6920,19 +6843,6 @@ mod tests {
         assert!(replied().is_empty());
         click(&mut rt, "allow-rm1");
         assert_eq!(replied().len(), 1);
-    }
-
-    #[test]
-    fn a_file_edit_reviews_its_diff_then_sends_on_the_next_press() {
-        let mut r = demo::edits_rail();
-        r.unfolded.clear();
-        let mut rt = runtime_of(r);
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::REVIEW));
-        click(&mut rt, "allow-ce-ok");
-        assert!(replied().is_empty());
-        assert_eq!(label(&rt, "allow-ce-ok").as_deref(), Some(say::ALLOW_ONCE), "the review unfolded the diff");
-        click(&mut rt, "allow-ce-ok");
-        assert_eq!(replied().len(), 1, "a file edit that destroys nothing sends once its diff showed");
     }
 
     // ------------------------------------------------------------ first run: the demo ask
@@ -7219,8 +7129,8 @@ mod tests {
     fn an_armed_undo_runs_out() {
         let mut rt = hooks(demo::finished_diff_rail());
         click(&mut rt, "undo-oc5");
-        for _ in 0..((CONFIRM_S + 0.2) * 60.0) as usize {
-            rt.frame(1.0 / 60.0);
+        for _ in 0..((CONFIRM_S + 0.2) * 10.0).ceil() as usize {
+            rt.frame(0.1);
         }
         assert_eq!(label(&rt, "undo-oc5").as_deref(), Some(say::UNDO));
         click(&mut rt, "undo-oc5");

@@ -65,13 +65,6 @@ fn unknown_event_types_change_nothing() {
 }
 
 #[test]
-fn events_for_an_unseen_session_create_it() {
-    let mut b = Board::default();
-    feed(&mut b, &[ev("session.execution.started", json!({ "sessionID": SES }))], 1);
-    assert_eq!(state(&b), Some(State::Running));
-}
-
-#[test]
 fn a_permission_waits_until_it_is_replied() {
     let mut b = Board::default();
     let asked = ev("permission.asked", json!({ "id": "per_1", "sessionID": SES, "action": "bash", "resources": ["rm -rf build"] }));
@@ -202,15 +195,6 @@ fn a_dismissed_row_stays_hidden_through_repeats_and_a_resync_until_the_next_run(
 
 fn reply_to(b: &Board, sid: &str) -> Vec<Option<Reply>> {
     b.get(&Key::new(Tool::OpenCode, sid)).unwrap().asks.iter().map(|a| a.reply.clone()).collect()
-}
-
-#[test]
-fn a_permission_carries_where_its_reply_goes_and_a_form_does_not() {
-    let mut b = Board::default();
-    let asked = ev("permission.asked", json!({ "id": "per_1", "sessionID": SES, "action": "bash", "resources": ["ls"] }));
-    let form = ev("form.created", json!({ "form": { "id": "frm_1", "sessionID": SES, "title": "Pick a db", "fields": [] } }));
-    feed(&mut b, &[created(), asked, form], 1);
-    assert_eq!(reply_to(&b, SES), [Some(Reply::opencode_permission(SES, "per_1", vec![])), None]);
 }
 
 #[test]

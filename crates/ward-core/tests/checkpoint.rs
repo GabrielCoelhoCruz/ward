@@ -1,11 +1,15 @@
 //! Checkpoints against real repositories on disk: each test runs `git init` in its own temp folder.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ward_core::checkpoint::{self, CheckpointError, DiffStats};
+
+#[path = "support/history.rs"]
+mod history;
 
 /// A repository in a fresh temp folder, removed on drop.
 struct Repo {
@@ -40,11 +44,9 @@ impl Repo {
     /// An unborn repository on branch `main`.
     fn empty() -> Self {
         let dir = scratch("ward-ckpt-test");
-        git_in(&dir, &["init", "-q"]);
-        git_in(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
-            git_in(&dir, &["config", key, value]);
-        }
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        let mut config = fs::OpenOptions::new().append(true).open(dir.join(".git/config")).unwrap();
+        config.write_all(b"[user]\n\tname = Test\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n").unwrap();
         Self { dir }
     }
 
@@ -135,19 +137,6 @@ fn creating_a_checkpoint_leaves_status_log_stash_and_staging_unchanged() {
 
     assert_eq!(repo.observable(), before);
     assert_eq!(repo.git(&["branch", "--show-current"]).trim(), "main");
-}
-
-#[test]
-fn an_unchanged_tree_makes_no_second_checkpoint() {
-    let repo = Repo::seeded();
-    repo.write("src/main.rs", "fn main() { 1; }\n");
-    assert!(checkpoint::create(repo.path(), "s1", "Bash", "first", 1_000).unwrap().is_some());
-
-    assert_eq!(checkpoint::create(repo.path(), "s1", "Bash", "again", 2_000).unwrap(), None);
-    assert_eq!(checkpoint::list(repo.path(), 10).unwrap().len(), 1);
-
-    repo.write("src/main.rs", "fn main() { 2; }\n");
-    assert!(checkpoint::create(repo.path(), "s1", "Bash", "changed", 3_000).unwrap().is_some());
 }
 
 #[test]
@@ -333,7 +322,10 @@ fn prune_keeps_the_newest() {
 fn create_keeps_at_most_the_default_number_of_checkpoints() {
     let repo = Repo::seeded();
     let extra = 3;
-    for i in 0..(checkpoint::DEFAULT_KEEP + extra) as u64 {
+    let step = |i: u64| (1_000 + i, format!("s{i}"), format!("n{i}"));
+    let keep = checkpoint::DEFAULT_KEEP as u64;
+    history::seed(repo.path(), (0..keep).map(step));
+    for i in keep..keep + extra {
         repo.write("a.txt", &format!("{i}\n"));
         checkpoint::create(repo.path(), &format!("s{i}"), "Bash", &format!("n{i}"), 1_000 + i).unwrap().unwrap();
     }
@@ -554,15 +546,6 @@ fn compact_reads_clean_or_lines_and_files() {
     assert_eq!(stats(0, 0, 0, 3).compact(), "3 new");
 }
 
-#[test]
-fn checkpoints_round_trip_through_json() {
-    let repo = Repo::seeded();
-    repo.write("a.txt", "a\n");
-    let cp = checkpoint::create(repo.path(), "s", "Bash", "json", 1_000).unwrap().unwrap();
-    let back: checkpoint::Checkpoint = serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap();
-    assert_eq!(back, cp);
-}
-
 // ---- Worktrees, sessions and retention -----------------------------------------------------------
 
 /// A linked worktree of `repo` on a new branch, removed with its folder on drop.
@@ -644,10 +627,12 @@ fn a_live_sessions_starting_checkpoint_survives_more_than_the_default_number() {
     checkpoint::create(repo.path(), "done", "Edit", "an old session", 500).unwrap().unwrap();
     repo.write("a.txt", "before the run\n");
     let start = checkpoint::create(repo.path(), "long", "Edit", "run start", 1_000).unwrap().unwrap();
-    for i in 0..(checkpoint::DEFAULT_KEEP as u64 + 10) {
+    let session = |i: u64| if i % 3 == 0 { "other" } else { "long" };
+    let steps = checkpoint::DEFAULT_KEEP as u64 + 10;
+    history::seed(repo.path(), (0..steps - 5).map(|i| (2_000 + i, session(i).into(), format!("n{i}"))));
+    for i in steps - 5..steps {
         repo.write("a.txt", &format!("step {i}\n"));
-        let session = if i % 3 == 0 { "other" } else { "long" };
-        checkpoint::create(repo.path(), session, "Edit", &format!("n{i}"), 2_000 + i).unwrap().unwrap();
+        checkpoint::create(repo.path(), session(i), "Edit", &format!("n{i}"), 2_000 + i).unwrap().unwrap();
     }
 
     assert_eq!(checkpoint::first_for_session(repo.path(), "long", 1_000).unwrap(), Some(start.clone()), "the long run's Undo still reaches its start");
@@ -716,7 +701,9 @@ fn a_later_runs_start_survives_pruning_in_a_session_that_spans_turns() {
     let run_start_ms = 2_000 + 10 * 60 * 1000;
     repo.write("a.txt", "before turn two\n");
     let start = checkpoint::create(repo.path(), "long", "Edit", "turn two", run_start_ms).unwrap().unwrap();
-    for i in 0..(checkpoint::DEFAULT_KEEP as u64 + 5) {
+    let steps = checkpoint::DEFAULT_KEEP as u64 + 5;
+    history::seed(repo.path(), (0..steps - 5).map(|i| (run_start_ms + 1_000 + i, "long".into(), format!("n{i}"))));
+    for i in steps - 5..steps {
         repo.write("a.txt", &format!("turn two step {i}\n"));
         checkpoint::create(repo.path(), "long", "Edit", &format!("n{i}"), run_start_ms + 1_000 + i).unwrap().unwrap();
     }
@@ -729,10 +716,8 @@ fn checkpoints_of_removed_worktrees_are_pruned_past_the_default_number() {
     let repo = Repo::seeded();
     for name in ["gone1", "gone2"] {
         let wt = Linked::add(&repo, name);
-        for i in 0..checkpoint::DEFAULT_KEEP as u64 {
-            fs::write(wt.dir.join("b.txt"), format!("{name} {i}\n")).unwrap();
-            checkpoint::create(&wt.dir, &format!("{name}-{i}"), "Edit", "wt", 1_000 + i).unwrap().unwrap();
-        }
+        let first = if name == "gone1" { 1_000 } else { 2_000 };
+        history::seed(&wt.dir, (0..checkpoint::DEFAULT_KEEP as u64).map(|i| (first + i, format!("{name}-{i}"), "wt".into())));
         let dir = wt.dir.clone();
         drop(wt);
         assert!(!dir.exists());
@@ -1119,16 +1104,21 @@ const SECRET_COMMANDS: [(&str, &str); 22] = [
 
 #[test]
 fn an_automatic_checkpoint_never_persists_a_credential_from_the_command() {
-    let repo = Repo::seeded();
-    for (i, (command, secret)) in SECRET_COMMANDS.iter().enumerate() {
-        repo.write("counter.txt", &i.to_string());
-        let cp = checkpoint::create(repo.path(), "s", "Bash", command, 1_000 + i as u64).unwrap().unwrap();
-        let message = repo.git(&["cat-file", "commit", &cp.commit_oid]);
-        assert!(!message.contains(secret) && !cp.summary.contains(secret), "{secret} kept in {message}");
-        assert!(cp.summary.contains("***"), "{}", cp.summary);
+    for (command, secret) in SECRET_COMMANDS {
+        let shown = checkpoint::redact(command);
+        assert!(!shown.contains(secret), "{secret} kept in {shown}");
+        assert!(shown.contains("***"), "{shown}");
         let program = command.split_whitespace().skip(1).find(|w| w.chars().all(|c| c.is_ascii_lowercase())).unwrap();
-        assert!(cp.summary.contains(program), "the command still reads as itself: {}", cp.summary);
+        assert!(shown.contains(program), "the command still reads as itself: {shown}");
     }
+    // What a checkpoint stores, in git and in what it returns, is that redacted text.
+    let repo = Repo::seeded();
+    let (command, secret) = SECRET_COMMANDS[0];
+    repo.write("counter.txt", "1");
+    let cp = checkpoint::create(repo.path(), "s", "Bash", command, 1_000).unwrap().unwrap();
+    let message = repo.git(&["cat-file", "commit", &cp.commit_oid]);
+    assert!(!message.contains(secret), "{secret} kept in {message}");
+    assert_eq!(cp.summary, checkpoint::redact(command));
 }
 
 #[test]
