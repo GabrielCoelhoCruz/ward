@@ -373,6 +373,17 @@ fn denied(v: &Verdict, want: RiskCategory) {
 }
 
 #[test]
+fn the_default_is_guard_with_checkpoints_and_main_protected() {
+    let c = PolicyConfig::default();
+    assert_eq!(c.mode, PolicyMode::Guard);
+    assert!(c.checkpoint);
+    assert_eq!(c.protected_branches, protected());
+    for p in [".env", ".git/hooks/*", "~/.ssh/*", "~/.aws/*"] {
+        assert!(c.deny_paths.iter().any(|d| d == p), "{p} in {:?}", c.deny_paths);
+    }
+}
+
+#[test]
 fn guard_reads_inside_the_repo_silently_and_asks_outside() {
     let c = guard();
     allowed(&verdict(&c, "Read", json!({ "file_path": "/Users/me/code/app/src/lib.rs" })));

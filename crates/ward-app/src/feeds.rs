@@ -1256,8 +1256,10 @@ mod tests {
     #[test]
     fn a_slow_service_times_out() {
         // Without the deadline the send would get the 204 and succeed.
-        let (svc, _server) = mock(204, Duration::from_millis(1500));
+        let (svc, _server) = mock(204, Duration::from_secs(6));
+        let start = Instant::now();
         assert!(matches!(send_to(&svc, &to_per(Answer::Allow), Duration::from_millis(300)), Err(ReplyError::Failed(_))));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     }
 
     #[test]
@@ -1522,7 +1524,9 @@ mod tests {
         });
         let (sink, board) = board_sink();
         // The limit also covers the first bytes, so it leaves room for a busy machine.
+        let start = Instant::now();
         let end = opencode_session(&svc, &sink, Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(5), "returned at the deadline, not when the service closed: {:?}", start.elapsed());
         assert!(matches!(&end, Ended::AfterSync(p) if p.what.contains("no event or heartbeat")), "it had synced, so the next try starts at once, and it says why: {:?}", match &end { Ended::AfterSync(p) | Ended::BeforeSync(p) => p.what.clone() });
         assert!(matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Live { .. }));
     }
@@ -1685,8 +1689,10 @@ mod tests {
 
     #[test]
     fn a_command_that_prints_past_the_cap_is_stopped() {
+        let start = Instant::now();
         let out = run_within(sh("yes"), Duration::from_secs(60), 64 * 1024);
         assert!(matches!(&out, Err(e) if e.contains("more than")), "stopped at the cap, not the deadline: {out:?}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
@@ -1700,9 +1706,9 @@ mod tests {
     fn a_hung_command_is_killed_at_the_deadline() {
         let pid_file = std::env::temp_dir().join(format!("ward-deadline-{}", std::process::id()));
         let start = Instant::now();
-        let out = stdout_within(sh(&format!("echo $$ > '{}'; exec sleep 60", pid_file.display())), Duration::from_secs(1));
+        let out = stdout_within(sh(&format!("echo $$ > '{}'; exec sleep 60", pid_file.display())), Duration::from_secs(2));
         assert!(out.is_err(), "past the deadline is an error: {out:?}");
-        assert!(start.elapsed() < Duration::from_secs(45), "it did not wait for the command to end by itself");
+        assert!(start.elapsed() < Duration::from_secs(6), "returns at the deadline, took {:?}", start.elapsed());
         let pid = std::fs::read_to_string(&pid_file).expect("it ran");
         let _ = std::fs::remove_file(&pid_file);
         while Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().unwrap().success() {

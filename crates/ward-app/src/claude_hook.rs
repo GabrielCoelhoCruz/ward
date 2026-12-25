@@ -899,7 +899,7 @@ mod tests {
         // A fork in another test can hold the listener's fd for a moment before its exec.
         wait_for("the old listener to close", || UnixStream::connect(&stale).is_err());
         assert_eq!(hook(&input("s1", "Bash", json!({ "command": "ls" })), &env(), &stale), None);
-        assert!(start.elapsed() < Duration::from_secs(30), "Claude's dialog is not held up");
+        assert!(start.elapsed() < Duration::from_secs(4), "Claude's dialog is not held up");
     }
 
     #[test]
@@ -1138,7 +1138,7 @@ mod tests {
         let dir = temp_dir("cx-down");
         let start = Instant::now();
         assert_eq!(hook_codex(&codex_input(&dir, "codex-tui", "ls"), &dir.join("absent.sock"), Some(77), HOLD), None);
-        assert!(start.elapsed() < Duration::from_secs(30), "Codex's prompt is not held up");
+        assert!(start.elapsed() < Duration::from_secs(4), "Codex's prompt is not held up");
     }
 
     #[test]
@@ -1286,7 +1286,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (stdin, path) = (codex_input(&dir, "codex-tui", &big), socket.to_path_buf());
         std::thread::spawn(move || tx.send(hook_codex(&stdin, &path, Some(77), Duration::from_millis(200))));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(None), "the hold covers the send");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(None), "the hold covers the send");
         drop(hang_up);
         deaf.join().unwrap();
     }
@@ -1305,7 +1305,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let path = socket.to_path_buf();
         std::thread::spawn(move || tx.send(escalate_within(&ask, &path, Duration::from_millis(200))));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(None), "no answer by the hold leaves the decision to the policy");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)), Ok(None), "no answer by the hold leaves the decision to the policy");
         drop(hang_up);
         deaf.join().unwrap();
     }

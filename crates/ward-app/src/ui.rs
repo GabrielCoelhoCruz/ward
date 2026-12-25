@@ -3562,6 +3562,19 @@ mod tests {
         assert!(!rt.state.open);
     }
 
+    #[test]
+    fn the_tray_click_opens_the_closed_panel_and_closes_the_open_one() {
+        let mut rt = runtime(false);
+        rt.state.toggle();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.state.open && rt.find("panel").is_some(), "a click on the tray icon opens the panel");
+        rt.state.toggle();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(!rt.state.open && rt.find("panel").is_none(), "a second click closes it");
+    }
+
     /// The stakes board open (oc1 asks above rm1, oc9 below it, then the working and recent
     /// rows), with the pointer resting on rm1's Deny.
     fn resting_on_deny_rm1() -> (Runtime<Rail>, [f32; 4]) {

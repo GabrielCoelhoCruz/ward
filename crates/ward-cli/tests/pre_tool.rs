@@ -355,6 +355,14 @@ fn a_repo_policy_cannot_open_paths_outside_its_repo_or_unprotect_a_branch() {
 }
 
 #[test]
+fn a_repo_policy_adds_protected_branches() {
+    let (home, repo) = (Scratch::new("ward-cli-home"), repo());
+    fs::write(repo.path().join(".ward.toml"), "protected_branches = [\"trunk\"]\n").unwrap();
+    let (policy, _) = policy_eval::load_effective_policy(&home.path().join("policy.toml"), repo.path(), None);
+    assert_eq!(policy.protected_branches, ["main", "master", "trunk"]);
+}
+
+#[test]
 fn secrets_read_through_a_glob_brace_or_ansi_c_quote_are_stopped_like_the_plain_name() {
     let (home, repo) = (Scratch::new("ward-cli-home"), repo());
     for command in ["cat .env", "cat .env*", "cat .[e]nv", "cat .env?", "cat $'.env'", "cat $'\\x2eenv'", "cat .{env,x}", "cat .ENV", "cat ~/.ss?/id_rsa", "cat ~/.s*/config"] {

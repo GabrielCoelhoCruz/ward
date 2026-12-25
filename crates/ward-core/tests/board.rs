@@ -79,6 +79,13 @@ fn next_decision_is_the_oldest_waiting_session() {
 }
 
 #[test]
+fn next_decision_is_none_when_nothing_waits() {
+    let mut b = Board::default();
+    b.upsert(session(Tool::OpenCode, "err", Base::Error, 1));
+    assert!(b.next_decision().is_none());
+}
+
+#[test]
 fn approval_outranks_input_in_the_derived_state() {
     let s = with_ask(with_ask(session(Tool::OpenCode, "s", Base::Running, 1), AskKind::Input, 1), AskKind::Approval, 2);
     assert_eq!(s.state(), State::NeedsApproval);

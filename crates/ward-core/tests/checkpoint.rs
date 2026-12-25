@@ -628,8 +628,10 @@ fn a_live_sessions_starting_checkpoint_survives_more_than_the_default_number() {
     let start = checkpoint::create(repo.path(), "long", "Edit", "run start", 1_000).unwrap().unwrap();
     let session = |i: u64| if i.is_multiple_of(3) { "other" } else { "long" };
     let steps = checkpoint::DEFAULT_KEEP as u64 + 10;
-    history::seed(repo.path(), (0..steps - 5).map(|i| (2_000 + i, session(i).into(), format!("n{i}"))));
-    for i in steps - 5..steps {
+    // The history stops short of the cap, so real creates are what take it there and past it.
+    let seeded = checkpoint::DEFAULT_KEEP as u64 - 5;
+    history::seed(repo.path(), (0..seeded).map(|i| (2_000 + i, session(i).into(), format!("n{i}"))));
+    for i in seeded..steps {
         repo.write("a.txt", &format!("step {i}\n"));
         checkpoint::create(repo.path(), session(i), "Edit", &format!("n{i}"), 2_000 + i).unwrap().unwrap();
     }
@@ -701,8 +703,9 @@ fn a_later_runs_start_survives_pruning_in_a_session_that_spans_turns() {
     repo.write("a.txt", "before turn two\n");
     let start = checkpoint::create(repo.path(), "long", "Edit", "turn two", run_start_ms).unwrap().unwrap();
     let steps = checkpoint::DEFAULT_KEEP as u64 + 5;
-    history::seed(repo.path(), (0..steps - 5).map(|i| (run_start_ms + 1_000 + i, "long".into(), format!("n{i}"))));
-    for i in steps - 5..steps {
+    let seeded = checkpoint::DEFAULT_KEEP as u64 - 5;
+    history::seed(repo.path(), (0..seeded).map(|i| (run_start_ms + 1_000 + i, "long".into(), format!("n{i}"))));
+    for i in seeded..steps {
         repo.write("a.txt", &format!("turn two step {i}\n"));
         checkpoint::create(repo.path(), "long", "Edit", &format!("n{i}"), run_start_ms + 1_000 + i).unwrap().unwrap();
     }
@@ -1103,21 +1106,16 @@ const SECRET_COMMANDS: [(&str, &str); 22] = [
 
 #[test]
 fn an_automatic_checkpoint_never_persists_a_credential_from_the_command() {
-    for (command, secret) in SECRET_COMMANDS {
-        let shown = checkpoint::redact(command);
-        assert!(!shown.contains(secret), "{secret} kept in {shown}");
-        assert!(shown.contains("***"), "{shown}");
-        let program = command.split_whitespace().skip(1).find(|w| w.chars().all(|c| c.is_ascii_lowercase())).unwrap();
-        assert!(shown.contains(program), "the command still reads as itself: {shown}");
-    }
-    // What a checkpoint stores, in git and in what it returns, is that redacted text.
     let repo = Repo::seeded();
-    let (command, secret) = SECRET_COMMANDS[0];
-    repo.write("counter.txt", "1");
-    let cp = checkpoint::create(repo.path(), "s", "Bash", command, 1_000).unwrap().unwrap();
-    let message = repo.git(&["cat-file", "commit", &cp.commit_oid]);
-    assert!(!message.contains(secret), "{secret} kept in {message}");
-    assert_eq!(cp.summary, checkpoint::redact(command));
+    for (i, (command, secret)) in SECRET_COMMANDS.iter().enumerate() {
+        repo.write("counter.txt", &i.to_string());
+        let cp = checkpoint::create(repo.path(), "s", "Bash", command, 1_000 + i as u64).unwrap().unwrap();
+        let message = repo.git(&["cat-file", "commit", &cp.commit_oid]);
+        assert!(!message.contains(secret) && !cp.summary.contains(secret), "{secret} kept in {message}");
+        assert!(cp.summary.contains("***"), "{}", cp.summary);
+        let program = command.split_whitespace().skip(1).find(|w| w.chars().all(|c| c.is_ascii_lowercase())).unwrap();
+        assert!(cp.summary.contains(program), "the command still reads as itself: {}", cp.summary);
+    }
 }
 
 #[test]

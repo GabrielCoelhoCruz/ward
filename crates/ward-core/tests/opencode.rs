@@ -198,6 +198,15 @@ fn reply_to(b: &Board, sid: &str) -> Vec<Option<Reply>> {
 }
 
 #[test]
+fn a_permission_carries_where_its_reply_goes_and_a_form_does_not() {
+    let mut b = Board::default();
+    let asked = ev("permission.asked", json!({ "id": "per_1", "sessionID": SES, "action": "bash", "resources": ["ls"] }));
+    let form = ev("form.created", json!({ "form": { "id": "frm_1", "sessionID": SES, "title": "Pick a db", "fields": [] } }));
+    feed(&mut b, &[created(), asked, form], 1);
+    assert_eq!(reply_to(&b, SES), [Some(Reply::opencode_permission(SES, "per_1", vec![])), None]);
+}
+
+#[test]
 fn a_permission_carries_the_patterns_always_would_save() {
     // The real request of proof/control-probe/opencode-always.out: `save` is `["echo *"]`.
     let mut b = Board::default();

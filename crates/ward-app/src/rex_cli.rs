@@ -118,7 +118,7 @@ pub fn block_pids(keep: impl Fn(&str, &str) -> bool) -> Result<Vec<BlockPids>, S
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
@@ -128,8 +128,10 @@ mod tests {
 
     #[test]
     fn a_rex_call_that_hangs_fails_at_its_deadline() {
+        let start = Instant::now();
         let out = super::output_of(sh("sleep 5"), "server", Duration::from_millis(300));
         assert!(out.is_err(), "without the deadline, sleep ends well: {out:?}");
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     }
 
     #[test]

@@ -710,7 +710,10 @@ mod tests {
         });
         let (sink, board) = board_sink();
         let mut after = Some(5);
+        let start = Instant::now();
         let end = stream(&server, "tok", &sink, &mut after, &mut Cards::default(), Duration::from_secs(1));
+        // The handshake's own limit is 5 s.
+        assert!(start.elapsed() < Duration::from_secs(4), "ended at the deadline: {:?}", start.elapsed());
         assert!(matches!(&end, End::Down { reason, synced: true } if reason.what.contains("sent nothing")), "{end:?}");
         assert_eq!(after, Some(7));
         let sub: Value = serde_json::from_str(&seen.lock().unwrap().texts[0]).unwrap();
@@ -860,6 +863,8 @@ mod tests {
             recv(ws, seen);
             std::thread::sleep(Duration::from_secs(10));
         });
+        let start = Instant::now();
         assert_eq!(send_to(&server, "tok", &deny(), Duration::from_millis(300)), Err(Sent::Reply(ReplyError::Failed("timed out".into()))));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     }
 }

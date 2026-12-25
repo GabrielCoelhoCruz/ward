@@ -393,6 +393,8 @@ fn checkpoints_taken_at_once_all_survive_with_unique_ids() {
         prop_assert_eq!(made.len(), threads, "each session gets its own checkpoint");
         let list = checkpoint::list(&sb.repo, 1_000).unwrap();
         let n = list.len();
+        let ids: std::collections::BTreeSet<&str> = list.iter().map(|c| c.id.as_str()).collect();
+        prop_assert_eq!(ids.len(), n, "no id twice");
         prop_assert!(list.windows(2).all(|w| w[0].created_ms >= w[1].created_ms), "newest first");
         // Each create prunes by what it saw, so parallel ones may leave a few over the cap.
         prop_assert!(n <= checkpoint::DEFAULT_KEEP + threads);

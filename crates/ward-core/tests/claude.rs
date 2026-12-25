@@ -176,6 +176,15 @@ fn a_dismissed_row_comes_back_for_a_different_outcome_or_a_new_ask() {
     assert!(shown(&b, "s1", 4_000), "a new ask shows");
 }
 
+#[test]
+fn a_permission_seen_only_by_a_poll_has_no_reply_target() {
+    let mut b = Board::default();
+    snap(&mut b, json!([background("b1", "blocked", Some("permission prompt"))]), 1);
+    let s = b.get(&Key::new(Tool::Claude, "b1")).unwrap();
+    assert_eq!(s.state(), State::NeedsApproval);
+    assert_eq!(s.top_ask().unwrap().reply, None, "only an ask from the hook can be answered (tests/claude_hook.rs)");
+}
+
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
 fn started(mut v: serde_json::Value, at: u64) -> serde_json::Value {
