@@ -7544,22 +7544,30 @@ mod tests {
         assert_eq!(ward_core::risk::runs::take(), 0);
     }
 
+    /// A fresh folder for the test `name`, with a command that writes through its symlink, and what
+    /// points that link at a plain folder (`false`) or at `/etc` (`true`).
+    #[cfg(unix)]
+    fn writes_through_a_link(name: &str) -> (std::path::PathBuf, String, impl Fn(bool)) {
+        let folder = std::env::temp_dir().join(format!("ward-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("safe")).unwrap();
+        let (link, safe) = (folder.join("link"), folder.join("safe"));
+        let command = format!("echo hi > {}/ward-test.conf", link.display());
+        let point_at = move |protected: bool| {
+            std::fs::remove_file(&link).ok();
+            std::os::unix::fs::symlink(if protected { std::path::Path::new("/etc") } else { &safe }, &link).unwrap();
+        };
+        (folder, command, point_at)
+    }
+
     /// A command whose write lands behind a symlink is routine or destructive by where the link
     /// points. The press goes by where it points then, not when its button was drawn.
     #[cfg(unix)]
     #[test]
     fn a_press_judges_the_disk_as_it_is_then_not_as_its_button_was_drawn() {
-        let folder = std::env::temp_dir().join(format!("ward-judge-{}", std::process::id()));
-        std::fs::create_dir_all(folder.join("safe")).unwrap();
-        let link = folder.join("link");
-        let point_at = |to: &std::path::Path| {
-            std::fs::remove_file(&link).ok();
-            std::os::unix::fs::symlink(to, &link).unwrap();
-        };
+        let (folder, command, point_at) = writes_through_a_link("judge");
         let key = Key::new(Tool::Claude, "one");
-        let command = format!("echo hi > {}/ward-test.conf", link.display());
         for press in ["allow-one", "allow-repo-one", "card"] {
-            point_at(&folder.join("safe"));
+            point_at(false);
             let mut rt = hooks(one_waiting(&command));
             if press == "card" {
                 rt.update(|r, _| r.answer_oldest());
@@ -7569,7 +7577,7 @@ mod tests {
             } else {
                 assert!(rt.find(press).is_some(), "{press} is offered on a write to a plain folder");
             }
-            point_at(std::path::Path::new("/etc"));
+            point_at(true);
             if press == "card" {
                 rt.update(|r, tx| {
                     r.press_card(CardAction { request: Some("one-a".into()), press: CardPress::Allow }, tx.clock() + 10.0);
@@ -7585,19 +7593,55 @@ mod tests {
         std::fs::remove_dir_all(&folder).ok();
     }
 
+    /// The same for Always, on an ask that offers it: it saves no standing rule for a command that
+    /// became destructive under the button, and does not arm one either.
+    #[cfg(unix)]
+    #[test]
+    fn an_always_press_judges_the_disk_as_it_is_then() {
+        let (folder, command, point_at) = writes_through_a_link("always");
+        for on_card in [false, true] {
+            point_at(false);
+            let mut r = one_waiting("cargo test");
+            r.board.remove(&Key::new(Tool::Claude, "one"));
+            let mut s = Session::new(oc("al"), "Write the config", "/w", Base::Running, demo::NOW, Jump::None);
+            let reply = Reply::opencode_permission("al", "al-a", vec!["echo *".into()]);
+            s.asks.push(Ask { id: "al-a".into(), kind: AskKind::Approval, summary: format!("bash: {command}"), since: demo::NOW, live: true, reply: Some(reply) });
+            r.board.upsert(s);
+            let mut rt = hooks(r);
+            if on_card {
+                rt.update(|r, _| r.answer_oldest());
+                settle(&mut rt);
+                let card = rt.state.card().expect("a card");
+                assert!(card.buttons.iter().any(|b| b.key == "card-always"), "the card offers Always: {:?}", card.buttons);
+            } else {
+                assert_eq!(label(&rt, "always-al").as_deref(), Some(say::ALWAYS), "the row offers Always");
+            }
+            point_at(true);
+            if on_card {
+                rt.update(|r, tx| {
+                    r.press_card(CardAction { request: Some("al-a".into()), press: CardPress::Always }, tx.clock() + 10.0);
+                });
+            } else {
+                click(&mut rt, "always-al");
+            }
+            assert!(replied().is_empty(), "on the card: {on_card}, sent {:?}", replied());
+            assert!(!rt.state.replies.contains_key("al-a"), "on the card: {on_card}, armed {:?}", rt.state.replies);
+            assert!(rt.state.destructive(&oc("al")));
+        }
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
     /// The same, when the policy's own verdict on the held call changes under the button.
     #[test]
     fn a_press_goes_by_the_policys_verdict_as_it_is_then() {
-        for press in [Rail::press_allow, Rail::press_always] {
-            let mut rt = hooks(one_waiting("git push origin main"));
-            assert_eq!(label(&rt, "allow-one").as_deref(), Some(say::ALLOW_ONCE));
-            held(&mut rt.state, "one", "git push origin main", Some("protected branch push"));
-            rt.update(|r, tx| {
-                press(r, &Key::new(Tool::Claude, "one"), tx.clock() + 10.0, None);
-                r.press_allow_repo(&Key::new(Tool::Claude, "one"), tx.clock() + 10.0, None);
-            });
-            assert!(replied().is_empty() && hooked().is_empty(), "sent {:?}", replied());
-        }
+        let mut rt = hooks(one_waiting("git push origin main"));
+        assert_eq!(label(&rt, "allow-one").as_deref(), Some(say::ALLOW_ONCE));
+        held(&mut rt.state, "one", "git push origin main", Some("protected branch push"));
+        rt.update(|r, tx| {
+            r.press_allow(&Key::new(Tool::Claude, "one"), tx.clock() + 10.0, None);
+            r.press_allow_repo(&Key::new(Tool::Claude, "one"), tx.clock() + 10.0, None);
+        });
+        assert!(replied().is_empty() && hooked().is_empty(), "sent {:?}", replied());
     }
 
     thread_local! {
