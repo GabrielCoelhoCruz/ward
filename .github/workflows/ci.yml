@@ -1,10 +1,14 @@
 name: CI
 
+# Nothing here builds or reads `blood/`, so a change to it alone skips the checks. GitHub does not
+# apply path filters to tag pushes, so a release always runs them.
 on:
   pull_request:
+    paths-ignore: ['blood/**']
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore: ['blood/**']
   workflow_dispatch:
 
 permissions:
