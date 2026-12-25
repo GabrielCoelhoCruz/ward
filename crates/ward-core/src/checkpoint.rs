@@ -64,7 +64,7 @@ pub struct Checkpoint {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered: Vec<Uncovered>,
     /// `false` for a checkpoint by an older ward, which may hold a file as git had stored it, with
-    /// other line endings than on disk ([`Snapshot::converted`]).
+    /// other line endings than on disk.
     #[serde(default)]
     pub exact: bool,
 }
@@ -250,8 +250,9 @@ pub fn restore(cwd: &Path, id: Option<&str>, now_ms: u64) -> Result<RestoreResul
     let current = snapshot(&root)?;
     let mut changes = changed_paths(&root, &current.tree, &target.tree_oid)?;
     if !target.exact {
-        // Untouched since: the checkpoint only holds the form git had stored, so there is nothing to undo.
-        changes.retain(|c| current.converted.get(&c.path) != Some(&c.oid));
+        // An untouched file differs only because the checkpoint holds the form git had stored.
+        let as_stored = untouched(&root)?;
+        changes.retain(|c| as_stored.get(&c.path) != Some(&(c.mode.clone(), c.oid.clone())));
     }
     preflight(&root, &target, &current, &changes)?;
     let safety_checkpoint = record(&root, &current, "ward", UNDO_TOOL, UNDO_SUMMARY, now_ms)?;
@@ -485,9 +486,6 @@ struct Meta {
 struct Snapshot {
     tree: String,
     uncovered: Vec<Uncovered>,
-    /// Files git takes for unchanged though its index holds them converted, under attributes or a
-    /// `core.autocrlf` that are gone now, each with the id of that converted blob.
-    converted: HashMap<String, String>,
     /// What [`record`] needs of the repository, read while the snapshot was taken: every worktree's
     /// checkpoints and `HEAD`'s commit.
     checkpoints: Vec<Checkpoint>,
@@ -530,13 +528,14 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
     copy_index(&root.join(real), &index.0)?;
     let info_file = root.join(&info);
     // Each of these only reads, and none reads what `git add` below writes.
-    let (mut uncovered, attribute_files, converting_config, checkpoints, head) = thread::scope(|s| {
+    let (mut uncovered, attribute_files, converting_config, checkpoints, listed, head) = thread::scope(|s| {
         let nested = at_once(s, || nested_repos(root))?;
         let files = at_once(s, || attribute_files(root))?;
         let config = at_once(s, || converting_config(root))?;
         let checkpoints = at_once(s, || all(root))?;
+        let listed = at_once(s, || run(git(root).env("GIT_INDEX_FILE", &index.0).args(["ls-files", "-s", "-v", "-z"])))?;
         let head = head(root)?;
-        Ok::<_, CheckpointError>((done(nested)?, done(files)?, done(config)?, done(checkpoints)?, head))
+        Ok::<_, CheckpointError>((done(nested)?, done(files)?, done(config)?, done(checkpoints)?, done(listed)?, head))
     })?;
     let mut left_out = Vec::new();
     if sets_attributes(&info_file) {
@@ -559,12 +558,11 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
         Ok(())
     };
     let hash_all = attribute_files || converting_config || info_file.is_file();
-    // Beside `git add`, which takes about as long; so from the real index, not the copy it writes.
-    let resized = (!hash_all).then(|| {
-        let root = root.to_owned();
-        thread::Builder::new().spawn(move || resized(&root))
-    });
-    add(&["add", "-A"])?;
+    let resized = thread::scope(|s| {
+        let resized = if hash_all { None } else { Some(at_once(s, || resized(root, &listed.stdout))?) };
+        add(&["add", "-A"])?;
+        resized.map_or_else(|| Ok(HashMap::new()), done)
+    })?;
     if hash_all {
         // `--renormalize` sees only tracked files, which `add -A` skipped when unchanged.
         add(&["add", "-u", "--renormalize"])?;
@@ -584,19 +582,17 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
             uncovered.push(Uncovered { path, why: SUBMODULE.to_owned() });
         }
     }
-    // `git add` stored the edited ones among them again; the same blob still there means it took the
-    // file for unchanged.
-    let resized = resized.transpose()?.map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).transpose()?.unwrap_or_default();
-    let converted: HashMap<String, String> =
-        index_entries(&staged.stdout).filter(|(_, id, path)| resized.get(path.as_ref()).is_some_and(|was| was == id)).map(|(_, id, path)| (path.into_owned(), id.to_owned())).collect();
+    // `git add` stored the edited ones among them again. The same blob still there means it took the
+    // file for unchanged, though the blob is what attributes or a `core.autocrlf` that are gone now made.
+    let converted: Vec<u8> =
+        index_entries(&staged.stdout).filter(|(_, id, path)| resized.get(path).is_some_and(|was| was == id)).flat_map(|(.., path)| format!(":(literal){path}\0").into_bytes()).collect();
     if !converted.is_empty() {
-        let paths: Vec<u8> = converted.keys().flat_map(|p| format!(":(literal){p}").into_bytes().into_iter().chain([0])).collect();
         let mut add = raw_with(root, &empty_tree);
-        run_with_input(add.env("GIT_INDEX_FILE", &index.0).args(["add", "-u", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"]), &paths)?;
+        run_with_input(add.env("GIT_INDEX_FILE", &index.0).args(["add", "-u", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"]), &converted)?;
         tree = text(write_tree()?);
     }
     uncovered.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Snapshot { tree, uncovered, converted, checkpoints, head })
+    Ok(Snapshot { tree, uncovered, checkpoints, head })
 }
 
 /// `ls-files -s -z` output, entry by entry: what stands before the blob's id (its mode, and with `-v`
@@ -610,13 +606,12 @@ fn index_entries(listed: &[u8]) -> impl Iterator<Item = (&str, &str, Cow<'_, str
     })
 }
 
-/// Tracked files whose length on disk is not that of their blob in the index, each with the blob's id:
-/// edited since, or converted on the way in. Another line ending always changes the length; only a
-/// filter that keeps it goes unseen. Files git was told not to look at (assume-unchanged,
-/// skip-worktree) are not among them, as `git add` passes over them too.
-fn resized(root: &Path) -> Result<HashMap<String, String>> {
-    let listed = run(git(root).args(["ls-files", "-s", "-v", "-z"]))?;
-    let files: Vec<(Cow<'_, str>, &str, u64)> = index_entries(&listed.stdout)
+/// The files `listed` (`ls-files -s -v -z`) whose length on disk is not that of their blob, each with
+/// the blob's id: edited since, or converted on the way in. Another line ending always changes the
+/// length; only a filter that keeps it goes unseen. Files git was told not to look at
+/// (assume-unchanged, skip-worktree) are not among them, as `git add` passes over them too.
+fn resized<'l>(root: &Path, listed: &'l [u8]) -> Result<HashMap<Cow<'l, str>, &'l str>> {
+    let files: Vec<(Cow<'_, str>, &str, u64)> = index_entries(listed)
         .filter(|(kind, ..)| matches!(*kind, "H 100644" | "H 100755"))
         .filter_map(|(_, id, path)| {
             let on_disk = fs::symlink_metadata(root.join(path.as_ref())).ok().filter(fs::Metadata::is_file)?;
@@ -627,7 +622,18 @@ fn resized(root: &Path) -> Result<HashMap<String, String>> {
     // A partial clone may lack a blob: that one is not fetched, and counts as another length.
     let sizes = run_with_input(git(root).env("GIT_NO_LAZY_FETCH", "1").args(["cat-file", "--buffer", "--batch-check=%(objectsize)"]), &ids)?;
     let sizes = String::from_utf8_lossy(&sizes.stdout);
-    Ok(files.into_iter().zip(sizes.lines()).filter(|((.., len), size)| size.parse() != Ok(*len)).map(|((path, id, _), _)| (path.into_owned(), id.to_owned())).collect())
+    Ok(files.into_iter().zip(sizes.lines()).filter(|((.., len), size)| size.parse() != Ok(*len)).map(|((path, id, _), _)| (path, id)).collect())
+}
+
+/// The mode and blob the user's index has for each file git sees no change in.
+fn untouched(root: &Path) -> Result<HashMap<String, (String, String)>> {
+    let listed = run(git(root).args(["ls-files", "-s", "-z"]))?;
+    let mut files: HashMap<String, (String, String)> = index_entries(&listed.stdout).map(|(mode, id, path)| (path.into_owned(), (mode.to_owned(), id.to_owned()))).collect();
+    let touched = run(git(root).args(["diff-files", "--name-only", "-z"]))?;
+    for path in String::from_utf8_lossy(&touched.stdout).split('\0') {
+        files.remove(path);
+    }
+    Ok(files)
 }
 
 /// Runs `read` on a thread of its own in `s`, so independent git calls overlap; [`done`] waits for it.
@@ -781,13 +787,14 @@ fn converting_config(root: &Path) -> Result<bool> {
 
 /// Commits the snapshot's tree as a checkpoint on top of `HEAD`, unless this worktree's newest
 /// checkpoint has that tree and was taken for the same session (an undo's safety snapshot: for
-/// any session), so each session's run keeps its own starting point.
+/// any session), so each session's run keeps its own starting point. One an older ward took does not
+/// count: it is not marked as exact.
 fn record(root: &Path, snap: &Snapshot, session: &str, tool: &str, summary: &str, now_ms: u64) -> Result<Option<Checkpoint>> {
     let tree = snap.tree.as_str();
     let existing = &snap.checkpoints;
     let worktree = worktree_name(root);
     let mine: Vec<Checkpoint> = existing.iter().filter(|c| c.worktree.as_deref() == Some(worktree.as_str())).cloned().collect();
-    if mine.first().is_some_and(|c| c.tree_oid == tree && (tool == UNDO_TOOL || c.session == session)) {
+    if mine.first().is_some_and(|c| c.exact && c.tree_oid == tree && (tool == UNDO_TOOL || c.session == session)) {
         return Ok(None);
     }
     let summary = noted(&redact(summary), &snap.uncovered);
@@ -961,7 +968,8 @@ fn git(dir: &Path) -> Command {
     for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"] {
         cmd.env_remove(var);
     }
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").current_dir(dir).stdin(Stdio::null());
+    // With a split index, writing ward's own index would replace the shared file the user's needs.
+    cmd.args(["-c", "core.splitIndex=false"]).env("GIT_OPTIONAL_LOCKS", "0").current_dir(dir).stdin(Stdio::null());
     cmd
 }
 
