@@ -1222,15 +1222,13 @@ impl Cwd {
     /// Follows a `cd` to `target`. `real`: as the system does and `cd -P`, not by the names of links.
     fn enter(&mut self, target: &str, real: bool, ctx: &Ctx) {
         let home = ctx.home.as_deref();
-        let find = |from: Option<&str>| {
-            let to = resolve(target, from, home)?;
+        let follow = |from: Option<&str>| {
             if !real {
-                return Some(to);
+                return resolve(target, from, home);
             }
-            let to = past_link(target, from, home, ctx.budget).unwrap_or(to);
-            Some(ctx.budget.real(&to).unwrap_or(to))
+            find(target, from, home, ctx.budget).map(|to| ctx.budget.real(&to).unwrap_or(to))
         };
-        let to = if target == "-" { None } else { find(self.dir.as_deref()) };
+        let to = if target == "-" { None } else { follow(self.dir.as_deref()) };
         self.moved = true;
         if to.as_ref().is_some_and(|d| d.len() > PATH_MAX) {
             ctx.budget.exhausted.set(true); // no such folder, and each step would cost more
@@ -1241,7 +1239,7 @@ impl Cwd {
         self.dir = to.map(Rc::from);
         // From each other folder it may be in, too.
         let from = std::mem::take(&mut self.maybe);
-        for to in from.iter().filter_map(|d| find(Some(d))).map(Rc::from) {
+        for to in from.iter().filter_map(|d| follow(Some(d))).map(Rc::from) {
             if self.dir.as_ref() != Some(&to) && !self.maybe.contains(&to) {
                 self.maybe.push(to);
             }
@@ -2753,11 +2751,11 @@ fn runs_ward(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
     }
     let mut dir = at.dir.as_deref().map(str::to_owned);
     for d in values_of(args, &["-C"], CARGO_VALUED) {
-        dir = resolve(d, dir.as_deref(), ctx.home.as_deref());
+        dir = find(d, dir.as_deref(), ctx.home.as_deref(), ctx.budget);
     }
     let named = values_of(args, &["--manifest-path"], CARGO_VALUED).last().copied();
     let manifest = match (named, dir) {
-        (Some(m), dir) => resolve(m, dir.as_deref(), ctx.home.as_deref()).and_then(|m| ctx.budget.read(&m)),
+        (Some(m), dir) => find(m, dir.as_deref(), ctx.home.as_deref(), ctx.budget).and_then(|m| ctx.budget.read(&m)),
         // Told nothing about where it runs, ward cannot say it is its own repo.
         (None, None) => return at.lost,
         (None, Some(mut dir)) => loop {
@@ -3207,7 +3205,7 @@ fn git_folders<'a>(args: &[&'a str]) -> Vec<&'a str> {
 
 /// The folder git runs in after its `-C` options, from `dir`. `None` when ward cannot tell.
 fn git_dir(args: &[&str], dir: Option<&str>, ctx: &Ctx) -> Option<String> {
-    git_folders(args).into_iter().fold(dir.map(str::to_owned), |dir, v| past_link(v, dir.as_deref(), ctx.home.as_deref(), ctx.budget).or_else(|| resolve(v, dir.as_deref(), ctx.home.as_deref())).filter(|d| ctx.budget.spend(d.len())))
+    git_folders(args).into_iter().fold(dir.map(str::to_owned), |dir, v| find(v, dir.as_deref(), ctx.home.as_deref(), ctx.budget).filter(|d| ctx.budget.spend(d.len())))
 }
 
 /// `git -C dir …` only reads this repo: a reading command, with no option that writes a file, starts
@@ -3524,7 +3522,7 @@ impl GitRepo {
             }
             if let Some(link) = ctx.budget.read(&dot) {
                 let target = link.trim().strip_prefix("gitdir:")?.trim().to_owned();
-                let target = resolve(&target, Some(&at), ctx.home.as_deref())?;
+                let target = find(&target, Some(&at), ctx.home.as_deref(), ctx.budget)?;
                 break ctx.budget.read(&format!("{target}/HEAD")).map(|head| (target, head));
             }
             if at == "/" || !at.starts_with('/') || ctx.budget.exhausted.get() {
@@ -3534,7 +3532,7 @@ impl GitRepo {
         };
         let (git_dir, head) = git_dir?;
         let common = match ctx.budget.read(&format!("{git_dir}/commondir")) {
-            Some(c) => resolve(c.trim(), Some(&git_dir), None)?,
+            Some(c) => find(c.trim(), Some(&git_dir), None, ctx.budget)?,
             None => git_dir.clone(),
         };
         let branch = head.trim().strip_prefix("ref:").map(str::trim).and_then(|r| r.strip_prefix("refs/heads/")).map(str::to_owned);
@@ -3665,7 +3663,7 @@ fn read_git_config(path: &str, home: Option<&str>, ctx: &Ctx, depth: usize, out:
         let value = value.split([';', '#']).next().unwrap_or_default().trim().trim_matches('"');
         let key = format!("{section}.{}", key.to_ascii_lowercase());
         if depth < 3 && (section == "include" || section.starts_with("includeif.")) && key.ends_with(".path") {
-            if let Some(file) = resolve(value, Some(parent_dir(path)), home) {
+            if let Some(file) = find(value, Some(parent_dir(path)), home, ctx.budget) {
                 read_git_config(&file, home, ctx, depth + 1, out);
             }
             continue;
@@ -4291,7 +4289,7 @@ fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &C
     }
     let mut here = at.clone();
     if !git && let Some(d) = value(&["-d", "--directory"]) {
-        here.dir = resolve(d, at.dir.as_deref(), ctx.home.as_deref()).map(Rc::from);
+        here.enter(d, true, ctx);
         if here.dir.is_none() {
             return unknown_write(out, format!("cannot tell where {d} is"));
         }
@@ -4379,11 +4377,11 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
         _ => (pos, None),
     };
     let from = match link.filter(|_| symbolic) {
-        Some(l) => resolve(l, at.dir.as_deref(), ctx.home.as_deref()).map(|p| parent_dir(&p).to_owned()),
+        Some(l) => find(l, at.dir.as_deref(), ctx.home.as_deref(), ctx.budget).map(|p| parent_dir(&p).to_owned()),
         None => at.dir.as_deref().map(str::to_owned),
     };
     for t in targets {
-        let resolved = past_link(t, from.as_deref(), ctx.home.as_deref(), ctx.budget).or_else(|| resolve(t, from.as_deref(), ctx.home.as_deref())).map(|p| ctx.budget.real(&p).unwrap_or(p));
+        let resolved = find(t, from.as_deref(), ctx.home.as_deref(), ctx.budget).map(|p| ctx.budget.real(&p).unwrap_or(p));
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
         if let Some(kind) = secret(t, ctx.budget).or_else(|| resolved.as_deref().and_then(|p| secret(p, ctx.budget))) {
             red(out, RiskCategory::SecretAccess, kind, format!("links to {t}"));
@@ -5077,6 +5075,12 @@ fn resolve_literal(w: &str, cwd: Option<&str>, home: Option<&str>) -> Option<Str
         return Some(normalize(w));
     }
     cwd.map(|c| normalize(&format!("{c}/{w}")))
+}
+
+/// Where the system finds `word`: [`resolve`], with `..` after a link read as [`past_link`] says.
+fn find(word: &str, cwd: Option<&str>, home: Option<&str>, budget: &Budget) -> Option<String> {
+    let near = resolve(word, cwd, home)?;
+    Some(past_link(word, cwd, home, budget).unwrap_or(near))
 }
 
 /// Where the system finds `word` when that is not where [`resolve_literal`] says: it reads `link/..`

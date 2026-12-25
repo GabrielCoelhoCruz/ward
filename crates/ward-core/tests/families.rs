@@ -614,7 +614,7 @@ fn the_folder_above_a_link_is_the_one_above_its_target() {
     }
     let top = std::fs::canonicalize(top).unwrap();
     std::fs::write(top.join("far/.env"), "").unwrap();
-    for (link, target) in [("app/out", "far/deep"), ("app/src/in", "app/pkg/one")] {
+    for (link, target) in [("app/out", "far/deep"), ("app/src/in", "app/pkg/one"), ("app/src/a/up", "app/pkg")] {
         std::os::unix::fs::symlink(top.join(target), top.join(link)).unwrap();
     }
     let at = top.join("app").to_str().unwrap().to_owned();
@@ -636,6 +636,10 @@ fn the_folder_above_a_link_is_the_one_above_its_target() {
         "env -C out/.. touch f",
         "cat out/../.env",
         "ln -s out/../.env x",
+        // The link itself lands in `app`, and `$X` may hold any `..`.
+        "ln -s ../secret src/a/up/../link",
+        "ln -s src/in/../$X link",
+        "patch -d out/.. -o f",
     ];
     let fine = ["touch src/in/../f", "touch src/a/../f", "cd out/..; touch f", "cd out; cd ..; touch f", "cd src/in; touch ../f", "cd src/a; touch ../../f", "touch new/../f"];
     let mut wrong: Vec<&str> = danger.into_iter().filter(|c| !red(call("Bash", json!({ "command": c.replace("ROOT", &at) })))).collect();
@@ -645,6 +649,20 @@ fn the_folder_above_a_link_is_the_one_above_its_target() {
     }
     if red(call("Write", json!({ "file_path": format!("{at}/src/in/../f"), "content": "x" }))) {
         wrong.push("Write src/in/../f");
+    }
+    for (dir, stops) in [("out/..", true), ("src/in/..", false)] {
+        if red(call("Bash", json!({ "command": "touch f", "workdir": dir }))) != stops {
+            wrong.push(dir);
+        }
+    }
+    let asks = |v: Verdict| !matches!(v, Verdict::Allow { .. });
+    if !asks(call("Bash", json!({ "command": "git -C src/in/../$X status" }))) {
+        wrong.push("git -C src/in/../$X status");
+    }
+    for (pattern, stops) in [("out/../*", true), ("src/in/../*", false)] {
+        if asks(call("Glob", json!({ "path": ".", "pattern": pattern }))) != stops {
+            wrong.push(pattern);
+        }
     }
     std::fs::remove_dir_all(&top).unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");

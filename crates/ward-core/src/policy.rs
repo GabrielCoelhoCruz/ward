@@ -257,7 +257,10 @@ impl PolicyConfig {
         };
         let place = Place::of(call);
         let workdir = ["workdir", "cwd", "dir"].iter().find_map(|k| call.tool_input.get(k).and_then(Value::as_str));
-        let cwd = workdir.and_then(|w| risk::resolve(w, Some(&place.cwd), place.home.as_deref())).unwrap_or_else(|| place.cwd.clone());
+        let near = workdir.and_then(|w| place.resolve(w)).unwrap_or_else(|| place.cwd.clone());
+        // Past a link a tool may go by the link's name or by its target: the one outside the repo counts.
+        let far = workdir.and_then(|w| place.past_link(w)).filter(|_| place.inside(&place.budget.real(&near).unwrap_or_else(|| near.clone())));
+        let cwd = far.unwrap_or(near);
         let opened: Vec<String> = self.allow_paths.iter().map(|r| expand(r, &place)).collect();
         let budget = &Budget::new(place.root.as_deref());
         let pipes = risk::assess_within(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened, budget);
@@ -789,6 +792,10 @@ impl Place {
     fn resolve(&self, path: &str) -> Option<String> {
         risk::resolve(path, Some(&self.cwd), self.home.as_deref())
     }
+
+    fn past_link(&self, path: &str) -> Option<String> {
+        risk::past_link(path, Some(&self.cwd), self.home.as_deref(), &self.budget)
+    }
 }
 
 /// `~/` in a path rule as the call's home folder, so it matches resolved paths.
@@ -831,7 +838,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     // Past a link, `..` is the folder above its target to the system, and the link's own to some tools:
     // both count.
     let path = |raw: &str, folder: bool| {
-        let far = risk::past_link(raw, Some(&place.cwd), place.home.as_deref(), &place.budget);
+        let far = place.past_link(raw);
         [Some(raw.to_owned()), far].into_iter().flatten().map(|p| target(&p, raw, folder)).collect::<Vec<_>>()
     };
     let folder = matches!(call.tool_name, "Glob" | "glob" | "Grep" | "grep" | "LS" | "list");
@@ -848,8 +855,13 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             let literal: Vec<&str> = comps.iter().take_while(|c| !c.contains(['*', '?', '[', '{'])).copied().collect();
             let plain: Vec<String> = comps.iter().map(|c| c.replace(['*', '?', '[', ']', '{', '}'], "")).filter(|c| !c.is_empty()).collect();
             let join = |rest: &str| if rest.starts_with('/') || rest.starts_with('~') { rest.to_owned() } else { format!("{base}/{rest}") };
-            let scope = place.resolve(&join(&literal.join("/")));
-            let probe = place.resolve(&join(&plain.join("/"))).unwrap_or_else(|| raw.to_owned());
+            let (from, all) = (join(&literal.join("/")), join(&plain.join("/")));
+            if let Some(far) = place.past_link(&from) {
+                let probe = place.past_link(&all).unwrap_or_else(|| far.clone());
+                out.push(Target { shown: raw.to_owned(), scope: Some(far), named: probe.clone(), probe, folder: true });
+            }
+            let scope = place.resolve(&from);
+            let probe = place.resolve(&all).unwrap_or_else(|| raw.to_owned());
             out.push(Target { shown: raw.to_owned(), scope, named: probe.clone(), probe, folder: true });
         }
     }
