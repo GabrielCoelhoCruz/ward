@@ -991,11 +991,12 @@ fn judge(seg: &Segment, next: Option<&Segment>, base: Option<&str>, cwd: &str, o
             }
         }
         "python" | "python3" | "py" | "node" | "deno" | "ruby" | "perl" => {
-            let inline = args.iter().any(|a| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print" | "eval"));
+            let (scripted, edited) = if prog == "perl" { perl_words(args) } else { (false, Vec::new()) };
+            let inline = scripted || args.iter().any(|a| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print" | "eval"));
             if inline {
                 code_findings(&args.join(" "), out);
             }
-            for p in if prog == "perl" { perl_edits(args) } else { Vec::new() } {
+            for p in edited {
                 write_target(p, out);
             }
         }
@@ -1303,19 +1304,19 @@ fn output_file<'a>(args: &[&'a str], flags: &[&str]) -> Option<&'a str> {
     })
 }
 
-/// The files `perl -i` edits. A letter's value may stand in its own word: `-i.bak`, `-Mstrict`, `-F:`.
-fn perl_edits<'a>(args: &[&'a str]) -> Vec<&'a str> {
-    let (mut files, mut scripted, mut in_place, mut i) = (Vec::new(), false, false, 0);
-    while let Some(&a) = args.get(i) {
+/// Whether perl gets its script as an option (`-e`, `-pE`), and the files `-i` edits. A letter's
+/// value may stand in its own word: `-i.bak`, `-Mstrict`, `-F:`.
+fn perl_words<'a>(args: &[&'a str]) -> (bool, Vec<&'a str>) {
+    let (mut scripted, mut in_place, mut i) = (false, false, 0);
+    while let Some(letters) = args.get(i).and_then(|a| a.strip_prefix('-')) {
         i += 1;
-        let Some(letters) = a.strip_prefix('-') else {
-            files.push(a);
-            continue;
-        };
+        if letters == "-" {
+            break;
+        }
         match letters.find(['e', 'E', 'i', 'I', 'm', 'M', 'F', 'x']).map(|k| (letters.as_bytes()[k], k + 1 == letters.len())) {
-            Some((b'e' | b'E', last)) => {
-                scripted = true;
-                // The script is the next word, unless this one holds it.
+            Some((b, last)) if matches!(b, b'e' | b'E' | b'I') => {
+                scripted |= b != b'I';
+                // The value is the next word, unless this one holds it.
                 i += usize::from(last);
             }
             Some((b'i', _)) => in_place = true,
@@ -1323,10 +1324,8 @@ fn perl_edits<'a>(args: &[&'a str]) -> Vec<&'a str> {
         }
     }
     // With no `-e` it runs its first word as a script file.
-    if !scripted && !files.is_empty() {
-        files.remove(0);
-    }
-    if in_place { files } else { Vec::new() }
+    let files = args.get(i + usize::from(!scripted)..).unwrap_or_default();
+    (scripted, if in_place { files.to_vec() } else { Vec::new() })
 }
 
 fn write_method(m: &str) -> bool {
