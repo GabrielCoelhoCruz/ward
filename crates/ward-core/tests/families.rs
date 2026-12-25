@@ -89,9 +89,17 @@ fn a_command_run_in_a_container_is_judged() {
         "kubectl exec p -- sh -c 'rm -rf /data'",
         "kubectl -n prod exec p -- sh -c 'rm -rf /data'",
         "kubectl exec p rm -rf /data",
+        "kubectl exec -it p rm -rf /data",
+        "kubectl -n prod exec -i -t p -c app rm -rf /data",
+        "kubectl exec -c app p rm -rf /data",
         r#"docker run -v "$PWD":/w alpine rm -rf /w/src"#,
         "docker run --rm --mount type=bind,src=.,dst=/w alpine sh -c 'rm -rf /w/src'",
+        "docker run -v .:/w -- alpine rm -rf /w/src",
+        "docker run -dv .:/w alpine rm -rf /w/src",
+        "docker run -itv .:/w alpine rm -rf /w/src",
     ]);
+    // Nothing of this machine is in these.
+    no_danger(&["docker run -it alpine rm -rf /x", "docker run -eLEVEL=1 alpine rm -rf /x", "kubectl exec -it p -- ls /data", "kubectl exec -it p ls /data"]);
 }
 
 /// The subcommand is found wherever the options leave it.
@@ -126,6 +134,7 @@ fn a_file_a_reading_command_writes_is_checked() {
         "git archive -o .git/hooks/pre-commit HEAD",
         "tree -o .ward.toml",
         "tree -ao .ward.toml",
+        "tree --output=.ward.toml",
         "uniq a .git/hooks/pre-commit",
         "uniq -c a .git/hooks/pre-commit",
         "xxd a .git/hooks/pre-commit",
@@ -246,6 +255,7 @@ fn a_command_a_build_tool_or_git_runs_is_judged() {
     stop(&[
         "just -c rm -rf src",
         "just --command rm -rf src",
+        "just --command=rm -rf src",
         "make --eval='$(shell rm -rf src)'",
         "git submodule foreach 'rm -rf x'",
         "git -C diff submodule foreach 'rm -rf x'",
@@ -329,7 +339,7 @@ fn a_git_folder_ward_cannot_read_asks() {
         r#"git -C "$DIR" commit -m x"#,
         "git -C ../other commit -m x",
     ]);
-    for command in [r#"git -C "$DIR" commit -m x"#, "git -C ../other commit -m x", "git -c core.pager=x log", "git grep -On x -- src"] {
+    for command in [r#"git -C "$DIR" commit -m x"#, "git -C ../other commit -m x", "git -c core.pager=x log", "git grep -On x -- src", "git --exec-path=/tmp/x log", "git --git-dir=/tmp/x status", "git --work-tree=/tmp/x diff", "git --config-env=core.pager=X log"] {
         assert!(matches!(verdict(command), Verdict::Escalate { .. }), "{command}");
     }
 }

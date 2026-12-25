@@ -2691,8 +2691,11 @@ fn launched<'a>(name: &str, args: &[&'a str]) -> Vec<Vec<&'a str>> {
         "rg" => one(&["--pre", "--hostname-bin"], &["-e", "-f", "-g", "-t", "-T", "-A", "-B", "-C", "-m", "-r", "-j", "-M", "-d", "-E", "--regexp", "--file", "--replace", "--pre-glob"]),
         "sort" => one(&["--compress-program"], &["-k", "-o", "-S", "-t", "-T"]),
         "just" => {
-            let run = |a: &str| matches!(option(a, &["-c", "--command", "-d", "-f", "--working-directory", "--justfile"], true), Some(("-c" | "--command", _)));
-            args.iter().position(|a| run(a)).map(|i| args[i + 1..].to_vec()).into_iter().collect()
+            let run = |(i, a): (usize, &&'a str)| match option(a, &["-c", "--command", "-d", "-f", "--working-directory", "--justfile"], true) {
+                Some(("-c" | "--command", value)) => Some(value.into_iter().chain(args[i + 1..].iter().copied()).collect()),
+                _ => None,
+            };
+            args.iter().enumerate().find_map(run).into_iter().collect()
         }
         _ => Vec::new(),
     }
@@ -2748,10 +2751,14 @@ fn leads<'o, 'a>(ops: &'o [Operand<'a>], from: usize) -> &'o [Operand<'a>] {
     &rest[..rest.iter().position(|o| !o.value).map_or(rest.len(), |i| i + 1)]
 }
 
-/// The words of `ops` that `names` holds, each to be judged as the subcommand. More than a person
-/// would type spend the budget: each reads the rest of the line again.
+/// The words of `ops` that `names` holds, each to be judged as the subcommand.
 fn candidates<'a>(ops: impl Iterator<Item = Operand<'a>>, names: &[&str], budget: &Budget) -> Vec<Operand<'a>> {
-    let found: Vec<_> = ops.filter(|o| names.contains(&o.word)).take(17).collect();
+    few(ops.filter(|o| names.contains(&o.word)), budget)
+}
+
+/// All of `ops`. More than a person would type spend the budget: each reads the rest of the line again.
+fn few<'a>(ops: impl Iterator<Item = Operand<'a>>, budget: &Budget) -> Vec<Operand<'a>> {
+    let found: Vec<_> = ops.take(17).collect();
     if found.len() > 16 {
         budget.spend(WORK);
     }
@@ -2786,12 +2793,13 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
         "kubectl" | "oc" => match pos.iter().find(|p| matches!(**p, "delete" | "apply" | "replace" | "patch" | "drain" | "scale" | "edit" | "exec")) {
             Some(&"delete") => red(out, C::InfraProd, "kubectl delete", "deletes cluster resources"),
             Some(&"exec") => {
-                // Without a `--`, the command stands after the pod.
-                let i = args.iter().position(|a| *a == "--").or_else(|| {
-                    let k = ops.iter().position(|o| o.word == "exec")?;
-                    leads(&ops, k + 1).last().map(|pod| pod.at)
-                });
-                if let Some(i) = i {
+                // Without a `--`, the command stands after the pod, which may be any of the leading words
+                // (`-it pod rm`, `-c app pod rm`).
+                let starts = match args.iter().position(|a| *a == "--") {
+                    Some(i) => vec![i],
+                    None => few(leads(&ops, ops.iter().position(|o| o.word == "exec").map_or(0, |k| k + 1)).iter().copied(), ctx.budget).iter().map(|o| o.at).collect(),
+                };
+                for i in starts {
                     remote_args(&args[i + 1..], ctx, depth, out);
                 }
             }
@@ -2888,8 +2896,12 @@ fn container_run(args: &[&str], compose: bool, ctx: &Ctx, depth: usize, out: &mu
     let (mut mounts, mut entry, mut i) = (compose, None, 0);
     while let Some(&a) = args.get(i).filter(|a| a.starts_with('-')) {
         i += 1;
+        if a == "--" {
+            break;
+        }
         let bare = a.contains('=') || BARE.contains(&a) || (!a.starts_with("--") && (a.len() > 2 && !a[1..].starts_with(|c: char| "ditTPq".contains(c)) || a[1..].chars().all(|c| "ditTPq".contains(c))));
-        mounts |= a.starts_with("-v") || a.starts_with("--volume") || a.starts_with("--mount");
+        // `-v`, `-dv`: past the letters that take no value.
+        mounts |= a.strip_prefix('-').is_some_and(|l| l.trim_start_matches(['d', 'i', 't', 'T', 'P', 'q']).starts_with('v')) || a.starts_with("--volume") || a.starts_with("--mount");
         if let Some(program) = a.strip_prefix("--entrypoint") {
             entry = program.strip_prefix('=').or_else(|| args.get(i).copied());
         }
@@ -4365,6 +4377,7 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
         "tree" => {
             let output = args.iter().position(|a| short(a, 'o') || a.starts_with("--output"));
             writes.extend(output.map_or(&[][..], |i| &args[i + 1..]).iter().filter(|a| !a.starts_with('-')).map(own));
+            writes.extend(output.and_then(|i| args[i].split_once('=')).map(|(_, file)| file.to_owned()));
             reads.extend(pos.iter().map(own));
         }
         "find" => {

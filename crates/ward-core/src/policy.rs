@@ -702,7 +702,7 @@ fn guard_safe(c: &risk::Command) -> bool {
     // change what git runs.
     let args = if program == "git" {
         let sub = risk::git_sub(&args.iter().map(String::as_str).collect::<Vec<_>>());
-        if args[..sub].iter().any(|a| a.contains(['$', '`']) || matches!(a.as_str(), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env")) {
+        if args[..sub].iter().any(|a| a.contains(['$', '`']) || matches!(a.split('=').next().unwrap_or(a), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env")) {
             return false;
         }
         &args[sub..]
