@@ -10,6 +10,7 @@ mod claude_hook;
 mod codex_hook;
 mod control;
 mod demo;
+mod families;
 mod opencode;
 mod policy;
 mod polish;

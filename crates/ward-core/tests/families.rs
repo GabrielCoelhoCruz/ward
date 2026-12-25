@@ -265,6 +265,32 @@ fn a_command_a_build_tool_or_git_runs_is_judged() {
     ]);
 }
 
+/// `sed` takes blanks in more places than its manual shows, and a script ward cannot read to its end
+/// never passes for one that only edits text.
+#[test]
+fn a_sed_script_is_read_to_its_end_or_asked_about() {
+    stop(&[
+        "sed '/x/ I e rm -rf src' notes.txt",
+        "sed '\\,x, M e rm -rf src' notes.txt",
+        "sed '1 ~ 2 e rm -rf src' notes.txt",
+        "sed '/x/,/y/ I e rm -rf src' notes.txt",
+        "sed '/x/ I w .git/hooks/pre-commit' notes.txt",
+        "sed '/x/s/a/b/ w .git/hooks/pre-commit' notes.txt",
+    ]);
+    for command in ["sed '/x/s/x/y/ e' notes.txt", "sed '/x/s/x/y/e; /y/mp' notes.txt", "sed '/x/m e rm -rf src' notes.txt", "sed '/x/w out.txt; /y/mp' notes.txt", "sed '/x/k' notes.txt", r#"sed -n "$(cat n),+3p" notes.txt"#] {
+        assert!(matches!(verdict(command), Verdict::Escalate { .. }), "{command}");
+    }
+    run(&[
+        "sed -n '/x/ I p' notes.txt",
+        "sed -n '1~2p' notes.txt",
+        "sed 's/a;w/b/g' notes.txt",
+        "sed -n '/^fn a/,/^}/p' src/main.rs",
+        "sed -e ':a' -e 'N;$!ba' -e 's/\\n/ /g' notes.txt",
+        "sed 's/a/b/;s/c/d/ ; /e/d' notes.txt",
+        r#"sed "s/a/$b/" notes.txt"#,
+    ]);
+}
+
 /// `risk-`, `task-` and `disk-` end like the prefix of a key.
 #[test]
 fn a_token_starts_at_a_word_and_not_inside_one() {

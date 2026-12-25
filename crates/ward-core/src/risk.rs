@@ -4523,10 +4523,10 @@ fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
         if runs {
             out.runs.extend(read.runs);
         }
-        edits || (!read.whole && scripts.iter().all(|s| looks_text_only(s)))
+        edits
     };
     let (one, other) = (edits(&gnu.scripts, true), !two || edits(&bsd.scripts, !a_file) || a_file);
-    out.text_only = one && other && gnu.script_files.is_empty() && looks_text_only(first);
+    out.text_only = one && other && gnu.script_files.is_empty();
     // `sed -i '' '/x/d' f`: the script, no file.
     let script_first = second.filter(|s| !known && gnu.files.first() == Some(s) && plain_script(s)).is_some();
     let files = gnu.files.iter().skip(usize::from(script_first)).chain(&gnu.script_files).chain(bsd.files.iter().filter(|w| !plain_script(w)));
@@ -4540,19 +4540,6 @@ fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
 /// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.
 pub(crate) fn sed_edits_text(args: &[String]) -> bool {
     sed_edit(&args.iter().map(String::as_str).collect::<Vec<_>>(), &Budget::new(None)).text_only
-}
-
-/// `script` shows no `e` (run a command), `w` (write a file) or `r` (read one) command or flag: a
-/// quick look that also stops where [`sed_script`] cannot read on.
-fn looks_text_only(script: &str) -> bool {
-    script.split([';', '\n', '}']).all(|cmd| {
-        let cmd = cmd.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | ',' | '$' | '!' | '{'));
-        match cmd.chars().next() {
-            Some('e' | 'w' | 'W' | 'r' | 'R') => false,
-            Some('s') => cmd.chars().nth(1).is_none_or(|d| cmd.split(d).nth(3).is_none_or(|flags| !flags.contains(['e', 'w']))),
-            _ => true,
-        }
-    })
 }
 
 /// `word` is a `sed` script and no file's name: it reads as one to its end, and starts with an
@@ -4690,7 +4677,7 @@ impl SedReader<'_> {
     fn flags(&mut self) -> Option<()> {
         loop {
             match self.peek() {
-                b'g' | b'p' | b'i' | b'I' | b'm' | b'M' | b'0'..=b'9' => self.i += 1,
+                b'g' | b'p' | b'i' | b'I' | b'm' | b'M' | b'0'..=b'9' | b' ' | b'\t' => self.i += 1,
                 b'e' => {
                     self.i += 1;
                     self.out.runs.push(None);
@@ -4715,18 +4702,18 @@ impl SedReader<'_> {
     /// Reads an address when one is here: a line number, `$`, `/x/` or `\cxc`.
     fn address(&mut self) -> Option<bool> {
         match self.peek() {
-            b'0'..=b'9' => self.skip(b"0123456789~"),
+            b'0'..=b'9' => self.skip(b" \t0123456789~"),
             b'$' => self.i += 1,
             b'/' => {
                 self.i += 1;
                 self.part(b'/', self.brackets)?;
-                self.skip(b"IM");
+                self.skip(b" \tIM");
             }
             b'\\' => {
                 self.i += 1;
                 let mark = self.mark()?;
                 self.part(mark, self.brackets)?;
-                self.skip(b"IM");
+                self.skip(b" \tIM");
             }
             _ => return Some(false),
         }
