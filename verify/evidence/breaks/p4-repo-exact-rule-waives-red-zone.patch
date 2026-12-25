@@ -1,13 +1,12 @@
 diff --git a/crates/ward-core/src/policy.rs b/crates/ward-core/src/policy.rs
-index f1fa9c3..5ee0e50 100644
 --- a/crates/ward-core/src/policy.rs
 +++ b/crates/ward-core/src/policy.rs
-@@ -243,7 +243,7 @@ impl PolicyConfig {
+@@ -297,7 +297,7 @@
          }
  
          // Only the user's own exact rule waives the red zone; any rule covers what is left.
--        let exact = |text: &str| self.allow_commands.iter().any(|r| same_command(r, text, &command));
-+        let exact = |text: &str| self.allow_commands.iter().chain(&self.repo_allow_commands).any(|r| same_command(r, text, &command));
-         let any_exact = |text: &str| exact(text) || self.repo_allow_commands.iter().any(|r| risk::canonical(r) == text);
-         let covers = |words: &[String]| self.allow_commands.iter().chain(&self.repo_allow_commands).any(|r| matches_rule(r, words));
-         for p in &pipes {
+-        let own: Vec<Exact> = self.allow_commands.iter().map(|r| Exact::new(r)).collect();
++        let own: Vec<Exact> = self.allow_commands.iter().chain(&self.repo_allow_commands).map(|r| Exact::new(r)).collect();
+         let repo: Vec<String> = self.repo_allow_commands.iter().map(|r| risk::canonical(r)).collect();
+         let exact = |text: &str| own.iter().any(|r| budget.spend(1) && r.names(text, &command));
+         let any_exact = |text: &str| exact(text) || repo.iter().any(|r| budget.spend(1) && r == text);

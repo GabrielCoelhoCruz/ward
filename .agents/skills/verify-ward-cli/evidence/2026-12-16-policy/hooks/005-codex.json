@@ -1,1 +1,0 @@
-{"session_id":"verify-5","transcript_path":null,"cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":["bash","-lc","git status"]},"tool_use_id":"call_verify-5","turn_id":"t1","model":"gpt-6.2-sol"}

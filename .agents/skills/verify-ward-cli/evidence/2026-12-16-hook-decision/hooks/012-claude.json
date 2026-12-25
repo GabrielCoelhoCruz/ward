@@ -1,1 +1,0 @@
-{"session_id":"verify-12","transcript_path":"$SB/home/.claude/projects/verify/verify-12.jsonl","cwd":"$SB/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf target"},"tool_use_id":"toolu_verify_verify-12","permission_mode":"default"}
