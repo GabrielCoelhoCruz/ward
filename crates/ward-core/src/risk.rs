@@ -548,9 +548,10 @@ fn lex_full(line: &str) -> Lexed {
             _ => {
                 let w = lx.word();
                 let words = &mut out.last_mut().expect("never empty").words;
-                if w.text == "{" && matches!(&words[..], [before @ .., function, _] if function.text == "function" && before.iter().all(|w| KEYWORDS.contains(&w.text.as_str()))) {
-                    // `function f { …; }`: the body starts here.
-                    out.push(Simple { sep: format!(" {}", w.shape), ..Simple::default() });
+                // `function f { …; }`, `function f for …`: the body starts here.
+                let body = matches!(w.text.as_str(), "{" | "if" | "while" | "until" | "for" | "select" | "case");
+                if body && matches!(&words[..], [before @ .., function, _] if function.text == "function" && before.iter().all(|w| KEYWORDS.contains(&w.text.as_str()))) {
+                    out.push(Simple { words: vec![w], ..Simple::default() });
                 } else {
                     words.push(w);
                 }
@@ -1649,7 +1650,21 @@ impl<'a> Walk<'a> {
         let fed = self.input.take();
         self.unit = Unit { first: fed.as_ref().map_or(i, |f| f.start), at: at.clone(), doubt: self.doubt.clone(), piped: fed.is_some(), negated: std::mem::take(&mut self.negated), cd: false };
         self.unit.cd = !self.unit.negated && s.words.first().is_some_and(|w| matches!(w.text.as_str(), "cd" | "pushd") && !self.later.has(&w.text));
-        fed.or_else(|| self.blocks().iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i)
+        let fed = fed.or_else(|| self.blocks().iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i);
+        if self.last == HEAD {
+            // `f() for x in $(g)`: a call runs the header too.
+            self.header(s, at);
+        }
+        fed
+    }
+
+    /// Opens the block `s` starts, when it is the header of one.
+    fn header(&mut self, s: &Simple, at: &mut Cwd) {
+        let word = s.words.first().map_or("", |w| w.text.as_str());
+        if let Some(by) = ["for", "select", "case"].into_iter().find(|k| *k == word) {
+            let reads = self.unit.piped.then(|| self.unit.first..self.unit.first + 1);
+            self.begin(by, self.unit.first, reads, at);
+        }
     }
 
     /// The open blocks, to look through: none once the budget is spent.
@@ -1672,7 +1687,7 @@ impl<'a> Walk<'a> {
         if let Some(k) = leaves {
             // `break 2` leaves the loop around this one too.
             let far = word != "return" && s.words.get(1).is_some_and(|w| w.text != "1");
-            let from = if far { self.blocks().iter().rposition(|b| b.name.is_some() || b.by == "(").map_or(0, |j| (j + 1).min(k)) } else { k };
+            let from = if far { self.blocks().iter().rposition(|b| b.name.is_some() || b.by == "(").map_or(0, |j| if self.open[j].is_loop() { j } else { j + 1 }) } else { k };
             if let Some(blocks) = self.open.get_mut(from..=k) {
                 blocks.iter_mut().filter(|b| b.name.is_some() || !matches!(b.by, "{" | "if" | "case")).for_each(|b| {
                     b.leave(at);
@@ -1705,15 +1720,12 @@ impl<'a> Walk<'a> {
                 at.or(self.unit.at.clone());
             }
         }
-        if word == "function" && s.words.len() == 2 {
-            self.last = HEAD.to_owned();
-        }
-        if self.last != HEAD || word == "function" {
+        if self.last != HEAD {
             self.word = s.words.last().map_or(String::new(), |w| w.text.clone());
+            self.header(s, at);
         }
-        if let Some(by) = ["for", "select", "case"].into_iter().find(|k| *k == word) {
-            let reads = self.unit.piped.then(|| self.unit.first..self.unit.first + 1);
-            self.begin(by, self.unit.first, reads, at);
+        if word == "function" && s.words.len() == 2 {
+            (self.last, self.word) = (HEAD.to_owned(), s.words[1].text.clone());
         }
     }
 

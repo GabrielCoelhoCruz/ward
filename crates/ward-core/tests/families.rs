@@ -747,6 +747,21 @@ fn what_runs_again_is_judged_from_every_folder_it_may_run_in() {
         "f() for i in 1; do cd ..; return; cd ROOT; done; f; touch f",
         "f() while true; do cd ..; break; cd ROOT; done; f; touch f",
         "f() for i in 1 2; do for j in 1; do touch f; cd ..; continue 2; done; cd ROOT; done; f",
+        "f() for i in 1 2; do for j in 1; do cd ..; break 2; done; cd ROOT; done; f; touch f",
+        "f() for i in 1 2; do touch f; for j in 1; do cd ..; continue 2; done; cd ROOT; done; f",
+        // What the header of a body runs, it runs where the function is called.
+        "f() for i in $(touch f); do :; done; cd ..; f",
+        "f() case $(touch f) in *) :;; esac; cd ..; f",
+        "f() for i in $(g); do :; done; g() { touch f; }; cd ..; f",
+        "f() while touch f; do break; done; cd ..; f",
+        "f() if touch f; then :; fi; cd ..; f",
+        "function f for i in 1; do touch f; done; cd ..; f",
+        "function f for i in $(touch f); do :; done; cd ..; f",
+        "function f if true; then touch f; fi; cd ..; f",
+        "function f case x in x) touch f;; esac; cd ..; f",
+        "function f while touch f; do break; done; cd ..; f",
+        "function f() { touch f; }; cd ..; f",
+        "function f ( touch f ); cd ..; f",
         // With `CDPATH`, a relative `cd` may land anywhere.
         "CDPATH=.. cd .hidden; touch f",
         "CDPATH+=:/tmp; cd lib; touch f",
@@ -776,6 +791,8 @@ fn what_runs_again_is_judged_from_every_folder_it_may_run_in() {
         "main() { build; test_it; }; build() { touch f; }; test_it() { ls; }; main",
         "f() { touch f; }; echo $(f)",
         "f() if true; then touch f; return; fi; f",
+        "f() for i in $(ls); do touch f; done; cd src; f",
+        "function f for i in 1 2; do touch f; done; f",
     ];
     let red = |command: &str| matches!(judge(command), Verdict::Escalate { level: RiskLevel::RedZone, .. });
     let missed: Vec<&str> = danger.into_iter().filter(|c| !red(c)).collect();
