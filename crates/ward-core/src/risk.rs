@@ -1219,9 +1219,18 @@ impl Cwd {
         }
     }
 
-    /// Follows a `cd` to `target`.
-    fn enter(&mut self, target: &str, ctx: &Ctx) {
-        let to = if target == "-" { None } else { resolve(target, self.dir.as_deref(), ctx.home.as_deref()) };
+    /// Follows a `cd` to `target`. `real`: as the system does and `cd -P`, not by the names of links.
+    fn enter(&mut self, target: &str, real: bool, ctx: &Ctx) {
+        let home = ctx.home.as_deref();
+        let find = |from: Option<&str>| {
+            let to = resolve(target, from, home)?;
+            if !real {
+                return Some(to);
+            }
+            let to = past_link(target, from, home, ctx.budget).unwrap_or(to);
+            Some(ctx.budget.real(&to).unwrap_or(to))
+        };
+        let to = if target == "-" { None } else { find(self.dir.as_deref()) };
         self.moved = true;
         if to.as_ref().is_some_and(|d| d.len() > PATH_MAX) {
             ctx.budget.exhausted.set(true); // no such folder, and each step would cost more
@@ -1232,7 +1241,7 @@ impl Cwd {
         self.dir = to.map(Rc::from);
         // From each other folder it may be in, too.
         let from = std::mem::take(&mut self.maybe);
-        for to in from.iter().filter_map(|d| resolve(target, Some(d), ctx.home.as_deref())).map(Rc::from) {
+        for to in from.iter().filter_map(|d| find(Some(d))).map(Rc::from) {
             if self.dir.as_ref() != Some(&to) && !self.maybe.contains(&to) {
                 self.maybe.push(to);
             }
@@ -2477,7 +2486,7 @@ fn judge(s: &Simple, input: Input, ctx: &Ctx, at: &mut Cwd, many: bool, depth: u
         inner = Some(Simple { redirects: Vec::new(), ..s.clone() });
     }
     for dir in &dirs {
-        there.enter(dir, ctx);
+        there.enter(dir, true, ctx);
     }
     // A program that wraps `cd` moves itself, not the shell.
     let at = if dirs.is_empty() && !new_wrapper(&words[..start]) { at } else { &mut there };
@@ -2495,9 +2504,9 @@ fn judge(s: &Simple, input: Input, ctx: &Ctx, at: &mut Cwd, many: bool, depth: u
             // zsh reads `cd old new` as the working folder with `old` replaced, and `+1` is a folder
             // of its stack.
             let stack = |w: &str| w.len() > 1 && w.starts_with('+') && w[1..].bytes().all(|b| b.is_ascii_digit());
-            at.enter(pos.first().filter(|w| pos.len() == 1 && !stack(w)).copied().unwrap_or(if pos.is_empty() { "~" } else { "-" }), ctx);
+            at.enter(pos.first().filter(|w| pos.len() == 1 && !stack(w)).copied().unwrap_or(if pos.is_empty() { "~" } else { "-" }), args.iter().any(|a| short(a, 'P')), ctx);
         }
-        "popd" => at.enter("-", ctx),
+        "popd" => at.enter("-", false, ctx),
         "rm" | "unlink" => {
             let ops: Vec<&Word> = wargs.iter().filter(|w| !w.text.starts_with('-') || w.text.len() == 1).collect();
             if name == "rm" && (long(&args, "--recursive") || args.iter().any(|a| short(a, 'r') || short(a, 'R'))) {
@@ -3198,7 +3207,7 @@ fn git_folders<'a>(args: &[&'a str]) -> Vec<&'a str> {
 
 /// The folder git runs in after its `-C` options, from `dir`. `None` when ward cannot tell.
 fn git_dir(args: &[&str], dir: Option<&str>, ctx: &Ctx) -> Option<String> {
-    git_folders(args).into_iter().fold(dir.map(str::to_owned), |dir, v| resolve(v, dir.as_deref(), ctx.home.as_deref()).filter(|d| ctx.budget.spend(d.len())))
+    git_folders(args).into_iter().fold(dir.map(str::to_owned), |dir, v| past_link(v, dir.as_deref(), ctx.home.as_deref(), ctx.budget).or_else(|| resolve(v, dir.as_deref(), ctx.home.as_deref())).filter(|d| ctx.budget.spend(d.len())))
 }
 
 /// `git -C dir …` only reads this repo: a reading command, with no option that writes a file, starts
@@ -4153,6 +4162,7 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
         let home = ctx.home.as_deref();
         resolve(w, at.dir.as_deref(), home).or_else(|| resolve_literal(w, at.dir.as_deref(), home).filter(|_| literal_word(w)))
     };
+    let far = |w: &str| past_link(w, at.dir.as_deref(), ctx.home.as_deref(), ctx.budget).filter(|_| !ctx.remote);
     // A URL or `host:path` where the program takes one.
     let foreign = |w: &str| (NETWORK.contains(&name) || DOWNLOADERS.contains(&name) || matches!(name, "git" | "docker" | "podman" | "open" | "gh")) && (w.contains("://") || remote_spec(w));
     let mut seen = HashSet::new();
@@ -4161,7 +4171,7 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
             return;
         }
         // A read through a link reads what the link points to (`envlink -> .env`).
-        let linked = || place(w).filter(|_| !ctx.remote && !w.is_empty() && !foreign(w)).and_then(|p| ctx.budget.real(&p));
+        let linked = || place(w).filter(|_| !ctx.remote && !w.is_empty() && !foreign(w)).and_then(|p| ctx.budget.real(&far(w).unwrap_or(p)));
         let literal = wild(w) && !globbed(w);
         let check = |p: &str| if literal { secret(&literal_glob(p), ctx.budget) } else { secret(p, ctx.budget) };
         if let Some(kind) = check(w).or_else(|| linked().as_deref().and_then(check)) {
@@ -4181,7 +4191,7 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
     let program_text = |w: &String| w.contains(char::is_whitespace) && text.contains(w);
     let mut seen = HashSet::new();
     for w in fed.iter().chain(reads.iter().filter(|w| !program_text(w))).filter(|w| !w.is_empty() && !foreign(w) && seen.insert(*w)) {
-        if place(w).is_some_and(|p| outside(&p, ctx.root.as_deref(), ctx)) {
+        if place(w).is_some_and(|p| outside(&p, ctx.root.as_deref(), ctx)) || far(w).is_some_and(|p| outside(&p, ctx.real_root.as_deref(), ctx)) {
             caution(out, C::ScopeEscape, "read outside repo", format!("reads {w}, outside the repo"));
         }
     }
@@ -4219,6 +4229,9 @@ fn check_write_at(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, ou
     }
     if w.is_empty() {
         return;
+    }
+    if let Some(far) = past_link(w, at.dir.as_deref(), ctx.home.as_deref(), ctx.budget) {
+        check_write_at(&far, false, follows, ctx, at, out);
     }
     let resolved = resolve(w, at.dir.as_deref(), ctx.home.as_deref());
     if resolved.is_none() && expands && w.contains(['$', '`']) {
@@ -4370,7 +4383,7 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
         None => at.dir.as_deref().map(str::to_owned),
     };
     for t in targets {
-        let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| ctx.budget.real(&p).unwrap_or(p));
+        let resolved = past_link(t, from.as_deref(), ctx.home.as_deref(), ctx.budget).or_else(|| resolve(t, from.as_deref(), ctx.home.as_deref())).map(|p| ctx.budget.real(&p).unwrap_or(p));
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
         if let Some(kind) = secret(t, ctx.budget).or_else(|| resolved.as_deref().and_then(|p| secret(p, ctx.budget))) {
             red(out, RiskCategory::SecretAccess, kind, format!("links to {t}"));
@@ -5064,6 +5077,37 @@ fn resolve_literal(w: &str, cwd: Option<&str>, home: Option<&str>) -> Option<Str
         return Some(normalize(w));
     }
     cwd.map(|c| normalize(&format!("{c}/{w}")))
+}
+
+/// Where the system finds `word` when that is not where [`resolve_literal`] says: it reads `link/..`
+/// as the folder above what the link points to. Only the shell's own `cd` takes the name off.
+pub(crate) fn past_link(word: &str, cwd: Option<&str>, home: Option<&str>, budget: &Budget) -> Option<String> {
+    let word = match word.strip_prefix("${HOME}").or_else(|| word.strip_prefix("$HOME")) {
+        Some(rest) => format!("~{rest}"),
+        None => word.to_owned(),
+    };
+    if !word.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let mut at = cwd.map(str::to_owned);
+    let mut from = 0;
+    // The word from `from` to `to`, read from the folder so far.
+    let step = |at: &Option<String>, from: usize, to: usize| {
+        let part = &word[from..to];
+        let part = if from == 0 && !part.is_empty() { part.to_owned() } else { format!("./{part}") };
+        resolve_literal(&part, at.as_deref(), home).filter(|p| budget.spend(p.len()))
+    };
+    let mut i = 0;
+    for part in word.split('/') {
+        if part == ".." {
+            let dir = step(&at, from, i)?;
+            at = Some(parent_dir(&budget.real(&dir).unwrap_or(dir)).to_owned());
+            from = (i + 3).min(word.len());
+        }
+        i += part.len() + 1;
+    }
+    let (far, near) = (step(&at, from, word.len())?, resolve_literal(&word, cwd, home)?);
+    (budget.real(&far) != budget.real(&near)).then_some(far)
 }
 
 /// The home folder that holds `path` (`/Users/me/code/app` gives `/Users/me`).

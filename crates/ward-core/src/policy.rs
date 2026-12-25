@@ -821,17 +821,23 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     let mut out = Vec::new();
     // A write lands where its symlinks point ([`Budget::real`]); a dangling link reads as unknown.
     // A read is checked for secrets and deny rules where its links point too.
-    let path = |raw: &str, folder: bool| {
-        let resolved = place.resolve(raw);
+    let target = |path: &str, raw: &str, folder: bool| {
+        let resolved = place.resolve(path);
         let real = resolved.as_deref().and_then(|p| place.budget.real(p));
         let scope = if write { real.clone() } else { resolved.clone() };
         let named = resolved.unwrap_or_else(|| raw.to_owned());
         Target { shown: raw.to_owned(), probe: real.unwrap_or_else(|| named.clone()), scope, named, folder }
     };
+    // Past a link, `..` is the folder above its target to the system, and the link's own to some tools:
+    // both count.
+    let path = |raw: &str, folder: bool| {
+        let far = risk::past_link(raw, Some(&place.cwd), place.home.as_deref(), &place.budget);
+        [Some(raw.to_owned()), far].into_iter().flatten().map(|p| target(&p, raw, folder)).collect::<Vec<_>>()
+    };
     let folder = matches!(call.tool_name, "Glob" | "glob" | "Grep" | "grep" | "LS" | "list");
     for key in ["file_path", "filePath", "path", "notebook_path", "notebookPath"] {
         if let Some(raw) = text(key) {
-            out.push(path(raw, folder));
+            out.extend(path(raw, folder));
         }
     }
     let base = text("path").unwrap_or(".");
@@ -855,7 +861,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             _ => continue,
         };
         for file in patch_files(&patch).into_iter().take(MAX_FILES + 1) {
-            out.push(path(&file, false));
+            out.extend(path(&file, false));
         }
     }
     out

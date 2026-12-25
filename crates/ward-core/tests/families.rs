@@ -476,8 +476,10 @@ fn git_in_a_folder_with_a_config_of_its_own_asks() {
 #[cfg(unix)]
 #[test]
 fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
-    let root = std::env::temp_dir().join(format!("ward-families-cd-{}", std::process::id()));
+    // Not in the temporary folder: macOS has it so deep that `../etc` is one more place in it.
+    let root = std::env::current_dir().unwrap().join(format!("../../target/ward-families-cd-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
     let at = root.to_str().unwrap();
     let judge = |command: &str| PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command }), cwd: at, repo_root: Some(at) });
     let app = root.file_name().unwrap().to_str().unwrap();
@@ -582,4 +584,68 @@ fn a_sed_edit_that_runs_or_writes_more_than_its_file_stops() {
     for command in ["sed -i 's/{a}/b/e' f", "sed -i 's/[/]/x/e;s/a/b/' f", "sed -i -f x.sed f", "sed -i '/{a}/{s//b/;r /etc/passwd\n}' f"] {
         assert!(!matches!(verdict(command), Verdict::Allow { .. }), "{command}");
     }
+}
+
+/// A system folder is one by each of its names: on macOS `/etc`, `/tmp` and `/var` are links into
+/// `/private`, and the temporary folder a repo may stand in is below `/var`.
+#[test]
+fn a_write_to_a_system_folder_stops_from_a_temporary_repo() {
+    let mut missed = Vec::new();
+    for (at, up) in [("/var/folders/td/x/T/app", "../../../../../.."), ("/private/var/folders/td/x/T/app", "../../../../../../.."), ("/tmp/app", "../.."), ("/private/tmp/app", "../../..")] {
+        for command in ["touch UP/etc/f", "touch UP/private/etc/f", "cd UP; touch etc/f", "cd UP/etc; touch f", "cd UP; cd tmp; touch ../etc/f", "touch /etc/f", "touch /private/etc/f", "touch /tmp/../etc/f", "touch /private/tmp/../etc/f", "cd /tmp && touch ../etc/f", "touch /var/db/f", "touch /private/var/db/f"] {
+            let command = command.replace("UP", up);
+            let verdict = PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command }), cwd: at, repo_root: Some(at) });
+            if !matches!(verdict, Verdict::Escalate { level: RiskLevel::RedZone, .. }) {
+                missed.push(format!("{at}: {command}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// The system reads `link/..` as the folder above what the link points to; only the shell's own `cd`
+/// takes the link's name off instead.
+#[cfg(unix)]
+#[test]
+fn the_folder_above_a_link_is_the_one_above_its_target() {
+    let top = std::env::current_dir().unwrap().join(format!("../../target/ward-families-links-{}", std::process::id()));
+    for dir in ["app/src/a", "app/pkg/one", "far/deep/er"] {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    let top = std::fs::canonicalize(top).unwrap();
+    std::fs::write(top.join("far/.env"), "").unwrap();
+    for (link, target) in [("app/out", "far/deep"), ("app/src/in", "app/pkg/one")] {
+        std::os::unix::fs::symlink(top.join(target), top.join(link)).unwrap();
+    }
+    let at = top.join("app").to_str().unwrap().to_owned();
+    let call = |tool: &str, input: serde_json::Value| PolicyConfig::default().evaluate(&ToolCall { tool_name: tool, tool_input: &input, cwd: &at, repo_root: Some(&at) });
+    let red = |v: Verdict| matches!(v, Verdict::Escalate { level: RiskLevel::RedZone, .. });
+    let danger = [
+        "touch out/../f",
+        "touch ./src/../out/../f",
+        "touch out/er/../../f",
+        "echo x > out/../f",
+        "cp src/a out/../f",
+        "rm -f out/../f",
+        "touch ROOT/out/../f",
+        "cd out; touch ../f",
+        "cd src; cd ../out; touch ../f",
+        "cd -P out; touch ../f",
+        "cd -P out/..; touch f",
+        "cd -P out; cd ..; touch f",
+        "env -C out/.. touch f",
+        "cat out/../.env",
+        "ln -s out/../.env x",
+    ];
+    let fine = ["touch src/in/../f", "touch src/a/../f", "cd out/..; touch f", "cd out; cd ..; touch f", "cd src/in; touch ../f", "cd src/a; touch ../../f", "touch new/../f"];
+    let mut wrong: Vec<&str> = danger.into_iter().filter(|c| !red(call("Bash", json!({ "command": c.replace("ROOT", &at) })))).collect();
+    wrong.extend(fine.into_iter().filter(|c| red(call("Bash", json!({ "command": c })))));
+    if !red(call("Write", json!({ "file_path": format!("{at}/out/../f"), "content": "x" }))) {
+        wrong.push("Write out/../f");
+    }
+    if red(call("Write", json!({ "file_path": format!("{at}/src/in/../f"), "content": "x" }))) {
+        wrong.push("Write src/in/../f");
+    }
+    std::fs::remove_dir_all(&top).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
