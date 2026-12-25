@@ -1,4 +1,5 @@
 /// The `ward-cli` program.
+/// Experimental, with known holes: do not use it as protection. See `blood/README.md`.
 namespace ward.cli
 
 pub fn main() -> u8 needs { ward.guard.Machine, std.sys.Stdio, std.sys.Signals } {
