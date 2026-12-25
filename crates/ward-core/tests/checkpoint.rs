@@ -986,13 +986,14 @@ fn undo_keeps_a_folder_that_ignores_itself_and_was_staged_since() {
 }
 
 /// The rules that count are the checkpoint's: ones the agent added since keep nothing of its own.
+/// The folder's name is one that no ignore file of the person running this test has.
 #[test]
 fn undo_removes_staged_files_that_only_a_new_gitignore_ignores() {
     let repo = Repo::seeded();
     let cp = checkpoint::create(repo.path(), "s", "Bash", "install", 1_000).unwrap().unwrap();
-    repo.write("web/node_modules/x.js", "x\n");
+    repo.write("web/made-by-the-agent/x.js", "x\n");
     repo.git(&["add", "-A"]);
-    repo.write("web/.gitignore", "node_modules/\n");
+    repo.write("web/.gitignore", "made-by-the-agent/\n");
 
     checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
     assert!(!repo.path().join("web").exists());
