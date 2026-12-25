@@ -134,6 +134,12 @@ const CLAUDE_SAFETY: Duration = Duration::from_secs(30);
 /// The safety interval of a quiet dir: one with no session or job file, or whose last safety read
 /// printed what the read before it printed. The 500 ms look still catches each file change.
 const CLAUDE_SAFETY_QUIET: Duration = Duration::from_secs(300);
+/// A dir whose read hung rests this long before the next one, even when its files change: the dirs
+/// are read one after another, so each hang holds up the others. Doubles while it keeps hanging.
+const CLAUDE_HUNG_PAUSE: Duration = Duration::from_secs(30);
+/// The longest rest. The others are then held up at most 10 s in 130, and a dir that recovers
+/// shows within 2 minutes; until then its rows are stale, so the rail cannot answer their asks.
+const CLAUDE_HUNG_PAUSE_MAX: Duration = Duration::from_secs(120);
 
 /// Runs `claude agents` for a config dir only when that dir's session or job files say its answer
 /// changed, or its safety interval passed; other dirs keep their last answer. Each `claude agents`
@@ -267,12 +273,20 @@ struct Watched {
     out: Option<Result<String, String>>,
     /// The last read of unchanged files printed what the read before it printed.
     steady: bool,
+    /// The rest after the last read, which hung; zero when it did not.
+    pause: Duration,
+    /// When the last read ended.
+    ended: Millis,
 }
 
 impl Watched {
     /// The dir needs a new `claude agents`: never read, its files changed, or its safety interval
-    /// passed (long when the dir is quiet).
+    /// passed (long when the dir is quiet). Never while it rests after a read that hung.
     fn due(&self, state: &WatchState, now: Millis) -> bool {
+        // A clock set back ends the rest rather than stretching it.
+        if now.checked_sub(self.ended).is_some_and(|rested| rested < self.pause.as_millis() as Millis) {
+            return false;
+        }
         let quiet = self.steady || (state.sessions.is_empty() && state.jobs.is_empty());
         let interval = if quiet { CLAUDE_SAFETY_QUIET } else { CLAUDE_SAFETY };
         self.state.as_ref() != Some(state) || now.saturating_sub(self.at) >= interval.as_millis() as Millis
@@ -282,6 +296,13 @@ impl Watched {
     fn record(&mut self, state: WatchState, at: Millis, out: Result<String, String>) {
         self.steady = self.state.as_ref() == Some(&state) && self.out.as_ref() == Some(&out);
         (self.state, self.at, self.out) = (Some(state), at, Some(out));
+    }
+
+    /// Notes that the read just kept ended at `now` after `took`. A failure at the deadline hung.
+    fn rest(&mut self, took: Duration, now: Millis) {
+        let hung = took >= CLAUDE_DEADLINE && matches!(self.out, Some(Err(_)));
+        self.ended = now;
+        self.pause = if hung { (self.pause * 2).clamp(CLAUDE_HUNG_PAUSE, CLAUDE_HUNG_PAUSE_MAX) } else { Duration::ZERO };
     }
 }
 
@@ -307,7 +328,9 @@ fn read_claude(watched: &mut HashMap<claude::ConfigDir, Watched>) -> Result<Opti
                 Some(dir) => cmd.env("CLAUDE_CONFIG_DIR", dir),
                 None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
             };
+            let started = Instant::now();
             w.record(state, taken, stdout_within(cmd, CLAUDE_DEADLINE).map_err(|e| format!("claude agents: {e}")));
+            w.rest(started.elapsed(), now_ms());
         }
         snapshots.push((dir, w.out.clone().expect("read above")));
     }
@@ -1028,6 +1051,33 @@ mod tests {
         // One that did find something goes back to the short interval.
         watched.record(busy.clone(), t, Ok("[a, b]".into()));
         assert!(watched.due(&busy, t + ms(CLAUDE_SAFETY)));
+    }
+
+    #[test]
+    fn a_dir_that_hangs_rests_longer_each_time_up_to_a_cap_until_a_read_ends_in_time() {
+        let state = |n| WatchState { jobs: vec![("x".into(), n)], ..WatchState::default() };
+        let mut watched = Watched::default();
+        let mut now = 1_000_000;
+        // Reads that hang, with the files changing all the time.
+        for (n, rest) in [30, 60, 120, 120, 120].into_iter().enumerate() {
+            assert!(watched.due(&state(n as u128), now));
+            watched.record(state(n as u128), now, Err("no answer in 10 s".into()));
+            now += 10_000;
+            watched.rest(CLAUDE_DEADLINE, now);
+            assert!(!watched.due(&state(99), now + rest * 1_000 - 1), "rests {rest} s after hang {n}");
+            now += rest * 1_000;
+        }
+        // One that ends in time, with an answer or a failure, clears the rest.
+        let failed = || Err("exited with 3".to_owned());
+        for (out, took) in [(Ok("[]".to_owned()), Duration::from_millis(400)), (Ok("[]".to_owned()), CLAUDE_DEADLINE), (failed(), Duration::from_millis(400))] {
+            watched.record(state(50), now, out);
+            watched.rest(took, now);
+            assert!(watched.due(&state(51), now + 500), "a change is read at the next look");
+            watched.record(state(50), now, failed());
+            watched.rest(CLAUDE_DEADLINE, now);
+            assert!(!watched.due(&state(51), now + 29_999) && watched.due(&state(51), now + 30_000), "the next hang starts from 30 s");
+        }
+        assert!(watched.due(&state(51), now - 1), "a clock set back does not stretch the rest");
     }
 
     #[test]
