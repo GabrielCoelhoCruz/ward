@@ -572,11 +572,8 @@ fn deny_rule<'a>(rules: &[(&'a String, Rule)], words: &[String], start: usize, d
         *first = risk::program_name(first).to_owned();
     }
     if plain.first().is_some_and(|p| p == "git") {
-        let mut i = 1;
-        while plain.get(i).is_some_and(|a| a.starts_with('-')) {
-            i += if matches!(plain[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
-        }
-        plain.drain(1..i.min(plain.len()));
+        let end = 1 + risk::git_sub(&plain[1..].iter().map(String::as_str).collect::<Vec<_>>());
+        plain.drain(1..end);
     }
     let forms: [&[String]; 4] = [words, program, &bare, &plain];
     if let Some((rule, _)) = rules.iter().find(|(_, r)| forms.iter().any(|w| r.covers(w, budget))) {
@@ -590,8 +587,7 @@ fn deny_rule<'a>(rules: &[(&'a String, Rule)], words: &[String], start: usize, d
     let inner: Vec<String> = match plain.first().map(String::as_str) {
         _ if split.is_some() => split.into_iter().collect(),
         Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash") => {
-            let flag = args.iter().position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'));
-            flag.and_then(|i| args[i + 1..].iter().find(|a| !a.starts_with('-'))).cloned().into_iter().collect()
+            risk::shell_run(&args.iter().map(String::as_str).collect::<Vec<_>>()).code.map(str::to_owned).into_iter().collect()
         }
         Some("eval") => vec![args.join(" ")],
         Some("find") => {
@@ -696,23 +692,37 @@ fn guard_safe(c: &risk::Command) -> bool {
     if program.contains('/') {
         return false; // a script of the repo: arbitrary code
     }
-    let pos: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
-    let sub = pos.first().copied().unwrap_or_default();
-    let has = |w: &str| args.iter().any(|a| a == w);
-    let risky_name = |s: &str| ["deploy", "publish", "release", "destroy", "prod", "upload", "push"].iter().any(|r| s.contains(r));
     if matches!(args, [a] if a == "--version" || a == "--help") {
         return true;
     }
+    if risk::launches(program, args) {
+        return false; // `rg --pre x`, `fd -x x`: whatever `x` is
+    }
+    // Where `git -C dir` may run is for [`risk`] to say. Its other options with a value change what
+    // git runs.
+    let args = if program == "git" {
+        let sub = risk::git_sub(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        if args[..sub].iter().any(|a| a.contains(['$', '`']) || matches!(a.split('=').next().unwrap_or(a), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env")) {
+            return false;
+        }
+        &args[sub..]
+    } else {
+        args
+    };
+    let pos: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+    let sub = pos.first().copied().unwrap_or_default();
+    let risky_name = |s: &str| ["deploy", "publish", "release", "destroy", "prod", "upload", "push"].iter().any(|r| s.contains(r));
     match program.as_str() {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "echo" | "printf" | "true" | "false" | ":" | "test" | "[" | "sleep" | "date" | "sort" | "uniq" | "cut"
-        | "tr" | "diff" | "cmp" | "comm" | "jq" | "yq" | "basename" | "dirname" | "realpath" | "readlink" | "stat" | "file" | "du" | "which" | "type"
+        | "tr" | "diff" | "cmp" | "comm" | "jq" | "yq" | "basename" | "dirname" | "realpath" | "readlink" | "stat" | "du" | "which" | "type"
         | "tree" | "rg" | "grep" | "egrep" | "fgrep" | "column" | "nl" | "paste" | "tac" | "rev" | "xxd" | "hexdump" | "od" | "shasum" | "sha256sum"
         | "md5" | "md5sum" | "uname" | "whoami" | "id" | "cd" | "pushd" | "popd" | "export" | "mkdir" | "touch" | "cp" | "ln" | "tee" | "chmod" | "pytest"
         | "mypy" | "ruff" | "tsc" | "eslint" | "prettier" | "black" | "isort" | "rustfmt" | "gofmt" | "goimports" | "vitest" | "jest" | "biome"
         | "oxlint" | "shellcheck" | "shfmt" | "clang-format" | "swiftformat" | "swiftlint" => true,
         "env" => args.is_empty(),
+        "file" => !args.iter().any(|a| a == "--compile" || (a.starts_with('-') && !a.starts_with("--") && a.contains('C'))),
+        "fd" | "fdfind" => true,
         "find" => !args.iter().any(|a| a.starts_with("-exec") || a.starts_with("-ok") || a == "-delete" || a.starts_with("-fprint") || a == "-fls"),
-        "fd" | "fdfind" => !args.iter().any(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")),
         "sed" => risk::sed_edits_text(args),
         "awk" => !args.iter().any(|a| ["system", "|", ">", "getline"].iter().any(|m| a.contains(m))),
         "git" => match sub {
@@ -730,7 +740,7 @@ fn guard_safe(c: &risk::Command) -> bool {
             _ => false,
         },
         "go" => matches!(sub, "build" | "test" | "vet" | "run" | "fmt" | "generate" | "list" | "doc" | "version" | "env"),
-        "make" | "just" => !pos.iter().any(|t| risky_name(t) || t.contains('=')) && !has("-f") && !has("--justfile"),
+        "make" | "just" => !pos.iter().any(|t| risky_name(t) || t.contains('=')),
         "python" | "python3" => args.first().is_some_and(|a| a == "-m") && matches!(args.get(1).map(String::as_str), Some("pytest" | "unittest" | "mypy" | "black" | "ruff")),
         "swift" | "dotnet" => matches!(sub, "build" | "test"),
         _ => false,
@@ -745,11 +755,10 @@ pub fn shell_command(input: &Value) -> Option<String> {
         Value::Array(items) => {
             let words: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
             let shell = words.first().is_some_and(|w| matches!(w.rsplit('/').next(), Some("sh" | "bash" | "zsh" | "dash")));
-            if shell && words.len() >= 3 && words[1].starts_with('-') && words[1].contains('c') {
-                Some(words[2].to_owned())
-            } else {
-                Some(words.iter().map(|w| risk::quote(w)).collect::<Vec<_>>().join(" "))
-            }
+            // With another file to read first (`--rcfile`), the shell's own words are judged too.
+            let reads_file = words.iter().any(|w| w.starts_with("--rc") || w.starts_with("--init"));
+            let code = if shell && !reads_file { risk::shell_run(&words[1..]).code } else { None };
+            Some(code.map_or_else(|| words.iter().map(|w| risk::quote(w)).collect::<Vec<_>>().join(" "), str::to_owned))
         }
         _ => None,
     }

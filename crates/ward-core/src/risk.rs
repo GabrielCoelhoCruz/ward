@@ -10,6 +10,8 @@
 //! `ssh` or `docker exec`.
 
 use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
@@ -337,14 +339,13 @@ fn reader(words: &[String]) -> bool {
     let positional = || args.iter().skip(1).any(|a| !a.starts_with('-'));
     match program.as_str() {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "which" | "stat" | "echo" | "printf" | "cd" | "true" => true,
-        "rg" => !flag(&["--pre"]),
-        "tree" => !flag(&["-o"]),
-        "file" => !flag(&["-C", "--compile"]),
-        "fd" | "fdfind" => !flag(&["-x", "--exec", "-X", "--exec-batch"]),
+        "rg" | "fd" | "fdfind" => !launches(program, args),
+        "tree" => !args.iter().any(|a| short(a, 'o')) && !flag(&["--output"]),
+        "file" => !args.iter().any(|a| short(a, 'C')) && !flag(&["--compile"]),
         "find" => !args.iter().any(|a| a == "-delete" || a.starts_with("-exec") || a.starts_with("-ok") || a.starts_with("-fprint") || a == "-fls"),
         "git" => match args.first().map(String::as_str) {
             Some("status" | "rev-parse" | "ls-files" | "blame") => true,
-            Some("diff" | "log" | "show") => !flag(&["--output"]),
+            Some("diff" | "log" | "show") => !args.iter().any(|a| option(a, &["--output"], false).is_some()),
             Some("stash") => args.get(1).is_some_and(|a| a == "list"),
             Some("branch") => !positional() && !flag(&["-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "-u", "--set-upstream-to", "--unset-upstream", "--edit-description"]),
             _ => false,
@@ -417,8 +418,9 @@ struct Simple {
     words: Vec<Word>,
     redirects: Vec<(String, Word)>,
     stdin: Option<String>,
-    /// The variables a heredoc with an unquoted delimiter expands.
+    /// The variables a heredoc with an unquoted delimiter expands, and the commands it runs.
     stdin_vars: Vec<String>,
+    stdin_subs: Vec<String>,
     piped: bool,
     /// The operators and block keywords before it (`&&`, `;`, `(`, `then`).
     sep: String,
@@ -441,7 +443,7 @@ impl Simple {
     }
 
     fn subs(&self) -> impl Iterator<Item = &String> {
-        self.words.iter().chain(self.redirects.iter().map(|(_, t)| t)).flat_map(|w| &w.subs)
+        self.words.iter().chain(self.redirects.iter().map(|(_, t)| t)).flat_map(|w| &w.subs).chain(&self.stdin_subs)
     }
 }
 
@@ -504,7 +506,9 @@ fn lex_full(line: &str) -> Lexed {
                 for h in std::mem::take(&mut heredocs) {
                     let body = lx.heredoc(&h.delim, h.tabs);
                     if h.expands {
-                        out[h.at].stdin_vars.extend(var_names(&body));
+                        let read = heredoc_word(&body);
+                        out[h.at].stdin_vars.extend(read.vars);
+                        out[h.at].stdin_subs.extend(read.subs);
                     }
                     out[h.at].stdin = Some(body);
                 }
@@ -551,7 +555,7 @@ fn lex_full(line: &str) -> Lexed {
         lx.broken = true;
     }
     let mut simples = Vec::with_capacity(out.len());
-    let mut carry = String::new();
+    let (mut carry, mut piped) = (String::new(), false);
     for mut s in out {
         let keywords = s.words.iter().take_while(|w| KEYWORDS.contains(&w.text.as_str())).count();
         for k in s.words.drain(..keywords) {
@@ -559,8 +563,11 @@ fn lex_full(line: &str) -> Lexed {
             s.sep.push_str(&k.shape);
         }
         carry.push_str(&s.sep);
+        // The pipe into a `{` on a line of its own feeds what follows it.
+        piped |= s.piped;
         if !s.is_empty() {
             s.sep = std::mem::take(&mut carry);
+            s.piped = std::mem::take(&mut piped);
             simples.push(s);
         }
     }
@@ -621,7 +628,15 @@ fn var_at(c: &[char], at: usize) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The variables an expanding heredoc body names (`$X`, `${X}`, not `\$X`).
+/// An expanding heredoc's body as the shell reads it: like a double-quoted string, where a `"` is a
+/// letter.
+fn heredoc_word(body: &str) -> Word {
+    let mut w = Word::default();
+    Lexer { c: body.chars().collect(), i: 0, broken: false }.expand(&mut w, None);
+    w
+}
+
+/// The variables `text` names (`$X`, `${X}`, not `\$X`).
 fn var_names(text: &str) -> Vec<String> {
     let c: Vec<char> = text.chars().collect();
     (0..c.len()).filter(|&i| c[i] == '$' && (i == 0 || c[i - 1] != '\\')).filter_map(|i| var_at(&c, i)).collect()
@@ -636,7 +651,8 @@ fn cut(out: &mut Vec<Simple>, piped: bool, op: &str) {
     match out.last_mut() {
         Some(last) if !last.is_empty() => out.push(Simple { piped, sep: op.to_owned(), ..Simple::default() }),
         Some(last) => {
-            last.piped = piped && n > 1;
+            // `a |` goes on past a newline, a comment and a `(`.
+            last.piped = (piped || last.piped) && n > 1;
             last.sep.push_str(op);
         }
         None => out.push(Simple { sep: op.to_owned(), ..Simple::default() }),
@@ -761,9 +777,14 @@ impl Lexer {
     /// The rest of a double-quoted string: `\` escapes `"`, `\`, `$` and backticks and joins
     /// lines; `$(…)` and backticks still run.
     fn dquote(&mut self, w: &mut Word) {
+        self.expand(w, Some('"'));
+    }
+
+    /// Text the shell expands and does not split, up to `end`, or to the end of the input.
+    fn expand(&mut self, w: &mut Word, end: Option<char>) {
         while let Some(c) = self.bump() {
             match c {
-                '"' => return,
+                c if Some(c) == end => return,
                 '\\' => match self.peek() {
                     Some('\n') => self.i += 1,
                     Some(n @ ('"' | '\\' | '$' | '`')) => {
@@ -790,7 +811,7 @@ impl Lexer {
                 c => w.lit(c),
             }
         }
-        self.broken = true;
+        self.broken |= end.is_some();
     }
 
     /// The rest of a `$'…'` string, its backslash escapes applied as bash applies them, so
@@ -1025,6 +1046,8 @@ pub(crate) struct Budget {
     real: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
     /// Folders and files that do not exist, so what is under them is not looked for again.
     missing: std::cell::RefCell<HashSet<String>>,
+    /// Paths asked about, and whether each is a folder.
+    folders: std::cell::RefCell<std::collections::HashMap<String, bool>>,
     files: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
 }
 
@@ -1115,6 +1138,27 @@ impl Budget {
         }
     }
 
+    /// `path` (absolute) is known not to be a folder. Past the budget nothing is known.
+    fn no_folder(&self, path: &str) -> bool {
+        if !path.starts_with('/') || on_demand(path, self.root.as_deref()) {
+            return false;
+        }
+        if let Some(hit) = self.folders.borrow().get(path) {
+            return !hit;
+        }
+        if !self.take() {
+            return false;
+        }
+        let is = std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+        self.folders.borrow_mut().insert(path.to_owned(), is);
+        !is
+    }
+
+    /// Something stands at `path` (absolute), or ward may not look.
+    fn exists(&self, path: &str) -> bool {
+        on_demand(path, self.root.as_deref()) || !self.take() || std::fs::symlink_metadata(path).is_ok()
+    }
+
     /// The text of the small file at `path` (absolute), cached, within the budget. `None` when it
     /// is missing, is a folder, is over 1 MiB, or the budget is spent.
     fn read(&self, path: &str) -> Option<String> {
@@ -1138,15 +1182,41 @@ pub(crate) fn too_large() -> RiskFinding {
 
 #[derive(Clone)]
 struct Cwd {
-    dir: Option<String>,
+    dir: Option<Rc<str>>,
     moved: bool,
     /// A `cd` went where ward cannot follow (`cd $X`, `popd`, `cd -`), so a relative path is anywhere.
     lost: bool,
+    /// The other folders the command may run in: a `cd` before it may not have run, or have failed.
+    maybe: Vec<Rc<str>>,
 }
 
 impl Cwd {
     fn new(dir: Option<String>) -> Self {
-        Self { dir, moved: false, lost: false }
+        Self { dir: dir.map(Rc::from), moved: false, lost: false, maybe: Vec::new() }
+    }
+
+    /// Whether `self` stands for the same places as `other`.
+    fn same(&self, other: &Cwd) -> bool {
+        self.dir == other.dir && self.lost == other.lost && self.maybe == other.maybe
+    }
+
+    /// The command may run where `other` says instead.
+    fn or(&mut self, other: Cwd) {
+        /// More places than this are as good as anywhere.
+        const MAX: usize = 8;
+        if self.dir == other.dir && self.lost == other.lost && other.maybe.iter().all(|d| self.maybe.contains(d)) {
+            self.moved |= other.moved;
+            return;
+        }
+        self.moved = true;
+        for dir in other.dir.iter().chain(&other.maybe) {
+            if self.dir.as_ref() != Some(dir) && !self.maybe.contains(dir) {
+                self.maybe.push(dir.clone());
+            }
+        }
+        if (other.lost && !self.lost) || self.maybe.len() > MAX {
+            *self = Self { dir: None, moved: true, lost: true, maybe: Vec::new() };
+        }
     }
 
     /// Follows a `cd` to `target`.
@@ -1159,7 +1229,14 @@ impl Cwd {
         }
         // Without a folder to start from, a relative one says nothing new.
         self.lost = to.is_none() && (self.lost || self.dir.is_some() || matches!(target, "-" | "~-") || target.starts_with("~-/") || target.contains(['$', '`']));
-        self.dir = to;
+        self.dir = to.map(Rc::from);
+        // From each other folder it may be in, too.
+        let from = std::mem::take(&mut self.maybe);
+        for to in from.iter().filter_map(|d| resolve(target, Some(d), ctx.home.as_deref())).map(Rc::from) {
+            if self.dir.as_ref() != Some(&to) && !self.maybe.contains(&to) {
+                self.maybe.push(to);
+            }
+        }
     }
 }
 
@@ -1246,7 +1323,8 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
     if !ctx.budget.spend(line.len()) {
         return;
     }
-    let simples = lex(line);
+    let Lexed { simples, tail, .. } = lex_full(line);
+    let mut walk = Walk::new(at, ctx.budget);
     let mut i = 0;
     while i < simples.len() {
         let start = i;
@@ -1257,11 +1335,17 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
         let group = &simples[start..i];
         let mut p = Pipeline { text: group.iter().map(Simple::text).collect::<Vec<_>>().join(" | "), commands: Vec::new(), findings: Vec::new(), moved: at.moved };
         for (k, s) in group.iter().enumerate() {
+            let fed = walk.before(s, start + k, at);
+            if k == 0 {
+                p.moved = at.moved;
+            }
             for body in s.subs() {
                 pipelines(body, ctx, &mut at.clone(), out, depth + 1);
             }
             let mut found = Found::default();
-            let start = judge(s, k.checked_sub(1).map(|j| &group[j]), ctx, at, false, depth, &mut found);
+            let input = Input { prev: k.checked_sub(1).map(|j| &group[j]), fed: &simples[fed] };
+            let start = judge(s, input, ctx, at, false, depth, &mut found);
+            walk.after(s, at, ctx);
             p.commands.push(Command { words: s.texts(), start, text: s.text(), findings: found.mine });
             for f in found.pipe {
                 push(&mut p.findings, f.level, f.category, f.kind, f.detail);
@@ -1269,6 +1353,319 @@ fn pipelines(line: &str, ctx: &Ctx, at: &mut Cwd, out: &mut Vec<Pipeline>, depth
         }
         out.push(p);
     }
+    walk.end(&tail, simples.len(), at);
+}
+
+/// What reaches a command through a pipe: the command right before it, and every command whose output
+/// may arrive, also through the ones between (`curl … | tee f | sh`) or into the group the command
+/// is in (`curl … | (cd x; sh)`).
+#[derive(Clone, Copy, Default)]
+struct Input<'a> {
+    prev: Option<&'a Simple>,
+    fed: &'a [Simple],
+}
+
+/// Follows a line's operators, brackets and block keywords from command to command: the folder each
+/// command runs in, and the commands that feed it. A `( … )`, a stage of a pipe and a list before `&`
+/// have a folder of their own; a `cd` that may not run, or may fail, leaves two places possible.
+struct Walk<'a> {
+    budget: &'a Budget,
+    open: Vec<Block>,
+    /// The last command or closed block.
+    unit: Unit,
+    /// What the pipe just read holds, until a command or a block takes it.
+    input: Option<Range<usize>>,
+    /// Where the current `… && … || …` list began.
+    list: Cwd,
+    /// Inside that list, past its first `&&` or `||`.
+    chained: bool,
+    /// Where the shell still is if the last `cd` did not happen.
+    doubt: Option<Cwd>,
+    /// Past a `||` in that list: where the shell is if what stands before it worked.
+    worked: Option<Cwd>,
+    /// The operator or keyword before the next command.
+    last: String,
+    /// A `!` stands before the next command.
+    negated: bool,
+    /// No command since the last operator, so a newline here is only space.
+    fresh: bool,
+}
+
+/// A command or block: the first command whose output it passes on, the folder before it, and
+/// whether a pipe feeds it.
+struct Unit {
+    first: usize,
+    at: Cwd,
+    /// The doubt before it.
+    doubt: Option<Cwd>,
+    piped: bool,
+    /// Behind a `!`.
+    negated: bool,
+}
+
+/// In [`Walk::last`], the name of a function whose body comes next.
+const HEAD: &str = "f()";
+
+/// A bracket or block keyword still open.
+struct Block {
+    by: &'static str,
+    /// The body of a function.
+    body: bool,
+    first: usize,
+    reads: Option<Range<usize>>,
+    at: Cwd,
+    list: Cwd,
+    chained: bool,
+    doubt: Option<Cwd>,
+    worked: Option<Cwd>,
+    /// Where a `break`, a `return` or a branch that ended leaves it from.
+    left: Option<Cwd>,
+    /// Where the next `else` or `elif` starts: past the condition before it.
+    branch: Option<Cwd>,
+}
+
+impl Block {
+    /// The shell may leave this block from `at`, whatever a later `cd` in it does.
+    fn leave(&mut self, at: &Cwd) {
+        match &mut self.left {
+            Some(left) => left.or(at.clone()),
+            none => *none = Some(at.clone()),
+        }
+    }
+}
+
+impl<'a> Walk<'a> {
+    fn new(at: &Cwd, budget: &'a Budget) -> Self {
+        Self { budget, open: Vec::new(), unit: Unit { first: 0, at: at.clone(), doubt: None, piped: false, negated: false }, input: None, list: at.clone(), chained: false, doubt: None, worked: None, last: String::new(), negated: false, fresh: true }
+    }
+
+    /// Moves `at` to where command `i` runs, and gives the commands that feed it.
+    fn before(&mut self, s: &Simple, i: usize, at: &mut Cwd) -> Range<usize> {
+        self.operators(&s.sep, i, at);
+        if let [function, _, open, ..] = &s.words[..] && function.text == "function" && open.text == "{" {
+            self.last = HEAD.to_owned();
+            self.begin("{", i, None, at);
+        }
+        let fed = self.input.take();
+        self.unit = Unit { first: fed.as_ref().map_or(i, |f| f.start), at: at.clone(), doubt: self.doubt.clone(), piped: fed.is_some(), negated: std::mem::take(&mut self.negated) };
+        fed.or_else(|| self.blocks().iter().rev().find_map(|b| b.reads.clone())).unwrap_or(i..i)
+    }
+
+    /// The open blocks, to look through: none once the budget is spent.
+    fn blocks(&self) -> &[Block] {
+        if self.budget.spend(self.open.len()) { &self.open } else { &[] }
+    }
+
+    /// Notes what the command `s`, just judged, did to the folder.
+    fn after(&mut self, s: &Simple, at: &mut Cwd, ctx: &Ctx) {
+        self.fresh = false;
+        let word = s.words.first().map_or("", |w| w.text.as_str());
+        let moved = !at.same(&self.unit.at);
+        // `cd x || exit`: past it, the `cd` worked. Outside a loop or a function the other words print a
+        // warning and go on; inside, what comes after the loop or the function may start from here.
+        let leaves = match word {
+            "break" | "continue" => self.blocks().iter().rposition(|b| b.body || matches!(b.by, "(" | "for" | "select" | "while" | "until")).filter(|&k| !self.open[k].body && self.open[k].by != "("),
+            "return" => self.blocks().iter().rposition(|b| b.body || b.by == "(").filter(|&k| self.open[k].body),
+            _ => None,
+        };
+        if let Some(k) = leaves {
+            // `break 2` leaves the loop around this one too.
+            let far = word != "return" && s.words.get(1).is_some_and(|w| w.text != "1");
+            let from = if far { self.blocks().iter().rposition(|b| b.body || b.by == "(").map_or(0, |j| j + 1) } else { k };
+            if let Some(blocks) = self.open.get_mut(from..=k) {
+                blocks.iter_mut().filter(|b| b.body || !matches!(b.by, "{" | "if" | "case")).for_each(|b| b.leave(at));
+            }
+        }
+        if self.last == "||" && (word == "exit" || leaves.is_some()) {
+            self.doubt = None;
+            if let Some(there) = &self.worked {
+                *at = there.clone();
+            }
+        }
+        if moved {
+            let gone = |dir: &str| ctx.root.as_deref().is_some_and(|r| !ctx.budget.no_folder(r)) && ctx.budget.no_folder(dir);
+            // A `( … )` around it takes the change back, so what decides if it runs stands inside.
+            let may_not_run = self.chained || self.blocks().iter().rev().take_while(|b| b.by != "(").any(|b| b.chained || b.by != "{");
+            if may_not_run || at.dir.iter().chain(&at.maybe).any(|d| gone(d)) {
+                match &mut self.doubt {
+                    Some(doubt) => doubt.or(self.unit.at.clone()),
+                    none => *none = Some(self.unit.at.clone()),
+                }
+            }
+            if self.unit.negated {
+                // `! cd x && b`: `b` runs when the `cd` failed.
+                at.or(self.unit.at.clone());
+            }
+        }
+        if word == "function" && s.words.len() == 2 {
+            self.last = HEAD.to_owned();
+        }
+        if let Some(by) = ["for", "select", "case"].into_iter().find(|k| *k == word) {
+            let reads = self.unit.piped.then(|| self.unit.first..self.unit.first + 1);
+            self.begin(by, self.unit.first, reads, at);
+        }
+    }
+
+    fn begin(&mut self, by: &'static str, first: usize, reads: Option<Range<usize>>, at: &Cwd) {
+        // `f() { … }`: the body runs when the function is called, if it is.
+        let body = by == "{" && self.last == HEAD;
+        let chained = self.chained || body;
+        self.open.push(Block { by, body, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained, doubt: self.doubt.clone(), worked: self.worked.take(), left: None, branch: None });
+        self.chained = false;
+    }
+
+    /// Reads the operators and keywords in `sep`, before command `i`.
+    fn operators(&mut self, sep: &str, i: usize, at: &mut Cwd) {
+        for op in operators(sep) {
+            match op {
+                "|" | "|&" => {
+                    // What feeds a pipe runs in a shell of its own.
+                    *at = self.unit.at.clone();
+                    self.doubt = self.unit.doubt.clone();
+                    self.input = Some(self.unit.first..i);
+                }
+                "(" | "{" | "if" | "while" | "until" => {
+                    let reads = self.input.take();
+                    self.begin(["(", "{", "if", "while", "until"].into_iter().find(|o| *o == op).expect("listed"), i, reads, at);
+                }
+                ")" | "}" | "fi" | "done" | "esac" => {
+                    // The `)` after a pattern of `case` closes nothing.
+                    let opens = |by: &str| match op {
+                        ")" => by == "(",
+                        "}" => by == "{",
+                        "fi" => by == "if",
+                        "esac" => by == "case",
+                        _ => matches!(by, "while" | "until" | "for" | "select"),
+                    };
+                    let mine = self.blocks().iter().rposition(|b| opens(b.by) || (op == ")" && b.by == "case")).filter(|&k| opens(self.open[k].by));
+                    if let Some(k) = mine {
+                        self.settle(at);
+                        let b = self.open.drain(k..).next().expect("in range");
+                        if op == ")" {
+                            *at = b.at.clone();
+                        }
+                        self.doubt = b.doubt.clone();
+                        self.worked = b.worked;
+                        if let Some(left) = b.left {
+                            at.or(left);
+                        }
+                        if b.chained || !matches!(b.by, "(" | "{") {
+                            // It may not have run at all, also when `cd x || exit` in it left no doubt.
+                            at.or(b.at.clone());
+                        }
+                        (self.list, self.chained) = (b.list, b.chained);
+                        self.unit = Unit { first: b.reads.as_ref().map_or(b.first, |r| r.start), at: b.at, doubt: b.doubt, piped: b.reads.is_some(), negated: false };
+                        self.last = if op == ")" && b.first == i { HEAD } else { op }.to_owned();
+                        self.fresh = false;
+                    }
+                    // Past the pattern of a `case` another branch starts, or goes on (`;&`).
+                    if let Some(b) = self.open.last_mut().filter(|b| op == ")" && b.by == "case") {
+                        b.leave(at);
+                        at.or(b.at.clone());
+                    }
+                    if mine.is_some() {
+                        continue;
+                    }
+                }
+                "then" | "do" | "else" | "elif" => {
+                    self.settle(at);
+                    match self.open.last_mut() {
+                        Some(b) if b.by == "if" && op == "then" => {
+                            b.leave(at);
+                            b.branch = Some(at.clone());
+                        }
+                        Some(b) if b.by == "if" && op != "do" => {
+                            b.leave(at);
+                            *at = b.branch.as_ref().unwrap_or(&b.at).clone();
+                        }
+                        Some(b) if matches!(b.by, "while" | "until") => b.leave(at),
+                        _ => {}
+                    }
+                    self.list = at.clone();
+                    self.chained = false;
+                }
+                "!" => {
+                    self.negated = true;
+                    continue;
+                }
+                _ if self.fresh => continue,
+                "&&" | "||" => {
+                    self.end_pipe(at);
+                    self.chained = true;
+                    if op == "||" {
+                        // What follows a `cd` that failed runs where the shell was.
+                        let there = at.clone();
+                        if let Some(old) = self.doubt.clone() {
+                            at.or(old);
+                        }
+                        match &mut self.worked {
+                            Some(worked) => worked.or(there),
+                            none => *none = Some(there),
+                        }
+                    } else if let Some(there) = self.worked.take() {
+                        // `a || cd x && b`: when `a` works, `b` runs with no `cd`.
+                        at.or(there);
+                    }
+                }
+                "&" => {
+                    self.settle(at);
+                    *at = self.list.clone();
+                    self.chained = false;
+                }
+                _ => {
+                    self.settle(at);
+                    self.list = at.clone();
+                    self.chained = false;
+                    if self.last == HEAD {
+                        // The body may stand on the next line.
+                        self.fresh = true;
+                        continue;
+                    }
+                }
+            }
+            self.last = op.to_owned();
+            self.fresh = true;
+        }
+    }
+
+    /// The last stage of a pipe runs in the shell itself in zsh, and in one of its own in bash.
+    fn end_pipe(&mut self, at: &mut Cwd) {
+        if self.unit.piped && !at.same(&self.unit.at) {
+            let moved = std::mem::replace(at, self.unit.at.clone());
+            at.or(moved);
+        }
+    }
+
+    /// The end of a list, after which a `cd` in it may not have happened.
+    fn settle(&mut self, at: &mut Cwd) {
+        self.end_pipe(at);
+        self.worked = None;
+        if let Some(old) = self.doubt.take() {
+            at.or(old);
+        }
+    }
+
+    fn end(&mut self, tail: &str, i: usize, at: &mut Cwd) {
+        self.operators(tail, i, at);
+        self.settle(at);
+    }
+}
+
+/// The operators and block keywords in a [`Simple::sep`].
+fn operators(sep: &str) -> impl Iterator<Item = &str> {
+    let mut rest = sep;
+    std::iter::from_fn(move || {
+        rest = rest.trim_start_matches([' ', TILDE_BRACE]);
+        let end = match rest.as_bytes() {
+            [] => return None,
+            [b'&', b'&', ..] | [b'|', b'|' | b'&', ..] => 2,
+            [b'&' | b'|' | b';' | b'(' | b')', ..] => 1,
+            _ => rest.find([' ', '&', '|', ';', '(', ')']).unwrap_or(rest.len()),
+        };
+        let (op, after) = rest.split_at(end);
+        rest = after;
+        Some(op)
+    })
 }
 
 #[derive(Default)]
@@ -1302,8 +1699,13 @@ fn caution(out: &mut Vec<RiskFinding>, category: RiskCategory, kind: &'static st
 /// The risks of `text` run as its own command line (an `sh -c` string, a heredoc fed to a shell),
 /// added to `into`. A `cd` inside it stays inside it.
 fn nested(text: &str, ctx: &Ctx, at: &Cwd, depth: usize, into: &mut Vec<RiskFinding>) {
+    nested_here(text, ctx, &mut at.clone(), depth, into);
+}
+
+/// [`nested`] in the shell itself (`eval`), so a `cd` in `text` moves what follows.
+fn nested_here(text: &str, ctx: &Ctx, at: &mut Cwd, depth: usize, into: &mut Vec<RiskFinding>) {
     let mut ps = Vec::new();
-    pipelines(text, ctx, &mut at.clone(), &mut ps, depth + 1);
+    pipelines(text, ctx, at, &mut ps, depth + 1);
     for p in ps {
         for f in p.commands.into_iter().flat_map(|c| c.findings).chain(p.findings) {
             push(into, f.level, f.category, f.kind, f.detail);
@@ -1319,7 +1721,7 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
     }
     let s = Simple { words: words.iter().map(|w| Word::plain(w)).collect(), ..Simple::default() };
     let mut found = Found::default();
-    judge(&s, None, ctx, &mut at.clone(), many, depth + 1, &mut found);
+    judge(&s, Input::default(), ctx, &mut at.clone(), many, depth + 1, &mut found);
     for f in found.mine.into_iter().chain(found.pipe) {
         push(into, f.level, f.category, f.kind, f.detail);
     }
@@ -1329,6 +1731,18 @@ fn nested_words(words: &[&str], many: bool, ctx: &Ctx, at: &Cwd, depth: usize, i
 fn remote(text: &str, ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
     let far = Ctx { root: None, real_root: None, home: None, protected: ctx.protected, allowed: &[], remote: true, budget: ctx.budget };
     nested(text, &far, &Cwd::new(None), depth, into);
+}
+
+/// The risks of the words `args` run on another machine as they are (`docker exec`), and as a line
+/// that lost its quotes, where a `*` is a glob again.
+fn remote_args(args: &[&str], ctx: &Ctx, depth: usize, into: &mut Vec<RiskFinding>) {
+    if !ctx.budget.spend(args.iter().map(|a| a.len() + 1).sum()) {
+        return;
+    }
+    remote(&args.join(" "), ctx, depth, into);
+    if args.iter().any(|w| quote(w) != *w) {
+        remote(&args.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" "), ctx, depth, into);
+    }
 }
 
 /// The last path component.
@@ -1383,6 +1797,22 @@ fn values_of<'a>(args: &[&'a str], names: &[&'static str], others: &[&'static st
         _ => None,
     };
     args.iter().enumerate().filter_map(value).collect()
+}
+
+/// The options among `valued` that `args` gives up to a `--`, each with its value, which is never
+/// read as an option itself (`-e --pre`). One of `attached` takes a value only in its own word.
+fn given<'a>(args: &[&'a str], valued: &[&'static str], attached: &[&'static str]) -> Vec<(&'static str, &'a str)> {
+    let all = [valued, attached].concat();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(&a) = args.get(i).filter(|a| **a != "--") {
+        i += 1;
+        if let Some((name, value)) = option(a, &all, true) {
+            let next = value.is_none() && valued.contains(&name);
+            out.push((name, value.or_else(|| args.get(i).copied().filter(|_| next)).unwrap_or_default()));
+            i += usize::from(next);
+        }
+    }
+    out
 }
 
 /// A short flag cluster (`-rf`) that holds `flag`.
@@ -1909,8 +2339,85 @@ fn stdin_text(s: &Simple, prev: Option<&Simple>) -> Option<String> {
     })
 }
 
+/// A heredoc or a `<` feeds `s`, so a pipe does not.
+fn fed_by_file(s: &Simple) -> bool {
+    s.redirects.iter().any(|(op, _)| op.trim_start_matches('0').starts_with('<'))
+}
+
+/// The text the commands in `fed` are known to print, one after the other.
+fn piped_text(fed: &[Simple], budget: &Budget) -> Option<String> {
+    let mut out: Option<String> = None;
+    for from in fed {
+        if !budget.spend(1 + from.words.len()) {
+            break;
+        }
+        // Asked as the command that would read it, which has no input of its own.
+        if let Some(text) = stdin_text(&Simple::default(), Some(from)) {
+            budget.spend(text.len());
+            let all = out.get_or_insert_default();
+            all.push_str(&text);
+            all.push('\n');
+        }
+    }
+    out
+}
+
+/// The interpreter `name` with `args` runs what it reads from its standard input.
+fn runs_stdin(name: &str, args: &[&str]) -> bool {
+    match lang(name) {
+        Some(lang) => code_of(lang, name, args, Some("-")) == ["-"],
+        None if SHELLS.contains(&name) => shell_run(args).stdin,
+        None => positionals(args).is_empty(),
+    }
+}
+
+/// What a shell runs: the command line `-c` gives it, or its standard input.
+pub(crate) struct ShellRun<'a> {
+    pub(crate) code: Option<&'a str>,
+    stdin: bool,
+}
+
+/// Reads the arguments of a shell as bash, zsh, dash and fish do: options go on after `-c`, whose
+/// command is the first word that is none; `-o` and `-O` take a value; `-` ends the options, as `--`.
+pub(crate) fn shell_run<'a>(args: &[&'a str]) -> ShellRun<'a> {
+    let (mut command, mut stdin, mut i) = (false, false, 0);
+    while let Some(&a) = args.get(i) {
+        if matches!(a, "-" | "--") {
+            i += 1;
+            break;
+        }
+        if !a.starts_with(['-', '+']) || a.len() == 1 {
+            break;
+        }
+        i += 1;
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "command" => return ShellRun { code: value.or_else(|| args.get(i).copied()), stdin: false },
+                "rcfile" | "init-file" | "emulate" | "init-command" if value.is_none() => i += 1,
+                _ => {}
+            }
+            continue;
+        }
+        for c in a[1..].chars() {
+            match c {
+                'c' if a.starts_with('-') => command = true,
+                's' => stdin = true,
+                'o' | 'O' if args.get(i).is_some_and(|v| !v.starts_with(['-', '+'])) => i += 1,
+                _ => {}
+            }
+        }
+    }
+    let operand = args.get(i).copied();
+    let itself = operand.is_none_or(|o| matches!(o, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"));
+    ShellRun { code: operand.filter(|_| command), stdin: !command && (stdin || itself) }
+}
+
+/// The variables that name a command another program runs.
+const RUN_BY_NAME: &[&str] = &["PAGER", "GIT_PAGER", "EDITOR", "VISUAL", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS"];
+
 /// Adds the risks of one simple command to `found` and returns where its program starts.
-fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool, depth: usize, found: &mut Found) -> usize {
+fn judge(s: &Simple, input: Input, ctx: &Ctx, at: &mut Cwd, many: bool, depth: usize, found: &mut Found) -> usize {
     use RiskCategory as C;
     let texts = s.texts();
     let words: Vec<&str> = texts.iter().map(String::as_str).collect();
@@ -1921,6 +2428,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         return start;
     }
     // The command before the pipe as `env -S` runs it; each step takes one `-S` away.
+    let prev = input.prev;
     let mut before = None;
     for _ in 0..DEPTH {
         let Some(split) = before.as_ref().or(prev).and_then(split_form) else { break };
@@ -1937,11 +2445,15 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
             let part = |some: &[&str]| some.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
             nested(&format!("{} {} {} {}", part(&words[..split.at]), split.options.unwrap_or_default(), split.text, part(&words[split.next..])), ctx, at, depth, &mut found.mine);
         }
-        judge(&run, prev, ctx, &mut at.clone(), many, depth + 1, found);
+        judge(&run, Input { prev, ..input }, ctx, &mut at.clone(), many, depth + 1, found);
         // The text may be empty or hold only options (`env -S "$X" touch f`), so what follows it is read
         // as a command too.
     }
     let out = &mut found.mine;
+    // `GIT_PAGER=x git log` runs `x`.
+    for (_, line) in words[..start].iter().filter_map(|w| w.split_once('=')).filter(|(k, _)| RUN_BY_NAME.contains(k)) {
+        nested(line, ctx, at, depth, out);
+    }
     if s.words.get(start).is_some_and(|w| fetches(&w.subs)) {
         red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
     }
@@ -1974,7 +2486,10 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
     let args: Vec<&str> = words[rest..].to_vec();
     let has = |w: &str| args.contains(&w);
     let pos = positionals(&args);
-    let stdin = stdin_text(s, prev);
+    let runs_code = SHELLS.contains(&name) || lang(name).is_some() || name == "php";
+    // Only these read what a pipe holds as code, statements or a patch.
+    let reads_pipe = runs_code || SQL.contains(&name) || matches!(name, "git" | "patch");
+    let stdin = stdin_text(s, prev).or_else(|| if reads_pipe && !fed_by_file(s) { piped_text(input.fed, ctx.budget) } else { None });
     match name {
         "cd" | "pushd" => {
             // zsh reads `cd old new` as the working folder with `old` replaced, and `+1` is a folder
@@ -2008,11 +2523,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
                 red(out, C::SecretAccess, "secret variable", format!("prints ${n}"));
             }
         }
-        "find" | "fd" | "fdfind" => {
-            if name == "find" && has("-delete") {
+        "find" => {
+            if has("-delete") {
                 red(out, C::DestructiveFs, "find -delete", "deletes every file it finds");
             }
-            let execs: &[&str] = if name == "find" { &["-exec", "-execdir", "-ok", "-okdir"] } else { &["-x", "--exec", "-X", "--exec-batch"] };
+            let execs = ["-exec", "-execdir", "-ok", "-okdir"];
             // Each `-exec` runs the words up to its `;` or `+`; an `-exec` among them belongs to
             // that command, which reads it in turn, so the scan goes on after them.
             let mut i = 0;
@@ -2020,11 +2535,23 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
                 let from = i + k + 1;
                 let cmd: Vec<&str> = args[from..].iter().take_while(|a| !matches!(**a, ";" | "+" | "\\;")).copied().collect();
                 i = from + cmd.len();
-                if cmd.first().is_some_and(|p| matches!(program_name(p), "rm" | "unlink" | "shred")) {
-                    red(out, C::DestructiveFs, "find -exec rm", "deletes every file it finds");
-                } else {
-                    nested_words(&cmd, true, ctx, at, depth, out);
-                }
+                on_each_file(&cmd, ctx, at, depth, out);
+            }
+        }
+        "fd" | "fdfind" | "rg" | "sort" => {
+            for cmd in launched(name, &args) {
+                on_each_file(&cmd, ctx, at, depth, out);
+            }
+        }
+        // `just --command rm -rf x` runs the words after it.
+        "just" => {
+            for cmd in launched(name, &args) {
+                nested_words(&cmd, false, ctx, at, depth, out);
+            }
+        }
+        "make" | "gmake" => {
+            for text in values_of(&args, &["--eval", "-E"], MAKE_VALUED) {
+                make_text(text, ctx, at, depth, out);
             }
         }
         "rsync" if args.iter().any(|a| a.starts_with("--delete")) => red(out, C::DestructiveFs, "rsync --delete", "deletes files at the destination"),
@@ -2035,11 +2562,8 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "dd" if args.iter().any(|a| a.starts_with("of=")) => red(out, C::DestructiveFs, "dd of=", "writes raw bytes over a file or disk"),
         p if p == "mkfs" || p.starts_with("mkfs.") || p == "newfs" => red(out, C::DestructiveFs, "mkfs", "formats a disk"),
         "git" => {
-            git(&args, ctx, at, out);
-            let mut i = 0;
-            while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-                i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
-            }
+            git(&args, ctx, at, depth, out);
+            let i = git_sub(&args);
             if args.get(i) == Some(&"apply") {
                 patch_writes(true, &args[i + 1..], stdin.as_deref(), ctx, at, out);
             }
@@ -2047,10 +2571,8 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         "patch" => patch_writes(false, &args, stdin.as_deref(), ctx, at, out),
         "ln" if !ctx.remote => links(&args, &pos, ctx, at, out),
         p if SHELLS.contains(&p) => {
-            // `sh -c -- 'cmd'`: the `--` ends the options, and the command is the word after it.
-            if let Some(c) = args.iter().position(|a| short(a, 'c')).and_then(|i| args[i + 1..].iter().find(|a| **a != "--")) {
-                nested(c, ctx, at, depth, out);
-            } else if let Some(text) = stdin.as_deref().filter(|_| pos.is_empty()) {
+            let run = shell_run(&args);
+            if let Some(text) = run.code.or(stdin.as_deref().filter(|_| run.stdin)) {
                 nested(text, ctx, at, depth, out);
             }
             if wargs.iter().any(|w| fetches(&w.subs)) {
@@ -2062,7 +2584,7 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         "eval" | "source" | "." => {
             if name == "eval" {
-                nested(&args.join(" "), ctx, at, depth, out);
+                nested_here(&args.join(" "), ctx, at, depth, out);
             }
             if wargs.iter().any(|w| fetches(&w.subs)) {
                 red(out, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
@@ -2105,12 +2627,11 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         p if wardish(p) => ward(name, &args, ctx, at, out),
         _ => infra(name, &args, &pos, ctx, at, depth, out),
     }
-    network(name, &args, &pos, ctx, depth, out);
+    network(name, &args, &pos, ctx, at, depth, out);
     if let Some(prev) = prev {
         let texts = prev.texts();
         let words: Vec<&str> = texts.iter().map(String::as_str).collect();
         let from = program_of(&words);
-        let runs_code = SHELLS.contains(&name) || lang(name).is_some() || name == "php";
         if from.is_some_and(|p| DOWNLOADERS.contains(&p)) && runs_code {
             red(&mut found.pipe, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
         }
@@ -2119,6 +2640,22 @@ fn judge(s: &Simple, prev: Option<&Simple>, ctx: &Ctx, at: &mut Cwd, many: bool,
         }
         if from.is_some_and(|p| matches!(p, "env" | "printenv" | "set" | "export" | "declare")) && NETWORK.contains(&name) {
             red(&mut found.pipe, C::NetworkExfil, "env to network", "sends environment variables, often tokens, over the network");
+        }
+    }
+    // Further back in the pipe, or into the group this command is in: what it runs is its input.
+    if runs_code && !fed_by_file(s) && runs_stdin(name, &args) {
+        for from in input.fed {
+            let texts = from.texts();
+            if !ctx.budget.spend(1 + texts.iter().map(String::len).sum::<usize>()) {
+                break;
+            }
+            let words: Vec<&str> = texts.iter().map(String::as_str).collect();
+            if program_of(&words).is_some_and(|p| DOWNLOADERS.contains(&p)) {
+                red(&mut found.pipe, C::NetworkExfil, "curl | sh", "runs a script straight from the network");
+            }
+            if decoder(&words) {
+                decoded_script(&mut found.pipe);
+            }
         }
     }
     paths(name, &args, inner.as_ref().unwrap_or(s), ctx, at, &mut found.mine);
@@ -2205,7 +2742,7 @@ fn runs_ward(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
     if !targets.is_empty() {
         return targets.iter().any(|t| t.contains(['$', '`', '*', '?', '[']));
     }
-    let mut dir = at.dir.clone();
+    let mut dir = at.dir.as_deref().map(str::to_owned);
     for d in values_of(args, &["-C"], CARGO_VALUED) {
         dir = resolve(d, dir.as_deref(), ctx.home.as_deref());
     }
@@ -2247,37 +2784,168 @@ fn secret_vars(s: &Simple, out: &mut Vec<RiskFinding>) {
     }
 }
 
+/// Runs `cmd` once for each file a search finds.
+fn on_each_file(cmd: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    if cmd.first().is_some_and(|p| matches!(program_name(p), "rm" | "unlink" | "shred")) {
+        red(out, RiskCategory::DestructiveFs, "find -exec rm", "deletes every file it finds");
+    } else {
+        nested_words(cmd, true, ctx, at, depth, out);
+    }
+}
+
+/// The options of `make` that take a value, beside `--eval`.
+const MAKE_VALUED: &[&str] = &["-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile", "--include-dir", "--old-file", "--what-if"];
+
+/// The commands the options of `name`, a program that otherwise only reads or builds, make it run:
+/// `fd -x`, `rg --pre`, `sort --compress-program`, `git grep -O`, `just --command`. One with no words
+/// is a command ward cannot name.
+fn launched<'a>(name: &str, args: &[&'a str]) -> Vec<Vec<&'a str>> {
+    const FD: &[&str] = &[
+        "-x", "--exec", "-X", "--exec-batch", "-d", "--max-depth", "--min-depth", "--exact-depth", "-E", "--exclude", "-e", "--extension", "-t", "--type", "-S", "--size", "-c", "--color", "-j", "--threads",
+        "-o", "--owner", "-C", "--base-directory", "--changed-within", "--changed-before", "--max-results", "--ignore-file", "--search-path", "--path-separator", "--batch-size", "--format", "--and",
+    ];
+    let one = |names: &[&'static str], others: &[&'static str]| given(args, &[names, others].concat(), &[]).into_iter().filter(|(o, _)| names.contains(o)).map(|(_, p)| vec![p]).collect();
+    match name {
+        "fd" | "fdfind" => {
+            let (mut out, mut i) = (Vec::new(), 0);
+            while let Some(&a) = args.get(i).filter(|a| **a != "--") {
+                i += 1;
+                match option(a, FD, true) {
+                    Some(("-x" | "--exec" | "-X" | "--exec-batch", value)) => {
+                        let cmd: Vec<&str> = args[i..].iter().take_while(|a| !matches!(**a, ";" | "\\;")).copied().collect();
+                        i += cmd.len();
+                        out.push(value.into_iter().chain(cmd).collect());
+                    }
+                    Some((_, None)) => i += 1,
+                    _ => {}
+                }
+            }
+            out
+        }
+        "rg" => one(&["--pre", "--hostname-bin"], &["-e", "-f", "-g", "-t", "-T", "-A", "-B", "-C", "-m", "-r", "-j", "-M", "-d", "-E", "--regexp", "--file", "--replace", "--pre-glob"]),
+        "sort" => one(&["--compress-program"], &["-k", "-o", "-S", "-t", "-T"]),
+        "just" => {
+            let run = |(i, a): (usize, &&'a str)| match option(a, &["-c", "--command", "-d", "-f", "--working-directory", "--justfile"], true) {
+                Some(("-c" | "--command", value)) => Some(value.into_iter().chain(args[i + 1..].iter().copied()).collect()),
+                _ => None,
+            };
+            args.iter().enumerate().find_map(run).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// An option in `args` makes `name` run another program ([`launched`]), or commands from outside the
+/// repo's own build file.
+pub(crate) fn launches(name: &str, args: &[String]) -> bool {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match name {
+        "git" => {
+            let rest = &args[git_sub(&args)..];
+            match rest.first() {
+                Some(&"grep") => !grep_pagers(&rest[1..]).is_empty(),
+                Some(_) => !git_transports(&rest[1..]).is_empty(),
+                None => false,
+            }
+        }
+        "make" => args.iter().any(|a| matches!(option(a, &[MAKE_VALUED, &["--eval", "-E"]].concat(), true), Some(("-f" | "--file" | "--makefile" | "--eval" | "-E", _)))),
+        "just" => !launched(name, &args).is_empty() || args.iter().any(|a| matches!(option(a, &["-f", "--justfile", "--shell", "--chooser", "-d"], true), Some(("-f" | "--justfile" | "--shell" | "--chooser", _)))),
+        _ => !launched(name, &args).is_empty(),
+    }
+}
+
+/// Makefile text given to `make --eval`: its `$(shell …)` calls and its recipes run.
+fn make_text(text: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    let calls = heredoc_word(text).subs;
+    let shells = calls.iter().filter_map(|c| c.strip_prefix("shell ")).map(str::to_owned);
+    let recipes = text.lines().filter_map(|l| l.strip_prefix('\t').or_else(|| l.split_once(';').map(|(_, r)| r))).map(str::to_owned);
+    for line in shells.chain(recipes) {
+        nested(line.trim_start_matches(['@', '-', '+']), ctx, at, depth, out);
+    }
+}
+
+/// A word of a command that is no option, where it stands, and whether it may be the value of the
+/// option before it (`--profile prod`): ward does not know every tool's options.
+#[derive(Clone, Copy)]
+struct Operand<'a> {
+    word: &'a str,
+    at: usize,
+    value: bool,
+}
+
+fn operands<'a>(args: &[&'a str]) -> Vec<Operand<'a>> {
+    let value = |i: usize| i > 0 && args[i - 1].len() > 1 && args[i - 1].starts_with('-') && args[i - 1] != "--" && !args[i - 1].contains('=');
+    args.iter().enumerate().filter(|(_, a)| !a.starts_with('-') || a.len() == 1).map(|(at, word)| Operand { word, at, value: value(at) }).collect()
+}
+
+/// The words that may be the first of `ops[from..]` a tool reads as its subcommand: each that may be
+/// an option's value, and the first that is none.
+fn leads<'o, 'a>(ops: &'o [Operand<'a>], from: usize) -> &'o [Operand<'a>] {
+    let rest = ops.get(from..).unwrap_or_default();
+    &rest[..rest.iter().position(|o| !o.value).map_or(rest.len(), |i| i + 1)]
+}
+
+/// The words of `ops` that `names` holds, each to be judged as the subcommand.
+fn candidates<'a>(ops: impl Iterator<Item = Operand<'a>>, names: &[&str], budget: &Budget) -> Vec<Operand<'a>> {
+    few(ops.filter(|o| names.contains(&o.word)), budget)
+}
+
+/// All of `ops`. More than a person would type spend the budget: each reads the rest of the line again.
+fn few<'a>(ops: impl Iterator<Item = Operand<'a>>, budget: &Budget) -> Vec<Operand<'a>> {
+    let found: Vec<_> = ops.take(17).collect();
+    if found.len() > 16 {
+        budget.spend(WORK);
+    }
+    found
+}
+
 /// Production, publishing and cloud commands, and the wrappers that run another program
 /// (`npx`, `pnpm dlx`, `docker exec`, `kubectl exec`).
 fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let has = |w: &str| args.contains(&w);
-    let first = pos.first().copied().unwrap_or_default();
+    let ops = operands(args);
+    let firsts = leads(&ops, 0);
+    let first = |names: &[&str]| firsts.iter().any(|o| names.contains(&o.word));
+    // The words that may follow the first word `names` holds.
+    let after = |names: &[&str]| {
+        let named = |o: &Operand| names.contains(&o.word);
+        let (Some(from), Some(last)) = (firsts.iter().position(named), firsts.iter().rposition(named)) else { return &[][..] };
+        &ops[from + 1..last + 1 + leads(&ops, last + 1).len()]
+    };
+    let pair = |a: &str, b: &str| after(&[a]).iter().any(|o| o.word == b);
     let dry = has("--dry-run") || has("-n");
     match name {
-        "terraform" | "tofu" | "terragrunt" => match first {
-            "destroy" => red(out, C::InfraProd, "terraform destroy", "destroys infrastructure"),
-            "apply" => red(out, C::InfraProd, "terraform apply", "changes live infrastructure"),
-            _ => {}
-        },
-        "pulumi" if matches!(first, "up" | "destroy" | "update") => red(out, C::InfraProd, "pulumi up", "changes live infrastructure"),
+        "terraform" | "tofu" | "terragrunt" => {
+            if first(&["destroy"]) {
+                red(out, C::InfraProd, "terraform destroy", "destroys infrastructure");
+            } else if first(&["apply"]) {
+                red(out, C::InfraProd, "terraform apply", "changes live infrastructure");
+            }
+        }
+        "pulumi" if first(&["up", "destroy", "update"]) => red(out, C::InfraProd, "pulumi up", "changes live infrastructure"),
         "kubectl" | "oc" => match pos.iter().find(|p| matches!(**p, "delete" | "apply" | "replace" | "patch" | "drain" | "scale" | "edit" | "exec")) {
             Some(&"delete") => red(out, C::InfraProd, "kubectl delete", "deletes cluster resources"),
             Some(&"exec") => {
-                if let Some(i) = args.iter().position(|a| *a == "--") {
-                    remote(&args[i + 1..].join(" "), ctx, depth, out);
+                // Without a `--`, the command stands after the pod, which may be any of the leading words
+                // (`-it pod rm`, `-c app pod rm`).
+                let starts = match args.iter().position(|a| *a == "--") {
+                    Some(i) => vec![i],
+                    None => few(leads(&ops, ops.iter().position(|o| o.word == "exec").map_or(0, |k| k + 1)).iter().copied(), ctx.budget).iter().map(|o| o.at).collect(),
+                };
+                for i in starts {
+                    remote_args(&args[i + 1..], ctx, depth, out);
                 }
             }
             Some(_) => red(out, C::InfraProd, "kubectl apply", "changes a live cluster"),
             None => {}
         },
-        "helm" if matches!(first, "install" | "upgrade" | "uninstall" | "delete" | "rollback") => red(out, C::InfraProd, "helm release", "changes a live cluster"),
+        "helm" if first(&["install", "upgrade", "uninstall", "delete", "rollback"]) => red(out, C::InfraProd, "helm release", "changes a live cluster"),
         "aws" => {
-            let op = pos.get(1).copied().unwrap_or_default();
-            if matches!(op, "rm" | "rb" | "mv")
-                || ["delete", "terminate", "destroy", "remove", "purge", "deregister"].iter().any(|d| op.starts_with(d))
-                || (op == "sync" && has("--delete"))
-            {
+            let deletes = |op: &str| {
+                matches!(op, "rm" | "rb" | "mv") || ["delete", "terminate", "destroy", "remove", "purge", "deregister"].iter().any(|d| op.starts_with(d)) || (op == "sync" && has("--delete"))
+            };
+            if firsts.iter().skip(1).chain(leads(&ops, firsts.len())).any(|o| deletes(o.word)) {
                 red(out, C::InfraProd, "aws delete", "deletes cloud resources or data");
             }
         }
@@ -2295,50 +2963,89 @@ fn infra(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: us
                 red(out, C::InfraProd, "fly deploy", "deploys to production");
             }
         }
-        "vercel" if has("--prod") || has("--production") || matches!(first, "rm" | "remove") => red(out, C::InfraProd, "vercel --prod", "deploys to production"),
-        "netlify" if first == "deploy" && has("--prod") => red(out, C::InfraProd, "netlify --prod", "deploys to production"),
-        "cargo" if first == "publish" && !dry => red(out, C::InfraProd, "cargo publish", "publishes a crate for everyone"),
+        "vercel" if has("--prod") || has("--production") || first(&["rm", "remove"]) => red(out, C::InfraProd, "vercel --prod", "deploys to production"),
+        "netlify" if first(&["deploy"]) && has("--prod") => red(out, C::InfraProd, "netlify --prod", "deploys to production"),
+        "cargo" if !dry && (first(&["publish"]) || (pos.first().is_some_and(|p| p.starts_with('+')) && leads(&ops, 1).iter().any(|o| o.word == "publish"))) => red(out, C::InfraProd, "cargo publish", "publishes a crate for everyone"),
         "npm" | "pnpm" | "yarn" | "bun" => {
             if pos.iter().any(|p| matches!(*p, "publish" | "unpublish" | "deprecate")) && !has("--dry-run") {
                 red(out, C::InfraProd, "npm publish", "publishes a package for everyone");
-            } else if matches!(first, "dlx" | "exec" | "x") {
-                let i = args.iter().position(|a| *a == first).map_or(0, |i| i + 1);
-                package_runner(&args[i..], ctx, at, depth, out);
+            } else {
+                // `yarn workspace web exec …`: the workspace's name stands between.
+                let nested = firsts.iter().position(|o| o.word == "workspace").map_or(&[][..], |i| leads(&ops, i + 2));
+                for o in candidates(firsts.iter().chain(nested).copied(), &["dlx", "exec", "x"], ctx.budget) {
+                    package_runner(&args[o.at + 1..], ctx, at, depth, out);
+                }
             }
         }
         "npx" | "bunx" => package_runner(args, ctx, at, depth, out),
-        "twine" | "gem" | "poetry" | "uv" if matches!(first, "upload" | "push" | "publish") => red(out, C::InfraProd, "package publish", "publishes a package for everyone"),
-        "docker" | "podman" => {
-            let sub = if first == "compose" { pos.get(1).copied().unwrap_or_default() } else { first };
-            if sub == "push" {
-                red(out, C::InfraProd, "docker push", "publishes an image to a registry");
-            } else if sub == "exec" {
-                let i = args.iter().position(|a| *a == "exec").map_or(args.len(), |i| i + 1);
-                let mut j = i;
-                while let Some(a) = args.get(j).filter(|a| a.starts_with('-')) {
-                    j += if matches!(option(a, &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index", "--detach-keys"], true), Some((_, None))) { 2 } else { 1 };
-                }
-                if let Some(cmd) = args.get(j + 1..) {
-                    remote(&cmd.join(" "), ctx, depth, out);
+        "twine" | "gem" | "poetry" | "uv" if first(&["upload", "push", "publish"]) => red(out, C::InfraProd, "package publish", "publishes a package for everyone"),
+        "docker" | "podman" | "docker-compose" | "podman-compose" => {
+            let composed = after(&["compose"]);
+            let compose = name.ends_with("-compose") || !composed.is_empty();
+            let groups = after(&["container", "image"]);
+            for sub in candidates(firsts.iter().chain(composed).chain(groups).copied(), &["push", "exec", "run", "create"], ctx.budget) {
+                match sub.word {
+                    "push" => red(out, C::InfraProd, "docker push", "publishes an image to a registry"),
+                    "exec" => container(&args[sub.at + 1..], &["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--index", "--detach-keys"], ctx, depth, out),
+                    "run" | "create" => container_run(&args[sub.at + 1..], compose, ctx, depth, out),
+                    _ => {}
                 }
             }
         }
-        "gh" => match (first, pos.get(1).copied().unwrap_or_default()) {
-            ("repo", "delete") => red(out, C::InfraProd, "gh repo delete", "deletes a GitHub repository"),
-            ("pr", "merge") => red(out, C::InfraProd, "gh pr merge", "merges a pull request"),
-            ("release", "delete") => red(out, C::InfraProd, "gh release delete", "deletes a release"),
-            ("auth", "token") => red(out, C::SecretAccess, "gh auth token", "prints your GitHub token"),
-            ("auth", "status") if has("-t") || has("--show-token") => red(out, C::SecretAccess, "gh auth token", "prints your GitHub token"),
-            ("api", _) if values_of(args, &["-X", "--method"], &["-f", "-F", "-H", "-q", "-t", "--field", "--raw-field", "--header", "--jq", "--template", "--input"]).iter().any(|m| m.eq_ignore_ascii_case("delete")) => {
+        "gh" => match () {
+            () if pair("repo", "delete") => red(out, C::InfraProd, "gh repo delete", "deletes a GitHub repository"),
+            () if pair("pr", "merge") => red(out, C::InfraProd, "gh pr merge", "merges a pull request"),
+            () if pair("release", "delete") => red(out, C::InfraProd, "gh release delete", "deletes a release"),
+            () if pair("auth", "token") => red(out, C::SecretAccess, "gh auth token", "prints your GitHub token"),
+            () if pair("auth", "status") && (has("-t") || has("--show-token")) => red(out, C::SecretAccess, "gh auth token", "prints your GitHub token"),
+            () if first(&["api"]) && values_of(args, &["-X", "--method"], &["-f", "-F", "-H", "-q", "-t", "--field", "--raw-field", "--header", "--jq", "--template", "--input"]).iter().any(|m| m.eq_ignore_ascii_case("delete")) => {
                 red(out, C::InfraProd, "gh api delete", "deletes something on GitHub");
             }
-            _ => {}
+            () => {}
         },
-        "security" if matches!(first, "find-generic-password" | "find-internet-password" | "dump-keychain" | "export" | "find-certificate") => {
+        "security" if first(&["find-generic-password", "find-internet-password", "dump-keychain", "export", "find-certificate"]) => {
             red(out, C::SecretAccess, "keychain read", "reads passwords from the keychain");
         }
         "gpg" if args.iter().any(|a| a.starts_with("--export-secret")) => red(out, C::SecretAccess, "gpg secret keys", "exports private keys"),
         _ => {}
+    }
+}
+
+/// The command in `args`, after options (`valued` take a value) and the container's name.
+fn container(args: &[&str], valued: &[&'static str], ctx: &Ctx, depth: usize, out: &mut Vec<RiskFinding>) {
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        i += if matches!(option(a, valued, true), Some((_, None))) { 2 } else { 1 };
+    }
+    remote_args(args.get(i + 1..).unwrap_or_default(), ctx, depth, out);
+}
+
+/// `docker run` with a folder of this machine in it, or a `compose` service, which mostly has one:
+/// what it deletes there is gone here too. A container with nothing mounted keeps to itself.
+fn container_run(args: &[&str], compose: bool, ctx: &Ctx, depth: usize, out: &mut Vec<RiskFinding>) {
+    const BARE: &[&str] = &[
+        "--detach", "--interactive", "--tty", "--rm", "--init", "--privileged", "--read-only", "--publish-all", "--no-healthcheck", "--oom-kill-disable", "--sig-proxy", "--disable-content-trust", "--quiet",
+        "--no-TTY", "--no-deps", "--service-ports", "--use-aliases", "--build", "--remove-orphans", "--quiet-pull", "--quiet-build", "--replace", "--tls-verify",
+    ];
+    let (mut mounts, mut entry, mut i) = (compose, None, 0);
+    while let Some(&a) = args.get(i).filter(|a| a.starts_with('-')) {
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        // `-v`, `-dv`, `-dv.:/w`: past the letters that take no value stands one that does, and maybe
+        // its value.
+        let short = a.strip_prefix('-').filter(|l| !l.starts_with('-')).map(|l| l.trim_start_matches(['d', 'i', 't', 'T', 'P', 'q']));
+        let bare = a.contains('=') || BARE.contains(&a) || short.is_some_and(|l| l.len() != 1);
+        mounts |= short.is_some_and(|l| l.starts_with('v')) || a.starts_with("--volume") || a.starts_with("--mount");
+        if let Some(program) = a.strip_prefix("--entrypoint") {
+            entry = program.strip_prefix('=').or_else(|| args.get(i).copied());
+        }
+        i += usize::from(!bare);
+    }
+    if mounts {
+        let cmd: Vec<&str> = entry.into_iter().chain(args.get(i + 1..).unwrap_or_default().iter().copied()).collect();
+        remote_args(&cmd, ctx, depth, out);
     }
 }
 
@@ -2370,7 +3077,7 @@ const CURL_TEXT: &[&str] = &["-H", "--header", "-X", "--request", "-u", "--user"
 const CURL_FILES: &[&str] = &["-b", "--cookie", "-C", "-d", "-E", "-F", "-K", "-m", "-P", "-Q", "-r", "-t", "-T", "-U", "-w", "-x", "-y", "-Y", "-z"];
 
 /// Network tools: what they send out, and the remote commands of `ssh`.
-fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out: &mut Vec<RiskFinding>) {
+fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     match name {
         "curl" => {
@@ -2393,32 +3100,45 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out
             }
         }
         "wget" => {
-            let post = args.iter().any(|a| {
-                a.starts_with("--post-") || a.starts_with("--body-") || a.strip_prefix("--method=").is_some_and(|m| !m.eq_ignore_ascii_case("get") && !m.eq_ignore_ascii_case("head"))
-            });
-            if post {
+            const SENDS: &[&str] = &["--post-data", "--post-file", "--body-data", "--body-file"];
+            let post = args.iter().any(|a| option(a, SENDS, false).is_some());
+            let method = values_of(args, &["--method"], &[]).iter().any(|m| !m.eq_ignore_ascii_case("get") && !m.eq_ignore_ascii_case("head"));
+            if post || method {
                 red(out, C::NetworkExfil, "wget upload", "sends data to a server");
             } else {
                 caution(out, C::NetworkExfil, "wget", "fetches from the network");
             }
         }
+        "http" | "https" | "xh" if pos.first().is_some_and(|m| ["POST", "PUT", "DELETE", "PATCH"].iter().any(|x| m.eq_ignore_ascii_case(x))) => {
+            red(out, C::NetworkExfil, "http upload", "sends data to a server");
+        }
         "nc" | "netcat" | "ncat" | "socat" | "telnet" => red(out, C::NetworkExfil, "nc", "opens a raw network connection"),
         "scp" | "sftp" => red(out, C::NetworkExfil, "scp", "copies files to or from another machine"),
         "rsync" if pos.iter().any(|p| remote_spec(p) || p.starts_with("rsync://")) => red(out, C::NetworkExfil, "rsync remote", "copies files to or from another machine"),
         "ssh" => {
-            let mut i = 0;
-            let mut host = None;
+            const VALUED: &[&str] = &["-p", "-i", "-l", "-F", "-J", "-L", "-R", "-D", "-E", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-W", "-w", "-B", "-I", "-P"];
+            let (mut i, mut host) = (0, false);
+            // Options may stand on both sides of the host; the next word that is none starts the command.
             while let Some(&a) = args.get(i) {
-                i += 1;
                 if a.starts_with('-') {
-                    const VALUED: &[&str] = &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-E", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-W", "-w", "-B", "-I", "-P"];
-                    i += usize::from(matches!(option(a, VALUED, true), Some((_, None))));
-                } else if host.is_none() {
-                    host = Some(a);
+                    i += if matches!(option(a, &[VALUED, &["-o"]].concat(), true), Some((_, None))) { 2 } else { 1 };
+                } else if !host {
+                    host = true;
+                    i += 1;
+                } else {
                     break;
                 }
             }
-            if host.is_some() && i < args.len() {
+            let i = i.min(args.len());
+            // `-o ProxyCommand=…` and its kind run here.
+            for setting in values_of(&args[..i], &["-o"], VALUED) {
+                if let Some((key, line)) = setting.split_once(['=', ' '])
+                    && ["proxycommand", "localcommand", "knownhostscommand"].iter().any(|k| key.trim().eq_ignore_ascii_case(k))
+                {
+                    nested(line, ctx, at, depth, out);
+                }
+            }
+            if host && i < args.len() {
                 remote(&args[i..].join(" "), ctx, depth, out);
             }
         }
@@ -2433,8 +3153,143 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, depth: usize, out
     }
 }
 
+/// The options of git itself, before its subcommand, that take the next word as their value.
+const GIT_VALUED: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"];
+
+/// Where git's subcommand stands in `args`, after git's own options (`-C path`, `-c key=value`).
+pub(crate) fn git_sub(args: &[&str]) -> usize {
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        i += 1 + usize::from(GIT_VALUED.contains(a));
+    }
+    i.min(args.len())
+}
+
+/// The options in `args`, each without its value, up to a `--`: what a flag is looked for in, so a
+/// value (`-enode_modules`, `-e -n`) or a file (`-- -n`) is never read as one.
+fn options<'a>(args: &[&'a str], valued: &[&'static str]) -> Vec<&'a str> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(&a) = args.get(i).filter(|a| **a != "--") {
+        i += 1;
+        match option(a, valued, true) {
+            Some((_, Some(value))) => out.push(&a[..a.len() - value.len()]),
+            Some((_, None)) => {
+                out.push(a);
+                i += 1;
+            }
+            None if a.starts_with('-') => out.push(a),
+            None => {}
+        }
+    }
+    out
+}
+
+/// The folders the `-C` options of git name, each from the one before.
+fn git_folders<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        if *a == "-C" {
+            out.extend(args.get(i + 1));
+        }
+        i += 1 + usize::from(GIT_VALUED.contains(a));
+    }
+    out
+}
+
+/// The folder git runs in after its `-C` options, from `dir`. `None` when ward cannot tell.
+fn git_dir(args: &[&str], dir: Option<&str>, ctx: &Ctx) -> Option<String> {
+    git_folders(args).into_iter().fold(dir.map(str::to_owned), |dir, v| resolve(v, dir.as_deref(), ctx.home.as_deref()).filter(|d| ctx.budget.spend(d.len())))
+}
+
+/// `git -C dir …` only reads this repo: a reading command, with no option that writes a file, starts
+/// a program or reads a file git does not track, in a folder of the repo that is not git's own, holds no repo and lies in none
+/// (another repo has another config, which may name programs).
+fn git_reads_here(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
+    let i = git_sub(args);
+    let mut before = args[..i].iter();
+    while let Some(a) = before.next() {
+        match *a {
+            "-C" => _ = before.next(),
+            "--no-pager" | "-P" | "--no-optional-locks" => {}
+            _ => return false,
+        }
+    }
+    let reads = matches!(args.get(i), Some(&("status" | "diff" | "log" | "show" | "rev-parse" | "blame" | "ls-files" | "describe" | "shortlog" | "merge-base")));
+    let names_file = args.get(i) == Some(&"blame") && !values_of(&args[i + 1..], &["-S"], &["-L", "-C", "-M"]).is_empty();
+    if !reads || names_file || args[i..].iter().any(|a| ["--ou", "--ext", "--no-in", "--con", "--ignore-r"].iter().any(|o| a.starts_with(o))) || at.lost || !at.maybe.is_empty() {
+        return false;
+    }
+    let (Some(root), Some(dir)) = (ctx.real_root.as_deref(), git_dir(args, at.dir.as_deref(), ctx).and_then(|d| ctx.budget.real(&d))) else { return false };
+    let Some(inside) = dir.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/')) else { return false };
+    let mut folder = root.to_owned();
+    inside.split('/').skip(1).all(|name| {
+        folder = format!("{folder}/{name}");
+        !name.eq_ignore_ascii_case(".git") && !["/.git", "/HEAD"].iter().any(|f| ctx.budget.exists(&format!("{folder}{f}")))
+    })
+}
+
+/// The command git runs for `setting` (`core.pager=less`, `alias.x=!make`), if it is one that names a
+/// command.
+fn setting_runs(setting: &str) -> Option<&str> {
+    const KEYS: &[&str] = &["pager", "editor", "sshcommand", "askpass", "external", "helper", "program", "command", "cmd", "driver", "textconv", "clean", "smudge", "process", "fsmonitor"];
+    let (key, value) = setting.split_once('=')?;
+    let key = key.to_ascii_lowercase();
+    if key.starts_with("alias.") {
+        return value.strip_prefix('!');
+    }
+    (key.starts_with("pager.") || KEYS.contains(&key.rsplit('.').next()?)).then(|| value.trim_start_matches('!'))
+}
+
+/// The commands a git subcommand runs: `submodule foreach`, `bisect run`, `rebase --exec`, the pager
+/// of `grep -O`, and the program at the other end of a fetch or push.
+fn git_runs(sub: &str, rest: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
+    let after = |word: &str| rest.iter().position(|a| *a == word).map_or(&[][..], |i| &rest[i + 1..]);
+    match sub {
+        "submodule" => {
+            let run = after("foreach");
+            let run = &run[run.iter().take_while(|a| a.starts_with('-')).count()..];
+            nested_words(run, false, ctx, at, depth, out);
+            nested(&run.join(" "), ctx, at, depth, out);
+        }
+        "bisect" => nested_words(after("run"), false, ctx, at, depth, out),
+        "rebase" => {
+            for line in values_of(rest, &["-x", "--exec"], &["-s", "-X", "-C", "--onto", "--strategy", "--strategy-option"]) {
+                nested(line, ctx, at, depth, out);
+            }
+        }
+        "difftool" => {
+            for line in values_of(rest, &["-x", "--extcmd"], &["-t", "--tool"]) {
+                nested(line, ctx, at, depth, out);
+            }
+        }
+        "grep" => {
+            for pager in grep_pagers(rest) {
+                on_each_file(&pager.split_whitespace().collect::<Vec<_>>(), ctx, at, depth, out);
+            }
+        }
+        "fetch" | "pull" | "push" | "clone" | "ls-remote" | "archive" => {
+            let upload = if sub == "clone" { values_of(rest, &["-u"], &["-o", "-b", "-c", "-j"]) } else { Vec::new() };
+            for line in git_transports(rest).into_iter().chain(upload) {
+                nested(line, ctx, at, depth, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The program each `-O` or `--open-files-in-pager` of `git grep` names: empty for the usual pager.
+fn grep_pagers<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    const PAGER: &[&str] = &["-O", "--open-files-in-pager"];
+    given(rest, &["-e", "-f", "-A", "-B", "-C", "-m"], PAGER).into_iter().filter(|(o, _)| PAGER.contains(o)).map(|(_, v)| v).collect()
+}
+
+/// The programs `--upload-pack` and its kind name, which git runs through a shell.
+fn git_transports<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    values_of(rest, &["--upload-pack", "--receive-pack", "--exec"], &["-o", "-u", "-b", "-c", "-j"])
+}
+
 /// `git` after its own options (`-C path`, `-c key=value`, `--git-dir path`).
-fn git(args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+fn git(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
@@ -2446,12 +3301,20 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
         if setting.is_some_and(|v| v.split_once('=').is_some_and(|(k, _)| hooks_path(k))) {
             hooks_path_change(out);
         }
-        i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+        if let Some(line) = setting.filter(|_| *a == "-c").and_then(setting_runs) {
+            nested(line, ctx, at, depth, out);
+        }
+        i += 1 + usize::from(GIT_VALUED.contains(a));
+    }
+    if args[..i.min(args.len())].contains(&"-C") && !git_reads_here(args, ctx, at) {
+        caution(out, C::ScopeEscape, "git in another folder", "runs git in a folder named by -C");
     }
     let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return };
     let has = |w: &str| rest.contains(&w);
     let forced = long(rest, "--force") || rest.iter().any(|a| short(a, 'f'));
-    let dry = long(rest, "--dry-run") || rest.iter().any(|a| short(a, 'n'));
+    let given = options(rest, if *sub == "clean" { &["-e", "--exclude"] } else { &[] });
+    let dry = long(&given, "--dry-run") || given.iter().any(|a| short(a, 'n'));
+    git_runs(sub, rest, ctx, at, depth, out);
     match *sub {
         "config" => git_config(rest, out),
         "rm" if !dry && !has("--cached") => {
@@ -2473,15 +3336,12 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
         "worktree" if rest.first() == Some(&"remove") && forced => red(out, C::DestructiveGit, "git worktree remove --force", "deletes a worktree and its uncommitted changes"),
         "push" => {
             // `git -C dir` runs in `dir`; the repo is found from there.
-            let mut dir = at.dir.clone().or_else(|| ctx.root.clone());
-            for w in args[..i].windows(2).filter(|w| w[0] == "-C") {
-                dir = resolve(w[1], dir.as_deref(), ctx.home.as_deref());
-            }
+            let dir = git_dir(args, at.dir.as_deref().or(ctx.root.as_deref()), ctx);
             let repo = if ctx.remote { None } else { dir.as_deref().and_then(|d| GitRepo::find(d, ctx)) };
             git_push(rest, ctx.protected, repo.as_ref(), forced, out);
         }
         "reset" if long(rest, "--hard") => red(out, C::DestructiveGit, "git reset --hard", "throws away uncommitted changes"),
-        "clean" if forced && !has("--dry-run") && !rest.iter().any(|a| short(a, 'n')) => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
+        "clean" if forced && !dry => red(out, C::DestructiveGit, "git clean -f", "deletes untracked files"),
         "checkout" => {
             if rest.contains(&"-B") {
                 red(out, C::DestructiveGit, "git branch -f", "moves a branch, dropping its commits");
@@ -2876,6 +3736,17 @@ fn script(lang: Lang, code: &str, ctx: &Ctx, at: &Cwd, depth: usize, out: &mut V
         }
     }
     let shells_out = ["system", "subprocess", "exec", "spawn", "popen", "`", "%x"].iter().any(|m| code.contains(m));
+    if shells_out {
+        // `["rm", "-rf", "x"]`: one command, a word to a string.
+        let words = literal_lists(code, ctx.budget);
+        for list in words.iter().map(|l| l.iter().map(String::as_str).collect::<Vec<_>>()) {
+            let mut inner = Vec::new();
+            nested_words(&list, false, ctx, at, depth, &mut inner);
+            for f in inner.into_iter().filter(|f| f.level == RiskLevel::RedZone) {
+                push(out, f.level, f.category, f.kind, f.detail);
+            }
+        }
+    }
     for lit in literals(code) {
         if let Some(k) = secret(&lit, ctx.budget) {
             red(out, C::SecretAccess, k, format!("a script opens {lit}"));
@@ -3033,9 +3904,51 @@ fn string_literal(expr: &str) -> Option<String> {
     (lits.len() == 1).then(|| lits[0].clone())
 }
 
+/// The strings of `code` that stand in one list or call, two or more: only commas, brackets that open
+/// and names stand between them (`"rm", ["-rf", path, "x"]`). And the words of Perl's `qw(…)` and
+/// Ruby's `%w[…]`.
+fn literal_lists(code: &str, budget: &Budget) -> Vec<Vec<String>> {
+    let (mut lists, mut list, mut between) = (Vec::new(), Vec::new(), String::new());
+    each_literal(code, |part| match part {
+        Ok(lit) => {
+            if !between.chars().all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | ':' | '_' | '.')) || !between.contains(',') {
+                lists.push(std::mem::take(&mut list));
+            }
+            between.clear();
+            list.push(lit);
+        }
+        Err(c) => between.push(c),
+    });
+    lists.push(list);
+    for (i, mark) in code.match_indices("qw").chain(code.match_indices("%w")) {
+        let mut rest = code[i + mark.len()..].chars();
+        let close = match rest.next() {
+            Some('(') => ')',
+            Some('[') => ']',
+            Some('{') => '}',
+            Some(c @ ('/' | '|' | '!')) => c,
+            _ => continue,
+        };
+        let words = rest.as_str().split(close).next().unwrap_or_default();
+        // Many that are never closed would each be read to the end.
+        if !budget.spend(words.len()) {
+            break;
+        }
+        lists.push(words.split_whitespace().map(str::to_owned).collect());
+    }
+    lists.retain(|l| l.len() > 1);
+    lists
+}
+
 /// The quoted strings in `code`.
 fn literals(code: &str) -> Vec<String> {
     let mut out = Vec::new();
+    each_literal(code, |part| out.extend(part.ok().filter(|lit| !lit.is_empty())));
+    out
+}
+
+/// Gives `each` every quoted string in `code`, and each character outside them as an `Err`.
+fn each_literal(code: &str, mut each: impl FnMut(Result<String, char>)) {
     let mut chars = code.chars();
     while let Some(c) = chars.next() {
         if matches!(c, '\'' | '"' | '`') {
@@ -3047,12 +3960,11 @@ fn literals(code: &str) -> Vec<String> {
                     d => lit.push(d),
                 }
             }
-            if !lit.is_empty() {
-                out.push(lit);
-            }
+            each(Ok(lit));
+        } else {
+            each(Err(c));
         }
     }
-    out
 }
 
 /// An SQL client: the statements in its arguments and standard input, and scripts it runs from
@@ -3175,7 +4087,29 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
         if op.contains('>') { f.writes.push(t.text.clone()) } else { fed.push(t.text.clone()) }
     }
     if !TEXT.contains(&name) && !name.is_empty() {
+        let shell = f.writes.len();
         roles(name, args, ctx.budget, &mut f);
+        if name == "git" {
+            // The files git names count from the folder of `-C`; the shell's redirects do not. A
+            // `HEAD:.env` is no path of this folder.
+            let from_here = |w: &str| !w.starts_with(['/', '~', '$', '`']);
+            let (mut dir, mut folders) = (String::new(), Vec::new());
+            for step in git_folders(args) {
+                dir = if dir.is_empty() || !from_here(step) { step.to_owned() } else { format!("{dir}/{step}") };
+                if !ctx.budget.spend(dir.len()) {
+                    return;
+                }
+                folders.push(dir.clone());
+            }
+            let reads = f.reads.iter_mut().filter(|w| !w.contains(':'));
+            for w in f.writes[shell..].iter_mut().chain(reads).filter(|w| !dir.is_empty() && from_here(w)) {
+                if !ctx.budget.spend(dir.len() + w.len()) {
+                    return;
+                }
+                *w = format!("{dir}/{w}");
+            }
+            f.reads.extend(folders);
+        }
     }
     // `rsync` writes to another machine too; every other write names a file here, whatever
     // characters its name holds.
@@ -3258,6 +4192,16 @@ struct Files {
 /// after a `cd` ward cannot follow). `follows`:
 /// the write goes through a link at `w` to what it points to.
 fn check_write(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
+    check_write_at(w, expands, follows, ctx, at, out);
+    if !w.starts_with(['/', '~']) {
+        for dir in &at.maybe {
+            check_write_at(w, expands, follows, ctx, &Cwd { dir: Some(dir.clone()), moved: true, lost: false, maybe: Vec::new() }, out);
+        }
+    }
+}
+
+/// [`check_write`] with the command in the folder `at.dir`.
+fn check_write_at(w: &str, expands: bool, follows: bool, ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFinding>) {
     use RiskCategory as C;
     if ctx.remote {
         return;
@@ -3323,7 +4267,7 @@ fn patch_writes(git: bool, args: &[&str], stdin: Option<&str>, ctx: &Ctx, at: &C
     }
     let mut here = at.clone();
     if !git && let Some(d) = value(&["-d", "--directory"]) {
-        here.dir = resolve(d, at.dir.as_deref(), ctx.home.as_deref());
+        here.dir = resolve(d, at.dir.as_deref(), ctx.home.as_deref()).map(Rc::from);
         if here.dir.is_none() {
             return unknown_write(out, format!("cannot tell where {d} is"));
         }
@@ -3412,7 +4356,7 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
     };
     let from = match link.filter(|_| symbolic) {
         Some(l) => resolve(l, at.dir.as_deref(), ctx.home.as_deref()).map(|p| parent_dir(&p).to_owned()),
-        None => at.dir.clone(),
+        None => at.dir.as_deref().map(str::to_owned),
     };
     for t in targets {
         let resolved = resolve(t, from.as_deref(), ctx.home.as_deref()).map(|p| ctx.budget.real(&p).unwrap_or(p));
@@ -3448,6 +4392,12 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
         "wget" => &["-O", "--output-document", "-o", "--output-file", "-a", "--append-output", "-P", "--directory-prefix"],
         "sort" | "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" => &["-o", "--output"],
         "rustc" | "go" => &["-o"],
+        "git" => &["--output"],
+        "eslint" | "ruff" => &["-o", "--output-file"],
+        "pytest" => &["--junitxml", "--junit-xml", "--basetemp"],
+        "tsc" => &["--outFile", "--outDir", "--declarationDir", "--tsBuildInfoFile"],
+        "jest" | "vitest" => &["--outputFile"],
+        "swiftlint" | "swiftformat" => &["--output"],
         "tar" => &["-C", "--directory"],
         "cp" | "mv" | "install" | "ln" => &["-t", "--target-directory"],
         "unzip" => &["-d"],
@@ -3479,6 +4429,8 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
             "--reference-if-able", "--separate-git-dir", "--template", "--upload-pack", "--server-option", "--bundle-uri", "--revision", "--reason",
         ],
         "unzip" => &["-x", "-P"],
+        "uniq" => &["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"],
+        "xxd" => &["-c", "-g", "-l", "-n", "-o", "-R", "-s", "-cols", "-groupsize", "-len", "-name", "-offset", "-seek"],
         _ => &[],
     };
     if name == "sed" {
@@ -3487,7 +4439,7 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
         f.writes.extend(edit.writes);
         return;
     }
-    let clusters = !matches!(name, "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" | "rustc" | "go" | "find" | "openssl");
+    let clusters = !matches!(name, "cc" | "gcc" | "clang" | "c++" | "g++" | "clang++" | "rustc" | "go" | "find" | "openssl" | "xxd");
     let valued = [write_flags, skip_flags, other_flags].concat();
     let own = |w: &&str| (*w).to_owned();
     let (reads, writes) = (&mut f.reads, &mut f.writes);
@@ -3595,13 +4547,6 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
             reads.extend(pos.iter().skip(usize::from(!given)).map(own));
         }
         "git" => {
-            let mut i = 0;
-            while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-                if *a == "-C" {
-                    reads.extend(args.get(i + 1).map(own));
-                }
-                i += if matches!(*a, "-C" | "-c") { 2 } else { 1 };
-            }
             let skip = 1 + usize::from(pos.first() == Some(&"grep"));
             reads.extend(pos.iter().skip(skip).map(own));
             // `git clone <url> <dir>` and `git worktree add <dir>` write a new tree there.
@@ -3613,6 +4558,37 @@ fn roles(name: &str, args: &[&str], budget: &Budget, f: &mut Files) {
                     _ => {}
                 }
             }
+            let i = git_sub(args);
+            // `blame -S file` prints the lines of a file it cannot use; in `log` it is a text.
+            if matches!(args.get(i), Some(&("blame" | "annotate"))) {
+                reads.extend(values_of(&args[i + 1..], &["-S"], &["-L", "-C", "-M"]).iter().map(own));
+            }
+            if matches!(args.get(i), Some(&("archive" | "format-patch"))) {
+                writes.extend(values_of(&args[i + 1..], &["-o", "--output", "--output-directory"], &[]).iter().map(own));
+            }
+            if let ["bundle", "create", rest @ ..] = &args[i..] {
+                writes.extend(positionals(rest).first().map(own));
+            }
+        }
+        // The second file is where the result goes.
+        "uniq" | "xxd" => {
+            writes.extend(sure.get(1).map(own));
+            reads.extend(pos.iter().filter(|p| sure.get(1) != Some(*p)).map(own));
+        }
+        // Its one-letter options take their values from the words that follow, however many.
+        "tree" => {
+            let output = args.iter().position(|a| short(a, 'o') || a.starts_with("--output"));
+            writes.extend(output.map_or(&[][..], |i| &args[i + 1..]).iter().filter(|a| !a.starts_with('-')).map(own));
+            writes.extend(output.and_then(|i| args[i].split_once('=')).map(|(_, file)| file.to_owned()));
+            reads.extend(pos.iter().map(own));
+        }
+        "find" => {
+            let output = |w: &&[&str]| matches!(w[0], "-fprint" | "-fprint0" | "-fprintf" | "-fls");
+            writes.extend(args.windows(2).filter(output).map(|w| own(&w[1])));
+            reads.extend(pos.iter().map(own));
+        }
+        "yq" if args.iter().any(|a| short(a, 'i') || matches!(*a, "--inplace" | "--in-place")) => {
+            writes.extend(pos.iter().map(own).filter(|w| !f.text.contains(w)));
         }
         _ => reads.extend(pos.iter().map(own)),
     }
@@ -3749,10 +4725,10 @@ fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
         if runs {
             out.runs.extend(read.runs);
         }
-        edits || (!read.whole && scripts.iter().all(|s| looks_text_only(s)))
+        edits
     };
     let (one, other) = (edits(&gnu.scripts, true), !two || edits(&bsd.scripts, !a_file) || a_file);
-    out.text_only = one && other && gnu.script_files.is_empty() && looks_text_only(first);
+    out.text_only = one && other && gnu.script_files.is_empty();
     // `sed -i '' '/x/d' f`: the script, no file.
     let script_first = second.filter(|s| !known && gnu.files.first() == Some(s) && plain_script(s)).is_some();
     let files = gnu.files.iter().skip(usize::from(script_first)).chain(&gnu.script_files).chain(bsd.files.iter().filter(|w| !plain_script(w)));
@@ -3766,19 +4742,6 @@ fn sed_edit(args: &[&str], budget: &Budget) -> SedEdit {
 /// `sed args` only edits text and prints it: its script reads, writes and runs nothing else.
 pub(crate) fn sed_edits_text(args: &[String]) -> bool {
     sed_edit(&args.iter().map(String::as_str).collect::<Vec<_>>(), &Budget::new(None)).text_only
-}
-
-/// `script` shows no `e` (run a command), `w` (write a file) or `r` (read one) command or flag: a
-/// quick look that also stops where [`sed_script`] cannot read on.
-fn looks_text_only(script: &str) -> bool {
-    script.split([';', '\n', '}']).all(|cmd| {
-        let cmd = cmd.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | ',' | '$' | '!' | '{'));
-        match cmd.chars().next() {
-            Some('e' | 'w' | 'W' | 'r' | 'R') => false,
-            Some('s') => cmd.chars().nth(1).is_none_or(|d| cmd.split(d).nth(3).is_none_or(|flags| !flags.contains(['e', 'w']))),
-            _ => true,
-        }
-    })
 }
 
 /// `word` is a `sed` script and no file's name: it reads as one to its end, and starts with an
@@ -3802,19 +4765,19 @@ struct SedScript {
     lead: u8,
 }
 
-/// Reads `script`. A delimiter inside `[…]` is a letter to some versions of `sed` and ends the
-/// pattern for others, so a script with a bracket is read both ways.
+/// Reads `script`. A delimiter inside `[…]` is a letter to today's versions of `sed` and ends the
+/// pattern for old ones, so what a script with a bracket runs or writes in either reading counts; the
+/// first says whether it reads to its end.
 fn sed_script(script: &str) -> SedScript {
     let mut read = SedReader { t: script, b: script.as_bytes(), i: 0, brackets: true, out: SedScript::default() };
     read.out.whole = read.commands().is_some();
     let mut out = read.out;
     if script.contains('[') {
         let mut read = SedReader { t: script, b: script.as_bytes(), i: 0, brackets: false, out: SedScript::default() };
-        read.out.whole = read.commands().is_some();
+        read.commands();
         out.reads.extend(read.out.reads);
         out.writes.extend(read.out.writes);
         out.runs.extend(read.out.runs);
-        out.whole |= read.out.whole;
         out.addressed |= read.out.addressed;
     }
     out
@@ -3916,7 +4879,7 @@ impl SedReader<'_> {
     fn flags(&mut self) -> Option<()> {
         loop {
             match self.peek() {
-                b'g' | b'p' | b'i' | b'I' | b'm' | b'M' | b'0'..=b'9' => self.i += 1,
+                b'g' | b'p' | b'i' | b'I' | b'm' | b'M' | b'0'..=b'9' | b' ' | b'\t' => self.i += 1,
                 b'e' => {
                     self.i += 1;
                     self.out.runs.push(None);
@@ -3941,18 +4904,18 @@ impl SedReader<'_> {
     /// Reads an address when one is here: a line number, `$`, `/x/` or `\cxc`.
     fn address(&mut self) -> Option<bool> {
         match self.peek() {
-            b'0'..=b'9' => self.skip(b"0123456789~"),
+            b'0'..=b'9' => self.skip(b" \t0123456789~"),
             b'$' => self.i += 1,
             b'/' => {
                 self.i += 1;
                 self.part(b'/', self.brackets)?;
-                self.skip(b"IM");
+                self.skip(b" \tIM");
             }
             b'\\' => {
                 self.i += 1;
                 let mark = self.mark()?;
                 self.part(mark, self.brackets)?;
-                self.skip(b"IM");
+                self.skip(b" \tIM");
             }
             _ => return Some(false),
         }
@@ -3977,10 +4940,16 @@ impl SedReader<'_> {
                 self.i += 1;
             } else if c == b'[' && brackets {
                 // A `]` first in the class is a letter of it.
-                self.skip(b"^");
+                self.i += usize::from(self.peek() == b'^');
                 self.i += usize::from(self.peek() == b']');
                 while self.i < self.b.len() && self.b[self.i] != b']' {
                     self.i += 1;
+                    // `[:alpha:]`, `[=a=]` and `[.a.]` in the class end with a `]` of their own.
+                    let kind = self.peek();
+                    if self.b[self.i - 1] == b'[' && matches!(kind, b':' | b'=' | b'.') {
+                        let from = self.i + 1;
+                        self.i = self.b[from..].windows(2).position(|w| w == [kind, b']']).map_or(self.b.len(), |k| from + k + 2);
+                    }
                 }
                 self.i += 1;
             }
@@ -4144,6 +5113,10 @@ fn secret_word(word: &str, budget: &Budget) -> Option<&'static str> {
         Some(r) => format!("~{r}"),
         None => w.to_owned(),
     };
+    // `HEAD:.env`, `web:.env`: git, docker and scp name a file after the colon.
+    if let Some(kind) = w.rsplit_once(':').and_then(|(_, file)| secret_word(file, budget)) {
+        return Some(kind);
+    }
     let parts: Vec<&str> = w.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let name = *parts.last()?;
     let any = |names: &[&str]| names.iter().any(|n| could_be(name, n));
@@ -4556,10 +5529,22 @@ pub(crate) fn web_risk(text: &str) -> Option<RiskFinding> {
 /// `text` holds what looks like an API token or a private key.
 fn has_token(text: &str) -> bool {
     const PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "sk-ant-", "sk-", "sk_live_", "rk_live_", "AKIA", "ASIA", "npm_"];
-    text.contains("-----BEGIN")
-        || PREFIXES.iter().any(|p| {
-            text.match_indices(p).any(|(i, _)| text[i + p.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).count() >= 16)
-        })
+    // Inside a word (`risk-`, `task-`) a prefix starts no token. `%3D` before one is a `=`.
+    let starts = |i: usize| {
+        let before = &text.as_bytes()[..i];
+        let escaped = matches!(before, [.., b'%', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit());
+        escaped || !before.last().is_some_and(u8::is_ascii_alphanumeric)
+    };
+    let token = |prefix: &str, rest: &str| match prefix {
+        // An AWS key id has only capitals and digits (`ASIA-Pacific-Economic-…` is a name).
+        "AKIA" | "ASIA" => rest.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).count() >= 16,
+        _ => {
+            let run = rest.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).next().unwrap_or_default();
+            // `sk-learn-tutorial-basics` and `npm_config_cache_folder` are words.
+            run.len() >= 16 && (!matches!(prefix, "sk-" | "npm_") || run.contains(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase()))
+        }
+    };
+    text.contains("-----BEGIN") || PREFIXES.iter().any(|p| text.match_indices(p).any(|(i, _)| starts(i) && token(p, &text[i + p.len()..])))
 }
 
 #[cfg(test)]
