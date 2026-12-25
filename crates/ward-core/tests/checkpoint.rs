@@ -846,6 +846,19 @@ fn undo_keeps_an_ignored_file_that_the_agent_unignored_and_staged() {
     assert_eq!(repo.read(".env").as_deref(), Some("SECRET=1\n"));
 }
 
+/// The rules that count are the checkpoint's: ones the agent added since keep nothing of its own.
+#[test]
+fn undo_removes_staged_files_that_only_a_new_gitignore_ignores() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "install", 1_000).unwrap().unwrap();
+    repo.write("web/node_modules/x.js", "x\n");
+    repo.git(&["add", "-A"]);
+    repo.write("web/.gitignore", "node_modules/\n");
+
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert!(!repo.path().join("web").exists());
+}
+
 impl Repo {
     /// A git repository of its own at `rel`, holding `f.txt`; with `commit`, `f.txt` is committed.
     fn nested(&self, rel: &str, commit: bool) {
