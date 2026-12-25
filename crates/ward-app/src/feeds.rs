@@ -633,36 +633,91 @@ fn send_to(svc: &Service, out: &Outgoing, timeout: Duration) -> Result<(), Reply
 /// is open (a sleep and wake, a hung service): the feed reconnects and resyncs.
 const EVENT_SILENCE: Duration = Duration::from_secs(40);
 
+/// How often the feed looks for a service that is not there. A look reads one small file and, if it
+/// names a service, tries one loopback connect; a refused one sends nothing.
+const OPENCODE_LOOK: Duration = Duration::from_secs(1);
+/// Where the wait starts over, and the longest one, for a service that is there but answers badly.
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+
 fn opencode_loop(sink: Sink) {
-    let mut backoff = Duration::from_secs(1);
+    opencode_feed(&service_file(), &sink, OPENCODE_LOOK, MIN_BACKOFF);
+}
+
+fn opencode_feed(file: &std::path::Path, sink: &Sink, look: Duration, mut backoff: Duration) {
+    // The failure the board shows: the same one again is not sent, so a Mac without OpenCode
+    // redraws nothing.
+    let mut shown: Option<Problem> = None;
+    let mut seen = file_stamp(file);
     loop {
-        let end = match read_service() {
-            Ok(svc) => opencode_session(&svc, &sink, EVENT_SILENCE),
-            Err(reason) => Ended::BeforeSync(reason),
+        let end = match read_service_at(file) {
+            Ok(svc) => opencode_session(&svc, sink, EVENT_SILENCE),
+            Err(reason) => Ended::NotThere(reason),
         };
-        backoff = next_backoff(backoff, &end);
-        let (Ended::BeforeSync(reason) | Ended::AfterSync(reason)) = end;
-        set_health(&sink, Tool::OpenCode, Err(reason));
-        std::thread::sleep(backoff);
+        let wait = match end {
+            Ended::NotThere(_) => look,
+            _ => {
+                backoff = next_backoff(backoff, &end);
+                backoff
+            }
+        };
+        if matches!(end, Ended::AfterSync(_)) {
+            shown = None; // The sync put the feed live.
+        }
+        let (Ended::NotThere(reason) | Ended::BeforeSync(reason) | Ended::AfterSync(reason)) = end;
+        if shown.as_ref() != Some(&reason) {
+            set_health(sink, Tool::OpenCode, Err(reason.clone()));
+            shown = Some(reason);
+        }
+        // OpenCode writes the file each time it starts: a new file is a new service, which does not
+        // wait for the old one's turn. `seen` is from before the try, so a change during it counts.
+        let until = Instant::now() + wait;
+        loop {
+            // Sleeping before the check keeps it to one try a look, however often the file changes.
+            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(look));
+            let now = file_stamp(file);
+            if now != seen {
+                (seen, backoff) = (now, MIN_BACKOFF);
+                break;
+            }
+            if Instant::now() >= until {
+                break;
+            }
+        }
     }
+}
+
+/// What changes when `path` is written or replaced; `None` when it is not there.
+fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.ino()))
 }
 
 /// How a connection to the event stream ended.
 #[derive(Debug)]
 enum Ended {
-    /// Before the resync put the service's state on the board: it is not reachable yet.
+    /// No service took the connection: no usable service file, or nothing listens at its address.
+    NotThere(Problem),
+    /// Before the resync put the service's state on the board: it is there but not usable yet.
     BeforeSync(Problem),
     /// After a resync: the stream closed or went silent.
     AfterSync(Problem),
 }
 
-/// The wait before the next try: 1 s after a connection that synced, else double the last, up
-/// to 15 s.
+/// The wait after a service that answered: 1 s after a connection that synced, else double the
+/// last, up to 15 s.
 fn next_backoff(last: Duration, end: &Ended) -> Duration {
     match end {
-        Ended::AfterSync(_) => Duration::from_secs(1),
-        Ended::BeforeSync(_) => (last * 2).min(Duration::from_secs(15)),
+        Ended::AfterSync(_) => MIN_BACKOFF,
+        _ => (last * 2).min(MAX_BACKOFF),
     }
+}
+
+/// Nothing listens at the address, so no request was sent. A reset is not this: a service took the
+/// connection.
+fn nothing_listens(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// The sessions to read after a (re)connect: the active ones, then the idle ones with a
@@ -803,7 +858,10 @@ fn opencode_session(svc: &Service, sink: &Sink, silence: Duration) -> Ended {
     }
     let resp = match req.header("Authorization", &svc.auth).header("Accept", "text/event-stream").call() {
         Ok(resp) => resp,
-        Err(e) => return Ended::BeforeSync(unreachable(&svc.url, "event stream", &e)),
+        Err(e) => {
+            let reason = unreachable(&svc.url, "event stream", &e);
+            return if nothing_listens(&e) { Ended::NotThere(reason) } else { Ended::BeforeSync(reason) };
+        }
     };
 
     // Resync after subscribing, so nothing between the two is lost.
@@ -1449,8 +1507,12 @@ mod tests {
     /// A fake OpenCode service on a local port. Each connection gets its own thread, so the
     /// event stream and the resync's calls run side by side. `route` sees the path with its query.
     fn fake(route: impl Fn(&str) -> Fake + Send + Sync + 'static) -> Service {
+        fake_on(0, route)
+    }
+
+    fn fake_on(port: u16, route: impl Fn(&str) -> Fake + Send + Sync + 'static) -> Service {
         use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let route = Arc::new(route);
         std::thread::spawn(move || {
@@ -1526,7 +1588,7 @@ mod tests {
         let start = Instant::now();
         let end = opencode_session(&svc, &sink, Duration::from_millis(400));
         assert!(start.elapsed() < Duration::from_secs(3), "returned at the deadline, not when the service closed: {:?}", start.elapsed());
-        assert!(matches!(&end, Ended::AfterSync(p) if p.what.contains("no event or heartbeat")), "it had synced, so the next try starts at once, and it says why: {:?}", match &end { Ended::AfterSync(p) | Ended::BeforeSync(p) => p.what.clone() });
+        assert!(matches!(&end, Ended::AfterSync(p) if p.what.contains("no event or heartbeat")), "it had synced, so the next try starts at once, and it says why: {:?}", match &end { Ended::AfterSync(p) | Ended::BeforeSync(p) | Ended::NotThere(p) => p.what.clone() });
         assert!(matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Live { .. }));
     }
 
@@ -1537,6 +1599,111 @@ mod tests {
         assert_eq!(next_backoff(s(1), &Ended::BeforeSync("refused".into())), s(2));
         assert_eq!(next_backoff(s(8), &Ended::BeforeSync("refused".into())), s(15));
         assert_eq!(next_backoff(s(15), &Ended::BeforeSync("refused".into())), s(15));
+    }
+
+    // How the wait for a service fails: a service that comes back waits out a long sleep; an idle
+    // Mac without OpenCode redraws for news it already has; a broken service is asked more often
+    // than before, or a service that replaces it waits for the broken one's turn.
+
+    /// `board_sink`, which also counts the changes sent to the UI thread.
+    fn counting_sink() -> (Sink, Arc<std::sync::Mutex<Board>>, Arc<std::sync::atomic::AtomicUsize>) {
+        let (to_board, board) = board_sink();
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = sent.clone();
+        let sink: Sink = Arc::new(move |change| {
+            to_board(change);
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        (sink, board, sent)
+    }
+
+    /// Runs the feed on its own thread with a short look and the longest backoff already reached.
+    fn feed_after_a_long_outage(file: &std::path::Path, sink: Sink) {
+        let file = file.to_owned();
+        std::thread::spawn(move || opencode_feed(&file, &sink, Duration::from_millis(5), MAX_BACKOFF));
+    }
+
+    /// Whether `ok` holds within 8 s: well under [`MAX_BACKOFF`], so a feed that sleeps it out fails.
+    fn soon(ok: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !ok() {
+            if start.elapsed() > Duration::from_secs(8) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn write_service(file: &std::path::Path, url: &str) {
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::json!({ "url": url, "password": "pw" }).to_string()).unwrap();
+        std::fs::rename(tmp, file).unwrap();
+    }
+
+    /// A service with one ask waiting on `ses_a`.
+    fn one_ask(path: &str) -> Fake {
+        match path {
+            p if p.starts_with("/api/event") => Fake::Stream(vec![": heartbeat".into(), String::new()], Duration::from_secs(30)),
+            "/api/session/active" => json_ok(serde_json::json!({ "data": { "ses_a": {} } })),
+            "/api/session/ses_a" => info("ses_a", "Waits", "/w/a"),
+            "/api/session/ses_a/permission" => json_ok(serde_json::json!({ "data": [permission("per_a", "ses_a", "ls")] })),
+            "/api/session/ses_a/form" => json_ok(serde_json::json!({ "data": [] })),
+            _ => not_found(),
+        }
+    }
+
+    fn shows_the_ask(board: &std::sync::Mutex<Board>) -> bool {
+        let b = board.lock().unwrap();
+        matches!(b.health(Tool::OpenCode), Health::Live { .. }) && b.get(&oc("ses_a")).and_then(|s| s.top_ask()).is_some_and(|a| a.id == "per_a")
+    }
+
+    #[test]
+    fn an_absent_service_is_news_once_and_its_ask_shows_soon_after_it_starts() {
+        let file = temp_file("starts", None);
+        let (sink, board, sent) = counting_sink();
+        feed_after_a_long_outage(&file, sink);
+        let down = |why: Problem| soon(|| matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Down { reason, .. } if reason == why));
+        assert!(down(problem::opencode_no_service()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1, "the same news is sent once, however often the feed looks");
+
+        // The file of a service that is gone: nothing listens at its port, which is below the ones
+        // the system hands to other tests.
+        let port = 20_000 + (std::process::id() % 10_000) as u16;
+        let url = format!("http://127.0.0.1:{port}");
+        write_service(&file, &url);
+        assert!(down(problem::opencode_unreachable(&url, Unreachable::Refused)), "the panel names what is wrong now");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // It comes back at the same address, and its file does not change.
+        fake_on(port, one_ask);
+        assert!(soon(|| shows_the_ask(&board)), "the ask shows without waiting out the backoff");
+    }
+
+    #[test]
+    fn a_broken_service_keeps_its_backoff_and_a_new_service_file_ends_it() {
+        // 0: the service accepts and drops the connection before it answers.
+        for status in [401, 500, 0] {
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = asked.clone();
+            let broken = fake(move |_| {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(status != 0, "drops the connection");
+                Fake::Json(status, "{}".into())
+            });
+            let file = temp_file(&format!("broken-{status}"), None);
+            write_service(&file, &broken.url);
+            let (sink, board, _) = counting_sink();
+            feed_after_a_long_outage(&file, sink);
+            assert!(soon(|| matches!(board.lock().unwrap().health(Tool::OpenCode), Health::Down { .. })));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{status}: one request, then the backoff");
+
+            write_service(&file, &fake(one_ask).url);
+            assert!(soon(|| shows_the_ask(&board)), "{status}: the new service does not wait for the broken one's turn");
+        }
     }
 
     #[test]
