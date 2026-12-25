@@ -25,11 +25,13 @@ rune-notify.workspace = true
 rune-theme-opencode.workspace = true
 # preserve_order: `claude-hook install` keeps the keys of Claude's settings in their order.
 serde_json = { workspace = true, features = ["preserve_order"] }
-ureq = "3"
+# Minor releases may change `ureq::unversioned`, which the Capy feed uses.
+ureq = "~3.5.2"
 # T3 Code's server is on loopback only, so no TLS.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+ward-core = { workspace = true, features = ["count-runs"] }
 tear-pbt.workspace = true
 
 # The new-ask alert's sound when the rail cannot post a notification (it runs unbundled).

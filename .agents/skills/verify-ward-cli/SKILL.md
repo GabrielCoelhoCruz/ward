@@ -141,8 +141,7 @@ EV=$($S/evidence.sh "$SB" <feature>)   # prints the folder
 Copies `transcript.txt`, `hooks/`, `states/`, `captures/`, `env`, both policy files and a
 listing of the sandbox to `.agents/skills/verify-ward-cli/evidence/<UTC date>-<feature>[-N]/`,
 plus `meta.txt` (ward commit, branch, binary version). Sandbox paths in the copies read `$SB`.
-`evidence/` is gitignored: attach or quote it in the PR. The skill's own proof runs are
-committed under `evidence/2026-12-16-*` as a reference for what a complete proof looks like.
+`evidence/` is gitignored: attach or quote it in the PR.
 
 Proof standards:
 
@@ -189,8 +188,7 @@ cleanup after every failed attempt too, then start a fresh sandbox. Leftovers fr
 ## Known findings
 
 None open. Fixed: the deny reason named `~/.config/ward/policy.toml` even under
-`XDG_CONFIG_HOME` (found 2026-12-16 at d6d98f4, evidence
-`evidence/2026-12-16-hook-decision/transcript.txt` case "finding"; fixed in ae41e61, test
+`XDG_CONFIG_HOME` (found 2026-12-16 at d6d98f4; fixed in ae41e61, test
 `a_blocked_call_names_the_policy_file_ward_actually_reads`).
 
 Keep the map honest as the app changes with `/maintain-verification-skill`.

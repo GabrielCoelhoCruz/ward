@@ -1397,7 +1397,8 @@ fn harmless_segment(seg: &Segment) -> bool {
     }
     match program_name(program).as_str() {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "less" | "more" | "file" | "stat" | "du" | "df" | "tree" | "which" | "whereis" | "type" | "echo" | "printf" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "fd" | "sort" | "uniq" | "cut" | "tr" | "jq" | "yq" | "diff" | "cmp" | "date" | "whoami" | "uname" | "basename" | "dirname" | "realpath" | "readlink" | "true" | "false" | "cd" | "test" | "[" | "sleep" | "nl" | "column" | "sha256sum" | "shasum" | "md5sum" | "xxd" | "od" | "strings" | "get-content" | "gc" | "get-childitem" | "gci" | "dir" | "select-string" | "sls" | "get-item" | "test-path" | "get-location" | "write-output" | "write-host" | "measure-object" | "select-object" | "where-object" | "sort-object" | "format-table" | "format-list" | "out-string" | "resolve-path" | "split-path" | "join-path" | "get-command" | "convertfrom-json" | "convertto-json" | "get-date" | "tsc" | "eslint" | "prettier" | "vitest" | "jest" | "mocha" | "pytest" | "ruff" | "mypy" | "pyright" | "biome" | "oxlint" | "rustc" | "rustfmt" | "clippy-driver" => true,
-        "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place"),
+        // Its script can run a command (`e`) or write a file (`w`).
+        "sed" => !args.iter().any(|a| a.starts_with("-i") || *a == "--in-place") && crate::risk::sed_edits_text(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>()),
         // A program file may run anything; an inline one is read.
         "awk" | "gawk" | "mawk" | "nawk" => !args.iter().any(|a| matches!(*a, "-f" | "--file") || (a.starts_with("-f") && a.len() > 2) || awk_runs_or_writes(a)),
         // With a name or `-F file` it sets the host name.
