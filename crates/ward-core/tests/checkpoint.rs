@@ -823,20 +823,67 @@ fn undo_puts_back_the_exact_bytes_after_the_setting_that_converted_them_is_gone(
 }
 
 /// An older ward saved such files in the form git had stored. Undoing to that checkpoint must not
-/// change the line endings of every file nobody touched.
+/// change the line endings of every file nobody touched, whatever attributes the agent added.
 #[test]
 fn undoing_to_an_older_wards_checkpoint_leaves_untouched_converted_files_alone() {
-    let repo = converted_before(true);
-    let body = r#"{"created_ms":900,"session":"s1","tool":"Bash","summary":"old"}"#;
-    let commit = repo.git(&["commit-tree", "HEAD^{tree}", "-m", "ward checkpoint: old", "-m", body]);
-    repo.git(&["update-ref", "refs/ward/checkpoints/900-0", commit.trim()]);
+    for new_attributes in [false, true] {
+        let repo = converted_before(true);
+        let body = r#"{"created_ms":900,"session":"s1","tool":"Bash","summary":"old"}"#;
+        let commit = repo.git(&["commit-tree", "HEAD^{tree}", "-m", "ward checkpoint: old", "-m", body]);
+        repo.git(&["update-ref", "refs/ward/checkpoints/900-0", commit.trim()]);
 
-    repo.write("new.txt", "agent\n");
-    let undone = checkpoint::restore(repo.path(), Some("900-0"), 2_000).unwrap();
+        repo.write(if new_attributes { ".gitattributes" } else { "new.txt" }, "*.png binary\n");
+        repo.write("b.txt", "agent\n");
+        let undone = checkpoint::restore(repo.path(), Some("900-0"), 2_000).unwrap();
 
-    assert_eq!(repo.read("new.txt"), None);
-    assert_eq!(repo.read("a.txt").as_deref(), Some("one\r\ntwo\r\n"));
-    assert_eq!(undone.files_restored, 1);
+        assert_eq!(repo.read("a.txt").as_deref(), Some("one\r\ntwo\r\n"), "new_attributes: {new_attributes}");
+        assert_eq!(repo.read("b.txt").as_deref(), Some("one\ntwo\n"), "all the old checkpoint has of it");
+        assert_eq!((repo.read("new.txt"), repo.read(".gitattributes")), (None, None));
+        assert_eq!(undone.files_restored, 2);
+    }
+}
+
+/// Else the new session would undo to a checkpoint that is not marked as exact.
+#[test]
+fn a_tree_an_older_ward_saved_is_saved_again() {
+    let repo = Repo::seeded();
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "x", 1_000).unwrap().unwrap();
+    assert!(cp.exact);
+    let message = repo.git(&["show", "-s", "--format=%B", &cp.commit_oid]);
+    assert!(message.contains(r#","exact":true"#), "{message}");
+    let old = repo.git(&["commit-tree", &cp.tree_oid, "-m", &message.replace(r#","exact":true"#, "")]);
+    repo.git(&["update-ref", &cp.ref_name, old.trim()]);
+
+    assert!(checkpoint::create(repo.path(), "s", "Bash", "x", 2_000).unwrap().is_some_and(|cp| cp.exact));
+    assert_eq!(checkpoint::create(repo.path(), "s", "Bash", "x", 3_000).unwrap(), None);
+}
+
+/// With `core.splitIndex`, most of the index is in a file of its own, which git replaces when it
+/// writes an index: also ward's copy, after which the real index would name a file that is gone.
+#[test]
+fn a_checkpoint_and_an_undo_leave_a_split_index_whole() {
+    let repo = Repo::seeded();
+    repo.git(&["config", "core.splitIndex", "true"]);
+    repo.git(&["config", "splitIndex.sharedIndexExpire", "now"]);
+    repo.write("one.txt", "one\n");
+    repo.commit_all("split");
+    let shared = || {
+        let mut names: Vec<_> = fs::read_dir(repo.path().join(".git")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("sharedindex.")).collect();
+        names.sort();
+        names
+    };
+    let before = shared();
+    assert_eq!(before.len(), 1);
+    for i in 0..20 {
+        repo.write(&format!("new-{i}.txt"), "new\n");
+    }
+
+    let cp = checkpoint::create(repo.path(), "s", "Bash", "x", 1_000).unwrap().unwrap();
+    assert_eq!(shared(), before);
+    repo.write("one.txt", "agent\n");
+    checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+    assert_eq!(shared(), before);
+    assert_eq!(repo.git(&["status", "--porcelain", "--untracked-files=no"]), "");
 }
 
 /// `git check-attr` answers with more than it is asked, so it has to be read while it is written to.
