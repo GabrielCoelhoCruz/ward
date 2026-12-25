@@ -10,7 +10,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use ward_core::claude_hook::{self, Agent, Arrival, Control, HookReply, HookRequest};
@@ -18,6 +18,7 @@ use ward_cli::policy_eval::{self, HookEnv};
 use ward_core::policy::{ToolCall, Verdict};
 use ward_core::risk::RiskLevel;
 use ward_core::pre_tool::{PreToolAgent, PreToolRequest};
+use ward_core::context::Change;
 use ward_core::{Answer, Board, PromptTo, Reply, Route, claude, codex_hook};
 use serde_json::{Value, json};
 
@@ -238,6 +239,8 @@ pub fn server() -> Option<&'static Arc<Server>> {
 pub struct Server {
     pending: Mutex<HashMap<String, UnixStream>>,
     next: AtomicU64,
+    /// The thread that diffs file edits ([`diff_edits`]).
+    differ: mpsc::Sender<ToDiff>,
     sink: Sink,
     /// Shows the demo ask for `ward try`.
     demo: Demo,
@@ -279,7 +282,9 @@ impl Server {
             Some(uid) => uid,
             None => std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path)?),
         };
-        let server = Arc::new(Server { pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), sink, demo, uid });
+        let (differ, edits) = mpsc::channel();
+        std::thread::Builder::new().name("rail-edit-diff".into()).spawn(move || diff_edits(&edits))?;
+        let server = Arc::new(Server { pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), differ, sink, demo, uid });
         let accepting = server.clone();
         std::thread::Builder::new().name("rail-claude-hook".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -313,6 +318,15 @@ impl Server {
         // Off the UI thread: what the policy calls this call where it runs. A hook's own value
         // can only add a confirm, so the rail keeps it.
         req.red_zone = req.red_zone.take().or_else(|| red_zone(&req));
+        // Off the UI thread too: a long file takes milliseconds to read and diff. Before `pending`
+        // holds the connection, so when the diff crashes this closes it and the tool decides.
+        let mut change = None;
+        if req.agent == Agent::Claude && matches!(req.tool_name.as_str(), "Edit" | "MultiEdit" | "Write") {
+            let (back, made) = mpsc::channel();
+            let _ = self.differ.send((req, back));
+            let Ok(diffed) = made.recv() else { return };
+            (req, change) = diffed;
+        }
         let prefix = match req.agent {
             Agent::Claude => "cc",
             Agent::Codex => "cx",
@@ -323,7 +337,7 @@ impl Server {
         let (server, ask) = (self.clone(), id.clone());
         (self.sink)(Box::new(move |b, now| {
             let arrival = match req.agent {
-                Agent::Claude => claude_hook::arrive(b, &req, &ask, now),
+                Agent::Claude => claude_hook::arrive_with(b, &req, change, &ask, now),
                 // On the UI thread, where the row's layout can be measured.
                 Agent::Codex => codex_hook::arrive(b, &req, &ask, now, &crate::ui::shows_whole),
             };
@@ -368,6 +382,20 @@ impl Server {
     pub fn pass_dropped(&self, board: &mut Board) {
         for ask in claude_hook::take_dropped(board) {
             self.pass(&ask);
+        }
+    }
+}
+
+/// A file edit to diff, and where it goes back with its change.
+type ToDiff = (HookRequest, mpsc::Sender<(HookRequest, Option<Change>)>);
+
+/// Diffs one file edit after another on one thread, which reuses its memory: a long file's diff
+/// needs 16 MB, and a thread per hook would each keep its own. An edit whose diff crashes gets
+/// nothing back.
+fn diff_edits(edits: &mpsc::Receiver<ToDiff>) {
+    for (req, back) in edits {
+        if let Ok(change) = std::panic::catch_unwind(|| claude_hook::change_of(&req)) {
+            let _ = back.send((req, change));
         }
     }
 }
@@ -882,6 +910,37 @@ mod tests {
         let ask = b.get(&Key::new(Tool::Claude, "s1")).unwrap().top_ask().unwrap().clone();
         assert!(!ask.destructive(), "no command in it destroys anything");
         assert_eq!(ask.danger(&b), ["protected branch push"]);
+    }
+
+    #[test]
+    fn an_edit_shows_the_file_as_it_was_when_the_ask_arrived_however_late_the_ui_thread_runs() {
+        // A UI thread that is busy: board changes wait here until the test runs them.
+        type Queued = Box<dyn FnOnce(&mut Board, ward_core::Millis) + Send>;
+        let queue: Arc<Mutex<Vec<Queued>>> = Arc::default();
+        let waiting = queue.clone();
+        let sink: Sink = Arc::new(move |change| waiting.lock().unwrap().push(change));
+        let dir = temp_dir("late");
+        let socket = dir.join("claude.sock");
+        let _server = Server::start(&socket, sink).unwrap();
+        let calls = [
+            ("Write", json!({ "file_path": dir.join("Write"), "content": "one\n2\n" })),
+            ("Edit", json!({ "file_path": dir.join("Edit"), "old_string": "two", "new_string": "2", "replace_all": true })),
+        ];
+        for (tool, tool_input) in calls {
+            let file = dir.join(tool);
+            std::fs::write(&file, "one\ntwo\n").unwrap();
+            let _hook = run_hook(input("s1", tool, tool_input), env(), &socket);
+            wait_for("the ask to reach the UI thread", || !queue.lock().unwrap().is_empty());
+            std::fs::write(&file, "another call wrote this\n").unwrap();
+            let mut board = Board::default();
+            for change in std::mem::take(&mut *queue.lock().unwrap()) {
+                change(&mut board, 1_000);
+            }
+            let asks = &board.get(&Key::new(Tool::Claude, "s1")).expect("the ask is on the board").asks;
+            let shown = claude_hook::change(&board, &asks[0].id).expect("and has its change at once");
+            use ward_core::context::DiffLine::{Add, Del, Same};
+            assert_eq!(shown.lines, [Same("one".into()), Del("two".into()), Add("2".into())], "{tool}");
+        }
     }
 
     fn decision(out: &str) -> Value {
