@@ -4380,7 +4380,10 @@ fn links(args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, out: &mut Vec<RiskFin
         Some(l) => find(l, at.dir.as_deref(), ctx.home.as_deref(), ctx.budget).map(|p| parent_dir(&p).to_owned()),
         None => at.dir.as_deref().map(str::to_owned),
     };
-    for t in targets {
+    // `link` may be a link to a folder, which the new link then lands in.
+    let folder = link.filter(|_| symbolic).and_then(|l| find(l, at.dir.as_deref(), ctx.home.as_deref(), ctx.budget)).and_then(|p| ctx.budget.real(&p).filter(|real| *real != p && !ctx.budget.no_folder(real)));
+    let starts: Vec<Option<String>> = [Some(from), folder.map(Some)].into_iter().flatten().collect();
+    for (t, from) in targets.iter().flat_map(|t| starts.iter().map(move |from| (t, from))) {
         let resolved = find(t, from.as_deref(), ctx.home.as_deref(), ctx.budget).map(|p| ctx.budget.real(&p).unwrap_or(p));
         // A link to a secret reads it once followed (`ln -s .env x && cat x`).
         if let Some(kind) = secret(t, ctx.budget).or_else(|| resolved.as_deref().and_then(|p| secret(p, ctx.budget))) {

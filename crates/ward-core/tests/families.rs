@@ -609,12 +609,12 @@ fn a_write_to_a_system_folder_stops_from_a_temporary_repo() {
 #[test]
 fn the_folder_above_a_link_is_the_one_above_its_target() {
     let top = std::env::current_dir().unwrap().join(format!("../../target/ward-families-links-{}", std::process::id()));
-    for dir in ["app/src/a", "app/pkg/one", "far/deep/er"] {
+    for dir in ["app/src/a/b", "app/pkg/one", "far/deep/er"] {
         std::fs::create_dir_all(top.join(dir)).unwrap();
     }
     let top = std::fs::canonicalize(top).unwrap();
     std::fs::write(top.join("far/.env"), "").unwrap();
-    for (link, target) in [("app/out", "far/deep"), ("app/src/in", "app/pkg/one"), ("app/src/a/up", "app/pkg")] {
+    for (link, target) in [("app/out", "far/deep"), ("app/src/in", "app/pkg/one"), ("app/src/a/up", "app/pkg"), ("app/down", "app/src/a/b")] {
         std::os::unix::fs::symlink(top.join(target), top.join(link)).unwrap();
     }
     let at = top.join("app").to_str().unwrap().to_owned();
@@ -639,9 +639,10 @@ fn the_folder_above_a_link_is_the_one_above_its_target() {
         // The link itself lands in `app`, and `$X` may hold any `..`.
         "ln -s ../secret src/a/up/../link",
         "ln -s src/in/../$X link",
+        "ln -s ../../secret src/a/up",
         "patch -d out/.. -o f",
     ];
-    let fine = ["touch src/in/../f", "touch src/a/../f", "cd out/..; touch f", "cd out; cd ..; touch f", "cd src/in; touch ../f", "cd src/a; touch ../../f", "touch new/../f"];
+    let fine = ["touch src/in/../f", "touch src/a/../f", "cd out/..; touch f", "cd out; cd ..; touch f", "cd src/in; touch ../f", "cd src/a; touch ../../f", "touch new/../f", "ln -s ../one src/a/up/one", "ln -s a src/up"];
     let mut wrong: Vec<&str> = danger.into_iter().filter(|c| !red(call("Bash", json!({ "command": c.replace("ROOT", &at) })))).collect();
     wrong.extend(fine.into_iter().filter(|c| red(call("Bash", json!({ "command": c })))));
     if !red(call("Write", json!({ "file_path": format!("{at}/out/../f"), "content": "x" }))) {
@@ -654,6 +655,10 @@ fn the_folder_above_a_link_is_the_one_above_its_target() {
         if red(call("Bash", json!({ "command": "touch f", "workdir": dir }))) != stops {
             wrong.push(dir);
         }
+    }
+    // By the link's name `down/..` is `app`, by its target `app/src/a`: either may be where the tool starts.
+    if !red(call("Bash", json!({ "command": "touch ../f", "workdir": "down/.." }))) {
+        wrong.push("down/..");
     }
     let asks = |v: Verdict| !matches!(v, Verdict::Allow { .. });
     if !asks(call("Bash", json!({ "command": "git -C src/in/../$X status" }))) {

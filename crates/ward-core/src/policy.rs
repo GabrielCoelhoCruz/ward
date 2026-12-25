@@ -257,13 +257,12 @@ impl PolicyConfig {
         };
         let place = Place::of(call);
         let workdir = ["workdir", "cwd", "dir"].iter().find_map(|k| call.tool_input.get(k).and_then(Value::as_str));
-        let near = workdir.and_then(|w| place.resolve(w)).unwrap_or_else(|| place.cwd.clone());
-        // Past a link a tool may go by the link's name or by its target: the one outside the repo counts.
-        let far = workdir.and_then(|w| place.past_link(w)).filter(|_| place.inside(&place.budget.real(&near).unwrap_or_else(|| near.clone())));
-        let cwd = far.unwrap_or(near);
+        let cwd = workdir.and_then(|w| place.resolve(w)).unwrap_or_else(|| place.cwd.clone());
         let opened: Vec<String> = self.allow_paths.iter().map(|r| expand(r, &place)).collect();
         let budget = &Budget::new(place.root.as_deref());
-        let pipes = risk::assess_within(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened, budget);
+        // Past a link a tool may go by the link's name or by its target: the command is judged from both.
+        let far = workdir.and_then(|w| place.past_link(w));
+        let pipes: Vec<_> = [Some(cwd), far].iter().flatten().flat_map(|cwd| risk::assess_within(&command, Some(cwd), place.root.as_deref(), &self.protected_branches, &opened, budget)).collect();
 
         let deny: Vec<(&String, Rule)> = self.deny_commands.iter().map(|r| (r, Rule::new(r))).collect();
         for c in pipes.iter().flat_map(|p| &p.commands) {
