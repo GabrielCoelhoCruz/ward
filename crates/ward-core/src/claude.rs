@@ -29,6 +29,17 @@ pub type ConfigDir = Option<String>;
 /// One `claude agents --json --all` per config dir: its output, or why the read failed.
 pub type Snapshots = Vec<(ConfigDir, Result<String, String>)>;
 
+/// What the feed knows of one config dir.
+#[derive(Clone, Debug)]
+pub struct DirRead {
+    pub dir: ConfigDir,
+    /// The last output of `claude agents --json --all`, or why the read failed. `None` while a read
+    /// runs and the last answer may no longer hold: the dir's rows stay as they are.
+    pub answer: Option<Result<String, String>>,
+    /// When the answer was last known to hold.
+    pub taken: Millis,
+}
+
 /// The config dirs to read, default first. `env` is `CLAUDE_CONFIG_DIR` in the rail's own
 /// environment. `found` lists each entry in the home folder with whether it is a directory
 /// with a `sessions/` folder, where Claude Code registers its running sessions: only a
@@ -65,35 +76,56 @@ pub fn apply_snapshots(board: &mut Board, snapshots: &[(ConfigDir, Result<String
 /// [`apply_snapshots`], leaving out the sessions in `hidden`: those T3 Code runs, which it shows
 /// as its own threads.
 pub fn apply_snapshots_hiding(board: &mut Board, snapshots: &[(ConfigDir, Result<String, String>)], hidden: &BTreeSet<String>, now: Millis) -> Result<(), SnapshotError> {
+    let reads: Vec<DirRead> = snapshots.iter().map(|(dir, answer)| DirRead { dir: dir.clone(), answer: Some(answer.clone()), taken: now }).collect();
+    apply_reads(board, &reads, hidden, now)
+}
+
+/// [`apply_snapshots_hiding`] for dirs read at different times: each dir's answer counts as of when
+/// it was taken, and a dir still being read is unknown, neither empty nor failed. While none has
+/// answered and one still may, the feed's health stays as it was.
+pub fn apply_reads(board: &mut Board, reads: &[DirRead], hidden: &BTreeSet<String>, now: Millis) -> Result<(), SnapshotError> {
     let mut parsed = Vec::new();
     let mut failed = Vec::new();
+    let mut running = Vec::new();
     let mut first_error = None;
-    for (dir, result) in snapshots {
+    for DirRead { dir, answer, taken } in reads {
+        let Some(result) = answer else {
+            running.push(dir);
+            continue;
+        };
         let entries = result.as_ref().map_err(|e| SnapshotError(e.clone())).and_then(|json| {
             let value: Value = serde_json::from_str(json.trim()).map_err(|e| SnapshotError(format!("not JSON: {e}")))?;
             value.as_array().cloned().ok_or_else(|| SnapshotError("expected a JSON array".into()))
         });
         match entries {
-            Ok(entries) => parsed.push((dir, entries)),
+            Ok(entries) => parsed.push((dir, entries, (*taken).min(now))),
             Err(e) => {
                 failed.push(dir.clone());
                 first_error.get_or_insert(e);
             }
         }
     }
-    if parsed.is_empty()
-        && let Some(e) = first_error
-    {
-        return Err(e);
+    let live = matches!(board.health(Tool::Claude), Health::Live { .. });
+    if parsed.is_empty() {
+        match first_error {
+            Some(e) if running.is_empty() => return Err(e),
+            _ if !running.is_empty() && !live => return Ok(()),
+            _ => {}
+        }
     }
 
     // Some dir answered, so the feed is live; the rows of the dirs that did not go stale below.
-    if !matches!(board.health(Tool::Claude), Health::Live { .. }) {
-        board.set_health(Tool::Claude, Health::Live { since: now });
+    let was_down = matches!(board.health(Tool::Claude), Health::Down { .. });
+    if !live {
+        let since = parsed.iter().map(|(_, _, taken)| *taken).max().unwrap_or(now);
+        board.set_health(Tool::Claude, Health::Live { since });
     }
+    // Two dirs can share their sessions, and their reads land apart: while either shows a session
+    // waiting, the other's answer does not take its hook's ask away.
+    let waiting: BTreeSet<String> = parsed.iter().flat_map(|(_, entries, _)| entries).filter(|e| ask_of(e).1.is_some()).filter_map(identity).collect();
     let mut seen = Vec::new();
-    for (dir, entries) in parsed {
-        for entry in &entries {
+    for (dir, entries, taken) in &parsed {
+        for entry in entries {
             let Some(id) = identity(entry) else { continue };
             if hidden.contains(&id) {
                 continue;
@@ -103,11 +135,23 @@ pub fn apply_snapshots_hiding(board: &mut Board, snapshots: &[(ConfigDir, Result
                 continue;
             }
             seen.push(key.clone());
-            apply_entry(board, key, entry, dir, now);
+            let waits = waiting.contains(&key.id);
+            apply_entry(board, key, entry, dir, waits, *taken);
         }
     }
-    let read: Vec<&ConfigDir> = snapshots.iter().map(|(dir, _)| dir).collect();
+    let read: Vec<&ConfigDir> = reads.iter().map(|r| &r.dir).collect();
+    let oldest = parsed.iter().map(|(_, _, taken)| *taken).min().unwrap_or(now);
     for key in board.keys(Tool::Claude) {
+        // A row that names no dir may belong to any of them.
+        let config = board.get(&key).filter(|s| s.jump != Jump::None).map(|s| config_of(&s.jump));
+        let unknown = config.as_ref().map_or(!running.is_empty(), |c| running.contains(&c));
+        if unknown && !seen.contains(&key) {
+            if was_down && let Some(s) = board.get_mut(&key) {
+                s.stale = true;
+            }
+            continue;
+        }
+        let taken = parsed.iter().find(|(dir, ..)| Some(*dir) == config.as_ref()).map_or(oldest, |(_, _, taken)| *taken);
         let kept = board.get(&key).is_some_and(|s| failed.contains(&config_of(&s.jump)));
         // A session from a config dir no poll reads is never listed: only its hook ending
         // takes its ask away.
@@ -116,7 +160,7 @@ pub fn apply_snapshots_hiding(board: &mut Board, snapshots: &[(ConfigDir, Result
             continue;
         }
         // A session with an ask from its hook may not be listed yet.
-        if !seen.contains(&key) && !kept && !claude_hook::settle(board, &key, false, now) {
+        if !seen.contains(&key) && !kept && !claude_hook::settle(board, &key, false, taken) {
             board.remove(&key);
         } else if let Some(s) = board.get_mut(&key) {
             s.stale = kept && !seen.contains(&key);
@@ -147,7 +191,8 @@ fn identity(entry: &Value) -> Option<String> {
 /// treated as abandoned.
 const ABANDONED_AFTER: Millis = 24 * 60 * 60 * 1000;
 
-fn apply_entry(board: &mut Board, key: Key, entry: &Value, config: &ConfigDir, now: Millis) {
+/// `waits`: some dir lists the session as waiting.
+fn apply_entry(board: &mut Board, key: Key, entry: &Value, config: &ConfigDir, waits: bool, now: Millis) {
     let s = |k: &str| entry.get(k).and_then(Value::as_str);
     let cwd = s("cwd").unwrap_or_default().to_owned();
     let title = s("name").map(str::to_owned).unwrap_or_else(|| place_name(&cwd));
@@ -161,13 +206,13 @@ fn apply_entry(board: &mut Board, key: Key, entry: &Value, config: &ConfigDir, n
         }
     };
 
-    let (base, ask) = classify(s("state"), s("status"), s("waitingFor"));
+    let (base, ask) = ask_of(entry);
     let started = entry.get("startedAt").and_then(Value::as_u64);
     let background = s("kind") == Some("background");
     let first_sight = board.get(&key).is_none();
     // Asks from the session's hook stand in for the poll's own; the poll only says when the
     // session stopped waiting. Just after the rail answered, a poll that still shows the wait is behind.
-    let held = claude_hook::settle(board, &key, ask.is_some(), now);
+    let held = claude_hook::settle(board, &key, waits, now);
     let quiet = claude_hook::quiet(board, &key, now);
     let Some(session) = board.entry(key, |k| Session::new(k.clone(), title.clone(), cwd.clone(), Base::Idle, now, Jump::None)) else {
         return;
@@ -203,6 +248,11 @@ fn apply_entry(board: &mut Board, key: Key, entry: &Value, config: &ConfigDir, n
         }
         None => session.asks.clear(),
     }
+}
+
+fn ask_of(entry: &Value) -> (Base, Option<(AskKind, String)>) {
+    let s = |k: &str| entry.get(k).and_then(Value::as_str);
+    classify(s("state"), s("status"), s("waitingFor"))
 }
 
 /// Maps the documented `state`, `status` and `waitingFor` values to a base state and an ask.

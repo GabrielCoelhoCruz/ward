@@ -1,6 +1,6 @@
 //! Background threads that read each tool and apply what they read to the board.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -139,36 +139,39 @@ const CLAUDE_SAFETY_QUIET: Duration = Duration::from_secs(300);
 /// changed, or its safety interval passed; other dirs keep their last answer. Each `claude agents`
 /// costs about 0.1 s of CPU and 130 MB at its peak, so a poll on a timer cost ~10% of a core
 /// (proof/review-2026-12-06/perf/report.md).
+///
+/// The dirs are read side by side and each answer goes on the board as it lands, so one that
+/// hangs delays no other. The next look comes [`CLAUDE_LOOK`] after the last answer, so no dir is
+/// read again sooner than that after its own.
 fn claude_loop(sink: Sink) {
-    let mut watched = HashMap::new();
+    let mut feed = ClaudeFeed::default();
     loop {
-        let mut wait = CLAUDE_LOOK;
-        match read_claude(&mut watched) {
-            Ok(Some(read)) => sink(Box::new(move |b, now| apply_claude(b, read, now))),
-            Ok(None) => {}
-            Err(reason) => {
-                set_health(&sink, Tool::Claude, Err(reason));
-                wait = CLAUDE_SAFETY;
-            }
+        if let Err(reason) = feed.look() {
+            set_health(&sink, Tool::Claude, Err(reason));
+            std::thread::sleep(CLAUDE_SAFETY);
+            continue;
         }
-        std::thread::sleep(wait);
+        while let Some(read) = feed.land(CLAUDE_LOOK) {
+            sink(Box::new(move |b, now| apply_claude(b, read, now)));
+        }
     }
 }
 
-/// One read of every config dir, as of `taken`: when the feed looked at their files, before it
-/// ran any `claude agents`.
+/// What the feed knows of every config dir. Each answer counts as of when the feed looked at that
+/// dir's files, before it ran `claude agents` there.
 pub(crate) struct ClaudeRead {
-    pub snapshots: claude::Snapshots,
+    pub reads: Vec<claude::DirRead>,
     /// The sessions T3 Code runs, which T3 Code shows.
     pub t3: BTreeSet<String>,
-    pub taken: Millis,
 }
 
-/// Puts a read on the board. The board judges it as of when it was taken: an ask that arrived
-/// after that is news the read could not show.
+/// Puts a read on the board. The board judges each answer as of when it was taken: an ask that
+/// arrived after that is news the read could not show.
 pub(crate) fn apply_claude(b: &mut Board, read: ClaudeRead, now: Millis) {
-    let up = claude::apply_snapshots_hiding(b, &read.snapshots, &read.t3, read.taken.min(now)).map_err(|e| Problem::from(e.to_string()));
-    apply_health(b, Tool::Claude, up, now);
+    // An answer makes the feed live; with none yet, there is nothing to say about its health.
+    if let Err(e) = claude::apply_reads(b, &read.reads, &read.t3, now) {
+        apply_health(b, Tool::Claude, Err(Problem::from(e.to_string())), now);
+    }
     // Asks answered in the terminal: their hooks exit with no output.
     if let Some(server) = crate::claude_hook::server() {
         server.pass_dropped(b);
@@ -264,6 +267,8 @@ fn process_runs(pid: i32) -> bool {
 struct Watched {
     state: Option<WatchState>,
     at: Millis,
+    /// When the files last still matched `state`, so `out` still held.
+    held: Millis,
     out: Option<Result<String, String>>,
     /// The last read of unchanged files printed what the read before it printed.
     steady: bool,
@@ -281,43 +286,129 @@ impl Watched {
     /// Keeps a read of `state` taken at `at` that printed `out`.
     fn record(&mut self, state: WatchState, at: Millis, out: Result<String, String>) {
         self.steady = self.state.as_ref() == Some(&state) && self.out.as_ref() == Some(&out);
-        (self.state, self.at, self.out) = (Some(state), at, Some(out));
+        (self.state, self.at, self.held, self.out) = (Some(state), at, at, Some(out));
     }
 }
 
-/// Looks at every config dir and runs `claude agents --json --all` for each one that is due (as if
-/// from a shell with that `CLAUDE_CONFIG_DIR`, none for the default dir). `None` when no dir is due.
-fn read_claude(watched: &mut HashMap<claude::ConfigDir, Watched>) -> Result<Option<ClaudeRead>, Problem> {
-    let bin = find_on_path("claude").ok_or_else(problem::claude_missing)?;
-    let taken = now_ms();
-    let dirs: Vec<(claude::ConfigDir, WatchState)> = claude_dirs().into_iter().map(|d| (d.clone(), watch_state(&config_path(&d)))).collect();
-    watched.retain(|d, _| dirs.iter().any(|(k, _)| k == d));
-    if !dirs.iter().any(|(d, state)| watched.get(d).is_none_or(|w| w.due(state, taken))) {
-        return Ok(None);
+/// One `claude agents` that ended: what the dir's files said before it ran, and what it printed.
+struct Landed {
+    dir: claude::ConfigDir,
+    state: WatchState,
+    taken: Millis,
+    out: Result<String, String>,
+}
+
+/// The Claude Code feed's reads: at most one `claude agents` for each config dir at a time.
+struct ClaudeFeed {
+    /// The dirs of the last look, in the order the board takes them.
+    dirs: Vec<claude::ConfigDir>,
+    t3: BTreeSet<String>,
+    watched: HashMap<claude::ConfigDir, Watched>,
+    /// The dirs whose read has not landed, also one that went away since.
+    running: HashSet<claude::ConfigDir>,
+    tx: mpsc::Sender<Landed>,
+    rx: mpsc::Receiver<Landed>,
+}
+
+impl Default for ClaudeFeed {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { dirs: Vec::new(), t3: BTreeSet::new(), watched: HashMap::new(), running: HashSet::new(), tx, rx }
     }
-    let mut t3 = BTreeSet::new();
-    let mut snapshots = Vec::new();
-    for (dir, state) in dirs {
-        t3.extend(state.t3.iter().cloned());
-        let w = watched.entry(dir.clone()).or_default();
-        if w.due(&state, taken) {
-            let mut cmd = Command::new(&bin);
-            cmd.args(["agents", "--json", "--all"]);
-            match &dir {
-                Some(dir) => cmd.env("CLAUDE_CONFIG_DIR", dir),
-                None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
-            };
-            w.record(state, taken, stdout_within(cmd, CLAUDE_DEADLINE).map_err(|e| format!("claude agents: {e}")));
+}
+
+impl ClaudeFeed {
+    /// Looks at every config dir and starts a read of each one that is due.
+    fn look(&mut self) -> Result<(), Problem> {
+        let bin = find_on_path("claude").ok_or_else(problem::claude_missing)?;
+        self.look_at(&bin, claude_dirs());
+        Ok(())
+    }
+
+    fn look_at(&mut self, bin: &std::path::Path, dirs: Vec<claude::ConfigDir>) {
+        let taken = now_ms();
+        self.watched.retain(|d, _| dirs.contains(d));
+        self.t3.clear();
+        for dir in &dirs {
+            let state = watch_state(&config_path(dir));
+            self.t3.extend(state.t3.iter().cloned());
+            if self.running.contains(dir) {
+                continue;
+            }
+            let w = self.watched.entry(dir.clone()).or_default();
+            if w.due(&state, taken) {
+                self.start(bin, dir.clone(), state, taken);
+            } else {
+                w.held = taken;
+            }
         }
-        snapshots.push((dir, w.out.clone().expect("read above")));
+        self.dirs = dirs;
     }
-    Ok(Some(ClaudeRead { snapshots, t3, taken }))
+
+    /// Runs `claude agents --json --all` for `dir` (as if from a shell with that
+    /// `CLAUDE_CONFIG_DIR`, none for the default dir) on a thread of its own.
+    fn start(&mut self, bin: &std::path::Path, dir: claude::ConfigDir, state: WatchState, taken: Millis) {
+        let mut cmd = Command::new(bin);
+        cmd.args(["agents", "--json", "--all"]);
+        match &dir {
+            Some(dir) => cmd.env("CLAUDE_CONFIG_DIR", dir),
+            None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+        };
+        end_without_us(&mut cmd, CLAUDE_DEADLINE + Duration::from_secs(1));
+        self.running.insert(dir.clone());
+        // Started here, one after another: two starts at once could hand one child the other's
+        // pipe, and a child that hangs would then hold up the other's answer.
+        let child = spawn_piped(cmd);
+        let (tx, lost) = (self.tx.clone(), Landed { dir: dir.clone(), state: state.clone(), taken, out: Err("claude agents: no thread to read it".into()) });
+        let read = move || {
+            let out = child.and_then(|c| stdout_of(finish_within(c, CLAUDE_DEADLINE, OUTPUT_CAP)?)).map_err(|e| format!("claude agents: {e}"));
+            let _ = tx.send(Landed { dir, state, taken, out });
+        };
+        if std::thread::Builder::new().name("rail-claude-read".into()).spawn(read).is_err() {
+            let _ = self.tx.send(lost);
+        }
+    }
+
+    /// Waits up to `wait` for a read to land, and returns what the feed knows then.
+    fn land(&mut self, wait: Duration) -> Option<ClaudeRead> {
+        let mut next = self.rx.recv_timeout(wait).ok();
+        next.as_ref()?;
+        while let Some(Landed { dir, state, taken, out }) = next {
+            self.running.remove(&dir);
+            // The answer of a dir that went away meanwhile says nothing.
+            if self.dirs.contains(&dir) {
+                self.watched.entry(dir).or_default().record(state, taken, out);
+            }
+            next = self.rx.try_recv().ok();
+        }
+        let reads = self.dirs.iter().map(|dir| {
+            let w = self.watched.get(dir);
+            // A read runs because the last answer may be out of date. A failure stays one until
+            // the dir answers.
+            let answer = w.and_then(|w| w.out.clone()).filter(|out| out.is_err() || !self.running.contains(dir));
+            claude::DirRead { dir: dir.clone(), answer, taken: w.map_or(0, |w| w.held) }
+        });
+        Some(ClaudeRead { reads: reads.collect(), t3: self.t3.clone() })
+    }
 }
 
-/// Runs `cmd` and returns its stdout, or an error when it fails or runs past `deadline` (then it
-/// is killed).
-fn stdout_within(cmd: Command, deadline: Duration) -> Result<String, String> {
-    let done = run_within(cmd, deadline, OUTPUT_CAP)?;
+/// Ends `cmd` by itself after `limit`: the rail kills a command past its deadline, but not once the
+/// rail has quit, and each config dir can have one that hangs.
+#[allow(unsafe_code)]
+fn end_without_us(cmd: &mut Command, limit: Duration) {
+    use std::os::unix::process::CommandExt;
+    let secs = limit.as_secs() as libc::c_uint;
+    // SAFETY: the closure only calls `alarm`, which is async-signal-safe. The timer outlives `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::alarm(secs);
+            Ok(())
+        });
+    }
+}
+
+/// What a command that succeeded printed on stdout.
+fn stdout_of(done: Done) -> Result<String, String> {
     if !done.status.success() {
         return Err(format!("exited with {}", done.status));
     }
@@ -338,9 +429,17 @@ pub(crate) struct Done {
 /// Runs `cmd` with no stdin. Kills it, and fails, when it runs past `deadline` or prints more
 /// than `cap` bytes on stdout or stderr, so no caller waits forever or holds unbounded output.
 /// Every subprocess of the rail goes through here.
-pub(crate) fn run_within(mut cmd: Command, deadline: Duration, cap: usize) -> Result<Done, String> {
+pub(crate) fn run_within(cmd: Command, deadline: Duration, cap: usize) -> Result<Done, String> {
+    finish_within(spawn_piped(cmd)?, deadline, cap)
+}
+
+fn spawn_piped(mut cmd: Command) -> Result<std::process::Child, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())
+}
+
+/// The rest of [`run_within`], for a command [`spawn_piped`] started.
+fn finish_within(mut child: std::process::Child, deadline: Duration, cap: usize) -> Result<Done, String> {
     let end = Instant::now() + deadline;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     // Read while it runs: a full pipe would block the command. Each reader stops one byte past the
     // cap, so it hands back early when the command prints too much. The feed blocks on the readers,
     // not on a timer: a pipe ends when the command exits.
@@ -772,9 +871,15 @@ pub fn snapshot() -> Board {
         }
         Err(e) => apply_health(&mut b, Tool::OpenCode, Err(e), now),
     }
-    match read_claude(&mut HashMap::new()) {
-        Ok(Some(read)) => apply_claude(&mut b, read, now),
-        Ok(None) => {}
+    let mut feed = ClaudeFeed::default();
+    match feed.look() {
+        Ok(()) => {
+            while !feed.running.is_empty() {
+                if let Some(read) = feed.land(CLAUDE_DEADLINE) {
+                    apply_claude(&mut b, read, now);
+                }
+            }
+        }
         Err(e) => apply_health(&mut b, Tool::Claude, Err(e), now),
     }
     match rex_cli::status() {
@@ -962,6 +1067,10 @@ mod tests {
         cmd
     }
 
+    fn stdout(cmd: Command, deadline: Duration) -> Result<String, String> {
+        stdout_of(run_within(cmd, deadline, OUTPUT_CAP)?)
+    }
+
     /// A config dir with one session file per `(pid, session, status, entrypoint)`.
     fn config_dir(name: &str, files: &[(u32, &str, &str, &str)]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ward-watch-{name}-{}", std::process::id()));
@@ -1134,24 +1243,194 @@ mod tests {
         let started = 100_000;
         let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: serde_json::json!({ "command": "ls" }), config: None, pid: None, ..Default::default() };
         assert_eq!(arrive(&mut b, &req, "cc-1", started + 1_000), Arrival::Shown);
-        let read = ClaudeRead { snapshots: vec![(None, Ok("[]".into()))], t3: Default::default(), taken: started };
+        let read = ClaudeRead { reads: vec![claude::DirRead { dir: None, answer: Some(Ok("[]".into())), taken: started }], t3: Default::default() };
         apply_claude(&mut b, read, started + 12_000);
         let key = ward_core::Key::new(Tool::Claude, "s1");
         assert_eq!(b.get(&key).map(|s| s.asks.len()), Some(1), "a read from before the ask says nothing about it");
         assert!(matches!(b.health(Tool::Claude), Health::Live { .. }));
     }
 
+    /// A fake `claude` that answers with the dir's `agents.json`. It logs each start in `starts`
+    /// and waits while the dir has a `hang` file.
+    const FAKE_CLAUDE: &str = "#!/bin/sh\ncd \"$CLAUDE_CONFIG_DIR\" || exit 9\necho x >> starts\nwhile [ -e hang ]; do /bin/sleep 0.02; done\n[ -e fail ] && exit 3\nexec /bin/cat agents.json\n";
+
+    /// Two config dirs, `s1` in the first and `s2` in the second, with a fake `claude`.
+    struct FakeClaude {
+        root: PathBuf,
+        feed: ClaudeFeed,
+        board: Board,
+    }
+
+    impl FakeClaude {
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!("ward-claude-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("claude"), FAKE_CLAUDE).unwrap();
+            std::fs::set_permissions(root.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake = Self { root, feed: ClaudeFeed::default(), board: Board::default() };
+            fake.session(1, "busy");
+            fake.session(2, "busy");
+            fake
+        }
+
+        fn dir(&self, n: u32) -> PathBuf {
+            self.root.join(n.to_string())
+        }
+
+        fn session(&self, n: u32, status: &str) {
+            let dir = self.dir(n);
+            std::fs::create_dir_all(dir.join("sessions")).unwrap();
+            let listed = serde_json::json!([{ "sessionId": format!("s{n}"), "cwd": "/w", "kind": "interactive", "status": status, "waitingFor": "permission prompt" }]);
+            std::fs::write(dir.join("agents.json"), listed.to_string()).unwrap();
+            std::fs::write(dir.join("sessions/1.json"), serde_json::json!({ "sessionId": format!("s{n}"), "status": status }).to_string()).unwrap();
+        }
+
+        fn mark(&self, n: u32, file: &str, on: bool) {
+            let path = self.dir(n).join(file);
+            if on { std::fs::write(path, "").unwrap() } else { std::fs::remove_file(path).unwrap() }
+        }
+
+        fn starts(&self, n: u32) -> usize {
+            std::fs::read_to_string(self.dir(n).join("starts")).unwrap_or_default().lines().count()
+        }
+
+        fn look(&mut self, dirs: &[u32]) {
+            let dirs = dirs.iter().map(|n| Some(self.dir(*n).to_string_lossy().into_owned())).collect();
+            self.feed.look_at(&self.root.join("claude"), dirs);
+        }
+
+        /// Applies what lands until only `running` reads have not.
+        fn land(&mut self, running: usize) {
+            while self.feed.running.len() > running {
+                let read = self.feed.land(Duration::from_secs(60)).expect("a read lands");
+                apply_claude(&mut self.board, read, now_ms());
+            }
+        }
+
+        fn row(&self, n: u32) -> Option<&ward_core::Session> {
+            self.board.get(&ward_core::Key::new(Tool::Claude, format!("s{n}")))
+        }
+    }
+
+    impl Drop for FakeClaude {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_dir_that_hangs_is_read_once_and_the_others_go_on_look_after_look() {
+        let mut f = FakeClaude::new("hangs");
+        f.mark(1, "hang", true);
+        for (i, status) in ["busy", "waiting", "busy", "waiting"].into_iter().enumerate() {
+            f.session(1, status);
+            f.session(2, status);
+            f.look(&[1, 2]);
+            f.land(1);
+            assert_eq!(f.row(2).map(|s| s.top_ask().is_some()), Some(status == "waiting"), "look {i}");
+            assert!(f.row(1).is_none() && f.board.partial(Tool::Claude).is_none(), "never read: neither empty nor failed");
+        }
+        assert_eq!(f.starts(2), 4);
+        assert!(f.starts(1) <= 1, "one read at a time");
+
+        f.mark(1, "hang", false);
+        f.land(0);
+        assert!(f.row(1).is_some_and(|s| s.top_ask().is_some()), "it recovers");
+        // Its files changed after that read began, so it is read once more, then rests.
+        f.look(&[1, 2]);
+        f.land(0);
+        f.look(&[1, 2]);
+        assert!(f.feed.running.is_empty());
+        assert_eq!((f.starts(1), f.starts(2)), (2, 4));
+    }
+
+    #[test]
+    fn the_old_answer_of_a_dir_that_hangs_does_not_drop_an_ask_its_hook_holds() {
+        use ward_core::claude_hook::{Arrival, GRACE_MS, HookRequest, arrive};
+        let mut f = FakeClaude::new("held");
+        f.look(&[1, 2]);
+        f.land(0);
+        // The hook's ask is past the grace, and the old answer shows no wait.
+        let config = Some(f.dir(1).to_string_lossy().into_owned());
+        let req = HookRequest { session_id: "s1".into(), cwd: "/w".into(), tool_name: "Bash".into(), tool_input: serde_json::json!({ "command": "ls" }), config, pid: Some(1), ..Default::default() };
+        assert_eq!(arrive(&mut f.board, &req, "cc-1", now_ms() - 2 * GRACE_MS), Arrival::Shown);
+        f.mark(1, "hang", true);
+        f.session(1, "waiting");
+        f.session(2, "waiting");
+        f.look(&[1, 2]);
+        f.land(1);
+        assert!(f.row(2).unwrap().top_ask().is_some());
+        assert_eq!(f.row(1).unwrap().asks.len(), 1, "the ask stays on the rail");
+        assert!(ward_core::claude_hook::take_dropped(&mut f.board).is_empty(), "its hook still waits");
+        f.mark(1, "hang", false);
+        f.land(0);
+        assert_eq!(f.row(1).unwrap().asks[0].id, "cc-1", "and its own answer confirms it");
+    }
+
+    #[test]
+    fn a_dir_that_fails_keeps_its_rows_stale_with_a_note_until_it_answers() {
+        let mut f = FakeClaude::new("fails");
+        f.look(&[1, 2]);
+        f.land(0);
+        f.mark(1, "fail", true);
+        f.session(1, "idle");
+        f.look(&[1, 2]);
+        f.land(0);
+        assert!(f.row(1).unwrap().stale && !f.row(2).unwrap().stale);
+        assert!(f.board.partial(Tool::Claude).is_some());
+        // Read again, and hanging now: still stale when the other dir answers.
+        f.mark(1, "fail", false);
+        f.mark(1, "hang", true);
+        f.session(1, "busy");
+        f.session(2, "waiting");
+        f.look(&[1, 2]);
+        f.land(1);
+        assert!(f.row(1).unwrap().stale && f.board.partial(Tool::Claude).is_some());
+        f.mark(1, "hang", false);
+        f.land(0);
+        assert!(!f.row(1).unwrap().stale && f.board.partial(Tool::Claude).is_none());
+    }
+
+    #[test]
+    fn a_dir_that_goes_away_while_its_read_runs_takes_its_rows_with_it() {
+        let mut f = FakeClaude::new("gone");
+        f.look(&[1, 2]);
+        f.land(0);
+        f.mark(1, "hang", true);
+        f.session(1, "waiting");
+        f.look(&[1, 2]);
+        f.session(2, "waiting");
+        f.look(&[2]);
+        f.land(1);
+        assert!(f.row(1).is_none() && f.row(2).is_some());
+        // Its late answer brings nothing back.
+        f.mark(1, "hang", false);
+        f.land(0);
+        assert!(f.row(1).is_none() && f.row(2).is_some());
+    }
+
+    #[test]
+    fn a_read_that_hangs_ends_by_itself_when_the_rail_is_gone() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut cmd = sh("exec /bin/sleep 60");
+        end_without_us(&mut cmd, Duration::from_secs(1));
+        // Nothing here kills it.
+        assert_eq!(cmd.status().unwrap().signal(), Some(libc::SIGALRM));
+    }
+
     #[test]
     fn a_command_that_finishes_in_time_returns_its_output() {
-        assert_eq!(stdout_within(sh("echo hi"), Duration::from_secs(5)).as_deref(), Ok("hi\n"));
+        assert_eq!(stdout(sh("echo hi"), Duration::from_secs(5)).as_deref(), Ok("hi\n"));
         // More than a pipe buffer holds, so the wait must read while the command runs.
-        let big = stdout_within(sh("head -c 300000 /dev/zero | tr '\\0' a"), Duration::from_secs(5)).expect("big output");
+        let big = stdout(sh("head -c 300000 /dev/zero | tr '\\0' a"), Duration::from_secs(5)).expect("big output");
         assert_eq!(big.len(), 300_000);
     }
 
     #[test]
     fn a_failing_command_is_an_error() {
-        assert!(stdout_within(sh("exit 3"), Duration::from_secs(5)).is_err());
+        assert!(stdout(sh("exit 3"), Duration::from_secs(5)).is_err());
     }
 
     /// A one-request HTTP server: answers with `status` after `delay`, and hands back the
@@ -1708,7 +1987,7 @@ mod tests {
     fn a_hung_command_is_killed_at_the_deadline() {
         let marker = format!("/tmp/ward-deadline-{}", std::process::id());
         let start = Instant::now();
-        let out = stdout_within(sh(&format!("sleep 2; touch {marker}")), Duration::from_millis(200));
+        let out = stdout(sh(&format!("sleep 2; touch {marker}")), Duration::from_millis(200));
         assert!(out.is_err(), "past the deadline is an error: {out:?}");
         assert!(start.elapsed() < Duration::from_secs(1), "returns at the deadline, took {:?}", start.elapsed());
         std::thread::sleep(Duration::from_millis(2500));

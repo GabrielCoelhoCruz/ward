@@ -1,7 +1,7 @@
 //! Claude Code feed failure modes. The shape is the documented `claude agents --json --all`
 //! output (https://code.claude.com/docs/en/agent-view, "List sessions as JSON").
 
-use ward_core::{Board, Jump, Key, State, Tool, claude};
+use ward_core::{Board, Health, Jump, Key, State, Tool, claude};
 use serde_json::json;
 
 fn snap(b: &mut Board, v: serde_json::Value, now: u64) {
@@ -382,4 +382,27 @@ fn a_worktree_or_scratch_folder_reads_as_its_project() {
     assert_eq!(long, "2026-12-04-can-we-make…", "cut at a word, with an ellipsis");
     assert!(long.chars().count() <= ward_core::PLACE_CHARS);
     assert_eq!(place(""), "");
+}
+
+#[test]
+fn a_dir_that_has_not_answered_yet_is_neither_empty_nor_failed() {
+    let read = |dir, answer: Option<Result<serde_json::Value, String>>| claude::DirRead { dir, answer: answer.map(|r| r.map(|v| v.to_string())), taken: 1 };
+    let apply = |b: &mut Board, reads: &[claude::DirRead]| claude::apply_reads(b, reads, &Default::default(), 1).map_err(|e| e.to_string());
+    let mut b = Board::default();
+    apply(&mut b, &[read(None, None), read(t3(), None)]).unwrap();
+    assert_eq!(b.health(Tool::Claude), Health::Unknown, "no answer yet: not live with zero rows");
+    apply(&mut b, &[read(None, Some(Err("exited".into()))), read(t3(), None)]).unwrap();
+    assert_eq!(b.health(Tool::Claude), Health::Unknown, "the other may still answer");
+
+    apply(&mut b, &[read(None, Some(Err("exited".into()))), read(t3(), Some(Ok(json!([interactive("s2", "busy", None)]))))]).unwrap();
+    assert!(matches!(b.health(Tool::Claude), Health::Live { .. }));
+    assert!(b.partial(Tool::Claude).is_some_and(|p| p.what.contains("~/.claude") && !p.what.contains("t3")), "{:?}", b.partial(Tool::Claude));
+
+    // Down, then one dir answers: the rows of the one still being read stay stale until it does.
+    apply(&mut b, &[read(None, Some(Err("exited".into()))), read(t3(), Some(Err("exited".into())))]).unwrap_err();
+    b.set_health(Tool::Claude, Health::Down { since: 1, reason: "claude is missing".into() });
+    apply(&mut b, &[read(None, Some(Ok(json!([])))), read(t3(), None)]).unwrap();
+    assert!(b.get(&Key::new(Tool::Claude, "s2")).unwrap().stale);
+    apply(&mut b, &[read(None, Some(Ok(json!([])))), read(t3(), Some(Ok(json!([interactive("s2", "busy", None)]))))]).unwrap();
+    assert!(!b.get(&Key::new(Tool::Claude, "s2")).unwrap().stale);
 }

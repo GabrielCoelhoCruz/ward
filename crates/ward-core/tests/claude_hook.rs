@@ -423,3 +423,76 @@ fn a_file_edit_carries_the_diff_of_its_own_call_and_a_parallel_call_never_lends_
     claude_hook::answered(&mut b, "cc-2", false, 2_000);
     assert_eq!(claude_hook::change(&b, "cc-2"), None);
 }
+
+fn work() -> claude::ConfigDir {
+    Some("/Users/me/.claude-work".into())
+}
+
+fn read(dir: claude::ConfigDir, answer: Option<Value>, taken: u64) -> claude::DirRead {
+    claude::DirRead { dir, answer: answer.map(|v| Ok(v.to_string())), taken }
+}
+
+fn reads(b: &mut Board, list: Vec<claude::DirRead>, now: u64) {
+    claude::apply_reads(b, &list, &BTreeSet::new(), now).expect("some dir answered or still may");
+}
+
+/// A session of the work dir, with an ask its hook holds since 1,000.
+fn held_in_work(b: &mut Board, pid: Option<u32>) {
+    let req = HookRequest { config: work(), pid, ..bash("s2", "ls") };
+    assert_eq!(claude_hook::arrive(b, &req, "cc-1", 1_000), Arrival::Shown);
+}
+
+#[test]
+fn a_dir_still_being_read_keeps_its_held_ask_and_its_rows_however_long_it_takes() {
+    let late = 1_000 + 10 * claude_hook::GRACE_MS;
+    // With and without a pid: with none, the row does not name its dir.
+    for pid in [Some(42), None] {
+        let mut b = Board::default();
+        reads(&mut b, vec![read(None, Some(json!([])), 1), read(work(), Some(json!([listed("s3", "busy")])), 1)], 1);
+        held_in_work(&mut b, pid);
+        reads(&mut b, vec![read(None, Some(json!([listed("s1", "busy")])), late), read(work(), None, 1)], late);
+        assert!(hook_reply(&b, "s2").is_some(), "the other dir's answer says nothing about this ask");
+        assert!(claude_hook::take_dropped(&mut b).is_empty(), "its hook still waits");
+        assert!(b.get(&key("s1")).is_some(), "the other dir's news shows");
+        assert!(b.get(&key("s3")).is_some_and(|s| !s.stale), "unknown is not stale");
+        assert_eq!(b.partial(Tool::Claude), None, "nor failed");
+
+        // Its answer lands, and does not list the wait: answered in the terminal.
+        reads(&mut b, vec![read(None, Some(json!([])), late), read(work(), Some(json!([listed("s2", "busy")])), late)], late);
+        assert!(hook_reply(&b, "s2").is_none());
+        assert_eq!(claude_hook::take_dropped(&mut b), ["cc-1"]);
+    }
+}
+
+#[test]
+fn each_dir_s_answer_counts_as_of_its_own_time() {
+    // The work dir's read began before the ask and landed long after; the other dir is fresh.
+    let mut b = Board::default();
+    held_in_work(&mut b, Some(42));
+    let late = 1_000 + 10 * claude_hook::GRACE_MS;
+    reads(&mut b, vec![read(None, Some(json!([])), late), read(work(), Some(json!([])), 500)], late);
+    assert!(hook_reply(&b, "s2").is_some(), "a read from before the ask says nothing about it");
+}
+
+#[test]
+fn a_dir_left_out_is_not_one_still_being_read() {
+    let mut b = Board::default();
+    reads(&mut b, vec![read(None, Some(json!([])), 1), read(work(), Some(json!([listed("s3", "busy")])), 1)], 1);
+    held_in_work(&mut b, Some(42));
+    let late = 1_000 + 10 * claude_hook::GRACE_MS;
+    // The folder is gone: its rows go, and only its hook ending takes the held ask away.
+    reads(&mut b, vec![read(None, Some(json!([])), late)], late);
+    assert!(b.get(&key("s3")).is_none());
+    assert!(hook_reply(&b, "s2").is_some());
+}
+
+#[test]
+fn two_dirs_that_share_a_session_do_not_drop_its_ask_between_their_answers() {
+    let mut b = Board::default();
+    held_in_work(&mut b, Some(42));
+    reads(&mut b, vec![read(None, None, 0), read(work(), Some(json!([listed("s2", "waiting")])), 2_000)], 2_100);
+    // The default dir read the same files a moment before the wait began, and lands second.
+    reads(&mut b, vec![read(None, Some(json!([listed("s2", "busy")])), 2_000), read(work(), Some(json!([listed("s2", "waiting")])), 2_000)], 2_200);
+    assert!(hook_reply(&b, "s2").is_some());
+    assert!(claude_hook::take_dropped(&mut b).is_empty());
+}
