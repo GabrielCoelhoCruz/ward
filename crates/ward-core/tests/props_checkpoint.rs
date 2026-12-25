@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tear_pbt::prelude::*;
 use ward_core::checkpoint;
 
-#[path = "support/history.rs"]
-mod history;
+use crate::history;
 
 /// Paths the operations write; `a` and `a/inner` make a file turn into a folder and back.
 const PATHS: [&str; 10] = ["a", "a/inner", "b.txt", "d/x", "d/e/z", "sp ace.txt", "ünï.txt", "-dash", "new\nline", "d"];

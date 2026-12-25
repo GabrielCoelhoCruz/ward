@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ward_core::checkpoint::{self, CheckpointError, DiffStats};
 
-#[path = "support/history.rs"]
-mod history;
+use crate::history;
 
 /// A repository in a fresh temp folder, removed on drop.
 struct Repo {

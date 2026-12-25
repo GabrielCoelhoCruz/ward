@@ -5,7 +5,7 @@
 //! inside quotes, a routine build or test, an in-repo edit in Guard mode. Broken input: TOML the
 //! parser cannot read, a rule added twice.
 
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use ward_core::policy::{PolicyConfig, PolicyMode, ToolCall, Verdict, add_repo_allow_command, add_repo_allow_path};

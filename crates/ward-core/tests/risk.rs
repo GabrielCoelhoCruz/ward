@@ -3,7 +3,7 @@
 //! destinations, payloads run by other programs, SQL comments, quoted globs, environment dumps and
 //! the bound on work per analysis. Each case asserts the level and the reason a person reads.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

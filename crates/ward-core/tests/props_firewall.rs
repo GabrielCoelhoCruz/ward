@@ -3,7 +3,7 @@
 //! shell or the tool accepts, so a bypass session never runs it unseen; safe in-repo work stays
 //! out of the Red Zone; and no input makes the check panic.
 
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
