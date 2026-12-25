@@ -659,6 +659,10 @@ impl Rail {
     pub fn take_finished_runs(&mut self) -> Vec<Finished> {
         let mut finished = Vec::new();
         for (key, started) in std::mem::take(&mut self.running) {
+            // What the run before offered: its Undo would take this run back too.
+            self.diff_stats.remove(&key);
+            self.undo_armed.remove(&key);
+            self.undone.remove(&key);
             if let Some(s) = self.board.get(&key)
                 && !s.stale
                 && matches!(s.base, Base::Idle | Base::Done)
