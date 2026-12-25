@@ -97,6 +97,8 @@ fn a_command_run_in_a_container_is_judged() {
         "docker run -v .:/w -- alpine rm -rf /w/src",
         "docker run -dv .:/w alpine rm -rf /w/src",
         "docker run -itv .:/w alpine rm -rf /w/src",
+        "docker run -dv.:/w alpine rm -rf /w/src",
+        "docker run -v.:/w -p80:80 alpine rm -rf /w/src",
     ]);
     // Nothing of this machine is in these.
     no_danger(&["docker run -it alpine rm -rf /x", "docker run -eLEVEL=1 alpine rm -rf /x", "kubectl exec -it p -- ls /data", "kubectl exec -it p ls /data"]);
@@ -276,13 +278,19 @@ fn a_sed_script_is_read_to_its_end_or_asked_about() {
         "sed '/x/,/y/ I e rm -rf src' notes.txt",
         "sed '/x/ I w .git/hooks/pre-commit' notes.txt",
         "sed '/x/s/a/b/ w .git/hooks/pre-commit' notes.txt",
+        // A `]` that ends `[:alpha:]` does not end the class around it.
+        "sed 's/[[:alpha:]/]/g#/w .git/hooks/pre-commit' notes.txt",
+        "sed -i 's/[[=a=]/]/g#/w .git/hooks/pre-commit' notes.txt",
+        "sed 's/[^][.a.]/]/g#/w .git/hooks/pre-commit' notes.txt",
     ]);
-    for command in ["sed '/x/s/x/y/ e' notes.txt", "sed '/x/s/x/y/e; /y/mp' notes.txt", "sed '/x/m e rm -rf src' notes.txt", "sed '/x/w out.txt; /y/mp' notes.txt", "sed '/x/k' notes.txt", r#"sed -n "$(cat n),+3p" notes.txt"#] {
+    for command in ["sed '/x/s/x/y/ e' notes.txt", "sed '/x/s/x/y/e; /y/mp' notes.txt", "sed '/x/m e rm -rf src' notes.txt", "sed '/x/w out.txt; /y/mp' notes.txt", "sed 's/[[:alpha:]/]/ls#/e' notes.txt", "sed '/x/k' notes.txt", r#"sed -n "$(cat n),+3p" notes.txt"#] {
         assert!(matches!(verdict(command), Verdict::Escalate { .. }), "{command}");
     }
     run(&[
         "sed -n '/x/ I p' notes.txt",
         "sed -n '1~2p' notes.txt",
+        "sed 's/[^/]*$//; s/[[:space:]]*$//' notes.txt",
+        "sed -E 's/[[:alnum:]_/]+/x/g' notes.txt",
         "sed 's/a;w/b/g' notes.txt",
         "sed -n '/^fn a/,/^}/p' src/main.rs",
         "sed -e ':a' -e 'N;$!ba' -e 's/\\n/ /g' notes.txt",
@@ -392,6 +400,8 @@ fn git_in_another_folder_only_reads_this_repo() {
         "git -C src log > ../x",
         "git -C src show HEAD:.env",
         "git -C src reset --hard",
+        "git -C -C -C .git log --output=hooks/pre-commit",
+        "git -C .aws show credentials",
     ]);
     for command in [
         "git -C .git log",
@@ -404,6 +414,10 @@ fn git_in_another_folder_only_reads_this_repo() {
         "git -C src log -p --output=x.txt",
         "git -C src log --outp=x.txt",
         "git -C src diff --ext-diff",
+        "git -C src diff --no-index a b",
+        "git -C src blame --contents a b",
+        "git -C src blame --ignore-revs-file a b",
+        "git -C src diff ../../other/a",
         "git -C src -p log",
         "git -C src -c core.fsmonitor=x status",
         "git -C src --git-dir=/tmp/x status",
@@ -429,13 +443,18 @@ fn git_in_a_folder_with_a_config_of_its_own_asks() {
     }
     std::fs::write(root.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::os::unix::fs::symlink(top.join("out"), root.join("link")).unwrap();
-    let root = root.to_str().unwrap();
     let free = |dir: &str| {
         let input = json!({ "command": format!("git -C {dir} status") });
-        matches!(PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: root, repo_root: Some(root) }), Verdict::Allow { .. })
+        matches!(PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: root.to_str().unwrap(), repo_root: root.to_str() }), Verdict::Allow { .. })
     };
+    std::fs::write(root.join(".env"), "").unwrap();
+    std::os::unix::fs::symlink("../.env", root.join("src/notes")).unwrap();
+    let input = json!({ "command": "git -C src diff --no-index notes /dev/null" });
+    let secret = PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &input, cwd: root.to_str().unwrap(), repo_root: root.to_str() });
+    let root = root.to_str().unwrap();
     let got = [".", "src/deep", root, "nested", "nested/src", "bare", "bare/refs", "link", "../out", ".git"].map(free);
     std::fs::remove_dir_all(&top).unwrap();
+    assert!(matches!(secret, Verdict::Escalate { level: RiskLevel::RedZone, .. }), "{secret:?}");
     assert_eq!(got, [true, true, true, false, false, false, false, false, false, false]);
 }
 
@@ -447,9 +466,24 @@ fn a_command_after_a_failed_cd_runs_where_the_shell_was() {
     std::fs::create_dir_all(&root).unwrap();
     let at = root.to_str().unwrap();
     let judge = |command: &str| PolicyConfig::default().evaluate(&ToolCall { tool_name: "Bash", tool_input: &json!({ "command": command }), cwd: at, repo_root: Some(at) });
-    let got = ["cd missing || cd ..; touch ../etc/f", "cd missing || exit 1; touch f", "cd missing || mkdir -p missing && cd missing; touch f"].map(|c| matches!(judge(c), Verdict::Escalate { level: RiskLevel::RedZone, .. }));
+    let app = root.file_name().unwrap().to_str().unwrap();
+    // `break` and `return` stop nothing outside a loop or a function, and `exit` in a pipe ends only
+    // its own shell.
+    let danger = ["cd missing || cd ..; touch ../etc/f".to_owned()]
+        .into_iter()
+        .chain(["break", "continue", "return", "exit | true", "{ return; }"].map(|stop| format!("cd ..; cd {app}/missing || {stop}; touch ../etc/f")))
+        .chain([format!("cd ..; for i in 1; do (cd {app}/missing || break; touch ../etc/f); done")]);
+    let fine = [
+        "cd missing || exit 1; touch ../etc/f",
+        "for d in a; do cd missing || continue; touch ../etc/f; done",
+        "while true; do if true; then cd missing || break; touch ../etc/f; fi; done",
+        "f() { cd missing || return; touch ../etc/f; }",
+        "cd missing || mkdir -p missing && cd missing; touch f",
+    ];
+    let red = |command: &str| matches!(judge(command), Verdict::Escalate { level: RiskLevel::RedZone, .. });
+    let wrong: Vec<String> = danger.filter(|c| !red(c)).chain(fine.map(str::to_owned).into_iter().filter(|c| red(c))).collect();
     std::fs::remove_dir_all(&root).unwrap();
-    assert_eq!(got, [true, false, false]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Where a `cd` holds, the write after it counts from there.

@@ -1391,6 +1391,8 @@ struct Unit {
 /// A bracket or block keyword still open.
 struct Block {
     by: &'static str,
+    /// The body of a function.
+    body: bool,
     first: usize,
     reads: Option<Range<usize>>,
     at: Cwd,
@@ -1421,7 +1423,15 @@ impl<'a> Walk<'a> {
         self.fresh = false;
         let word = s.words.first().map_or("", |w| w.text.as_str());
         let worked = self.worked.take();
-        if self.last == "||" && matches!(word, "exit" | "return" | "break" | "continue") {
+        // Outside a loop or a function these print a warning and go on.
+        let inside = |own: fn(&Block) -> bool| self.blocks().iter().rev().take_while(|b| b.by != "(").any(own);
+        let stops = match word {
+            "exit" => true,
+            "return" => inside(|b| b.body),
+            "break" | "continue" => inside(|b| matches!(b.by, "for" | "select" | "while" | "until")),
+            _ => false,
+        };
+        if self.last == "||" && stops {
             // `cd x || exit`: past it, the `cd` worked.
             self.doubt = None;
             if let Some(there) = worked {
@@ -1444,8 +1454,9 @@ impl<'a> Walk<'a> {
 
     fn begin(&mut self, by: &'static str, first: usize, reads: Option<Range<usize>>, at: &Cwd) {
         // `f() { … }`: the body runs when the function is called, if it is.
-        let chained = self.chained || (by == "{" && self.last == ")");
-        self.open.push(Block { by, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained });
+        let body = by == "{" && self.last == ")";
+        let chained = self.chained || body;
+        self.open.push(Block { by, body, first, reads, at: at.clone(), list: std::mem::replace(&mut self.list, at.clone()), chained });
         self.chained = false;
     }
 
@@ -2916,9 +2927,11 @@ fn container_run(args: &[&str], compose: bool, ctx: &Ctx, depth: usize, out: &mu
         if a == "--" {
             break;
         }
-        let bare = a.contains('=') || BARE.contains(&a) || (!a.starts_with("--") && (a.len() > 2 && !a[1..].starts_with(|c: char| "ditTPq".contains(c)) || a[1..].chars().all(|c| "ditTPq".contains(c))));
-        // `-v`, `-dv`: past the letters that take no value.
-        mounts |= a.strip_prefix('-').is_some_and(|l| l.trim_start_matches(['d', 'i', 't', 'T', 'P', 'q']).starts_with('v')) || a.starts_with("--volume") || a.starts_with("--mount");
+        // `-v`, `-dv`, `-dv.:/w`: past the letters that take no value stands one that does, and maybe
+        // its value.
+        let short = a.strip_prefix('-').filter(|l| !l.starts_with('-')).map(|l| l.trim_start_matches(['d', 'i', 't', 'T', 'P', 'q']));
+        let bare = a.contains('=') || BARE.contains(&a) || short.is_some_and(|l| l.len() != 1);
+        mounts |= short.is_some_and(|l| l.starts_with('v')) || a.starts_with("--volume") || a.starts_with("--mount");
         if let Some(program) = a.strip_prefix("--entrypoint") {
             entry = program.strip_prefix('=').or_else(|| args.get(i).copied());
         }
@@ -3034,11 +3047,14 @@ fn network(name: &str, args: &[&str], pos: &[&str], ctx: &Ctx, at: &Cwd, depth: 
     }
 }
 
+/// The options of git itself, before its subcommand, that take the next word as their value.
+const GIT_VALUED: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"];
+
 /// Where git's subcommand stands in `args`, after git's own options (`-C path`, `-c key=value`).
 pub(crate) fn git_sub(args: &[&str]) -> usize {
     let mut i = 0;
     while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
-        i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+        i += 1 + usize::from(GIT_VALUED.contains(a));
     }
     i.min(args.len())
 }
@@ -3062,14 +3078,25 @@ fn options<'a>(args: &[&'a str], valued: &[&'static str]) -> Vec<&'a str> {
     out
 }
 
-/// The folder git runs in after its `-C` options, from `dir`. `None` when ward cannot tell.
-fn git_dir(args: &[&str], dir: Option<&str>, ctx: &Ctx) -> Option<String> {
-    let values = args[..git_sub(args)].windows(2).filter(|w| w[0] == "-C").map(|w| w[1]);
-    values.fold(dir.map(str::to_owned), |dir, v| resolve(v, dir.as_deref(), ctx.home.as_deref()).filter(|d| ctx.budget.spend(d.len())))
+/// The folders the `-C` options of git name, each from the one before.
+fn git_folders<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        if *a == "-C" {
+            out.extend(args.get(i + 1));
+        }
+        i += 1 + usize::from(GIT_VALUED.contains(a));
+    }
+    out
 }
 
-/// `git -C dir …` only reads this repo: a reading command, with no option that writes a file or
-/// starts a program, in a folder of the repo that is not git's own, holds no repo and lies in none
+/// The folder git runs in after its `-C` options, from `dir`. `None` when ward cannot tell.
+fn git_dir(args: &[&str], dir: Option<&str>, ctx: &Ctx) -> Option<String> {
+    git_folders(args).into_iter().fold(dir.map(str::to_owned), |dir, v| resolve(v, dir.as_deref(), ctx.home.as_deref()).filter(|d| ctx.budget.spend(d.len())))
+}
+
+/// `git -C dir …` only reads this repo: a reading command, with no option that writes a file, starts
+/// a program or reads a file git does not track, in a folder of the repo that is not git's own, holds no repo and lies in none
 /// (another repo has another config, which may name programs).
 fn git_reads_here(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
     let i = git_sub(args);
@@ -3082,7 +3109,7 @@ fn git_reads_here(args: &[&str], ctx: &Ctx, at: &Cwd) -> bool {
         }
     }
     let reads = matches!(args.get(i), Some(&("status" | "diff" | "log" | "show" | "rev-parse" | "blame" | "ls-files" | "describe" | "shortlog" | "merge-base")));
-    if !reads || args[i..].iter().any(|a| a.starts_with("--ou") || a.starts_with("--ext")) || at.lost || !at.maybe.is_empty() {
+    if !reads || args[i..].iter().any(|a| ["--ou", "--ext", "--no-in", "--cont", "--ignore-r"].iter().any(|o| a.starts_with(o))) || at.lost || !at.maybe.is_empty() {
         return false;
     }
     let (Some(root), Some(dir)) = (ctx.real_root.as_deref(), git_dir(args, at.dir.as_deref(), ctx).and_then(|d| ctx.budget.real(&d))) else { return false };
@@ -3170,7 +3197,7 @@ fn git(args: &[&str], ctx: &Ctx, at: &Cwd, depth: usize, out: &mut Vec<RiskFindi
         if let Some(line) = setting.filter(|_| *a == "-c").and_then(setting_runs) {
             nested(line, ctx, at, depth, out);
         }
-        i += if matches!(*a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env") { 2 } else { 1 };
+        i += 1 + usize::from(GIT_VALUED.contains(a));
     }
     if args[..i.min(args.len())].contains(&"-C") && !git_reads_here(args, ctx, at) {
         caution(out, C::ScopeEscape, "git in another folder", "runs git in a folder named by -C");
@@ -3956,9 +3983,11 @@ fn paths(name: &str, args: &[&str], s: &Simple, ctx: &Ctx, at: &Cwd, out: &mut V
         let shell = f.writes.len();
         roles(name, args, ctx.budget, &mut f);
         if name == "git" {
-            // What git writes counts from the folder `-C` names; the shell's redirects do not.
-            for dir in args[..git_sub(args)].windows(2).filter(|w| w[0] == "-C").map(|w| w[1]).collect::<Vec<_>>().iter().rev() {
-                for w in f.writes[shell..].iter_mut().filter(|w| !w.starts_with(['/', '~', '$', '`'])) {
+            // The files git names count from the folder of `-C`; the shell's redirects do not. A
+            // `HEAD:.env` is no path of this folder.
+            for dir in git_folders(args).iter().rev() {
+                let reads = f.reads.iter_mut().filter(|w| !w.contains(':'));
+                for w in f.writes[shell..].iter_mut().chain(reads).filter(|w| !w.starts_with(['/', '~', '$', '`'])) {
                     if !ctx.budget.spend(dir.len() + w.len()) {
                         return;
                     }
@@ -4624,19 +4653,19 @@ struct SedScript {
     lead: u8,
 }
 
-/// Reads `script`. A delimiter inside `[…]` is a letter to some versions of `sed` and ends the
-/// pattern for others, so a script with a bracket is read both ways.
+/// Reads `script`. A delimiter inside `[…]` is a letter to today's versions of `sed` and ends the
+/// pattern for old ones, so what a script with a bracket runs or writes in either reading counts; the
+/// first says whether it reads to its end.
 fn sed_script(script: &str) -> SedScript {
     let mut read = SedReader { t: script, b: script.as_bytes(), i: 0, brackets: true, out: SedScript::default() };
     read.out.whole = read.commands().is_some();
     let mut out = read.out;
     if script.contains('[') {
         let mut read = SedReader { t: script, b: script.as_bytes(), i: 0, brackets: false, out: SedScript::default() };
-        read.out.whole = read.commands().is_some();
+        read.commands();
         out.reads.extend(read.out.reads);
         out.writes.extend(read.out.writes);
         out.runs.extend(read.out.runs);
-        out.whole |= read.out.whole;
         out.addressed |= read.out.addressed;
     }
     out
@@ -4803,6 +4832,12 @@ impl SedReader<'_> {
                 self.i += usize::from(self.peek() == b']');
                 while self.i < self.b.len() && self.b[self.i] != b']' {
                     self.i += 1;
+                    // `[:alpha:]`, `[=a=]` and `[.a.]` in the class end with a `]` of their own.
+                    let kind = self.peek();
+                    if self.b[self.i - 1] == b'[' && matches!(kind, b':' | b'=' | b'.') {
+                        let from = self.i + 1;
+                        self.i = self.b[from..].windows(2).position(|w| w == [kind, b']']).map_or(self.b.len(), |k| from + k + 2);
+                    }
                 }
                 self.i += 1;
             }
