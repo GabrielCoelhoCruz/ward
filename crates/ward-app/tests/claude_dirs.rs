@@ -41,7 +41,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
-fn a_folder_that_hung_is_not_read_again_at_once_when_its_files_change() {
+fn a_folder_that_keeps_hanging_is_not_read_again_at_once_when_its_files_change() {
     let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let home = std::env::temp_dir().join(format!("ward-claude-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -49,7 +49,7 @@ fn a_folder_that_hung_is_not_read_again_at_once_when_its_files_change() {
         std::fs::write(home.join("bin/claude"), FAKE).unwrap();
         std::fs::set_permissions(home.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_folder_that_hung_is_not_read_again_at_once_when_its_files_change", "--nocapture"])
+            .args(["--exact", "a_folder_that_keeps_hanging_is_not_read_again_at_once_when_its_files_change", "--nocapture"])
             .env(CHILD, &home)
             .env("HOME", &home)
             .env("PATH", format!("{}:/usr/bin:/bin", home.join("bin").display()))
@@ -60,6 +60,10 @@ fn a_folder_that_hung_is_not_read_again_at_once_when_its_files_change() {
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         return;
     };
+    // Never the real sessions, nor the real `claude`.
+    assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+    assert!(home.starts_with(std::env::temp_dir()), "{home:?} is not a throwaway folder");
+    assert_eq!(feeds::find_on_path("claude"), Some(home.join("bin/claude")));
     let (hangs, healthy) = (home.join(".claude"), home.join(".claude-work"));
     session(&hangs, "s1", None);
     session(&healthy, "s2", None);
@@ -74,16 +78,16 @@ fn a_folder_that_hung_is_not_read_again_at_once_when_its_files_change() {
 
     std::fs::write(hangs.join("hang"), "").unwrap();
     session(&hangs, "s1", Some("permission prompt"));
-    wait_for("the hanging read to fail", || board.lock().unwrap().partial(Tool::Claude).is_some());
+    wait_for("the first hang to end", || board.lock().unwrap().partial(Tool::Claude).is_some());
     let hung = starts(&hangs);
+    session(&hangs, "s1", None);
+    wait_for("the second hang to start", || starts(&hangs) == hung + 1);
 
-    // Its files go on changing, and so do the healthy folder's.
-    for ask in [Some("permission prompt"), None, Some("input needed")] {
-        session(&hangs, "s1", ask);
-        session(&healthy, "s2", ask);
-        wait_for("the healthy folder's news", || row("s2").is_some_and(|s| s.top_ask().map(|a| a.summary.clone()).as_deref() == ask));
-        assert_eq!(starts(&hangs), hung, "its next read waits");
-        assert!(row("s1").is_some_and(|s| s.stale), "its row stays, stale");
-        assert!(board.lock().unwrap().partial(Tool::Claude).is_some(), "with the note");
-    }
+    // Both folders change; the feed sees it when this hang ends.
+    session(&hangs, "s1", Some("input needed"));
+    session(&healthy, "s2", Some("permission prompt"));
+    wait_for("the healthy folder's ask", || row("s2").is_some_and(|s| s.top_ask().is_some()));
+    assert_eq!(starts(&hangs), hung + 1, "its next read waits");
+    assert!(row("s1").is_some_and(|s| s.stale), "its row stays, stale");
+    assert!(board.lock().unwrap().partial(Tool::Claude).is_some(), "with the note");
 }

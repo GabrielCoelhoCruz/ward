@@ -134,11 +134,13 @@ const CLAUDE_SAFETY: Duration = Duration::from_secs(30);
 /// The safety interval of a quiet dir: one with no session or job file, or whose last safety read
 /// printed what the read before it printed. The 500 ms look still catches each file change.
 const CLAUDE_SAFETY_QUIET: Duration = Duration::from_secs(300);
-/// A dir whose read hung rests this long before the next one, even when its files change: the dirs
-/// are read one after another, so each hang holds up the others. Doubles while it keeps hanging.
+/// A dir whose last two reads hung rests this long before the next one, even when its files change:
+/// the dirs are read one after another, so each hang holds up the others. Doubles at each further
+/// hang. A dir with no other to hold up never rests.
 const CLAUDE_HUNG_PAUSE: Duration = Duration::from_secs(30);
-/// The longest rest. The others are then held up at most 10 s in 130, and a dir that recovers
-/// shows within 2 minutes; until then its rows are stale, so the rail cannot answer their asks.
+/// The longest rest: one dir that hangs then holds up the others about 10 s in 130. Until its next
+/// good read its rows are stale, so the rail cannot answer their asks; a longer rest would only
+/// draw that out.
 const CLAUDE_HUNG_PAUSE_MAX: Duration = Duration::from_secs(120);
 
 /// Runs `claude agents` for a config dir only when that dir's session or job files say its answer
@@ -273,36 +275,59 @@ struct Watched {
     out: Option<Result<String, String>>,
     /// The last read of unchanged files printed what the read before it printed.
     steady: bool,
-    /// The rest after the last read, which hung; zero when it did not.
-    pause: Duration,
+    /// Its files changed since the last read, even if they changed back.
+    changed: bool,
+    /// How many reads in a row hung, up to the last.
+    hangs: u32,
     /// When the last read ended.
     ended: Millis,
 }
 
 impl Watched {
     /// The dir needs a new `claude agents`: never read, its files changed, or its safety interval
-    /// passed (long when the dir is quiet). Never while it rests after a read that hung.
+    /// passed (long when the dir is quiet). Never while it rests after reads that hung.
     fn due(&self, state: &WatchState, now: Millis) -> bool {
         // A clock set back ends the rest rather than stretching it.
-        if now.checked_sub(self.ended).is_some_and(|rested| rested < self.pause.as_millis() as Millis) {
+        if now.checked_sub(self.ended).is_some_and(|rested| rested < self.pause().as_millis() as Millis) {
             return false;
         }
         let quiet = self.steady || (state.sessions.is_empty() && state.jobs.is_empty());
         let interval = if quiet { CLAUDE_SAFETY_QUIET } else { CLAUDE_SAFETY };
-        self.state.as_ref() != Some(state) || now.saturating_sub(self.at) >= interval.as_millis() as Millis
+        self.changed || self.state.as_ref() != Some(state) || now.saturating_sub(self.at) >= interval.as_millis() as Millis
     }
 
     /// Keeps a read of `state` taken at `at` that printed `out`.
     fn record(&mut self, state: WatchState, at: Millis, out: Result<String, String>) {
         self.steady = self.state.as_ref() == Some(&state) && self.out.as_ref() == Some(&out);
-        (self.state, self.at, self.out) = (Some(state), at, Some(out));
+        (self.state, self.at, self.out, self.changed) = (Some(state), at, Some(out), false);
     }
 
-    /// Notes that the read just kept ended at `now` after `took`. A failure at the deadline hung.
+    /// Notes that the read just kept ended at `now` after `took`. Any failed read that took the
+    /// whole deadline counts as a hang, whatever its error says.
     fn rest(&mut self, took: Duration, now: Millis) {
         let hung = took >= CLAUDE_DEADLINE && matches!(self.out, Some(Err(_)));
         self.ended = now;
-        self.pause = if hung { (self.pause * 2).clamp(CLAUDE_HUNG_PAUSE, CLAUDE_HUNG_PAUSE_MAX) } else { Duration::ZERO };
+        self.hangs = if hung { self.hangs.saturating_add(1) } else { 0 };
+    }
+
+    /// The rest its hangs call for: none after a single one, which may be just a slow read.
+    fn pause(&self) -> Duration {
+        match self.hangs {
+            0 | 1 => Duration::ZERO,
+            n => CLAUDE_HUNG_PAUSE.saturating_mul(1 << (n - 2).min(8)).min(CLAUDE_HUNG_PAUSE_MAX),
+        }
+    }
+}
+
+/// Takes one look at `dirs` into what the feed keeps of each.
+fn looked(watched: &mut HashMap<claude::ConfigDir, Watched>, dirs: &[(claude::ConfigDir, WatchState)]) {
+    watched.retain(|d, _| dirs.iter().any(|(k, _)| k == d));
+    for (dir, state) in dirs {
+        let Some(w) = watched.get_mut(dir) else { continue };
+        w.changed |= w.state.as_ref() != Some(state);
+        if dirs.len() == 1 {
+            w.hangs = 0;
+        }
     }
 }
 
@@ -312,7 +337,7 @@ fn read_claude(watched: &mut HashMap<claude::ConfigDir, Watched>) -> Result<Opti
     let bin = find_on_path("claude").ok_or_else(problem::claude_missing)?;
     let taken = now_ms();
     let dirs: Vec<(claude::ConfigDir, WatchState)> = claude_dirs().into_iter().map(|d| (d.clone(), watch_state(&config_path(&d)))).collect();
-    watched.retain(|d, _| dirs.iter().any(|(k, _)| k == d));
+    looked(watched, &dirs);
     if !dirs.iter().any(|(d, state)| watched.get(d).is_none_or(|w| w.due(state, taken))) {
         return Ok(None);
     }
@@ -1053,31 +1078,99 @@ mod tests {
         assert!(watched.due(&busy, t + ms(CLAUDE_SAFETY)));
     }
 
+    /// What the feed keeps of the first of `dirs` config dirs, whose files are at version `n`.
+    struct Rested {
+        watched: HashMap<claude::ConfigDir, Watched>,
+        dirs: usize,
+        now: Millis,
+    }
+
+    impl Rested {
+        fn new(dirs: usize) -> Self {
+            Self { watched: HashMap::from([(None, Watched::default())]), dirs, now: 1_000_000 }
+        }
+
+        fn state(n: u128) -> WatchState {
+            WatchState { jobs: vec![("x".into(), n)], ..WatchState::default() }
+        }
+
+        /// One look, `after` seconds from the last step: is a read due?
+        fn due(&mut self, n: u128, after: Millis) -> bool {
+            self.now += after * 1_000;
+            let dirs: Vec<_> = (0..self.dirs).map(|i| ((i > 0).then(|| format!("/h/.claude-{i}")), Self::state(n))).collect();
+            looked(&mut self.watched, &dirs);
+            self.watched[&None].due(&dirs[0].1, self.now)
+        }
+
+        fn read(&mut self, n: u128, out: Result<&str, &str>, took: Duration) {
+            let w = self.watched.get_mut(&None).unwrap();
+            w.record(Self::state(n), self.now, out.map(str::to_owned).map_err(str::to_owned));
+            self.now += took.as_millis() as Millis;
+            w.rest(took, self.now);
+        }
+
+        fn hang(&mut self, n: u128) {
+            self.read(n, Err("no answer in 10 s"), CLAUDE_DEADLINE);
+        }
+    }
+
     #[test]
-    fn a_dir_that_hangs_rests_longer_each_time_up_to_a_cap_until_a_read_ends_in_time() {
-        let state = |n| WatchState { jobs: vec![("x".into(), n)], ..WatchState::default() };
-        let mut watched = Watched::default();
-        let mut now = 1_000_000;
-        // Reads that hang, with the files changing all the time.
-        for (n, rest) in [30, 60, 120, 120, 120].into_iter().enumerate() {
-            assert!(watched.due(&state(n as u128), now));
-            watched.record(state(n as u128), now, Err("no answer in 10 s".into()));
-            now += 10_000;
-            watched.rest(CLAUDE_DEADLINE, now);
-            assert!(!watched.due(&state(99), now + rest * 1_000 - 1), "rests {rest} s after hang {n}");
-            now += rest * 1_000;
+    fn one_slow_read_costs_what_it_did_and_the_rest_starts_at_the_second_hang_in_a_row() {
+        let quick = Duration::from_millis(400);
+        let mut r = Rested::new(2);
+        r.hang(1);
+        assert!(r.due(2, 1), "a change after one hang is read at the next look");
+        for rest in [30, 60, 120, 120] {
+            r.hang(2);
+            assert!(!r.due(3, rest - 1), "rests {rest} s");
+            assert!(r.due(3, 1), "for {rest} s and no longer");
         }
-        // One that ends in time, with an answer or a failure, clears the rest.
-        let failed = || Err("exited with 3".to_owned());
-        for (out, took) in [(Ok("[]".to_owned()), Duration::from_millis(400)), (Ok("[]".to_owned()), CLAUDE_DEADLINE), (failed(), Duration::from_millis(400))] {
-            watched.record(state(50), now, out);
-            watched.rest(took, now);
-            assert!(watched.due(&state(51), now + 500), "a change is read at the next look");
-            watched.record(state(50), now, failed());
-            watched.rest(CLAUDE_DEADLINE, now);
-            assert!(!watched.due(&state(51), now + 29_999) && watched.due(&state(51), now + 30_000), "the next hang starts from 30 s");
+        // A read that ends any other way clears it: an answer, one at the deadline too, or a quick failure.
+        for (out, took) in [(Ok("[]"), quick), (Ok("[]"), CLAUDE_DEADLINE), (Err("exited with 3"), quick)] {
+            r.hang(4);
+            r.hang(4);
+            assert!(!r.due(5, 1));
+            r.due(5, 120);
+            r.read(5, out, took);
+            assert!(r.due(6, 1), "a change is read at the next look");
+            r.hang(6);
+            assert!(r.due(7, 1), "and the next hang is a first one");
+            r.read(7, Ok("[]"), quick);
         }
-        assert!(watched.due(&state(51), now - 1), "a clock set back does not stretch the rest");
+        r.hang(8);
+        r.hang(8);
+        r.now -= 60_000;
+        assert!(r.due(9, 0), "a clock set back does not stretch the rest");
+    }
+
+    #[test]
+    fn a_dir_with_no_other_to_hold_up_never_rests() {
+        let mut r = Rested::new(1);
+        for n in 0..5 {
+            r.hang(n);
+            assert!(r.due(n + 1, 1), "hang {n}");
+        }
+        // Nor when the other dirs go away while it rests.
+        let mut r = Rested::new(2);
+        r.hang(1);
+        r.hang(1);
+        assert!(!r.due(2, 1));
+        r.dirs = 1;
+        assert!(r.due(2, 1));
+    }
+
+    #[test]
+    fn a_change_that_came_and_went_while_a_dir_rested_is_read_once_when_the_rest_ends() {
+        let mut r = Rested::new(2);
+        r.hang(1);
+        r.hang(1);
+        assert!(!r.due(2, 1), "it changes");
+        assert!(!r.due(1, 1), "and changes back");
+        assert!(r.due(1, 28), "the rest ends");
+        r.hang(1);
+        // Quiet from here on: only the safety read of a quiet dir, as before.
+        assert!(!r.due(1, 200));
+        assert!(r.due(1, 100));
     }
 
     #[test]

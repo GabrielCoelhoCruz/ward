@@ -423,3 +423,19 @@ fn a_file_edit_carries_the_diff_of_its_own_call_and_a_parallel_call_never_lends_
     claude_hook::answered(&mut b, "cc-2", false, 2_000);
     assert_eq!(claude_hook::change(&b, "cc-2"), None);
 }
+
+#[test]
+fn an_ask_with_no_pid_stays_with_its_hook_while_its_own_config_dir_cannot_be_read() {
+    let work = || Some("/Users/me/.claude-work".to_owned());
+    let late = 1_000 + 10 * claude_hook::GRACE_MS;
+    let held_after = |config: Option<String>, work_read: Result<String, String>| {
+        let mut b = Board::default();
+        assert_eq!(claude_hook::arrive(&mut b, &HookRequest { config, pid: None, ..bash("s1", "ls") }, "cc-1", 1_000), Arrival::Shown);
+        assert_eq!(b.get(&key("s1")).unwrap().jump, Jump::None, "with no pid there is no terminal to open");
+        claude::apply_snapshots(&mut b, &[(None, Ok("[]".into())), (work(), work_read)], late).unwrap();
+        (hook_reply(&b, "s1").is_some(), claude_hook::take_dropped(&mut b).len())
+    };
+    assert_eq!(held_after(work(), Err("no answer in 10 s".into())), (true, 0), "the default dir's answer says nothing about it");
+    assert_eq!(held_after(work(), Ok("[]".into())), (false, 1), "its own dir's answer does");
+    assert_eq!(held_after(None, Err("no answer in 10 s".into())), (false, 1), "one that names no dir is the default's, as before");
+}
