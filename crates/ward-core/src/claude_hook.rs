@@ -121,6 +121,20 @@ pub enum Arrival {
 /// not listed the session yet. A question the rail cannot answer in one click, and a session the
 /// user removed, pass.
 pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Arrival {
+    arrive_with(board, req, change_of(req), id, now)
+}
+
+/// The change `req`'s file edit makes to the file as it is now. It reads the file and diffs it,
+/// which takes milliseconds for a long one, so the rail runs it off the UI thread. `None` for any
+/// other call, for an edit the rail cannot read, and for an ask [`arrive`] would pass.
+pub fn change_of(req: &HookRequest) -> Option<Change> {
+    shape_of(req)?;
+    context::claude_change(&req.tool_name, &req.tool_input, &req.cwd)
+}
+
+/// [`arrive`] with `change`: [`change_of`] this same `req`, or `None` when it was not made in time,
+/// which shows as an edit the rail cannot read.
+pub fn arrive_with(board: &mut Board, req: &HookRequest, change: Option<Change>, id: &str, now: Millis) -> Arrival {
     let Some((kind, summary, shape)) = shape_of(req) else { return Arrival::Pass };
     let key = Key::new(Tool::Claude, req.session_id.clone());
     let jump = match req.pid {
@@ -135,7 +149,7 @@ pub fn arrive(board: &mut Board, req: &HookRequest, id: &str, now: Millis) -> Ar
     let reply = Reply { route: Route::Claude { session: req.session_id.clone(), ask: id.to_owned() }, shape };
     s.asks.push(Ask { id: id.to_owned(), kind, summary, since: now, live: true, reply: Some(reply) });
     board.hooks.quiet.remove(&key);
-    hold(board, id, key, context::claude_change(&req.tool_name, &req.tool_input, &req.cwd), req.red_zone.clone());
+    hold(board, id, key, change, req.red_zone.clone());
     Arrival::Shown
 }
 
