@@ -257,10 +257,12 @@ impl PolicyConfig {
         };
         let place = Place::of(call);
         let workdir = ["workdir", "cwd", "dir"].iter().find_map(|k| call.tool_input.get(k).and_then(Value::as_str));
-        let cwd = workdir.and_then(|w| risk::resolve(w, Some(&place.cwd), place.home.as_deref())).unwrap_or_else(|| place.cwd.clone());
+        let cwd = workdir.and_then(|w| place.resolve(w)).unwrap_or_else(|| place.cwd.clone());
         let opened: Vec<String> = self.allow_paths.iter().map(|r| expand(r, &place)).collect();
         let budget = &Budget::new(place.root.as_deref());
-        let pipes = risk::assess_within(&command, Some(&cwd), place.root.as_deref(), &self.protected_branches, &opened, budget);
+        // Past a link a tool may go by the link's name or by its target: the command is judged from both.
+        let far = workdir.and_then(|w| place.past_link(w));
+        let pipes: Vec<_> = [Some(cwd), far].iter().flatten().flat_map(|cwd| risk::assess_within(&command, Some(cwd), place.root.as_deref(), &self.protected_branches, &opened, budget)).collect();
 
         let deny: Vec<(&String, Rule)> = self.deny_commands.iter().map(|r| (r, Rule::new(r))).collect();
         for c in pipes.iter().flat_map(|p| &p.commands) {
@@ -789,6 +791,10 @@ impl Place {
     fn resolve(&self, path: &str) -> Option<String> {
         risk::resolve(path, Some(&self.cwd), self.home.as_deref())
     }
+
+    fn past_link(&self, path: &str) -> Option<String> {
+        risk::past_link(path, Some(&self.cwd), self.home.as_deref(), &self.budget)
+    }
 }
 
 /// `~/` in a path rule as the call's home folder, so it matches resolved paths.
@@ -821,17 +827,23 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
     let mut out = Vec::new();
     // A write lands where its symlinks point ([`Budget::real`]); a dangling link reads as unknown.
     // A read is checked for secrets and deny rules where its links point too.
-    let path = |raw: &str, folder: bool| {
-        let resolved = place.resolve(raw);
+    let target = |path: &str, raw: &str, folder: bool| {
+        let resolved = place.resolve(path);
         let real = resolved.as_deref().and_then(|p| place.budget.real(p));
         let scope = if write { real.clone() } else { resolved.clone() };
         let named = resolved.unwrap_or_else(|| raw.to_owned());
         Target { shown: raw.to_owned(), probe: real.unwrap_or_else(|| named.clone()), scope, named, folder }
     };
+    // Past a link, `..` is the folder above its target to the system, and the link's own to some tools:
+    // both count.
+    let path = |raw: &str, folder: bool| {
+        let far = place.past_link(raw);
+        [Some(raw.to_owned()), far].into_iter().flatten().map(|p| target(&p, raw, folder)).collect::<Vec<_>>()
+    };
     let folder = matches!(call.tool_name, "Glob" | "glob" | "Grep" | "grep" | "LS" | "list");
     for key in ["file_path", "filePath", "path", "notebook_path", "notebookPath"] {
         if let Some(raw) = text(key) {
-            out.push(path(raw, folder));
+            out.extend(path(raw, folder));
         }
     }
     let base = text("path").unwrap_or(".");
@@ -842,8 +854,13 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             let literal: Vec<&str> = comps.iter().take_while(|c| !c.contains(['*', '?', '[', '{'])).copied().collect();
             let plain: Vec<String> = comps.iter().map(|c| c.replace(['*', '?', '[', ']', '{', '}'], "")).filter(|c| !c.is_empty()).collect();
             let join = |rest: &str| if rest.starts_with('/') || rest.starts_with('~') { rest.to_owned() } else { format!("{base}/{rest}") };
-            let scope = place.resolve(&join(&literal.join("/")));
-            let probe = place.resolve(&join(&plain.join("/"))).unwrap_or_else(|| raw.to_owned());
+            let (from, all) = (join(&literal.join("/")), join(&plain.join("/")));
+            if let Some(far) = place.past_link(&from) {
+                let probe = place.past_link(&all).unwrap_or_else(|| far.clone());
+                out.push(Target { shown: raw.to_owned(), scope: Some(far), named: probe.clone(), probe, folder: true });
+            }
+            let scope = place.resolve(&from);
+            let probe = place.resolve(&all).unwrap_or_else(|| raw.to_owned());
             out.push(Target { shown: raw.to_owned(), scope, named: probe.clone(), probe, folder: true });
         }
     }
@@ -855,7 +872,7 @@ fn targets(call: &ToolCall<'_>, place: &Place, write: bool) -> Vec<Target> {
             _ => continue,
         };
         for file in patch_files(&patch).into_iter().take(MAX_FILES + 1) {
-            out.push(path(&file, false));
+            out.extend(path(&file, false));
         }
     }
     out
