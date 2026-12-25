@@ -31,6 +31,7 @@ ureq = "~3.5.2"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+ward-core = { workspace = true, features = ["count-runs"] }
 tear-pbt.workspace = true
 
 # The new-ask alert's sound when the rail cannot post a notification (it runs unbundled).

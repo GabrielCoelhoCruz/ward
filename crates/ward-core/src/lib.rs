@@ -737,11 +737,6 @@ pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>
     if same.is_empty() {
         return name;
     }
-    // The last `k` folders of `p`, each as written and with its hash dropped.
-    let tails = |p: &[&str], k: usize| {
-        let tail = &p[p.len().saturating_sub(k)..];
-        (tail.join("/"), tail.iter().map(|f| unhashed(f)).collect::<Vec<_>>().join("/"))
-    };
     for k in 2..=own.len() {
         let (raw, short) = tails(&own, k);
         // A label that no other path's last `k` folders read as, either way: then the labels of
@@ -756,6 +751,53 @@ pub fn place_name_among<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>
         }
     }
     path.to_owned()
+}
+
+/// [`place_name_among`] of each of `paths` among them all, in order. It counts the labels of each
+/// name's folders once, where naming one path at a time compares every pair.
+pub fn place_names(paths: &[String]) -> Vec<String> {
+    let folders: Vec<Vec<&str>> = paths.iter().map(|p| p.split('/').filter(|f| !f.is_empty()).collect()).collect();
+    let names: Vec<String> = paths.iter().map(|p| place_name(p)).collect();
+    // The different folders with each name: two spellings of one path are one folder.
+    let mut same: BTreeMap<&str, BTreeSet<&[&str]>> = BTreeMap::new();
+    for (name, own) in names.iter().zip(&folders) {
+        same.entry(name).or_default().insert(own);
+    }
+    let mut labels: BTreeMap<&[&str], String> = BTreeMap::new();
+    for (name, mut open) in same {
+        if open.len() == 1 {
+            labels.extend(open.into_iter().map(|own| (own, name.to_owned())));
+            continue;
+        }
+        let all = open.clone();
+        for k in 2.. {
+            open.retain(|own| own.len() >= k);
+            if open.is_empty() {
+                break;
+            }
+            // How many folders read as each label in their last `k`, either way.
+            let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+            for (raw, short) in all.iter().filter(|p| p.len() >= k).map(|p| tails(p, k)) {
+                if raw != short {
+                    *taken.entry(raw).or_default() += 1;
+                }
+                *taken.entry(short).or_default() += 1;
+            }
+            open.retain(|own| {
+                let (raw, short) = tails(own, k);
+                let Some(label) = [short, raw].into_iter().find(|label| taken[label] == 1) else { return true };
+                labels.insert(own, label);
+                false
+            });
+        }
+    }
+    paths.iter().zip(&folders).map(|(path, own)| labels.get(own.as_slice()).unwrap_or(path).clone()).collect()
+}
+
+/// The last `k` folders of `path`, each as written and with its hash dropped.
+fn tails(path: &[&str], k: usize) -> (String, String) {
+    let tail = &path[path.len().saturating_sub(k)..];
+    (tail.join("/"), tail.iter().map(|f| unhashed(f)).collect::<Vec<_>>().join("/"))
 }
 
 /// `folder` without a trailing `-` and 8 or more hex digits.
