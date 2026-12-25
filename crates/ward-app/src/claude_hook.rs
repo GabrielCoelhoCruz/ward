@@ -10,7 +10,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use ward_core::claude_hook::{self, Agent, Arrival, Control, HookReply, HookRequest};
@@ -48,6 +48,14 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 /// A hook that stops reading must not hold up an answer.
 const WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How long a file edit's ask waits for its change. A long file takes milliseconds, so past this a
+/// read hangs (a dead network mount), and the ask shows without a change: it offers **Open session**.
+const CHANGE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The file edits that can wait for their change at once, far more than agents ask in one go. One
+/// past it shows without a change.
+const CHANGE_QUEUE: usize = 256;
 
 // ---------------------------------------------------------------- the hook
 
@@ -226,7 +234,7 @@ pub type Demo = Arc<dyn Fn() + Send + Sync>;
 /// ask when `ward try` asks for it.
 pub fn serve(sink: Sink, demo: Demo) -> Result<(), String> {
     let path = socket_path();
-    let server = Server::start_full(&path, sink, None, Some(demo)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let server = Server::start_full(&path, sink, None, Some(demo), Box::new(claude_hook::change_of)).map_err(|e| format!("{}: {e}", path.display()))?;
     SERVER.set(server).map_err(|_| "the hook server already runs".to_owned())
 }
 
@@ -240,7 +248,7 @@ pub struct Server {
     pending: Mutex<HashMap<String, UnixStream>>,
     next: AtomicU64,
     /// The thread that diffs file edits ([`diff_edits`]).
-    differ: mpsc::Sender<ToDiff>,
+    differ: mpsc::SyncSender<ToDiff>,
     sink: Sink,
     /// Shows the demo ask for `ward try`.
     demo: Demo,
@@ -255,11 +263,12 @@ impl Server {
 
     /// [`Server::start`] for hooks run by `uid`; `None` for the user that runs the rail.
     pub fn start_for(path: &Path, sink: Sink, uid: Option<u32>) -> std::io::Result<Arc<Server>> {
-        Self::start_full(path, sink, uid, None)
+        Self::start_full(path, sink, uid, None, Box::new(claude_hook::change_of))
     }
 
-    /// [`Server::start_for`] with what shows the demo ask; `None` puts it on the board alone.
-    fn start_full(path: &Path, sink: Sink, uid: Option<u32>, demo: Option<Demo>) -> std::io::Result<Arc<Server>> {
+    /// [`Server::start_for`] with what shows the demo ask (`None` puts it on the board alone) and
+    /// what makes a file edit's change.
+    fn start_full(path: &Path, sink: Sink, uid: Option<u32>, demo: Option<Demo>, change_of: ChangeOf) -> std::io::Result<Arc<Server>> {
         let demo = demo.unwrap_or_else(|| {
             let sink = sink.clone();
             Arc::new(move || sink(Box::new(ward_core::demo::show)))
@@ -282,8 +291,8 @@ impl Server {
             Some(uid) => uid,
             None => std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path)?),
         };
-        let (differ, edits) = mpsc::channel();
-        std::thread::Builder::new().name("rail-edit-diff".into()).spawn(move || diff_edits(&edits))?;
+        let (differ, edits) = mpsc::sync_channel(CHANGE_QUEUE);
+        std::thread::Builder::new().name("rail-edit-diff".into()).spawn(move || diff_edits(&edits, &change_of))?;
         let server = Arc::new(Server { pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), differ, sink, demo, uid });
         let accepting = server.clone();
         std::thread::Builder::new().name("rail-claude-hook".into()).spawn(move || {
@@ -322,10 +331,15 @@ impl Server {
         // holds the connection, so when the diff crashes this closes it and the tool decides.
         let mut change = None;
         if req.agent == Agent::Claude && matches!(req.tool_name.as_str(), "Edit" | "MultiEdit" | "Write") {
-            let (back, made) = mpsc::channel();
-            let _ = self.differ.send((req, back));
-            let Ok(diffed) = made.recv() else { return };
-            (req, change) = diffed;
+            let asked = Arc::new(req);
+            let Ok(made) = self.change(&asked) else { return };
+            change = made;
+            // Taken back from the queue: a diff nobody waits for any more does not run.
+            req = Arc::unwrap_or_clone(asked);
+            // Answered in the terminal meanwhile: the ask would only ring and go.
+            if hung_up(&stream) {
+                return;
+            }
         }
         let prefix = match req.agent {
             Agent::Claude => "cc",
@@ -352,6 +366,22 @@ impl Server {
         // board, so a hook that exits at once cannot overtake the answer.
         if self.pending.lock().expect("not poisoned").remove(&id).is_some() {
             (self.sink)(Box::new(move |b, _| claude_hook::closed(b, &id)));
+        }
+    }
+
+    /// The change the file edit `req` makes, or `None` when it is not made by [`CHANGE_DEADLINE`] or
+    /// too many edits wait already. An error when the diff crashed.
+    fn change(&self, req: &Arc<HookRequest>) -> Result<Option<Change>, DiffCrashed> {
+        let (back, made) = mpsc::channel();
+        match self.differ.try_send((Arc::downgrade(req), back)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => return Ok(None),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(DiffCrashed),
+        }
+        match made.recv_timeout(CHANGE_DEADLINE) {
+            Ok(change) => Ok(change),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(DiffCrashed),
         }
     }
 
@@ -386,18 +416,35 @@ impl Server {
     }
 }
 
-/// A file edit to diff, and where it goes back with its change.
-type ToDiff = (HookRequest, mpsc::Sender<(HookRequest, Option<Change>)>);
+/// What makes a file edit's change: [`claude_hook::change_of`], or a test's own.
+type ChangeOf = Box<dyn Fn(&HookRequest) -> Option<Change> + Send>;
+
+/// A file edit to diff, while its hook's thread still waits for it, and where its change goes.
+type ToDiff = (Weak<HookRequest>, mpsc::Sender<Option<Change>>);
+
+/// The diff of a file edit panicked, or the thread that makes them is gone.
+struct DiffCrashed;
 
 /// Diffs one file edit after another on one thread, which reuses its memory: a long file's diff
 /// needs 16 MB, and a thread per hook would each keep its own. An edit whose diff crashes gets
 /// nothing back.
-fn diff_edits(edits: &mpsc::Receiver<ToDiff>) {
+fn diff_edits(edits: &mpsc::Receiver<ToDiff>, change_of: &ChangeOf) {
     for (req, back) in edits {
-        if let Ok(change) = std::panic::catch_unwind(|| claude_hook::change_of(&req)) {
-            let _ = back.send((req, change));
+        let Some(req) = req.upgrade() else { continue };
+        let change = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| change_of(&req)));
+        drop(req);
+        if let Ok(change) = change {
+            let _ = back.send(change);
         }
     }
+}
+
+/// The hook at the other end of `stream` has gone. False on any doubt.
+#[allow(unsafe_code)]
+fn hung_up(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the fd is a live socket and the buffer is one valid byte; the call only looks at it.
+    unsafe { libc::recv(stream.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) == 0 }
 }
 
 /// Writes one reply line; false when the hook is gone.
@@ -913,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_shows_the_file_as_it_was_when_the_ask_arrived_however_late_the_ui_thread_runs() {
+    fn an_edit_s_change_is_made_before_the_ui_thread_runs() {
         // A UI thread that is busy: board changes wait here until the test runs them.
         type Queued = Box<dyn FnOnce(&mut Board, ward_core::Millis) + Send>;
         let queue: Arc<Mutex<Vec<Queued>>> = Arc::default();
@@ -921,7 +968,7 @@ mod tests {
         let sink: Sink = Arc::new(move |change| waiting.lock().unwrap().push(change));
         let dir = temp_dir("late");
         let socket = dir.join("claude.sock");
-        let _server = Server::start(&socket, sink).unwrap();
+        let server = Server::start(&socket, sink).unwrap();
         let calls = [
             ("Write", json!({ "file_path": dir.join("Write"), "content": "one\n2\n" })),
             ("Edit", json!({ "file_path": dir.join("Edit"), "old_string": "two", "new_string": "2", "replace_all": true })),
@@ -929,7 +976,7 @@ mod tests {
         for (tool, tool_input) in calls {
             let file = dir.join(tool);
             std::fs::write(&file, "one\ntwo\n").unwrap();
-            let _hook = run_hook(input("s1", tool, tool_input), env(), &socket);
+            let hook = run_hook(input("s1", tool, tool_input), env(), &socket);
             wait_for("the ask to reach the UI thread", || !queue.lock().unwrap().is_empty());
             std::fs::write(&file, "another call wrote this\n").unwrap();
             let mut board = Board::default();
@@ -940,6 +987,114 @@ mod tests {
             let shown = claude_hook::change(&board, &asks[0].id).expect("and has its change at once");
             use ward_core::context::DiffLine::{Add, Del, Same};
             assert_eq!(shown.lines, [Same("one".into()), Del("two".into()), Add("2".into())], "{tool}");
+            server.pass(&asks[0].id);
+            assert_eq!(hook.join().unwrap(), None, "a pass prints nothing");
+        }
+    }
+
+    /// A rail whose diffs are made by `change_of`.
+    fn started_with(name: &str, sink: Sink, change_of: impl Fn(&HookRequest) -> Option<Change> + Send + 'static) -> (Scratch, Arc<Server>) {
+        let socket = temp_dir(name).file("claude.sock");
+        let server = Server::start_full(&socket, sink, None, None, Box::new(change_of)).unwrap();
+        (socket, server)
+    }
+
+    /// A new file's `Write` in `session`.
+    fn write(session: &str) -> String {
+        input(session, "Write", json!({ "file_path": "/nonexistent-ward/new.txt", "content": "new\n" }))
+    }
+
+    /// `session`'s ask: its id, that it is a file edit, and that the rail has its change.
+    fn shown_edit(board: &Mutex<Board>, session: &str) -> Option<(String, bool, bool)> {
+        let b = board.lock().unwrap();
+        let ask = b.get(&Key::new(Tool::Claude, session))?.top_ask()?;
+        Some((ask.id.clone(), ask.edits_file(), claude_hook::change(&b, &ask.id).is_some()))
+    }
+
+    #[test]
+    fn a_read_that_hangs_leaves_every_edit_s_ask_on_the_rail_without_its_change() {
+        let (sink, board) = board_sink();
+        let (resume, hang) = std::sync::mpsc::channel::<()>();
+        let made: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = made.clone();
+        let (socket, server) = started_with("hang", sink, move |req| {
+            log.lock().unwrap().push(req.session_id.clone());
+            if req.session_id == "stuck" {
+                let _ = hang.recv();
+            }
+            claude_hook::change_of(req)
+        });
+        let mut hooks = vec![run_hook(write("stuck"), env(), &socket)];
+        wait_for("the read to hang", || !made.lock().unwrap().is_empty());
+        hooks.push(run_hook(write("later"), env(), &socket));
+        for session in ["stuck", "later"] {
+            wait_for("the ask", || shown_edit(&board, session).is_some());
+            let (_, edits_file, has_change) = shown_edit(&board, session).unwrap();
+            assert!(edits_file && !has_change, "{session}: a file edit with no change, so it offers Open session");
+        }
+        // Once the disk answers, edits have their change again, and the one that gave up is skipped.
+        resume.send(()).unwrap();
+        hooks.push(run_hook(write("after"), env(), &socket));
+        wait_for("the next edit", || shown_edit(&board, "after").is_some());
+        assert!(shown_edit(&board, "after").unwrap().2, "with its change");
+        assert_eq!(*made.lock().unwrap(), ["stuck", "after"]);
+        for session in ["stuck", "later", "after"] {
+            server.pass(&shown_edit(&board, session).unwrap().0);
+        }
+        for hook in hooks {
+            assert_eq!(hook.join().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_hook_that_goes_while_its_edit_waits_never_reaches_the_board() {
+        let (inner, board) = board_sink();
+        let updates = Arc::new(AtomicU64::new(0));
+        let count = updates.clone();
+        let sink: Sink = Arc::new(move |change| {
+            count.fetch_add(1, Ordering::SeqCst);
+            inner(change);
+        });
+        let (resume, hang) = std::sync::mpsc::channel::<()>();
+        let (began, begun) = std::sync::mpsc::channel::<()>();
+        let (socket, server) = started_with("gone", sink, move |req| {
+            if req.session_id == "gone" {
+                began.send(()).unwrap();
+                let _ = hang.recv();
+            }
+            claude_hook::change_of(req)
+        });
+        let mut conn = UnixStream::connect(&socket).unwrap();
+        writeln!(conn, "{}", write("gone")).unwrap();
+        begun.recv_timeout(Duration::from_secs(5)).expect("its change is being made");
+        drop(conn);
+        resume.send(()).unwrap();
+        let hook = run_hook(write("next"), env(), &socket);
+        wait_for("the next edit", || shown_edit(&board, "next").is_some());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(updates.load(Ordering::SeqCst), 1, "only the next edit's ask reached the board");
+        server.pass(&shown_edit(&board, "next").unwrap().0);
+        assert_eq!(hook.join().unwrap(), None);
+    }
+
+    #[test]
+    fn twenty_edits_at_once_all_have_their_change() {
+        let (sink, board) = board_sink();
+        let (socket, server) = started_with("many", sink, |req| {
+            // Slow enough that the others queue up behind it.
+            std::thread::sleep(Duration::from_millis(5));
+            claude_hook::change_of(req)
+        });
+        let sessions: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
+        let hooks: Vec<_> = sessions.iter().map(|s| run_hook(write(s), env(), &socket)).collect();
+        for session in &sessions {
+            wait_for("the ask", || shown_edit(&board, session).is_some());
+            let (id, _, has_change) = shown_edit(&board, session).unwrap();
+            assert!(has_change, "{session}");
+            server.pass(&id);
+        }
+        for hook in hooks {
+            assert_eq!(hook.join().unwrap(), None);
         }
     }
 

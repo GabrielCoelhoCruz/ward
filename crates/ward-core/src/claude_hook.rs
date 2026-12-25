@@ -132,7 +132,8 @@ pub fn change_of(req: &HookRequest) -> Option<Change> {
     context::claude_change(&req.tool_name, &req.tool_input, &req.cwd)
 }
 
-/// [`arrive`] with `change`, which must be [`change_of`] this same `req`.
+/// [`arrive`] with `change`: [`change_of`] this same `req`, or `None` when it was not made in time,
+/// which shows as an edit the rail cannot read.
 pub fn arrive_with(board: &mut Board, req: &HookRequest, change: Option<Change>, id: &str, now: Millis) -> Arrival {
     let Some((kind, summary, shape)) = shape_of(req) else { return Arrival::Pass };
     let key = Key::new(Tool::Claude, req.session_id.clone());
