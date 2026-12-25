@@ -779,6 +779,80 @@ fn a_checkpoint_holds_the_exact_bytes_of_a_file_staged_through_an_untracked_gita
     assert_eq!(repo.read("a").as_deref(), Some("two\r\nlines\r\n"));
 }
 
+/// A repository whose index holds the LF form of the CRLF files `a.txt` and `b.txt`, staged under a
+/// setting that is gone now: a `.gitattributes`, or else `core.autocrlf`. git still trusts their stat.
+fn converted_before(by_attributes: bool) -> Repo {
+    let repo = Repo::empty();
+    if by_attributes {
+        repo.write(".gitattributes", "* text=auto\n");
+    } else {
+        repo.git(&["config", "core.autocrlf", "true"]);
+    }
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for name in ["a.txt", "b.txt"] {
+        repo.write(name, "one\r\ntwo\r\n");
+        // An hour old, so git trusts the index entry's stat instead of hashing the file again.
+        fs::File::options().write(true).open(repo.path().join(name)).unwrap().set_modified(hour_ago).unwrap();
+    }
+    repo.commit_all("crlf");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "one\ntwo\n", "git converted the staged copy");
+    if by_attributes {
+        repo.git(&["rm", "-q", ".gitattributes"]);
+        repo.git(&["commit", "-q", "--no-verify", "-m", "no attributes"]);
+    } else {
+        repo.git(&["config", "core.autocrlf", "false"]);
+    }
+    repo
+}
+
+#[test]
+fn undo_puts_back_the_exact_bytes_after_the_setting_that_converted_them_is_gone() {
+    for by_attributes in [true, false] {
+        let repo = converted_before(by_attributes);
+        let before = repo.observable();
+        let cp = checkpoint::create(repo.path(), "s", "Bash", "crlf", 1_000).unwrap().unwrap();
+        assert_eq!(repo.observable(), before);
+
+        repo.write("a.txt", "agent\n");
+        let undone = checkpoint::restore(repo.path(), Some(&cp.id), 2_000).unwrap();
+
+        assert_eq!(repo.read("a.txt").as_deref(), Some("one\r\ntwo\r\n"), "by_attributes: {by_attributes}");
+        assert_eq!(repo.read("b.txt").as_deref(), Some("one\r\ntwo\r\n"), "by_attributes: {by_attributes}");
+        assert_eq!(undone.files_restored, 1, "only the file the agent changed");
+    }
+}
+
+/// An older ward saved such files in the form git had stored. Undoing to that checkpoint must not
+/// change the line endings of every file nobody touched.
+#[test]
+fn undoing_to_an_older_wards_checkpoint_leaves_untouched_converted_files_alone() {
+    let repo = converted_before(true);
+    let body = r#"{"created_ms":900,"session":"s1","tool":"Bash","summary":"old"}"#;
+    let commit = repo.git(&["commit-tree", "HEAD^{tree}", "-m", "ward checkpoint: old", "-m", body]);
+    repo.git(&["update-ref", "refs/ward/checkpoints/900-0", commit.trim()]);
+
+    repo.write("new.txt", "agent\n");
+    let undone = checkpoint::restore(repo.path(), Some("900-0"), 2_000).unwrap();
+
+    assert_eq!(repo.read("new.txt"), None);
+    assert_eq!(repo.read("a.txt").as_deref(), Some("one\r\ntwo\r\n"));
+    assert_eq!(undone.files_restored, 1);
+}
+
+/// `git check-attr` answers with more than it is asked, so it has to be read while it is written to.
+#[test]
+fn a_checkpoint_of_many_files_with_info_attributes_ends() {
+    let repo = Repo::empty();
+    for i in 0..3_000 {
+        repo.write(&format!("a-folder-with-a-longer-name/inside/file-number-{i:06}.txt"), "x\n");
+    }
+    repo.info_attributes("*.nothing text\n");
+    let (done, ended) = std::sync::mpsc::channel();
+    let path = repo.path().to_owned();
+    std::thread::spawn(move || done.send(checkpoint::create(&path, "s", "Bash", "many", 1_000).map(|cp| cp.is_some())));
+    assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(60)).expect("the checkpoint ends"), Ok(true));
+}
+
 /// The first undo keeps `.env` because the `.gitignore` it restores ignores it; undoing that undo
 /// writes the same `.env` back over itself, which loses nothing.
 #[test]
