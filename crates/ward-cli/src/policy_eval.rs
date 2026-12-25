@@ -142,6 +142,11 @@ fn load_policy_file(path: &Path) -> Result<PolicyConfig, String> {
 /// only of wildcards (`* *`), a Red Zone one, and one a repo file may not hold
 /// ([`repo_rule_problem`]: `python *`).
 pub fn repo_allow_rule(command: &str) -> Result<String, String> {
+    repo_allow_rule_judged(command, risk::destructive)
+}
+
+/// [`repo_allow_rule`] for a caller that has judged `command`: `destructive` judges the rule's text.
+pub fn repo_allow_rule_judged(command: &str, destructive: impl Fn(&str) -> bool) -> Result<String, String> {
     let cmd = match command.split_once(": ") {
         Some((tool, rest)) if ToolKind::of(tool) == ToolKind::Shell => rest,
         _ => command,
@@ -153,7 +158,7 @@ pub fn repo_allow_rule(command: &str) -> Result<String, String> {
     if only_wildcards(cmd) {
         return Err(format!("`{cmd}` is only wildcards and would allow every command; name the program, as in `docker compose *`"));
     }
-    if risk::destructive(cmd) {
+    if destructive(cmd) {
         return Err(format!("`{cmd}` is Red Zone, and a rule in .ward.toml never allows it"));
     }
     if let Some(why) = repo_rule_problem(cmd) {

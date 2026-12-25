@@ -170,6 +170,7 @@ impl Rail {
         };
         let ask = s.top_ask()?;
         let reply = self.answerable(&s.key)?;
+        let verdict = self.judge(s);
         let step = self.replies.get(reply.request());
         let sending = matches!(step, Some(ReplyStep::Sending(_)));
         let button = |key: &str, label: &str, press: CardPress| CardButton { key: key.into(), label: label.into(), press, armed: false, dim: sending, help: None };
@@ -177,19 +178,18 @@ impl Rail {
         let mut seen = None;
         let typing = match &reply.shape {
             Shape::Permission { .. } => {
-                let gate = self.allow_gate(s);
                 // Nothing is allowed unseen: the card's view is 380 points tall, so the card shows
                 // this Allow as Review until every point of the ask has shown.
                 let body = self.body(s)?;
-                seen = (self.watched(s) && !self.seen_whole(&ask.id, body)).then(|| self.seen_in(Pane::Card, &ask.id, body));
+                seen = (verdict.watched && !self.seen_whole(&ask.id, body)).then(|| self.seen_in(Pane::Card, &ask.id, body));
                 let held = self.held.get(reply.request()).filter(|_| matches!(step, Some(ReplyStep::Sending(Answer::Deny { .. }))));
-                let (label, armed) = say::face(step, held, Answer::Allow, say::allow_rest(gate));
+                let (label, armed) = say::face(step, held, Answer::Allow, say::allow_rest(verdict.gate));
                 let mut allow = CardButton { armed, ..button("card-allow", label, CardPress::Allow) };
-                if gate == AllowGate::Open {
+                if verdict.gate == AllowGate::Open {
                     allow.help = Some(say::OPEN_SESSION_HELP.into());
                 }
                 buttons.push(allow);
-                let always = self.always(&s.key);
+                let always = self.always(&s.key, &verdict);
                 if !always.is_empty() {
                     let rule = say::always_rule(always);
                     let (label, armed) = say::face(step, held, Answer::AllowAlways, say::ALWAYS);
@@ -197,7 +197,7 @@ impl Rail {
                 }
                 buttons.push(button("card-deny", say::deny(step), CardPress::Deny));
                 buttons.push(button("card-reason", say::DENY_REASON, CardPress::Type));
-                if let Some(rule) = self.repo_rule(s) {
+                if let Some(rule) = self.repo_rule(s, &verdict) {
                     buttons.push(CardButton { help: Some(say::allow_repo_help(&rule)), ..button("card-allow-repo", say::ALLOW_REPO, CardPress::AllowRepo) });
                 }
                 DraftTarget::Reason { to: reply.clone() }
@@ -233,7 +233,7 @@ impl Rail {
             },
             text: if prose { ask.summary.clone() } else { request_text(&ask.summary, &s.dir) },
             prose,
-            destructive: Some(ask.danger(&self.board)).filter(|d| !d.is_empty()).map(|d| say::destructive(&d)),
+            destructive: verdict.dangerous().then(|| say::destructive(&verdict.danger)),
             loading: change.is_none() && ask.edits_file() && self.loading(ask),
             change,
             seen,

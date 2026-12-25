@@ -398,7 +398,7 @@ build downloads Rune and takes about 3 minutes.
 
 ```sh
 git clone https://github.com/GabrielCoelhoCruz/ward && cd ward
-scripts/check          # cargo check, cargo test --workspace, clippy -D warnings
+scripts/check          # clippy -D warnings, cargo test --workspace
 scripts/bundle.sh      # dist/Ward.app and dist/ward-<version>-macos-<arch>.zip
 ditto "dist/Ward.app" "/Applications/Ward.app"
 ```
