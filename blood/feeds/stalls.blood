@@ -16,10 +16,13 @@ pub struct Suspect {
     /// Whose words: the job's own thread, or its helper that ended last.
     pub thread: str
     pub ended: u64
+    /// When the last of its helpers ended, or it did.
+    pub idle: u64
 }
 
-/// When it counts as stopped.
-pub fn Suspect.due(s: Suspect) -> u64 { s.ended + STALL_MS }
+/// When it counts as stopped. The user can ask the job's own thread how it goes while its helper is stuck, so
+/// that thread's later runs don't move a helper's.
+pub fn Suspect.due(s: Suspect) -> u64 { s.idle + STALL_MS }
 
 priv fn ends_with_nothing_on(t: Thread) -> bool { t.status == "completed" && !t3_busy(t) && t.tasks.is_empty() && t.pending.is_none() }
 
@@ -30,27 +33,43 @@ pub fn Board.suspects(b: Board, now: u64) -> Vec<Suspect> {
     let awake: Set<str> = Set.new()
     let own: Vec<Suspect> = []
     let helper: Map<str, Suspect> = Map.new()
+    let helped: Map<str, u64> = Map.new()
     for t in threads.values_view() {
+        let of = t3_root(threads, t.id)
+        if of != t.id { helped.insert(of.clone(), std.num.max(helped.lookup(of) ?? 0, time_of(t.latest_run_completed_at) ?? 0)) }
         if !ends_with_nothing_on(t) {
-            if t3_busy(t) || t.pending.is_some() || !t.tasks.is_empty() { let _ = awake.insert(t3_root(threads, t.id)) }
+            if t3_busy(t) || t.pending.is_some() || !t.tasks.is_empty() { let _ = awake.insert(of) }
             continue
         }
         let ended = time_of(t.latest_run_completed_at) ?? 0
         if since(now, ended) >= STALL_DAY_MS { continue }
-        let job = t3_root(threads, t.id)
-        let one = Suspect { job: job.clone(), thread: t.id.clone(), ended }
-        if job == t.id { own.push(one) } else if (if helper.lookup(job) is .Some(h) { h.ended < ended } else { true }) { helper.insert(job, one) }
+        let one = Suspect { job: of.clone(), thread: t.id.clone(), ended, idle: ended }
+        if of == t.id { own.push(one) } else if (if helper.lookup(of) is .Some(h) { h.ended < ended } else { true }) { helper.insert(of, one) }
     }
     let out: Vec<Suspect> = []
     for s in own { out.push(s.clone()) }
     helper.for_each({ _, s => out.push(s.clone()) })
-    out.filter({ s => !awake.contains(s.job) && (if threads.get_view(s.job) is .Some(t) { ends_with_nothing_on(t) && !put_away(t, now) } else { false }) })
+    let all: Vec<Suspect> = []
+    for s in out {
+        let one = Suspect { idle: std.num.max(s.ended, helped.lookup(s.job) ?? 0), ..s.clone() }
+        if !awake.contains(s.job) && b.still_stopped(one, now) { all.push(one) }
+    }
+    all
+}
+
+/// Neither its thread nor its job went on since it was found. A helper is history once the job's own thread
+/// began again after the helper counted as stopped.
+priv fn Board.still_stopped(b: Board, s: Suspect, now: u64) -> bool {
+    let .Some(t) = b.t3_threads.get_view(s.job) else { return false }
+    let .Some(said) = b.t3_threads.get_view(s.thread) else { return false }
+    if !ends_with_nothing_on(t) || put_away(t, now) || !ends_with_nothing_on(said) || (time_of(said.latest_run_completed_at) ?? 0) != s.ended { return false }
+    s.thread == s.job || (time_of(t.latest_run_started_at) ?? 0) < s.due()
 }
 
 /// The job of `s`, stopped. Its state began when it was due; opening it in T3 Code since then settles it.
 pub fn Board.stalled_job(b: Board, s: Suspect, words: str, now: u64) -> Option<Job> {
     let t = b.t3_threads.get_view(s.job)?
-    if now < s.due() || (time_of(t.visited_at) ?? 0) >= s.due() { return .None }
+    if now < s.due() || (time_of(t.visited_at) ?? 0) >= s.due() || !b.still_stopped(s, now) { return .None }
     let j = Job {
         key: Key.new(.T3, t.id), title: filled(trim(t.title)) ?? "T3 Code thread", project: b.t3_names.lookup(t.project_id) ?? "", model: t.model.clone()
         state: .Stalled, asks: [], since: s.due(), moved: time_of(t.updated_at) ?? now, helpers: [], pulls: t.pulls.clone(), error: .None

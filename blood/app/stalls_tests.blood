@@ -61,3 +61,31 @@ test "its card says that it stopped, what it waited for and what the job said la
     g.click("deal-next")
     assert !g.s.rail.jobs().any({ j => j.key.id == "polish" })
 }
+
+test "Got it puts away a job that waits in its own words and in its helper's, for good" {
+    let g = rig(stalled_rail())
+    let _ = g.hears("polish", "The polish agent is still running.")
+    let _ = g.hears("h-polish", POLISH_WAITS)
+    g.wait(400)
+    g.click("card-act-polish")
+    g.wait(400)
+    assert !g.s.rail.jobs().any({ j => j.key.id == "polish" })
+    g.wait(120_000)
+    assert !g.s.rail.jobs().any({ j => j.key.id == "polish" })
+}
+
+test "a read that kept failing is made again later" {
+    let g = closed_rig(stalled_rail())
+    for _ in 0..3u64 { g.tell(.Heard(.Read { key: t3("polish"), context: .None })); g.wait(61_000) }
+    let before = reads_of(g, "polish")
+    g.wait(1_900_000)
+    assert before == 3 && reads_of(g, "polish") > 3
+}
+
+test "words that its card read are not asked for again" {
+    let g = closed_rig(stalled_rail())
+    g.tell(.Heard(.Read { key: t3("h-polish"), context: .Some(ward.feeds.Context { asked: .None, said: .None, change: .None, last: .Some(POLISH_WAITS) }) }))
+    let _ = g.hears("polish", "The colours are done.")
+    g.wait(300_000)
+    assert reads_of(g, "h-polish") == 0 && g.s.rail.jobs().any({ j => j.key.id == "polish" && j.state is .Stalled })
+}
