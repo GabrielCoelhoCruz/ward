@@ -4,8 +4,9 @@ namespace ward.app
 
 /// The threads are looked through at most this often: there can be thousands.
 priv const LOOK_MS: u64 = 60_000
-/// A read that failed is made again, so many times in all.
+/// A read that failed is made again, so many times in a row, and then after a while.
 priv const MOST_READS: u64 = 3
+priv const READ_PAUSE_MS: u64 = 1_800_000
 
 /// What a thread said last, for the end it was read after.
 @derive(Eq, Show)
@@ -40,13 +41,16 @@ fn Rail.tend_stalls(mut r: Rail, clock: u64) {
         r.stalls.out = .None
     }
     for s in r.stalls.suspects.clone() {
-        if r.now < s.due() { r.wake_for_stalls(clock + s.due() - r.now); continue }
+        if r.now < s.due() { r.wake_for_stalls(clock + std.num.min(s.due() - r.now, LOOK_MS)); continue }
         let reads: u64 = 0
         if r.stalls.heard.lookup(s.thread) is .Some(w) && w.ended == s.ended {
-            if w.is_read || w.reads >= MOST_READS { continue }
-            if clock < w.at + LOST_MS { r.wake_for_stalls(w.at + LOST_MS); continue }
-            reads = w.reads
+            if w.is_read { continue }
+            let again = w.at + if w.reads >= MOST_READS { READ_PAUSE_MS } else { LOST_MS }
+            if clock < again { r.wake_for_stalls(again); continue }
+            reads = if w.reads >= MOST_READS { 0 } else { w.reads }
         }
+        // The card or the page asked for it already, and its answer serves here too.
+        if r.reading.lookup(ward.feeds.Key.new(.T3, s.thread)) is .Some(at) && clock < at + LOST_MS { r.wake_for_stalls(at + LOST_MS); continue }
         r.stalls.heard.insert(s.thread.clone(), Waited { ended: s.ended, words: .None, is_read: false, reads: reads + 1, at: clock })
         r.stalls.out = .Some(s.clone())
         r.orders.push(.Read(r.board.reading(ward.feeds.Key.new(.T3, s.thread))))
@@ -57,14 +61,13 @@ fn Rail.tend_stalls(mut r: Rail, clock: u64) {
 
 priv fn Rail.wake_for_stalls(mut r: Rail, at: u64) { r.stalls.next = .Some(if r.stalls.next is .Some(n) { std.num.min(n, at) } else { at }) }
 
-/// A read of `key` came back.
+/// A read of `key` came back, whoever asked for it.
 fn Rail.heard_stall(mut r: Rail, key: ward.feeds.Key, context: Option<ward.feeds.Context>) {
-    let .Some(s) = r.stalls.out.clone() else { return }
-    if !(key.tool is .T3) || s.thread != key.id { return }
-    r.stalls.out = .None
+    if !(key.tool is .T3) { return }
+    if r.stalls.out.clone() is .Some(s) && s.thread == key.id { r.stalls.out = .None }
     let .Some(c) = context else { return }
-    let .Some(w) = r.stalls.heard.lookup(s.thread) else { return }
-    r.stalls.heard.insert(s.thread.clone(), Waited { words: ward.feeds.waits_for_work(ward.feeds.either(c.last, c.said) ?? ""), is_read: true, ..w })
+    let .Some(i) = r.stalls.suspects.find_index({ s => s.thread == key.id }) else { return }
+    r.stalls.heard.insert(key.id.clone(), Waited { ended: r.stalls.suspects[i].ended, words: ward.feeds.waits_for_work(ward.feeds.either(c.last, c.said) ?? ""), is_read: true, reads: 0, at: 0 })
 }
 
 /// `all` with the stalled jobs after those that ask. A job that runs again or asks is no longer one.
@@ -75,7 +78,7 @@ fn Rail.with_stalled(r: Rail, all: Vec<ward.feeds.Job>) -> Vec<ward.feeds.Job> {
         let .Some(words) = w.words else { continue }
         if w.ended != s.ended || found.any({ j => j.key.id == s.job }) || all.any({ j => j.key.tool is .T3 && j.key.id == s.job && !(j.state is .Finished) }) { continue }
         let .Some(j) = r.board.stalled_job(s, words, r.now) else { continue }
-        if r.seen_jobs.lookup(j.key.id) != .Some(j.since) { found.push(j) }
+        if (r.seen_jobs.lookup(j.key.id) ?? 0) < j.since { found.push(j) }
     }
     if found.is_empty() { return all.clone() }
     let rest = all.filter({ j => !found.any({ f => f.key == j.key }) })

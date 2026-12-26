@@ -64,11 +64,30 @@ test "a job with something on is not read" {
 test "a stalled job begins when it was due, and opening it since then settles it" {
     let t = s_thread("a", "", 373)
     t.visited_at = s_ago(372)
-    let one = Suspect { job: "a", thread: "a", ended: s_now() - 373 * 60_000 }
+    let one = Suspect { job: "a", thread: "a", ended: s_now() - 373 * 60_000, idle: s_now() - 373 * 60_000 }
     let .Some(j) = s_board([t.clone()]).stalled_job(one, "Its agent is fixing it.", s_now()) else { assert false; return }
     assert j.state is .Stalled && j.since == one.due() && j.waited == .Some("Its agent is fixing it.") && j.project == "ward"
     t.visited_at = s_ago(5)
     assert s_board([t]).stalled_job(one, "x", s_now()).is_none()
-    let fresh = Suspect { job: "a", thread: "a", ended: s_now() - 60_000 }
+    let fresh = Suspect { job: "a", thread: "a", ended: s_now() - 60_000, idle: s_now() - 60_000 }
     assert s_board([s_thread("a", "", 1)]).stalled_job(fresh, "x", s_now()).is_none()
+}
+
+test "a job waits from the end of its last helper, and both speak for the same stop" {
+    let all = s_board([s_thread("a", "", 40), s_thread("h", "a", 1)]).suspects(s_now())
+    assert all.len() == 2 && all.all({ s => s.due() == s_now() + 29 * 60_000 })
+}
+
+test "a question to the job while its helper is stuck keeps the helper's clock, and a later run of the job ends it" {
+    assert s_board([s_thread("a", "", 13), s_thread("h", "a", 35)]).suspects(s_now()).any({ s => s.thread == "h" && s.due() == s_now() - 5 * 60_000 })
+    assert s_list([s_thread("a", "", 35), s_thread("h", "a", 170)]) == ["a<a"]
+}
+
+test "a job that ended again or was put away since it was found is not stalled" {
+    let one = Suspect { job: "a", thread: "a", ended: s_now() - 50 * 60_000, idle: s_now() - 50 * 60_000 }
+    assert s_board([s_thread("a", "", 50)]).stalled_job(one, "x", s_now()).is_some()
+    assert s_board([s_thread("a", "", 1)]).stalled_job(one, "x", s_now()).is_none()
+    let settled = s_thread("a", "", 50)
+    settled.settled_at = s_ago(1)
+    assert s_board([settled]).stalled_job(one, "x", s_now()).is_none()
 }
