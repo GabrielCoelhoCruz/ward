@@ -80,6 +80,7 @@ priv fn io_text(e: std.sys.IoError) -> str {
     let code: i32 = match e.kind {
         .NotFound => 2
         .Denied => 13
+        .NotPermitted => 1
         .Exists => 17
         .NotDir => 20
         .IsDir => 21
