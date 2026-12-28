@@ -100,7 +100,8 @@ test "a Codex patch shows the lines it changes" (seed: u64, mut t: std.Tape) {
         let removed: u64 = 0
         patch.push("+first\n")
         for _ in 0..t.pick(12) {
-            let text = odd_text(mut t).replace("\n", "")
+            // A `\r` that ends a line is part of its line end, not of its text.
+            let text = trim_end_set(odd_text(mut t).replace("\n", ""), "\r")
             let kind = t.pick(4)
             if kind == 0 {
                 patch.push(" $text\n")
@@ -121,6 +122,10 @@ test "a Codex patch shows the lines it changes" (seed: u64, mut t: std.Tape) {
         want.truncate(DIFF_LINES)
         assert codex_patch_change("*** Begin Patch\n*** Update File: a.rs\n$patch*** End Patch\n", "/w") == .Some(Change { path: "/w/a.rs", lines: want, added, removed })
     }
+}
+
+test "a Codex patch with Windows line ends shows the same lines" {
+    assert codex_patch_change("*** Begin Patch\r\n*** Update File: a.rs\r\n-old\r\n+new\r\n*** End Patch\r\n", "/w") == .Some(Change { path: "/w/a.rs", lines: [.Del("old"), .Add("new")], added: 1, removed: 1 })
 }
 
 test "answers map to Codex's decision and always is refused" {
