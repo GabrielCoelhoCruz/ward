@@ -1,7 +1,7 @@
 --- a/ui/mac/metal_mac.m
 +++ b/ui/mac/metal_mac.m
-@@ -2787,7 +2787,10 @@
-         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+@@ -3291,7 +3291,10 @@
+         CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
          CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
      } else {
 -        CGContextSetAllowsFontSmoothing(ctx, false);
@@ -9,9 +9,9 @@
 +        // font smoothing off (AppleFontSmoothing 0). In a gray context it stays grayscale.
 +        CGContextSetAllowsFontSmoothing(ctx, true);
 +        CGContextSetShouldSmoothFonts(ctx, true);
-         CGContextSetShouldSubpixelPositionFonts(ctx, true);
-         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
          CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+     }
+     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
 --- a/ui/mac/shell_mac.m
 +++ b/ui/mac/shell_mac.m
 @@ -2368,6 +2368,8 @@
