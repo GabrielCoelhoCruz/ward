@@ -41,9 +41,9 @@ index dc06230..f4cf395 100644
      if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
 +    // An app without a Dock icon shows no menu bar: Cmd+Q, Cmd+W, Cmd+H and Cmd+M are the app's own.
 +    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) return false;
-     NSMenu *skip_menu = (skip_close_key && g_close_menu_item && event_is_close_key(e))
+     bool has_cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
+     NSMenu *skip_menu = (skip_close_key && has_cmd && g_close_menu_item && event_is_close_key(e))
          ? g_close_menu_item.menu : nil;
-     for (NSMenuItem *top in bar.itemArray) {
 @@ -2204,7 +2210,9 @@ static void ensure_app_initialized(NSString *title) {
      if (g_app_inited) return;
      [NSApplication sharedApplication];
