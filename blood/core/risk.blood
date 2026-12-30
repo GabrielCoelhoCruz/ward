@@ -535,6 +535,10 @@ priv fn Run.program(mut r: Run, name: str, args: Vec<str>, s: Simple, start: u64
         p if std.text.eq_ignore_ascii_case(p, "drop") => drops("${p} ${std.text.join(args, " ")}", mut out)
         "redis-cli" if flushes(args) => red(mut out, .DatabaseDestructive, "redis flush", "deletes every key in the database")
         "mongosh" | "mongo" if mentions(std.text.join(args, "\n"), ["dropDatabase", ".drop(", "deleteMany({})", "remove({})"]) => red(mut out, .DatabaseDestructive, "mongo drop", "deletes a database or collection")
+        "supabase" if nth(pos, 0) == "db" && nth(pos, 1) == "reset" => red(mut out, .DatabaseDestructive, "supabase db reset", "deletes the database and builds it again")
+        "prisma" if nth(pos, 0) == "migrate" && nth(pos, 1) == "reset" => red(mut out, .DatabaseDestructive, "prisma migrate reset", "deletes the database and builds it again")
+        "prisma" if nth(pos, 0) == "db" && nth(pos, 1) == "push" && args.contains("--force-reset") => red(mut out, .DatabaseDestructive, "prisma db push --force-reset", "deletes the database and builds it again")
+        "rails" | "rake" if any_among(args, "db:drop db:reset db:schema:load") => red(mut out, .DatabaseDestructive, "rails db:drop", "deletes the database or its tables")
         _ => if lang(name) is .Some(l) {
             for code in code_of(l, name, args, stdin) { r.script(l, code, mut out) }
         } else {

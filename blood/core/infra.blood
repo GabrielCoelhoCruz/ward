@@ -1,5 +1,5 @@
 /// Production, publishing and cloud commands, the network, ward's own commands, and the wrappers
-/// that run another program (`npx`, `pnpm dlx`, `docker exec`, `kubectl exec`).
+/// that run another program (`npx`, `pnpm dlx`, `bundle exec`, `docker exec`, `kubectl exec`).
 namespace ward.core
 
 /// How many words at the start of `args` are options, where the ones in `valued` take the next word.
@@ -175,6 +175,7 @@ pub fn Run.infra(mut r: Run, name: str, args: Vec<str>, pos: Vec<str>, mut out: 
             r.package_runner(rest, mut out)
         }
         "npx" | "bunx" => r.package_runner(args, mut out)
+        "bundle" if first == "exec" => r.package_runner(tail(args, (index_of(args, "exec") ?? 0) + 1), mut out)
         "twine" | "gem" | "poetry" | "uv" if among(first, "upload push publish") => red(mut out, .InfraProd, "package publish", "publishes a package for everyone")
         "docker" | "podman" => {
             let sub = if first == "compose" { second } else { first }
